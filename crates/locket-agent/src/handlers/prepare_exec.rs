@@ -151,7 +151,7 @@ pub async fn handle_prepare_exec_with_auth(
             "PREPARE_EXEC",
             Some(project_id),
             "agent.PrepareExec",
-            None,
+            state.canonical_store_path(),
             now_unix_nanos,
         );
         return typed_error(
@@ -504,9 +504,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_prepare_exec_returns_unlock_required_when_locked() {
+    async fn handle_prepare_exec_returns_unlock_required_when_locked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("store.db");
         let policy = snapshot(60, "argv", &["DATABASE_URL"]);
-        let state = AgentSocketState::locked("test-version");
+        let state = AgentSocketState::locked("test-version").with_canonical_store_path(store_path);
         state.set_command_policies_for_tests(vec![policy]).await;
         let envelope = RequestEnvelope::new(
             "req-locked",
@@ -514,18 +517,18 @@ mod tests {
             request_payload(Some(PROJECT_ID)),
         );
 
-        // The degraded-audit log path falls back to the user data dir
-        // when the request omits a store_path; we don't assert on the
-        // file here to avoid touching the real `${LOCKET_HOME}` from
-        // tests. The wiring is exercised by
-        // `degraded_audit::tests::record_locked_refusal_writes_to_store_path_parent`
-        // and the per-handler reveal/scan/resolve tests.
         let response = handle_prepare_exec(&envelope, &state, 1, None).await;
         let ResponseEnvelope::Error(error) = response else {
-            panic!("expected error envelope");
+            return Err("expected error envelope".into());
         };
         assert_eq!(error.error, "UnlockRequired");
         assert!(state.grants.lock().await.is_empty());
+
+        let log_path = dir.path().join(locket_platform::DEGRADED_AUDIT_LOG_FILENAME);
+        let body = std::fs::read_to_string(&log_path)?;
+        assert!(body.contains("PREPARE_EXEC"), "{body}");
+        assert!(body.contains(PROJECT_ID), "{body}");
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

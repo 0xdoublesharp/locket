@@ -31,9 +31,17 @@ fn locket_home(store_path: Option<&Path>) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(value));
     }
-    locket_platform::LocketInstance::current()
-        .project_dirs()
-        .map(|dirs| dirs.data_dir().to_path_buf())
+    // Never write unit-test denials into the host user's real Locket-Dev directory.
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        locket_platform::LocketInstance::current()
+            .project_dirs()
+            .map(|dirs| dirs.data_dir().to_path_buf())
+    }
 }
 
 fn ts_unix_nanos(now_unix_nanos: i128) -> i64 {

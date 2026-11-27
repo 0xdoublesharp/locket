@@ -553,6 +553,10 @@ impl AgentSocketState {
         self
     }
 
+    pub(crate) fn canonical_store_path(&self) -> Option<&Path> {
+        self.canonical_store_path.as_deref()
+    }
+
     /// Supplies the trusted verifier used for daemon-side user approval.
     #[must_use]
     pub fn with_user_verifier(

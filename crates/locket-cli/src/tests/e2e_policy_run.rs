@@ -833,7 +833,8 @@ impl TestAgent {
             locket_agent::current_process_uid(),
             context.key_store.clone(),
             passphrase_store,
-        );
+        )
+        .with_canonical_store_path(context.store_path.clone());
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let shutdown_signal = shutdown.clone();
         let (ready_sender, ready_receiver) =
