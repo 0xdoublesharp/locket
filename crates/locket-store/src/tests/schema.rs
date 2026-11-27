@@ -723,6 +723,25 @@ fn read_only_store_preserves_older_schema_and_journal_and_rejects_writes()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn store_open_enforces_user_only_permissions_on_unix() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempdir()?;
+    let path = directory.path().join("store.db");
+    let mut store = Store::open(&path)?;
+    store.initialize_schema()?;
+    drop(store);
+    assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+
+    // Widening permissions externally must be tightened back to 0600 on reopen.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    let _reopened = Store::open(&path)?;
+    assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
 #[test]
 fn read_only_store_does_not_create_a_missing_database() -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;

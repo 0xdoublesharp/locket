@@ -75,11 +75,18 @@ impl Store {
     ///
     /// Returns [`StoreError::Sqlite`] when `SQLite` cannot open or configure the store.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        #[cfg(unix)]
+        prepare_user_only_store_file(path);
         let connection = Connection::open_with_flags(
             path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        #[cfg(unix)]
+        tighten_store_file_permissions(path);
         schema::configure_connection(&connection, true)?;
+        #[cfg(unix)]
+        tighten_store_file_permissions(path);
         Ok(Self { connection })
     }
 
@@ -146,6 +153,41 @@ impl Store {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+}
+
+#[cfg(unix)]
+fn prepare_user_only_store_file(path: &Path) {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if path.as_os_str() == ":memory:" {
+        return;
+    }
+    if std::fs::symlink_metadata(path).is_err() {
+        let _ = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    }
+}
+
+#[cfg(unix)]
+fn tighten_store_file_permissions(path: &Path) {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if path.as_os_str() == ":memory:" {
+        return;
+    }
+    let mut candidates = vec![path.to_path_buf()];
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    candidates.push(wal.into());
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    candidates.push(shm.into());
+    for candidate in candidates {
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = std::fs::set_permissions(&candidate, Permissions::from_mode(0o600));
+        }
     }
 }
 
