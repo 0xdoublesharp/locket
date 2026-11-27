@@ -17,12 +17,38 @@ const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
 const MAX_SCRIPTS: usize = 16;
 const MAX_ANCESTORS: usize = 8;
-const MAX_SUBDIR_DEPTH: usize = 3;
-const MAX_SUBDIRS: usize = 64;
-const MAX_SUBDIR_FILES: usize = 64;
+const MAX_SUBDIR_DEPTH: usize = 6;
+const MAX_SUBDIRS: usize = 256;
+const MAX_SUBDIR_FILES: usize = 256;
 const MAX_INTERPOLATION_KEYS: usize = 12;
 const MAX_STATIC_WORD_BYTES: usize = 4096;
 const MAX_SUBST_DEPTH: usize = 4;
+
+const TOOL_CONFIG_FILES: &[&str] = &[
+    "prisma.config.ts",
+    "prisma.config.mts",
+    "prisma.config.js",
+    "prisma.config.mjs",
+    "prisma.config.cjs",
+    "drizzle.config.ts",
+    "drizzle.config.mts",
+    "drizzle.config.js",
+    "drizzle.config.mjs",
+    "drizzle.config.cjs",
+    "vite.config.ts",
+    "vite.config.mts",
+    "vite.config.js",
+    "vite.config.mjs",
+    "vitest.config.ts",
+    "vitest.config.mts",
+    "vitest.config.js",
+    "vitest.config.mjs",
+    "next.config.ts",
+    "next.config.mjs",
+    "next.config.js",
+    "playwright.config.ts",
+    "playwright.config.js",
+];
 
 pub(super) fn detect_archive_consumers(
     source: &Path,
@@ -47,6 +73,9 @@ pub(super) fn detect_archive_consumers(
         git_root,
         warnings: Vec::new(),
         scripts: BTreeMap::new(),
+        reported_recreating_scripts: BTreeSet::new(),
+        truncated_depth: false,
+        truncated_budget: false,
     };
     for dir in parent.ancestors().take(MAX_ANCESTORS + 1) {
         let Ok(directory) = InputDirectory::open(dir) else { break };
@@ -64,6 +93,7 @@ pub(super) fn detect_archive_consumers(
                 &directory,
                 &parent,
                 MAX_SUBDIR_DEPTH,
+                true,
                 &mut visited,
                 &mut dirs_budget,
                 &mut files_budget,
@@ -76,11 +106,27 @@ pub(super) fn detect_archive_consumers(
                 &directory,
                 boundary,
                 1,
+                false,
                 &mut visited,
                 &mut dirs_budget,
                 &mut files_budget,
             );
         }
+    }
+    if scan.truncated_depth || scan.truncated_budget {
+        let reason = match (scan.truncated_depth, scan.truncated_budget) {
+            (true, true) => format!(
+                "depth limit ({MAX_SUBDIR_DEPTH}) and entry limit ({MAX_SUBDIRS} dirs / {MAX_SUBDIR_FILES} files)"
+            ),
+            (true, false) => format!("depth limit ({MAX_SUBDIR_DEPTH} subdirectories)"),
+            (false, true) => {
+                format!("entry limit ({MAX_SUBDIRS} dirs / {MAX_SUBDIR_FILES} files)")
+            }
+            (false, false) => String::new(),
+        };
+        scan.warnings.push(format!(
+            "consumer scan reached its {reason}; deeper or remaining directories were not inspected — check them manually for .env loaders"
+        ));
     }
     scan.warnings.sort_unstable();
     scan.warnings.dedup();
@@ -94,6 +140,9 @@ struct ConsumerScan<'a> {
     git_root: Option<&'a Path>,
     warnings: Vec<String>,
     scripts: BTreeMap<PathBuf, LocalScript>,
+    reported_recreating_scripts: BTreeSet<String>,
+    truncated_depth: bool,
+    truncated_budget: bool,
 }
 
 struct LocalScript {
@@ -111,8 +160,8 @@ impl ConsumerScan<'_> {
             source.parent() == Some(dir) && source.file_name() == Some(OsStr::new(".env"));
 
         let names = directory.names().unwrap_or_default();
-        let names = names.iter().filter_map(|name| name.to_str());
-        for name in names.clone().filter(|name| is_compose_file(name)) {
+        let names_iter = names.iter().filter_map(|name| name.to_str());
+        for name in names_iter.clone().filter(|name| is_compose_file(name)) {
             let Some(text) = read_config(directory, name, MAX_CONFIG_BYTES) else { continue };
             let path = relative_display(self.root, &dir.join(name));
             if compose_references(&text, matches_source) {
@@ -128,7 +177,9 @@ impl ConsumerScan<'_> {
             }
         }
 
-        for name in names.filter(|name| matches!(*name, "Makefile" | "makefile" | "GNUmakefile")) {
+        for name in
+            names_iter.filter(|name| matches!(*name, "Makefile" | "makefile" | "GNUmakefile"))
+        {
             let Some(text) = read_config(directory, name, MAX_CONFIG_BYTES) else { continue };
             let path = relative_display(self.root, &dir.join(name));
             let (includes, reads, recreates) = makefile_references(&text, matches_source);
@@ -144,32 +195,46 @@ impl ConsumerScan<'_> {
         }
         self.package_scripts(directory, dir, &source_name, matches_source);
         self.tool_config_dotenv_loaders(directory, dir, &source_name, matches_source);
-        if implicit {
+        let mut root_budget = MAX_SCRIPTS;
+        self.standalone_dir_scripts(directory, dir, &names, &source_name, &mut root_budget);
+        if source.parent() == Some(dir) && source.file_name().is_some_and(is_dotenv_file) {
             self.cargo_dotenv_dependencies(directory, dir, &source_name);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_subdirectories(
         &mut self,
         directory: &InputDirectory,
         dir: &Path,
         remaining_depth: usize,
+        report_depth_limit: bool,
         visited: &mut BTreeSet<PathBuf>,
         dirs_budget: &mut usize,
         files_budget: &mut usize,
     ) {
-        if remaining_depth == 0 || *dirs_budget == 0 || *files_budget == 0 {
-            return;
-        }
         let mut names = directory.names().unwrap_or_default();
         names.sort_unstable();
-        let source = self.source;
-        let source_name =
-            source.file_name().unwrap_or_default().to_string_lossy().escape_debug().to_string();
-        for entry in names {
-            if *dirs_budget == 0 || *files_budget == 0 {
-                break;
+        if remaining_depth == 0 {
+            if report_depth_limit && has_scannable_subdir(directory, &names) {
+                self.truncated_depth = true;
             }
+            return;
+        }
+        if *dirs_budget == 0 || *files_budget == 0 {
+            if has_scannable_subdir(directory, &names) {
+                self.truncated_budget = true;
+            }
+            return;
+        }
+        let source_name = self
+            .source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .escape_debug()
+            .to_string();
+        for entry in names {
             let Some(name) = entry.to_str() else { continue };
             if name.starts_with('.') || SKIP_DIRECTORIES.contains(&name) {
                 continue;
@@ -177,78 +242,257 @@ impl ConsumerScan<'_> {
             if !directory.is_directory(&entry) {
                 continue;
             }
+            if *dirs_budget == 0 || *files_budget == 0 {
+                self.truncated_budget = true;
+                break;
+            }
             let child_path = dir.join(name);
             if !visited.insert(child_path.clone()) {
                 continue;
             }
             *dirs_budget -= 1;
             let Ok(child_dir) = directory.child_directory(&entry) else { continue };
-            let mut child_names = child_dir.names().unwrap_or_default();
-            child_names.sort_unstable();
-            let matches_source =
-                |literal: &str| normalized_path(&child_path.join(literal)) == source;
-            for file in child_names.iter().filter_map(|file| file.to_str()) {
-                if *files_budget == 0 {
-                    break;
-                }
-                if is_compose_file(file) {
-                    *files_budget -= 1;
-                    let Some(text) = read_config(&child_dir, file, MAX_CONFIG_BYTES) else {
-                        continue;
-                    };
-                    if compose_references(&text, matches_source) {
-                        let path = relative_display(self.root, &child_path.join(file));
-                        self.warnings.push(format!(
-                            "{path} references {source_name} in Docker Compose env_file; replace with environment: pass-through or mark required: false"
-                        ));
-                    }
-                } else if matches!(file, "Makefile" | "makefile" | "GNUmakefile") {
-                    *files_budget -= 1;
-                    let Some(text) = read_config(&child_dir, file, MAX_CONFIG_BYTES) else {
-                        continue;
-                    };
-                    let path = relative_display(self.root, &child_path.join(file));
-                    let (includes, reads, recreates) = makefile_references(&text, matches_source);
-                    if includes {
-                        self.warnings.push(format!("{path} includes {source_name} in Makefile"));
-                    }
-                    if reads {
-                        self.warnings.push(format!("{path} recipe may still read {source_name}"));
-                    }
-                    if recreates {
-                        self.warnings.push(format!("{path} recipe may recreate {source_name}"));
-                    }
-                }
-            }
-            if *files_budget > 0 && child_dir.is_regular("package.json") {
-                *files_budget -= 1;
-                self.package_scripts(&child_dir, &child_path, &source_name, matches_source);
-            }
-            if *files_budget > 0 {
-                self.tool_config_dotenv_loaders(
-                    &child_dir,
-                    &child_path,
-                    &source_name,
-                    matches_source,
-                );
-            }
-            if *files_budget > 0
-                && self.source.file_name() == Some(OsStr::new(".env"))
-                && self.source.parent().is_some_and(|root| child_path.starts_with(root))
-                && !child_dir.is_regular(".env")
-                && child_dir.is_regular("Cargo.toml")
-            {
-                *files_budget -= 1;
-                self.cargo_dotenv_dependencies(&child_dir, &child_path, &source_name);
-            }
+            self.inspect_subdirectory(&child_dir, &child_path, name, &source_name, files_budget);
             self.scan_subdirectories(
                 &child_dir,
                 &child_path,
                 remaining_depth - 1,
+                report_depth_limit,
                 visited,
                 dirs_budget,
                 files_budget,
             );
+        }
+    }
+
+    fn inspect_subdirectory(
+        &mut self,
+        child_dir: &InputDirectory,
+        child_path: &Path,
+        name: &str,
+        source_name: &str,
+        files_budget: &mut usize,
+    ) {
+        let mut child_names = child_dir.names().unwrap_or_default();
+        child_names.sort_unstable();
+        let source = self.source;
+        let matches_source = |literal: &str| normalized_path(&child_path.join(literal)) == source;
+        for file in child_names.iter().filter_map(|file| file.to_str()) {
+            if *files_budget == 0 {
+                self.truncated_budget = true;
+                break;
+            }
+            if is_compose_file(file) {
+                *files_budget -= 1;
+                let Some(text) = read_config(child_dir, file, MAX_CONFIG_BYTES) else { continue };
+                if compose_references(&text, matches_source) {
+                    let path = relative_display(self.root, &child_path.join(file));
+                    self.warnings.push(format!(
+                        "{path} references {source_name} in Docker Compose env_file; replace with environment: pass-through or mark required: false"
+                    ));
+                }
+            } else if matches!(file, "Makefile" | "makefile" | "GNUmakefile") {
+                *files_budget -= 1;
+                let Some(text) = read_config(child_dir, file, MAX_CONFIG_BYTES) else { continue };
+                let path = relative_display(self.root, &child_path.join(file));
+                let (includes, reads, recreates) = makefile_references(&text, matches_source);
+                if includes {
+                    self.warnings.push(format!("{path} includes {source_name} in Makefile"));
+                }
+                if reads {
+                    self.warnings.push(format!("{path} recipe may still read {source_name}"));
+                }
+                if recreates {
+                    self.warnings.push(format!("{path} recipe may recreate {source_name}"));
+                }
+            }
+        }
+        if *files_budget > 0 && child_dir.is_regular("package.json") {
+            *files_budget -= 1;
+            self.package_scripts(child_dir, child_path, source_name, matches_source);
+        }
+        if *files_budget > 0 {
+            self.tool_config_dotenv_loaders(child_dir, child_path, source_name, matches_source);
+        }
+        if *files_budget > 0 && matches!(name, "scripts" | "script" | "tools") {
+            self.script_dir_dotenv_loaders(
+                child_dir,
+                child_path,
+                &child_names,
+                source_name,
+                files_budget,
+            );
+        } else if *files_budget > 0 {
+            self.standalone_dir_scripts(
+                child_dir,
+                child_path,
+                &child_names,
+                source_name,
+                files_budget,
+            );
+        }
+        if *files_budget > 0
+            && self.source.file_name().is_some_and(is_dotenv_file)
+            && self.source.parent().is_some_and(|root| child_path.starts_with(root))
+            && self
+                .source
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_none_or(|fname| !child_dir.is_regular(fname))
+            && child_dir.is_regular("Cargo.toml")
+        {
+            *files_budget -= 1;
+            self.cargo_dotenv_dependencies(child_dir, child_path, source_name);
+        }
+    }
+
+    fn standalone_dir_scripts(
+        &mut self,
+        directory: &InputDirectory,
+        dir: &Path,
+        names: &[std::ffi::OsString],
+        source_name: &str,
+        files_budget: &mut usize,
+    ) {
+        let source = self.source;
+        let root = self.root;
+        let implicit_dotenv = source.file_name() == Some(OsStr::new(".env"));
+        let matches_source = |literal: &str| {
+            normalized_path(&dir.join(literal)) == source
+                || normalized_path(&root.join(literal)) == source
+        };
+        for file in names.iter().filter_map(|name| name.to_str()) {
+            if TOOL_CONFIG_FILES.contains(&file) {
+                continue;
+            }
+            let Some((_, ext)) = file.rsplit_once('.') else { continue };
+            let is_shell = matches!(ext, "sh" | "bash");
+            let is_module_script = matches!(ext, "mjs" | "cjs");
+            if !is_shell && !is_module_script {
+                continue;
+            }
+            if !directory.is_regular(file) {
+                continue;
+            }
+            if *files_budget == 0 {
+                self.truncated_budget = true;
+                break;
+            }
+            *files_budget -= 1;
+            let Some(text) = read_config(directory, file, MAX_SCRIPT_BYTES) else { continue };
+            let path = relative_display(self.root, &dir.join(file));
+            if is_shell {
+                self.check_shell_script_text(&text, dir, &path, source_name, &matches_source);
+            } else {
+                self.check_js_script_text(
+                    &text,
+                    &path,
+                    source_name,
+                    implicit_dotenv,
+                    &matches_source,
+                );
+            }
+        }
+    }
+
+    fn script_dir_dotenv_loaders(
+        &mut self,
+        directory: &InputDirectory,
+        dir: &Path,
+        names: &[std::ffi::OsString],
+        source_name: &str,
+        files_budget: &mut usize,
+    ) {
+        let source = self.source;
+        let root = self.root;
+        let implicit_dotenv = source.file_name() == Some(OsStr::new(".env"));
+        let matches_source = |literal: &str| {
+            normalized_path(&dir.join(literal)) == source
+                || dir
+                    .parent()
+                    .is_some_and(|parent| normalized_path(&parent.join(literal)) == source)
+                || normalized_path(&root.join(literal)) == source
+        };
+        for file in names.iter().filter_map(|name| name.to_str()) {
+            let Some((_, ext)) = file.rsplit_once('.') else { continue };
+            let is_code = matches!(ext, "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" | "py");
+            let is_shell = matches!(ext, "sh" | "bash");
+            if !is_code && !is_shell {
+                continue;
+            }
+            if !directory.is_regular(file) {
+                continue;
+            }
+            if *files_budget == 0 {
+                self.truncated_budget = true;
+                break;
+            }
+            *files_budget -= 1;
+            let Some(text) = read_config(directory, file, MAX_SCRIPT_BYTES) else { continue };
+            let path = relative_display(self.root, &dir.join(file));
+            if is_code {
+                if ext == "py" {
+                    if python_file_loads_env(&text, &matches_source, implicit_dotenv) {
+                        self.warnings.push(format!(
+                            "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                        ));
+                    }
+                } else {
+                    self.check_js_script_text(
+                        &text,
+                        &path,
+                        source_name,
+                        implicit_dotenv,
+                        &matches_source,
+                    );
+                }
+            } else {
+                self.check_shell_script_text(&text, dir, &path, source_name, &matches_source);
+            }
+        }
+    }
+
+    fn check_js_script_text(
+        &mut self,
+        text: &str,
+        path: &str,
+        source_name: &str,
+        implicit_dotenv: bool,
+        matches_source: &impl Fn(&str) -> bool,
+    ) {
+        if script_file_rewrites_env(text, matches_source) {
+            self.warnings.push(format!("{path} may rewrite {source_name}"));
+        } else if config_file_loads_env(text, matches_source, implicit_dotenv) {
+            self.warnings.push(format!(
+                "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+            ));
+        }
+    }
+
+    fn check_shell_script_text(
+        &mut self,
+        text: &str,
+        dir: &Path,
+        path: &str,
+        source_name: &str,
+        matches_source: &impl Fn(&str) -> bool,
+    ) {
+        if self.reported_recreating_scripts.contains(path) {
+            return;
+        }
+        let cwd = dir.parent().unwrap_or(dir);
+        let path_ctx = StaticPathContext { cwd, script_dir: dir };
+        if local_script_recreates(text, path_ctx, matches_source) {
+            self.warnings.push(format!("{path} may recreate {source_name}"));
+        } else {
+            let mut reads = false;
+            shell_commands(text, None, Some(path_ctx), |words| {
+                reads |= command_references(words, matches_source);
+                false
+            });
+            if reads {
+                self.warnings.push(format!("{path} may still read {source_name}"));
+            }
         }
     }
 
@@ -259,37 +503,13 @@ impl ConsumerScan<'_> {
         source_name: &str,
         matches_source: impl Fn(&str) -> bool,
     ) {
-        const TOOL_CONFIG_FILES: &[&str] = &[
-            "prisma.config.ts",
-            "prisma.config.mts",
-            "prisma.config.js",
-            "prisma.config.mjs",
-            "prisma.config.cjs",
-            "drizzle.config.ts",
-            "drizzle.config.mts",
-            "drizzle.config.js",
-            "drizzle.config.mjs",
-            "drizzle.config.cjs",
-            "vite.config.ts",
-            "vite.config.mts",
-            "vite.config.js",
-            "vite.config.mjs",
-            "vitest.config.ts",
-            "vitest.config.mts",
-            "vitest.config.js",
-            "vitest.config.mjs",
-            "next.config.ts",
-            "next.config.mjs",
-            "next.config.js",
-            "playwright.config.ts",
-            "playwright.config.js",
-        ];
+        let implicit_dotenv = self.source.file_name() == Some(OsStr::new(".env"));
         for file in TOOL_CONFIG_FILES {
             if !directory.is_regular(file) {
                 continue;
             }
             let Some(text) = read_config(directory, file, MAX_SCRIPT_BYTES) else { continue };
-            if config_file_loads_env(&text, &matches_source) {
+            if config_file_loads_env(&text, &matches_source, implicit_dotenv) {
                 let path = relative_display(self.root, &dir.join(file));
                 self.warnings.push(format!(
                     "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
@@ -333,24 +553,40 @@ impl ConsumerScan<'_> {
         let Some(text) = read_config(directory, "package.json", MAX_CONFIG_BYTES) else { return };
         let Ok(manifest) = serde_json::from_str::<Value>(&text) else { return };
         let path = relative_display(self.root, &dir.join("package.json"));
-        let may_load_root_dotenv = self.source.file_name() == Some(OsStr::new(".env"))
+        let may_load_root_dotenv = self.source.file_name().is_some_and(is_dotenv_file)
             && (self.source.parent() == Some(dir)
                 || (self.source.parent().is_some_and(|root| dir.starts_with(root))
-                    && !directory.is_regular(".env")));
+                    && self
+                        .source
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_none_or(|fname| !directory.is_regular(fname))));
+        let is_mode_env = self.source.file_name().is_some_and(is_dotenv_mode_file);
         if may_load_root_dotenv {
+            let has_dep = |dep: &str| {
+                ["dependencies", "devDependencies", "optionalDependencies"].iter().any(|section| {
+                    manifest
+                        .get(*section)
+                        .and_then(Value::as_object)
+                        .is_some_and(|table| table.contains_key(dep))
+                })
+            };
             for dep in ["dotenv", "dotenvx", "@dotenvx/dotenvx"] {
-                let declared = ["dependencies", "devDependencies", "optionalDependencies"]
-                    .iter()
-                    .any(|section| {
-                        manifest
-                            .get(*section)
-                            .and_then(Value::as_object)
-                            .is_some_and(|table| table.contains_key(dep))
-                    });
-                if declared {
+                if has_dep(dep) {
                     self.warnings.push(format!(
                         "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket exec` once archived"
                     ));
+                }
+            }
+            if is_mode_env {
+                for framework in
+                    ["next", "vite", "vitest", "nuxt", "astro", "@sveltejs/kit", "react-scripts"]
+                {
+                    if has_dep(framework) {
+                        self.warnings.push(format!(
+                            "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                        ));
+                    }
                 }
             }
         }
@@ -381,6 +617,7 @@ impl ConsumerScan<'_> {
             }
         }
         for (script, mut callers) in recreating_scripts {
+            self.reported_recreating_scripts.insert(script.clone());
             callers.sort_unstable();
             match callers.as_slice() {
                 [only] => {
@@ -445,7 +682,71 @@ impl ConsumerScan<'_> {
     }
 }
 
-fn config_file_loads_env(text: &str, matches_source: &impl Fn(&str) -> bool) -> bool {
+fn is_dotenv_file(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    if name == ".env" {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix(".env.") else { return false };
+    !suffix.is_empty()
+        && !matches!(
+            suffix.to_ascii_lowercase().as_str(),
+            "example" | "sample" | "template" | "schema" | "dist"
+        )
+}
+
+fn is_dotenv_mode_file(name: &OsStr) -> bool {
+    is_dotenv_file(name) && name != OsStr::new(".env")
+}
+
+fn has_scannable_subdir(directory: &InputDirectory, names: &[std::ffi::OsString]) -> bool {
+    names.iter().any(|entry| {
+        entry.to_str().is_some_and(|name| {
+            !name.starts_with('.')
+                && !SKIP_DIRECTORIES.contains(&name)
+                && directory.is_directory(entry)
+        })
+    })
+}
+
+fn python_file_loads_env(
+    text: &str,
+    matches_source: &impl Fn(&str) -> bool,
+    implicit_dotenv: bool,
+) -> bool {
+    let mentions_dotenv = text.contains("load_dotenv") || text.contains("dotenv_values");
+    if !mentions_dotenv {
+        return false;
+    }
+    (implicit_dotenv && (text.contains("load_dotenv()") || text.contains("dotenv_values()")))
+        || config_file_loads_env(text, matches_source, implicit_dotenv)
+}
+
+fn script_file_rewrites_env(text: &str, matches_source: &impl Fn(&str) -> bool) -> bool {
+    const WRITE_APIS: &[&str] = &[
+        "writeFileSync",
+        "writeFile",
+        "copyFileSync",
+        "copyFile",
+        "appendFileSync",
+        "appendFile",
+        "renameSync",
+        "rename",
+    ];
+    if !WRITE_APIS.iter().any(|api| text.contains(api)) {
+        return false;
+    }
+    quoted_literals_match_source(text, matches_source)
+}
+
+fn config_file_loads_env(
+    text: &str,
+    matches_source: &impl Fn(&str) -> bool,
+    implicit_dotenv: bool,
+) -> bool {
+    if implicit_dotenv && text.contains("process.loadEnvFile()") {
+        return true;
+    }
     let mut chars = text.chars();
     let mut quoted_matches_source = false;
     while let Some(ch) = chars.next() {
@@ -464,7 +765,7 @@ fn config_file_loads_env(text: &str, matches_source: &impl Fn(&str) -> bool) -> 
                     literal.push(inner);
                 }
             }
-            if literal == "dotenv/config" {
+            if implicit_dotenv && literal == "dotenv/config" {
                 return true;
             }
             if literal.contains(".env") && matches_source(&literal) {
@@ -473,6 +774,32 @@ fn config_file_loads_env(text: &str, matches_source: &impl Fn(&str) -> bool) -> 
         }
     }
     quoted_matches_source
+}
+
+fn quoted_literals_match_source(text: &str, matches_source: &impl Fn(&str) -> bool) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '"' | '\'' | '`') {
+            let quote = ch;
+            let mut literal = String::new();
+            while let Some(inner) = chars.next() {
+                if inner == '\\' {
+                    let _ = chars.next();
+                    continue;
+                }
+                if inner == quote {
+                    break;
+                }
+                if literal.len() < 256 {
+                    literal.push(inner);
+                }
+            }
+            if literal.contains(".env") && matches_source(&literal) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn script_parent(parent: &Path, root: &Path) -> Option<PathBuf> {
@@ -1562,6 +1889,95 @@ mod tests {
         assert_eq!(warnings.len(), MAX_SCRIPTS);
         assert!(warnings[0].starts_with("dev-00"));
         assert!(warnings[MAX_SCRIPTS - 1].starts_with("dev-15"));
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_scan_finds_deep_loaders_and_scripts_and_reports_truncation() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "DATABASE_URL=postgres://localhost/app\n")?;
+
+        // 5 folders down: now within MAX_SUBDIR_DEPTH (6).
+        let deep = root.join("a/b/c/d/e");
+        fs::create_dir_all(&deep)?;
+        fs::write(
+            deep.join("prisma.config.ts"),
+            "import dotenv from 'dotenv'; dotenv.config({ path: '../../../../../.env' });\n",
+        )?;
+
+        // Non-config script under apps/bot/scripts loading ../../.env (package-relative).
+        let scripts = root.join("apps/bot/scripts");
+        fs::create_dir_all(&scripts)?;
+        fs::write(
+            scripts.join("seed.ts"),
+            "import path from 'node:path'; dotenv.config({ path: path.resolve(__dirname, '../../.env') });\n",
+        )?;
+
+        // Beyond depth 6 -> must report truncation instead of missing silently.
+        fs::create_dir_all(root.join("l1/l2/l3/l4/l5/l6/l7"))?;
+
+        let warnings = detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
+        assert!(
+            warnings.iter().any(|w| w.starts_with("a/b/c/d/e/prisma.config.ts loads .env;")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.starts_with("apps/bot/scripts/seed.ts loads .env;")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("consumer scan reached its depth limit")),
+            "{warnings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_scan_detects_mjs_rewrites_load_env_file_unreferenced_sh_and_prod_env()
+    -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "DATABASE_URL=postgres://localhost/app\n")?;
+        fs::write(root.join(".env.production"), "DATABASE_URL=postgres://prod/app\n")?;
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"next":"^15.0.0","dotenv":"^16.0.0"}}"#,
+        )?;
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&scripts)?;
+        fs::write(
+            scripts.join("prepare.mjs"),
+            "import fs from 'node:fs'; fs.writeFileSync('.env', 'FOO=1');\n",
+        )?;
+        fs::write(scripts.join("build-cms.mjs"), "process.loadEnvFile();\n")?;
+        fs::write(root.join("dev.sh"), "#!/bin/sh\ncp .env.example .env\n")?;
+
+        let warnings = detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
+        assert!(
+            warnings.iter().any(|w| w.starts_with("scripts/prepare.mjs may rewrite .env")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.starts_with("scripts/build-cms.mjs loads .env;")),
+            "{warnings:?}"
+        );
+        assert!(warnings.iter().any(|w| w.starts_with("dev.sh may recreate .env")), "{warnings:?}");
+
+        let prod_warnings =
+            detect_archive_consumers(&root.join(".env.production"), Some(root), &BTreeSet::new());
+        assert!(
+            prod_warnings
+                .iter()
+                .any(|w| w.contains("package.json uses next, which auto-loads .env.production")),
+            "{prod_warnings:?}"
+        );
+        assert!(
+            prod_warnings.iter().any(|w| w.contains("package.json depends on dotenv;")),
+            "{prod_warnings:?}"
+        );
         Ok(())
     }
 }
