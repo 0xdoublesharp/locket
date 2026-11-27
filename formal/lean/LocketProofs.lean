@@ -10,3 +10,4 @@ import LocketProofs.PathScopeAndContract
 import LocketProofs.DotenvMetadataNonInterference
 import LocketProofs.PrivacyModeNonInterference
 import LocketProofs.MigrationSafety
+import LocketProofs.PolicyAndProfileSafety

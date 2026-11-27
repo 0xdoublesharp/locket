@@ -97,6 +97,7 @@ check_model SharedVaultIsolation
 check_model SharedSecretLinks
 check_model AgentDaemonLifecycle
 check_model McpAndDesktopBoundary
+check_model PolicyLifecycleAndExecution
 
 # Build the exact sources in the temporary directory to keep Lake's artifacts out of the checkout.
 lean_project="$work/formal/lean"
@@ -107,4 +108,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all eleven TLC models and all twelve Lean modules.\n'
+printf 'Formal checks passed for all twelve TLC models and all thirteen Lean modules.\n'
