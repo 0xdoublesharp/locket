@@ -2468,3 +2468,212 @@ fn profile_create_fails_closed_without_leaving_orphan_profile_when_master_key_un
     assert!(String::from_utf8(list_out2)?.contains("prod"));
     Ok(())
 }
+
+#[test]
+fn profile_create_repairs_legacy_keyless_orphan_profile() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "repair-app", "--profile", "dev"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let (project_id, _) = test_project_id_and_master_key(&context)?;
+
+    // Simulate a legacy keyless orphan row left by 0.3.13.
+    {
+        let store = crate::open_store(&context)?;
+        assert!(store.insert_profile_if_absent("lk_prof_orphan", &project_id, "prod", false, 1)?);
+    }
+
+    // Re-running `profile create prod` heals the missing keys instead of failing forever.
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "prod"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    fs::write(directory.path().join(".env.prod"), "PROD_TOKEN=fixture\n")?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env.prod", "--profile", "prod", "--keep"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // A second create once keys exist must fail with SecretAlreadyExists.
+    let Err(dup) = run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "prod"])?,
+        &context,
+        &mut Vec::new(),
+    ) else {
+        return Err("complete profile should reject duplicate create".into());
+    };
+    assert_eq!(dup.exit_code(), locket_core::LocketError::SecretAlreadyExists.exit_code());
+    Ok(())
+}
+
+#[test]
+fn preferred_unlock_selector_uses_unique_name_and_falls_back_on_ambiguity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let store_path = directory.path().join("store.db");
+    let mut store = locket_store::Store::open(&store_path)?;
+    store.initialize_schema()?;
+    store.insert_project_if_absent("lk_proj_unique", "unique-app", 1)?;
+    store.insert_project_if_absent("lk_proj_dup_a", "shared-name", 1)?;
+    store.insert_project_if_absent("lk_proj_dup_b", "shared-name", 1)?;
+    store.insert_project_if_absent("lk_shared_0001", "@shared", 1)?;
+
+    // Unique name -> human-readable name.
+    let s_unique =
+        crate::commands::discovery::preferred_unlock_selector(Some(&store), "lk_proj_unique", None);
+    assert_eq!(s_unique, "unique-app");
+
+    // Ambiguous duplicate names -> falls back to unambiguous project_id.
+    for id in ["lk_proj_dup_a", "lk_proj_dup_b"] {
+        let sel = crate::commands::discovery::preferred_unlock_selector(Some(&store), id, None);
+        assert_eq!(sel, id);
+        let resolved = crate::commands::discovery::select_project(&store, directory.path(), &sel)?;
+        assert_eq!(resolved.id, id);
+    }
+
+    // Global Vault -> @shared.
+    let s_shared =
+        crate::commands::discovery::preferred_unlock_selector(Some(&store), "lk_shared_0001", None);
+    assert_eq!(s_shared, "@shared");
+    Ok(())
+}
+
+#[test]
+fn policy_allow_extra_args_blocks_lk_reference_and_picks_longest_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let context = test_context(&directory);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "prefix-app", "--profile", "dev"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    fs::write(root.join(".env"), "TOKEN_A=val-a\nTOKEN_B=val-b\n")?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--keep"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // Short prefix gets TOKEN_A; longer more-specific prefix gets TOKEN_B.
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "policy",
+            "add",
+            "short",
+            "--allow-extra-args",
+            "--",
+            "/bin/echo",
+        ])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "require", "short", "TOKEN_A"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "policy",
+            "add",
+            "longer",
+            "--allow-extra-args",
+            "--",
+            "/bin/echo",
+            "subcmd",
+        ])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "require", "longer", "TOKEN_B"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // Injecting lk:// in extra args must fail unless --allow-insecure-argv is passed.
+    let Err(lk_err) = run_with_context(
+        Cli::try_parse_from(["locket", "run", "longer", "--", "lk://dev/TOKEN_B"])?,
+        &context,
+        &mut Vec::new(),
+    ) else {
+        return Err("lk:// in extra args must be blocked by default".into());
+    };
+    assert!(lk_err.to_string().contains("--allow-insecure-argv"), "{lk_err}");
+
+    // Explicit argv matching both prefixes resolves to the longer prefix policy (`longer`).
+    run_with_context(
+        Cli::try_parse_from(["locket", "run", "--", "/bin/echo", "subcmd", "arg1"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn policy_doctor_reports_all_matching_nested_overlap_without_false_diff()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let nested = root.join("apps/api");
+    fs::create_dir_all(&nested)?;
+
+    let root_ctx =
+        test_context_with_key_store(&directory, Arc::new(MultiProjectTestKeyStore::default()));
+    let nested_ctx = RuntimeContext { cwd: nested, ..root_ctx.clone() };
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "api-same", "--profile", "dev"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "root-same", "--profile", "dev"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+
+    fs::write(root.join("apps/api/.env"), "K1=identical-secret-1\nK2=identical-secret-2\n")?;
+    fs::write(root.join(".env"), "K1=identical-secret-1\nK2=identical-secret-2\n")?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--keep"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--keep"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "dev", "--", "/usr/bin/true"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "require", "dev", "K1", "K2"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+
+    let mut doctor_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "doctor"])?,
+        &root_ctx,
+        &mut doctor_out,
+    )?;
+    let text = String::from_utf8(doctor_out)?;
+    assert!(text.contains("all 2 values currently match"), "{text}");
+    assert!(!text.contains("identical-secret-1"), "{text}");
+    assert!(!text.contains("identical-secret-2"), "{text}");
+    Ok(())
+}

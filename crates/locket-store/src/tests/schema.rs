@@ -836,3 +836,41 @@ fn upgrades_existing_team_sync_folder_rows() -> Result<(), Box<dyn std::error::E
     assert_eq!(row, ("folder".into(), None, "/shared".into(), "cursor.lkpkg".into()));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn store_open_tightens_wal_and_shm_sidecars_to_0600_on_unix() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempdir()?;
+    let path = directory.path().join("store.db");
+    {
+        let mut store = Store::open(&path)?;
+        store.initialize_schema()?;
+        store.insert_project_if_absent("lk_proj_perm", "perm-check", 1)?;
+    }
+
+    // Create/loosen store.db and synthetic -wal/-shm sidecars to 0644 to simulate
+    // files created before 0.3.13 or loosened externally.
+    let wal = directory.path().join("store.db-wal");
+    let shm = directory.path().join("store.db-shm");
+    if !wal.exists() {
+        std::fs::write(&wal, b"")?;
+    }
+    if !shm.exists() {
+        std::fs::write(&shm, b"")?;
+    }
+    for file in [&path, &wal, &shm] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))?;
+    }
+
+    let reopened = Store::open(&path)?;
+    assert!(reopened.get_project("lk_proj_perm")?.is_some());
+    for file in [&path, &wal, &shm] {
+        if file.exists() {
+            let mode = std::fs::metadata(file)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on {}", file.display());
+        }
+    }
+    Ok(())
+}

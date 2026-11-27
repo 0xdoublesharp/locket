@@ -486,10 +486,19 @@ impl ConsumerScan<'_> {
             self.warnings.push(format!("{path} may recreate {source_name}"));
         } else {
             let mut reads = false;
-            shell_commands(text, None, Some(path_ctx), |words| {
-                reads |= command_references(words, matches_source);
-                false
-            });
+            for line in text.lines() {
+                let line = line.trim_start();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                shell_commands(line, None, Some(path_ctx), |words| {
+                    reads |= command_references(words, matches_source);
+                    false
+                });
+                if reads {
+                    break;
+                }
+            }
             if reads {
                 self.warnings.push(format!("{path} may still read {source_name}"));
             }
@@ -1521,6 +1530,11 @@ fn command_recreates(words: &[Option<String>], matches_source: impl Fn(&str) -> 
 
 fn command_references(words: &[Option<String>], matches_source: impl Fn(&str) -> bool) -> bool {
     let Some((program, args)) = words.split_first() else { return false };
+    if matches!(program.as_deref(), Some("." | "source"))
+        && args.first().and_then(Option::as_deref).is_some_and(&matches_source)
+    {
+        return true;
+    }
     let Some(program) = program.as_deref().and_then(|name| Path::new(name).file_name()) else {
         return false;
     };
@@ -1978,6 +1992,64 @@ mod tests {
             prod_warnings.iter().any(|w| w.contains("package.json depends on dotenv;")),
             "{prod_warnings:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_scan_is_value_independent_and_covers_tools_python_shell_reads_and_templates()
+    -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "SECRET_KEY=original-secret-123\n")?;
+        fs::write(root.join(".env.staging"), "SECRET_KEY=staging-secret-456\n")?;
+        fs::write(root.join(".env.example"), "SECRET_KEY=\n")?;
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"vite":"^6.0.0","dotenv":"^16.0.0"}}"#,
+        )?;
+        let scripts = root.join("scripts");
+        let tools = root.join("tools");
+        fs::create_dir_all(&scripts)?;
+        fs::create_dir_all(&tools)?;
+        fs::write(scripts.join("setup.sh"), "#!/bin/sh\nsource .env\n")?;
+        fs::write(scripts.join("load.py"), "from dotenv import load_dotenv\nload_dotenv()\n")?;
+        fs::write(
+            tools.join("sync.mjs"),
+            "import fs from 'node:fs'; fs.copyFileSync('.env.staging.example', '.env.staging');\n",
+        )?;
+
+        let names = BTreeSet::from(["SECRET_KEY".to_owned()]);
+        let before = detect_archive_consumers(&root.join(".env"), Some(root), &names);
+        assert!(
+            before.iter().any(|w| w.starts_with("scripts/setup.sh may still read .env")),
+            "{before:?}"
+        );
+        assert!(before.iter().any(|w| w.starts_with("scripts/load.py loads .env;")), "{before:?}");
+
+        // Replace secret value completely: consumer warnings must be byte-identical (non-interference).
+        fs::write(root.join(".env"), "SECRET_KEY=completely-different-value-999\n")?;
+        let after = detect_archive_consumers(&root.join(".env"), Some(root), &names);
+        assert_eq!(before, after);
+
+        // Staging file catches tools/sync.mjs rewrite AND Vite auto-load, NOT bare python load_dotenv().
+        let staging = detect_archive_consumers(&root.join(".env.staging"), Some(root), &names);
+        assert!(
+            staging.iter().any(|w| w.starts_with("tools/sync.mjs may rewrite .env.staging")),
+            "{staging:?}"
+        );
+        assert!(
+            staging
+                .iter()
+                .any(|w| w.contains("package.json uses vite, which auto-loads .env.staging")),
+            "{staging:?}"
+        );
+        assert!(!staging.iter().any(|w| w.contains("scripts/load.py")), "{staging:?}");
+
+        // Template files (.env.example) must not trigger live framework auto-load warnings.
+        let template = detect_archive_consumers(&root.join(".env.example"), Some(root), &names);
+        assert!(!template.iter().any(|w| w.contains("auto-loads")), "{template:?}");
+        assert!(!template.iter().any(|w| w.contains("depends on dotenv")), "{template:?}");
         Ok(())
     }
 }
