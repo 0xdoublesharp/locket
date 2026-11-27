@@ -355,6 +355,7 @@ impl ConsumerScan<'_> {
             }
         }
         let Some(scripts) = manifest.get("scripts").and_then(Value::as_object) else { return };
+        let mut recreating_scripts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, script) in scripts {
             let Some(script) = script.as_str() else { continue };
             let mut reads = false;
@@ -365,9 +366,10 @@ impl ConsumerScan<'_> {
                 if let Some(script) = local_script_argument(words)
                     && let Some(script) = self.local_script_recreates(dir, script, &matches_source)
                 {
-                    self.warnings.push(format!(
-                        "{script} (invoked by {path} script {name:?}) may recreate {source_name}"
-                    ));
+                    let callers = recreating_scripts.entry(script).or_default();
+                    if !callers.iter().any(|existing| existing == name) {
+                        callers.push(name.clone());
+                    }
                 }
                 false
             });
@@ -376,6 +378,34 @@ impl ConsumerScan<'_> {
             }
             if recreates {
                 self.warnings.push(format!("{path} script {name:?} may recreate {source_name}"));
+            }
+        }
+        for (script, mut callers) in recreating_scripts {
+            callers.sort_unstable();
+            match callers.as_slice() {
+                [only] => {
+                    self.warnings.push(format!(
+                        "{script} (invoked by {path} script {only:?}) may recreate {source_name}"
+                    ));
+                }
+                many => {
+                    const MAX_CALLERS_DISPLAY: usize = 3;
+                    let shown = many
+                        .iter()
+                        .take(MAX_CALLERS_DISPLAY)
+                        .map(|caller| format!("{caller:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let summary = if many.len() > MAX_CALLERS_DISPLAY {
+                        format!("{shown}, +{} more", many.len() - MAX_CALLERS_DISPLAY)
+                    } else {
+                        shown
+                    };
+                    self.warnings.push(format!(
+                        "{script} (invoked by {} {path} scripts: {summary}) may recreate {source_name}",
+                        many.len()
+                    ));
+                }
             }
         }
     }
@@ -1232,6 +1262,41 @@ mod monorepo_consumer_tests {
         assert!(
             !warnings.iter().any(|w| w.contains("apps/web/package.json")),
             "unexpected apps/web warning when it has its own .env: {warnings:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_scan_groups_multiple_package_scripts_calling_same_recreating_script()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        fs::create_dir_all(root.join(".git"))?;
+        fs::create_dir_all(root.join("scripts"))?;
+        fs::write(root.join(".env"), "KEY=fixture\n")?;
+        fs::write(root.join("scripts/dev.sh"), "#!/usr/bin/env bash\ncp .env.example .env\n")?;
+        fs::write(
+            root.join("package.json"),
+            serde_json::json!({
+                "scripts": {
+                    "dev:a": "./scripts/dev.sh a",
+                    "dev:b": "./scripts/dev.sh b",
+                    "dev:c": "./scripts/dev.sh c",
+                    "dev:d": "./scripts/dev.sh d",
+                    "dev:e": "./scripts/dev.sh e"
+                }
+            })
+            .to_string(),
+        )?;
+        let warnings = detect_archive_consumers(&root.join(".env"), Some(&root), &BTreeSet::new());
+        let dev_warnings: Vec<_> =
+            warnings.iter().filter(|w| w.contains("scripts/dev.sh")).collect();
+        assert_eq!(dev_warnings.len(), 1, "expected 1 grouped warning, got: {dev_warnings:?}");
+        assert!(
+            dev_warnings[0].contains("invoked by 5 package.json scripts:")
+                && dev_warnings[0].contains("+2 more"),
+            "{:?}",
+            dev_warnings[0]
         );
         Ok(())
     }

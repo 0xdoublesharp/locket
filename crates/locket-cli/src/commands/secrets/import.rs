@@ -163,13 +163,60 @@ pub fn import_selected_command(
     Ok(exit_code)
 }
 
+fn build_import_options(
+    args: &ImportArgs,
+    selection: &ImportSelectionArgs,
+    confirmed_profiles: Vec<String>,
+) -> EnvImportOptions {
+    EnvImportOptions {
+        only: selection.only.clone(),
+        exclude: selection.exclude.clone(),
+        overwrite: args.overwrite,
+        literal: args.literal,
+        dry_run: selection.dry_run,
+        archive: selection.archive.as_ref().map(|_| {
+            if selection.archive_if_matching {
+                ArchivePolicy::VerifySkipped
+            } else {
+                ArchivePolicy::CompleteImport
+            }
+        }),
+        link_shared: selection.link_shared,
+        promote_duplicates: selection.promote_duplicates,
+        confirmed_profiles,
+        source: args.source.unwrap_or(SecretSourceArg::UserLocal),
+    }
+}
+
+fn require_import_project(
+    context: &RuntimeContext,
+    selection: &ImportSelectionArgs,
+) -> Result<Option<ResolvedProject>, CliError> {
+    selection
+        .project
+        .is_none()
+        .then(|| {
+            require_project(context).map_err(|error| {
+                if error.exit_code() == LocketError::ProjectNotFound.exit_code() {
+                    typed_cli_error(
+                        LocketError::ProjectNotFound,
+                        "project not found in this directory; run `locket init` first (or pass `--project <name>` to import into an existing project)",
+                    )
+                } else {
+                    error
+                }
+            })
+        })
+        .transpose()
+}
+
 fn import_cli(
     context: &RuntimeContext,
     output: &mut impl Write,
     args: &ImportArgs,
     selection: &ImportSelectionArgs,
 ) -> Result<(ImportReport, Option<CliError>), CliError> {
-    let resolved = selection.project.is_none().then(|| require_project(context)).transpose()?;
+    let resolved = require_import_project(context, selection)?;
     let mut store =
         if selection.dry_run { require_metadata_store(context)? } else { open_store(context)? };
     let target = if let Some(resolved) = &resolved {
@@ -207,9 +254,7 @@ fn import_cli(
             confirmed_profiles.push(target.profile.name.clone());
         }
     }
-    let root = if (selection.dry_run && selection.archive.is_none())
-        || target.project.id.starts_with("lk_proj_shared_")
-    {
+    let root = if target.project.id.starts_with("lk_proj_shared_") {
         None
     } else if let Some(resolved) = resolved {
         Some(resolved.root)
@@ -217,24 +262,7 @@ fn import_cli(
         import_project_root(context, &store, &target, selection.project.as_deref())?
     };
     let path = absolutize(&context.cwd, Path::new(&args.file));
-    let options = EnvImportOptions {
-        only: selection.only.clone(),
-        exclude: selection.exclude.clone(),
-        overwrite: args.overwrite,
-        literal: args.literal,
-        dry_run: selection.dry_run,
-        archive: selection.archive.as_ref().map(|_| {
-            if selection.archive_if_matching {
-                ArchivePolicy::VerifySkipped
-            } else {
-                ArchivePolicy::CompleteImport
-            }
-        }),
-        link_shared: selection.link_shared,
-        promote_duplicates: selection.promote_duplicates,
-        confirmed_profiles,
-        source: args.source.unwrap_or(SecretSourceArg::UserLocal),
-    };
+    let options = build_import_options(args, selection, confirmed_profiles);
     let file = open_env_file(&path)?;
     let archive_source = options
         .archive
@@ -247,6 +275,10 @@ fn import_cli(
         })?;
     if !selection.dry_run {
         refresh_import_project_files(context, root.as_deref())?;
+    }
+    if selection.dry_run && options.archive.is_none() {
+        report.archive_consumer_warnings =
+            detect_archive_consumers(&path, root.as_deref(), &report.env_names);
     }
     let archive_error =
         options.archive.zip(selection.archive.as_ref()).and_then(|(policy, destination)| {
