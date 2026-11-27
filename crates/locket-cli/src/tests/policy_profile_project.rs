@@ -2009,3 +2009,116 @@ fn policy_refresh_refuses_changed_source_even_after_correct_confirmation()
     assert_eq!(fs::read_to_string(path)?, replacement);
     Ok(())
 }
+
+#[test]
+fn policy_doctor_warns_when_root_policy_overlaps_nested_locket_project_keys()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let nested = root.join("apps/api");
+    fs::create_dir_all(&nested)?;
+
+    let root_ctx = test_context(&directory);
+    let nested_ctx = RuntimeContext { cwd: nested, ..root_ctx.clone() };
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "api-app", "--profile", "dev"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "api-dev", "--", "/usr/bin/true"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "policy",
+            "require",
+            "api-dev",
+            "DATABASE_URL",
+            "REDIS_URL",
+        ])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "root-app", "--profile", "dev"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "dev", "--", "/usr/bin/true"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+    let mut require_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "require", "dev", "DATABASE_URL", "ROOT_ONLY"])?,
+        &root_ctx,
+        &mut require_out,
+    )?;
+    let require_text = String::from_utf8(require_out)?;
+    assert!(
+        require_text.contains("warning: policy dev grants keys overlapping nested Locket project")
+            && require_text.contains("DATABASE_URL"),
+        "{require_text}"
+    );
+
+    let mut doctor_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "doctor"])?,
+        &root_ctx,
+        &mut doctor_out,
+    )?;
+    let doctor_text = String::from_utf8(doctor_out)?;
+    assert!(
+        doctor_text.contains("warning: policy dev grants keys overlapping nested Locket project")
+            && doctor_text.contains("DATABASE_URL"),
+        "{doctor_text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_without_archive()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let context = test_context(&directory);
+    fs::write(root.join(".env"), "API_KEY=fixture\n")?;
+    fs::write(root.join("package.json"), r#"{"dependencies":{"dotenv":"^16.0.0"}}"#)?;
+
+    let Err(err) = run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--dry-run"])?,
+        &context,
+        &mut Vec::new(),
+    ) else {
+        return Err("uninitialized import should fail".into());
+    };
+    assert_eq!(err.exit_code(), locket_core::LocketError::ProjectNotFound.exit_code());
+    assert!(err.to_string().contains("locket init"), "{err}");
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "preview-app", "--profile", "dev"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let mut out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--dry-run", "--json"])?,
+        &context,
+        &mut out,
+    )?;
+    let report: serde_json::Value = serde_json::from_slice(&out)?;
+    let warnings = report["archive_consumer_warnings"].as_array().ok_or("missing warnings")?;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("package.json depends on dotenv"))),
+        "{report}"
+    );
+    Ok(())
+}

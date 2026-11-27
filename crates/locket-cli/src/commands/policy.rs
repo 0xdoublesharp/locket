@@ -160,6 +160,17 @@ fn finish_policy_mutation(
     name: &str,
     operation: &str,
 ) -> Result<(), CliError> {
+    if matches!(operation, "allow" | "require")
+        && let Ok(Some(resolved)) = crate::resolve_project(&context.cwd)
+    {
+        let _ = write_nested_project_overlap_warnings(
+            context,
+            output,
+            &resolved,
+            policy_document,
+            Some(name),
+        );
+    }
     if allows_immediate_policy_approval(context) {
         write_policy_index_update_if_available(
             context,
@@ -455,6 +466,7 @@ fn doctor(context: &RuntimeContext, output: &mut impl Write) -> Result<(), CliEr
             policy.name
         )?;
     }
+    write_nested_project_overlap_warnings(context, output, &resolved, &document, None)?;
 
     for report in &validation.reports {
         write_policy_doctor_report(output, report)?;
@@ -509,6 +521,160 @@ fn doctor(context: &RuntimeContext, output: &mut impl Write) -> Result<(), CliEr
         return Err(error);
     }
     Ok(())
+}
+
+fn write_nested_project_overlap_warnings(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    resolved: &ResolvedProject,
+    document: &PolicyDocument,
+    only_policy: Option<&str>,
+) -> Result<(), CliError> {
+    const MAX_KEYS_DISPLAY: usize = 8;
+    if document.commands.is_empty() {
+        return Ok(());
+    }
+    let nested = find_nested_locket_projects(&resolved.root, resolved.config.project_id.as_str());
+    if nested.is_empty() {
+        return Ok(());
+    }
+    let store = Store::open_read_only(&context.store_path).ok();
+    for (nested_rel, nested_id, nested_policy_keys) in nested {
+        let mut nested_keys = nested_policy_keys;
+        if let Some(store) = store.as_ref()
+            && let Ok(profiles) = store.list_profiles(&nested_id)
+        {
+            for profile in profiles {
+                if let Ok(rows) =
+                    store.list_active_secret_metadata_by_profile(&nested_id, &profile.id)
+                {
+                    for row in rows {
+                        nested_keys.insert(row.name);
+                    }
+                }
+                if let Ok(links) =
+                    store.list_active_secret_links_by_profile(&nested_id, &profile.id)
+                {
+                    for link in links {
+                        nested_keys.insert(link.link.local_name);
+                    }
+                }
+            }
+        }
+        if nested_keys.is_empty() {
+            continue;
+        }
+        for policy in document.commands.values() {
+            if only_policy.is_some_and(|target| target != policy.name) {
+                continue;
+            }
+            let overlap: Vec<&str> = policy
+                .required_secrets
+                .iter()
+                .chain(&policy.optional_secrets)
+                .chain(&policy.allowed_secrets)
+                .map(locket_core::SecretName::as_str)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|key| nested_keys.contains(*key))
+                .collect();
+            if overlap.is_empty() {
+                continue;
+            }
+            let shown =
+                overlap.iter().take(MAX_KEYS_DISPLAY).copied().collect::<Vec<_>>().join(", ");
+            let summary = if overlap.len() > MAX_KEYS_DISPLAY {
+                format!("{shown} (+{} more)", overlap.len() - MAX_KEYS_DISPLAY)
+            } else {
+                shown
+            };
+            writeln!(
+                output,
+                "warning: policy {} grants keys overlapping nested Locket project {} ({}); running it from the root may override the nested project's environment",
+                policy.name, nested_rel, summary
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn find_nested_locket_projects(
+    root: &Path,
+    parent_project_id: &str,
+) -> Vec<(String, String, BTreeSet<String>)> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_DIRS: usize = 64;
+    const SKIP: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".turbo",
+        ".cache",
+        "vendor",
+    ];
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    let mut visited = 0_usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_DEPTH || visited >= MAX_DIRS {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| !name.starts_with('.') && !SKIP.contains(&name))
+            })
+            .map(|entry| entry.path())
+            .collect();
+        children.sort_unstable();
+        for child in children.into_iter().rev() {
+            if visited >= MAX_DIRS {
+                break;
+            }
+            visited += 1;
+            let config_path = child.join(LOCKET_TOML);
+            if config_path.is_file()
+                && let Ok(text) = fs::read_to_string(&config_path)
+                && let Ok(raw) = toml::from_str::<toml::Value>(&text)
+                && let Some(project_id) = raw.get("project_id").and_then(toml::Value::as_str)
+                && project_id != parent_project_id
+            {
+                let mut policy_keys = BTreeSet::new();
+                if let Ok(doc) = PolicyDocument::from_toml_value(&raw) {
+                    for policy in doc.commands.values() {
+                        policy_keys.extend(
+                            policy
+                                .required_secrets
+                                .iter()
+                                .chain(&policy.optional_secrets)
+                                .chain(&policy.allowed_secrets)
+                                .map(|name| name.as_str().to_owned()),
+                        );
+                    }
+                }
+                let rel = child
+                    .strip_prefix(root)
+                    .map_or_else(|_| child.display().to_string(), |p| p.display().to_string());
+                found.push((rel, project_id.to_owned(), policy_keys));
+            } else {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found
 }
 
 fn write_doctor_scanner_warnings(output: &mut impl Write, path: &Path) -> Result<(), CliError> {
