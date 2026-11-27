@@ -105,6 +105,9 @@ pub fn command_policy_value(policy: &CommandPolicy) -> toml::Value {
     ] {
         table.insert(name.into(), toml::Value::Boolean(value));
     }
+    if policy.allow_extra_args {
+        table.insert("allow_extra_args".into(), toml::Value::Boolean(true));
+    }
     table.insert("ttl".into(), toml::Value::String(format!("{}s", policy.ttl.as_secs())));
     let external = policy
         .external_env_sources
@@ -269,6 +272,42 @@ argv = ["cargo", "test"] # keep this command
             .ok_or("command table")?
             .insert("ttl".into(), toml::Value::String("99h".into()));
         assert!(render_policy_document(source, &desired).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn allow_extra_args_round_trips_invalidates_digest_and_rejects_shell()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "schema_version=1\n[commands.hh]\nargv=['npx','hardhat','run']\n";
+        let base_val: toml::Value = toml::from_str(base)?;
+        let base_digest = policy_source_digest(&base_val, "hh")?;
+
+        let prefix = "schema_version=1\n[commands.hh]\nargv=['npx','hardhat','run']\nallow_extra_args=true\n";
+        let parsed = PolicyDocument::from_toml_str(prefix)?;
+        let policy = &parsed.commands["hh"];
+        assert!(policy.allow_extra_args);
+        assert!(policy.matches_argv(&[
+            "npx".into(),
+            "hardhat".into(),
+            "run".into(),
+            "scripts/deploy.ts".into(),
+            "--network".into(),
+            "sepolia".into()
+        ]));
+        assert!(!policy.matches_argv(&["npx".into(), "hardhat".into(), "test".into()]));
+
+        let mut desired: toml::Value = toml::from_str(prefix)?;
+        desired["commands"]["hh"] = command_policy_value(policy);
+        let rendered = render_policy_document(prefix, &desired)?;
+        let round_trip = PolicyDocument::from_toml_str(&rendered)?;
+        assert!(round_trip.commands["hh"].allow_extra_args);
+        let prefix_digest = policy_source_digest(&toml::from_str(&rendered)?, "hh")?;
+        assert_ne!(prefix_digest, base_digest);
+
+        let shell_err = PolicyDocument::from_toml_str(
+            "schema_version=1\n[commands.bad]\nshell='echo ok'\nallow_extra_args=true\n",
+        );
+        assert!(shell_err.is_err());
         Ok(())
     }
 }

@@ -37,6 +37,36 @@ use crate::{
     seal_recovery_envelope_entry, trust_root, write_project_config,
 };
 
+fn write_already_initialized(
+    output: &mut impl Write,
+    resolved: &crate::ResolvedProject,
+    is_parent_project: bool,
+) -> Result<(), CliError> {
+    if style::enabled() {
+        style::write_banner(output, "project", "already initialized")?;
+        style::write_kv(output, "project_id", resolved.config.project_id.as_str())?;
+        if is_parent_project {
+            style::write_kv(output, "parent_root", resolved.root.display().to_string())?;
+            style::write_kv(
+                output,
+                "hint",
+                "run `locket init --here` to create a separate nested project in this directory",
+            )?;
+        }
+    } else if is_parent_project {
+        writeln!(
+            output,
+            "locket: project already initialized in parent directory {} ({}, {}); run `locket init --here` to create a separate nested project in this directory",
+            resolved.root.display(),
+            resolved.config.name,
+            resolved.config.project_id
+        )?;
+    } else {
+        writeln!(output, "locket: project already initialized ({})", resolved.config.project_id)?;
+    }
+    Ok(())
+}
+
 pub fn init(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -45,53 +75,50 @@ pub fn init(
     let mut store = open_store(context)?;
     let timestamp = now_unix_nanos()?;
 
-    if let Some(resolved) = resolve_project(&context.cwd)? {
-        let state = inspect_init_state(&store, &resolved.config, &resolved.root)?;
-        if state.is_complete(args.recovery_code) {
-            if style::enabled() {
-                style::write_banner(output, "project", "already initialized")?;
-                style::write_kv(output, "project_id", resolved.config.project_id.as_str())?;
-            } else {
-                writeln!(
-                    output,
-                    "locket: project already initialized ({})",
-                    resolved.config.project_id
-                )?;
+    let canonical_cwd = context.cwd.canonicalize().ok();
+    let existing = resolve_project(&context.cwd)?;
+    if let Some(resolved) = existing {
+        let is_parent_project = canonical_cwd.as_deref().is_some_and(|cwd| resolved.root != cwd);
+        if is_parent_project && args.here {
+            // Explicitly creating a separate nested project in the current directory.
+        } else {
+            let state = inspect_init_state(&store, &resolved.config, &resolved.root)?;
+            if state.is_complete(args.recovery_code) {
+                return write_already_initialized(output, &resolved, is_parent_project);
+            }
+
+            let rollback = InitRollback::capture(
+                &store,
+                &resolved.root,
+                resolved.config.project_id.as_str(),
+                !state.project_present,
+                !state.project_key_exists,
+            )?;
+            let result = complete_init(
+                context,
+                output,
+                &mut store,
+                &resolved.config,
+                &resolved.root,
+                timestamp,
+                args.recovery_code,
+                args.no_device,
+                args.register_passkey,
+                args.no_passkey,
+            );
+            let completion = match result {
+                Ok(completion) => completion,
+                Err(error) => {
+                    rollback.rollback(context, &store);
+                    return Err(error);
+                }
+            };
+            write_init_summary(output, &resolved.config, completion, true)?;
+            if io::stdin().is_terminal() && !crate::runtime::prompts::prompts_disabled() {
+                super::setup::offer_interactive_setup(context, output)?;
             }
             return Ok(());
         }
-
-        let rollback = InitRollback::capture(
-            &store,
-            &resolved.root,
-            resolved.config.project_id.as_str(),
-            !state.project_present,
-            !state.project_key_exists,
-        )?;
-        let result = complete_init(
-            context,
-            output,
-            &mut store,
-            &resolved.config,
-            &resolved.root,
-            timestamp,
-            args.recovery_code,
-            args.no_device,
-            args.register_passkey,
-            args.no_passkey,
-        );
-        let completion = match result {
-            Ok(completion) => completion,
-            Err(error) => {
-                rollback.rollback(context, &store);
-                return Err(error);
-            }
-        };
-        write_init_summary(output, &resolved.config, completion, true)?;
-        if io::stdin().is_terminal() && !crate::runtime::prompts::prompts_disabled() {
-            super::setup::offer_interactive_setup(context, output)?;
-        }
-        return Ok(());
     }
 
     let profile_name = match args.profile {

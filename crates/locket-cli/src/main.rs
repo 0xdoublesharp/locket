@@ -478,6 +478,9 @@ pub(crate) struct InitArgs {
     /// Skip the passkey registration prompt entirely.
     #[arg(long)]
     pub(crate) no_passkey: bool,
+    /// Initialize a separate nested project in the current directory even if a parent directory already has a locket.toml.
+    #[arg(long)]
+    pub(crate) here: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2358,7 +2361,7 @@ fn initialize_profile_keys(
     initialize_profile_keys_with_master(store, config, profile_id, &master_key, timestamp)
 }
 
-fn initialize_profile_keys_with_master(
+pub(crate) fn initialize_profile_keys_with_master(
     store: &Store,
     config: &ProjectConfig,
     profile_id: &str,
@@ -3176,9 +3179,33 @@ fn effective_command_policy(
     policy_name: &str,
     cwd: &Path,
 ) -> Result<EffectiveCommandPolicy, CliError> {
+    effective_command_policy_with_extra_args(policy_document, resolved, policy_name, &[], cwd)
+}
+
+fn effective_command_policy_with_extra_args(
+    policy_document: &PolicyDocument,
+    resolved: &ResolvedProject,
+    policy_name: &str,
+    extra_args: &[String],
+    cwd: &Path,
+) -> Result<EffectiveCommandPolicy, CliError> {
     let mut policy = policy_document.commands.get(policy_name).cloned().ok_or_else(|| {
         policy_not_found_error(format!("command policy not found: {policy_name}"))
     })?;
+    if !extra_args.is_empty() {
+        if !policy.allow_extra_args {
+            return Err(invalid_policy_error(format!(
+                "policy '{}' does not allow extra arguments; add `allow_extra_args = true` in locket.toml and run `locket policy refresh {}`",
+                policy.name, policy.name
+            )));
+        }
+        let CommandSpec::Argv(ref mut argv) = policy.command else {
+            return Err(invalid_policy_error(
+                "extra arguments are only supported for argv policies",
+            ));
+        };
+        argv.extend(extra_args.iter().cloned());
+    }
     let canonical_cwd = cwd.canonicalize()?;
     let path_scope = policy_document.path_scope_for(&resolved.root, &canonical_cwd).cloned();
     if let Some(scope) = path_scope.as_ref() {
@@ -3226,6 +3253,7 @@ fn effective_command_policy_for_argv(
         confirm: false,
         require_user_verification: false,
         require_agent: false,
+        allow_extra_args: false,
         ttl: LocketDuration::from_secs(15 * 60),
     };
     let canonical_cwd = cwd.canonicalize()?;

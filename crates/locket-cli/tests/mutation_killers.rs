@@ -626,10 +626,10 @@ shared_secrets = ["SHARED_SETTING"]
         );
         cache_policy(&mut store, root, &policy)?;
         let _fixture = start_fixture_agent(root)?;
-        let project_unlock = format!("locket unlock --project {PROJECT}");
+        let project_unlock = "locket unlock --project mutation";
         for (fault, denied_vault, unlock) in [
             ("shared-locked", "the Global Vault", "locket unlock --shared"),
-            ("project-locked", "the policy's project vault", project_unlock.as_str()),
+            ("project-locked", "the policy's project vault", project_unlock),
             ("shared-wrong-project", "the Global Vault", "locket unlock --shared"),
         ] {
             fs::write(root.join(".fixture-status-fault"), fault)?;
@@ -668,7 +668,7 @@ shared_secrets = ["SHARED_SETTING"]
         assert!(observed.is_file());
         fs::remove_file(&observed)?;
 
-        for (selector, project_id) in [(PROJECT, PROJECT), ("@shared", SHARED_PROJECT)] {
+        for (selector, expected_selector) in [(PROJECT, "mutation"), ("@shared", "@shared")] {
             let output = command(root)
                 .env("LOCKET_NO_PROMPT", "1")
                 .args(["unlock", "--project", selector, "--verify-user"])
@@ -676,7 +676,9 @@ shared_secrets = ["SHARED_SETTING"]
             assert_eq!(output.status.code(), Some(72), "{output:?}");
             let stderr = String::from_utf8(output.stderr)?;
             assert!(
-                stderr.contains(&format!("`locket unlock --project {project_id} --verify-user`")),
+                stderr.contains(&format!(
+                    "`locket unlock --project {expected_selector} --verify-user`"
+                )),
                 "{stderr}"
             );
             assert!(stderr.contains("Locket Desktop"), "{stderr}");
@@ -781,9 +783,8 @@ shared_secrets = ["SHARED_SETTING"]
         let output = command(root).env("LOCKET_NO_PROMPT", "1").args(args).output()?;
         assert_eq!(output.status.code(), Some(72), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
-        let interactive = format!(
-            "locket unlock --project {PROJECT} --project {WEB} --project {SHARED_PROJECT} --shared --ttl 3600"
-        );
+        let interactive =
+            "locket unlock --project mutation --project web --project @shared --shared --ttl 3600";
         assert!(stderr.contains(&format!("`{interactive}`")), "{stderr}");
         let observed = root.join(".fixture-unlock-requests");
         assert!(!observed.exists());
@@ -797,7 +798,7 @@ shared_secrets = ["SHARED_SETTING"]
         assert_eq!(output.status.code(), Some(72), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            stderr.contains(&format!("`locket unlock --project {PROJECT} --shared --ttl 3600`")),
+            stderr.contains("`locket unlock --project mutation --shared --ttl 3600`"),
             "{stderr}"
         );
         assert!(!observed.exists());

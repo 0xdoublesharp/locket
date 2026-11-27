@@ -122,6 +122,35 @@ pub fn select_project(
     }
 }
 
+/// Returns a human-readable `--project` selector when the project's name
+/// resolves unambiguously in `store`, falling back to `project_id` otherwise.
+pub fn preferred_unlock_selector(
+    store: Option<&Store>,
+    project_id: &str,
+    fallback_name: Option<&str>,
+) -> String {
+    if project_id.starts_with(SHARED_PROJECT_PREFIX) {
+        return GLOBAL_VAULT.to_owned();
+    }
+    if let Some(store) = store
+        && let Ok(Some(project)) = store.get_project(project_id)
+        && !project.name.is_empty()
+        && matches!(
+            store.resolve_project_selector(&project.name),
+            Ok(ProjectSelectorResolution::Found(found)) if found.id == project_id
+        )
+    {
+        return project.name;
+    }
+    if let Some(name) = fallback_name
+        && !name.is_empty()
+        && store.is_none()
+    {
+        return name.to_owned();
+    }
+    project_id.to_owned()
+}
+
 pub fn trusted_project_configs(
     store: &Store,
     project_id: &str,

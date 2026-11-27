@@ -10,9 +10,10 @@ use serde_json::{Value, json};
 use crate::runtime::user_verification::{UserVerificationAudit, configured_user_verification};
 use crate::{
     CliError, LOCKET_TOML, ProfileCommand, ProfileNameArgs, RuntimeContext,
-    confirmation_failed_error, format_hex, initialize_profile_keys, invalid_profile_name_error,
-    load_project_key, now_unix_nanos, open_store, profile_not_found_error, require_project,
-    root_hash, secret_already_exists_error, write_project_config,
+    confirmation_failed_error, format_hex, initialize_profile_keys_with_master,
+    invalid_profile_name_error, load_master_key_verified_by_project_key, load_project_key,
+    now_unix_nanos, open_store, profile_not_found_error, require_project, root_hash,
+    secret_already_exists_error, write_project_config,
 };
 
 pub fn profile_command(
@@ -59,26 +60,61 @@ fn create_profile(
     let mut store = open_store(context)?;
     let project_id = resolved.config.project_id.as_str();
 
-    if store.get_profile_by_name(project_id, profile_name.as_str())?.is_some() {
-        return Err(secret_already_exists_error("profile already exists"));
-    }
+    let existing = store.get_profile_by_name(project_id, profile_name.as_str())?;
+    let repair_profile_id = if let Some(existing) = existing {
+        let has_secret_key = store
+            .get_key_by_scope(project_id, Some(&existing.id), KeyPurpose::ProfileSecret.as_str())?
+            .is_some();
+        let has_fp_key = store
+            .get_key_by_scope(
+                project_id,
+                Some(&existing.id),
+                KeyPurpose::ProfileFingerprint.as_str(),
+            )?
+            .is_some();
+        if has_secret_key && has_fp_key {
+            return Err(secret_already_exists_error("profile already exists"));
+        }
+        Some(existing.id)
+    } else {
+        None
+    };
 
-    let profile_id = ProfileId::generate().map_err(|_| CliError::Time)?;
-    let timestamp = now_unix_nanos()?;
-    let inserted = store.insert_profile_if_absent(
-        profile_id.as_str(),
+    // Verify vault key access BEFORE writing the profile row to SQLite so a locked
+    // or inaccessible keychain never leaves a keyless orphan profile behind.
+    let (master_key, _) = load_master_key_verified_by_project_key(
+        context,
+        &store,
         project_id,
-        profile_name.as_str(),
-        false,
+        KeyPurpose::ProjectMetadata,
+    )?;
+    let audit_key = load_project_key(context, &store, project_id, KeyPurpose::Audit)?;
+
+    let timestamp = now_unix_nanos()?;
+    let profile_id = if let Some(existing_id) = repair_profile_id {
+        existing_id
+    } else {
+        let generated = ProfileId::generate().map_err(|_| CliError::Time)?;
+        let inserted = store.insert_profile_if_absent(
+            generated.as_str(),
+            project_id,
+            profile_name.as_str(),
+            false,
+            timestamp,
+        )?;
+        if !inserted {
+            return Err(secret_already_exists_error("profile already exists"));
+        }
+        generated.to_string()
+    };
+    initialize_profile_keys_with_master(
+        &store,
+        &resolved.config,
+        &profile_id,
+        &master_key,
         timestamp,
     )?;
-    if !inserted {
-        return Err(secret_already_exists_error("profile already exists"));
-    }
-    initialize_profile_keys(context, &store, &resolved.config, profile_id.as_str(), timestamp)?;
-    let metadata =
-        profile_create_audit_metadata(project_id, profile_id.as_str(), profile_name.as_str());
-    let audit_key = load_project_key(context, &store, project_id, KeyPurpose::Audit)?;
+    let metadata = profile_create_audit_metadata(project_id, &profile_id, profile_name.as_str());
     let audit = AuditWrite {
         project_id,
         profile_id: Some(profile_id.as_str()),

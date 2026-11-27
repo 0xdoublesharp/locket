@@ -416,7 +416,10 @@ fn exec_respects_live_project_lock_with_key_present() -> Result<(), Box<dyn std:
             assert_eq!(status()?["lock_state"], "locked");
             let error = exec().err().ok_or("exec accepted a locked project with a key present")?;
             assert_eq!(error.exit_code(), 72);
-            assert!(error.to_string().contains(&format!("locket unlock --project {project_id}")));
+            assert!(
+                error.to_string().contains("locket unlock --project app"),
+                "expected project name in unlock hint: {error}"
+            );
             assert!(!received.exists());
             Ok(())
         };

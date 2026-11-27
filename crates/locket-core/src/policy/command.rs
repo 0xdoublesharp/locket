@@ -65,6 +65,8 @@ pub struct CommandPolicy {
     /// Whether execution must use the local agent path and fail closed
     /// when the daemon is unavailable.
     pub require_agent: bool,
+    /// Whether trailing arguments may be appended when executing an argv policy.
+    pub allow_extra_args: bool,
     /// Live agent grant duration for this policy.
     pub ttl: Duration,
 }
@@ -83,6 +85,18 @@ impl CommandPolicy {
     #[must_use]
     pub const fn override_explicit(&self) -> bool {
         matches!(self.override_source, PolicyFieldSource::Explicit)
+    }
+
+    /// Returns true when this argv policy matches `argv` (either exactly, or as a
+    /// prefix when `allow_extra_args` is enabled).
+    #[must_use]
+    pub fn matches_argv(&self, argv: &[String]) -> bool {
+        let CommandSpec::Argv(prefix) = &self.command else { return false };
+        if self.allow_extra_args {
+            argv.len() >= prefix.len() && argv[..prefix.len()] == prefix[..]
+        } else {
+            argv == prefix.as_slice()
+        }
     }
 
     pub(super) fn from_toml_value(
@@ -129,6 +143,15 @@ impl CommandPolicy {
                 return Err(PolicyParseError::MissingCommandSpec { command: name.to_owned() });
             }
         };
+
+        let allow_extra_args = raw.allow_extra_args.unwrap_or(false);
+        if allow_extra_args && matches!(command, CommandSpec::Shell(_)) {
+            return Err(PolicyParseError::CommandSchema {
+                command: name.to_owned(),
+                message: "allow_extra_args is only supported for argv policies, not shell policies"
+                    .to_owned(),
+            });
+        }
 
         let required_secrets = parse_secret_list(
             name,
@@ -180,6 +203,7 @@ impl CommandPolicy {
             confirm: raw.confirm.unwrap_or(false),
             require_user_verification: raw.require_user_verification.unwrap_or(false),
             require_agent: raw.require_agent.unwrap_or(false),
+            allow_extra_args,
             ttl,
         })
     }
@@ -202,6 +226,7 @@ struct RawCommandPolicy {
     confirm: Option<bool>,
     require_user_verification: Option<bool>,
     require_agent: Option<bool>,
+    allow_extra_args: Option<bool>,
     ttl: Option<String>,
 }
 

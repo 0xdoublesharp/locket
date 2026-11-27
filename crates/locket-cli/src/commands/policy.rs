@@ -48,6 +48,9 @@ pub enum PolicyCommand {
     Allow(PolicySecretsArgs),
     /// Append required secret names to a policy.
     Require(PolicySecretsArgs),
+    /// Remove secret names from a policy (required, optional, and shared).
+    #[command(visible_alias = "revoke")]
+    Remove(PolicySecretsArgs),
     /// Delete a command policy.
     Delete(PolicyDeleteArgs),
     /// Edit a command policy in the configured editor.
@@ -62,6 +65,9 @@ pub enum PolicyCommand {
 pub struct PolicyAddArgs {
     /// Command policy name.
     name: String,
+    /// Allow extra trailing arguments to be appended when running this argv policy.
+    #[arg(long)]
+    allow_extra_args: bool,
     /// Command and arguments after `--`.
     #[arg(last = true, required = true)]
     command: Vec<String>,
@@ -99,6 +105,7 @@ pub fn command(
         PolicyCommand::Detect { json } => detect(context, output, json),
         PolicyCommand::Allow(args) => allow(context, output, args),
         PolicyCommand::Require(args) => require(context, output, args),
+        PolicyCommand::Remove(args) => remove(context, output, args),
         PolicyCommand::Delete(args) => delete(context, output, args),
         PolicyCommand::Edit(args) => edit(context, output, &args),
         PolicyCommand::Refresh(args) => refresh(context, output, &args),
@@ -206,6 +213,9 @@ fn add(
 
     let mut policy = toml::map::Map::new();
     policy.insert("argv".to_owned(), string_array(args.command));
+    if args.allow_extra_args {
+        policy.insert("allow_extra_args".to_owned(), toml::Value::Boolean(true));
+    }
     commands.insert(args.name.clone(), toml::Value::Table(policy));
     let policy_document = write_validated_locket_toml(&path, &document)?;
     finish_policy_mutation(
@@ -263,6 +273,31 @@ fn require(
         &policy_document,
         &args.name,
         "require",
+    )
+}
+
+fn remove(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    args: PolicySecretsArgs,
+) -> Result<(), CliError> {
+    let resolved = require_project(context)?;
+    let path = resolved.root.join(LOCKET_TOML);
+    let mut document = read_locket_toml(&path)?;
+    let policy = policy_table_mut(&mut document, &args.name)?;
+    let keys = validate_secret_names(args.keys)?;
+    remove_values(policy, "required_secrets", &keys)?;
+    remove_values(policy, "optional_secrets", &keys)?;
+    remove_values(policy, "shared_secrets", &keys)?;
+    let policy_document = write_validated_locket_toml(&path, &document)?;
+    finish_policy_mutation(
+        context,
+        output,
+        resolved.config.project_id.as_str(),
+        &document,
+        &policy_document,
+        &args.name,
+        "remove",
     )
 }
 
@@ -523,6 +558,180 @@ fn doctor(context: &RuntimeContext, output: &mut impl Write) -> Result<(), CliEr
     Ok(())
 }
 
+struct NestedProjectInfo {
+    rel_path: String,
+    project_id: String,
+    default_profile: String,
+    policy_keys: BTreeSet<String>,
+}
+
+enum OverlapValueComparison {
+    Differ,
+    Match,
+    Unchecked,
+}
+
+fn is_vault_unlocked_no_prompt(context: &RuntimeContext, project_id: &str) -> bool {
+    #[cfg(test)]
+    if context.agent_data_dir.is_none() {
+        return context.key_store.load_master_key(project_id).is_ok();
+    }
+    crate::commands::agent::request_project_status_snapshot(
+        &crate::agent_socket_path(context),
+        project_id,
+    )
+    .is_ok_and(|snapshot| {
+        snapshot["project_id"].as_str() == Some(project_id)
+            && snapshot["lock_state"].as_str() == Some("unlocked")
+    })
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&lhs, &rhs) in left.iter().zip(right) {
+        diff |= std::hint::black_box(lhs ^ rhs);
+    }
+    diff == 0
+}
+
+fn compare_overlap_key(
+    context: &RuntimeContext,
+    store: &Store,
+    root_profile: &locket_store::ProfileRecord,
+    nested_profile: &locket_store::ProfileRecord,
+    key: &str,
+) -> OverlapValueComparison {
+    let Ok(secret_name) = SecretName::new(key) else {
+        return OverlapValueComparison::Unchecked;
+    };
+    let Ok(root_secret) = crate::support::secret_helpers::resolve_active_secret_in_profile(
+        store,
+        root_profile,
+        &secret_name,
+    ) else {
+        return OverlapValueComparison::Unchecked;
+    };
+    let Ok(nested_secret) = crate::support::secret_helpers::resolve_active_secret_in_profile(
+        store,
+        nested_profile,
+        &secret_name,
+    ) else {
+        return OverlapValueComparison::Unchecked;
+    };
+    if root_secret.id == nested_secret.id
+        && root_secret.current_version == nested_secret.current_version
+    {
+        return OverlapValueComparison::Match;
+    }
+    if root_secret.project_id != root_profile.project_id
+        && !is_vault_unlocked_no_prompt(context, &root_secret.project_id)
+    {
+        return OverlapValueComparison::Unchecked;
+    }
+    if nested_secret.project_id != nested_profile.project_id
+        && !is_vault_unlocked_no_prompt(context, &nested_secret.project_id)
+    {
+        return OverlapValueComparison::Unchecked;
+    }
+    let Ok(root_value) = crate::support::secret_helpers::decrypt_secret_version(
+        context,
+        store,
+        &root_secret.project_id,
+        &root_secret.profile_id,
+        &root_secret,
+        root_secret.current_version,
+    ) else {
+        return OverlapValueComparison::Unchecked;
+    };
+    let Ok(nested_value) = crate::support::secret_helpers::decrypt_secret_version(
+        context,
+        store,
+        &nested_secret.project_id,
+        &nested_secret.profile_id,
+        &nested_secret,
+        nested_secret.current_version,
+    ) else {
+        return OverlapValueComparison::Unchecked;
+    };
+    if constant_time_eq(root_value.as_bytes(), nested_value.as_bytes()) {
+        OverlapValueComparison::Match
+    } else {
+        OverlapValueComparison::Differ
+    }
+}
+
+fn format_key_list(keys: &[&str], limit: usize) -> String {
+    let shown = keys.iter().take(limit).copied().collect::<Vec<_>>().join(", ");
+    if keys.len() > limit { format!("{shown} (+{} more)", keys.len() - limit) } else { shown }
+}
+
+fn write_policy_overlap_warning(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    policy_name: &str,
+    nested_rel: &str,
+    overlap: &[&str],
+    comparison_context: Option<(
+        &Store,
+        &locket_store::ProfileRecord,
+        &locket_store::ProfileRecord,
+    )>,
+) -> Result<(), CliError> {
+    use std::fmt::Write as _;
+
+    const MAX_KEYS_DISPLAY: usize = 8;
+    if let Some((store, root_prof, nested_prof)) = comparison_context {
+        let (differing, matching, unchecked) =
+            locket_platform::without_keyring_user_interaction(|| {
+                let mut differing = Vec::new();
+                let mut matching = Vec::new();
+                let mut unchecked = Vec::new();
+                for &key in overlap {
+                    match compare_overlap_key(context, store, root_prof, nested_prof, key) {
+                        OverlapValueComparison::Differ => differing.push(key),
+                        OverlapValueComparison::Match => matching.push(key),
+                        OverlapValueComparison::Unchecked => unchecked.push(key),
+                    }
+                }
+                (differing, matching, unchecked)
+            });
+        if !differing.is_empty() {
+            let diff_summary = format_key_list(&differing, MAX_KEYS_DISPLAY);
+            let mut details = format!("{} differ: {diff_summary}", differing.len());
+            if !matching.is_empty() {
+                let _ = write!(details, "; {} match", matching.len());
+            }
+            if !unchecked.is_empty() {
+                let _ = write!(details, "; {} unchecked", unchecked.len());
+            }
+            writeln!(
+                output,
+                "warning: policy {policy_name} grants {} keys overlapping nested Locket project {nested_rel} ({details}); running it from the root may override the nested project's environment",
+                overlap.len()
+            )?;
+            return Ok(());
+        }
+        if !matching.is_empty() && unchecked.is_empty() {
+            writeln!(
+                output,
+                "warning: policy {policy_name} grants {} keys overlapping nested Locket project {nested_rel} (all {} values currently match)",
+                overlap.len(),
+                matching.len()
+            )?;
+            return Ok(());
+        }
+    }
+    let summary = format_key_list(overlap, MAX_KEYS_DISPLAY);
+    writeln!(
+        output,
+        "warning: policy {policy_name} grants keys overlapping nested Locket project {nested_rel} ({summary}); running it from the root may override the nested project's environment (unlock both vaults to see which values differ)"
+    )?;
+    Ok(())
+}
+
 fn write_nested_project_overlap_warnings(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -530,7 +739,6 @@ fn write_nested_project_overlap_warnings(
     document: &PolicyDocument,
     only_policy: Option<&str>,
 ) -> Result<(), CliError> {
-    const MAX_KEYS_DISPLAY: usize = 8;
     if document.commands.is_empty() {
         return Ok(());
     }
@@ -539,21 +747,25 @@ fn write_nested_project_overlap_warnings(
         return Ok(());
     }
     let store = Store::open_read_only(&context.store_path).ok();
-    for (nested_rel, nested_id, nested_policy_keys) in nested {
-        let mut nested_keys = nested_policy_keys;
+    let root_id = resolved.config.project_id.as_str();
+    let root_unlocked = store.is_some() && is_vault_unlocked_no_prompt(context, root_id);
+    let root_profile = store.as_ref().and_then(|s| default_profile(s, &resolved.config).ok());
+
+    for info in nested {
+        let mut nested_keys = info.policy_keys;
         if let Some(store) = store.as_ref()
-            && let Ok(profiles) = store.list_profiles(&nested_id)
+            && let Ok(profiles) = store.list_profiles(&info.project_id)
         {
             for profile in profiles {
                 if let Ok(rows) =
-                    store.list_active_secret_metadata_by_profile(&nested_id, &profile.id)
+                    store.list_active_secret_metadata_by_profile(&info.project_id, &profile.id)
                 {
                     for row in rows {
                         nested_keys.insert(row.name);
                     }
                 }
                 if let Ok(links) =
-                    store.list_active_secret_links_by_profile(&nested_id, &profile.id)
+                    store.list_active_secret_links_by_profile(&info.project_id, &profile.id)
                 {
                     for link in links {
                         nested_keys.insert(link.link.local_name);
@@ -564,6 +776,24 @@ fn write_nested_project_overlap_warnings(
         if nested_keys.is_empty() {
             continue;
         }
+        let nested_profile = store.as_ref().and_then(|s| {
+            s.get_profile_by_name(&info.project_id, resolved.config.default_profile.as_str())
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    s.get_profile_by_name(&info.project_id, &info.default_profile).ok().flatten()
+                })
+        });
+        let comparison_context =
+            if root_unlocked && is_vault_unlocked_no_prompt(context, &info.project_id) {
+                match (store.as_ref(), root_profile.as_ref(), nested_profile.as_ref()) {
+                    (Some(s), Some(rp), Some(np)) => Some((s, rp, np)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
         for policy in document.commands.values() {
             if only_policy.is_some_and(|target| target != policy.name) {
                 continue;
@@ -581,27 +811,20 @@ fn write_nested_project_overlap_warnings(
             if overlap.is_empty() {
                 continue;
             }
-            let shown =
-                overlap.iter().take(MAX_KEYS_DISPLAY).copied().collect::<Vec<_>>().join(", ");
-            let summary = if overlap.len() > MAX_KEYS_DISPLAY {
-                format!("{shown} (+{} more)", overlap.len() - MAX_KEYS_DISPLAY)
-            } else {
-                shown
-            };
-            writeln!(
+            write_policy_overlap_warning(
+                context,
                 output,
-                "warning: policy {} grants keys overlapping nested Locket project {} ({}); running it from the root may override the nested project's environment",
-                policy.name, nested_rel, summary
+                &policy.name,
+                &info.rel_path,
+                &overlap,
+                comparison_context,
             )?;
         }
     }
     Ok(())
 }
 
-fn find_nested_locket_projects(
-    root: &Path,
-    parent_project_id: &str,
-) -> Vec<(String, String, BTreeSet<String>)> {
+fn find_nested_locket_projects(root: &Path, parent_project_id: &str) -> Vec<NestedProjectInfo> {
     const MAX_DEPTH: usize = 3;
     const MAX_DIRS: usize = 64;
     const SKIP: &[&str] = &[
@@ -651,6 +874,11 @@ fn find_nested_locket_projects(
                 && let Some(project_id) = raw.get("project_id").and_then(toml::Value::as_str)
                 && project_id != parent_project_id
             {
+                let default_profile = raw
+                    .get("default_profile")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("dev")
+                    .to_owned();
                 let mut policy_keys = BTreeSet::new();
                 if let Ok(doc) = PolicyDocument::from_toml_value(&raw) {
                     for policy in doc.commands.values() {
@@ -667,13 +895,18 @@ fn find_nested_locket_projects(
                 let rel = child
                     .strip_prefix(root)
                     .map_or_else(|_| child.display().to_string(), |p| p.display().to_string());
-                found.push((rel, project_id.to_owned(), policy_keys));
+                found.push(NestedProjectInfo {
+                    rel_path: rel,
+                    project_id: project_id.to_owned(),
+                    default_profile,
+                    policy_keys,
+                });
             } else {
                 stack.push((child, depth + 1));
             }
         }
     }
-    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     found
 }
 

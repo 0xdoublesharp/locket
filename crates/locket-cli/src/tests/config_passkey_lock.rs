@@ -1375,7 +1375,7 @@ fn no_prompt_unlock_rejects_direct_verification() -> Result<(), Box<dyn std::err
     )?;
     let context =
         context_with_user_verifier(&context, Arc::new(MemoryLocalUserVerifier::denying()));
-    let (project_id, _) = test_project_id_and_master_key(&context)?;
+    let _ = test_project_id_and_master_key(&context)?;
     let mut output = Vec::new();
     let result = run_with_context(
         Cli::try_parse_from(["locket", "unlock", "--verify-user"])?,
@@ -1385,7 +1385,7 @@ fn no_prompt_unlock_rejects_direct_verification() -> Result<(), Box<dyn std::err
     assert!(matches!(
         result,
         Err(crate::CliError::Typed { kind: locket_core::LocketError::UnlockRequired, message })
-        if message.contains(&project_id)
+        if message.contains("vault app")
             && message.contains("`locket unlock --verify-user`")
             && message.contains("Locket Desktop")
     ));

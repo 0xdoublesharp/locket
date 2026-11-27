@@ -152,7 +152,7 @@ pub fn unlock_command(
         return Err(project_not_found_error());
     }
     if prompts_disabled() {
-        return Err(noninteractive_unlock_error(&targets, args));
+        return Err(noninteractive_unlock_error(&store, &targets, args));
     }
     if agent_is_available(context)? {
         let ttl = unlock_ttl(context, args.ttl)?;
@@ -189,7 +189,11 @@ pub fn unlock_command(
     )
 }
 
-fn noninteractive_unlock_error(targets: &[VaultTarget], args: &UnlockArgs) -> CliError {
+fn noninteractive_unlock_error(
+    store: &Store,
+    targets: &[VaultTarget],
+    args: &UnlockArgs,
+) -> CliError {
     use std::fmt::Write as _;
 
     let mut command = String::from("locket unlock");
@@ -197,13 +201,14 @@ fn noninteractive_unlock_error(targets: &[VaultTarget], args: &UnlockArgs) -> Cl
     for target in targets {
         let id = &target.profile.project_id;
         let shared = id.starts_with(SHARED_PROJECT_PREFIX);
+        let selector = crate::commands::discovery::preferred_unlock_selector(Some(store), id, None);
         if target.explicit || (targets.len() > 1 && !shared) {
-            let _ = write!(command, " --project {}", shell_quote(id));
+            let _ = write!(command, " --project {}", shell_quote(&selector));
         }
         if shared {
-            vaults.push(format!("the Global Vault ({id})"));
+            vaults.push(format!("the Global Vault ({selector})"));
         } else {
-            vaults.push(format!("vault {id}"));
+            vaults.push(format!("vault {selector}"));
         }
     }
     if args.shared {

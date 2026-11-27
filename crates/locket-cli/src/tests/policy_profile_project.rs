@@ -2122,3 +2122,349 @@ fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_with
     );
     Ok(())
 }
+
+#[derive(Default)]
+struct MultiProjectTestKeyStore {
+    keys: std::sync::Mutex<
+        std::collections::BTreeMap<String, zeroize::Zeroizing<locket_crypto::KeyBytes>>,
+    >,
+}
+
+impl locket_platform::MasterKeyStore for MultiProjectTestKeyStore {
+    fn store_master_key(
+        &self,
+        project_id: &str,
+        master_key: &locket_crypto::KeyBytes,
+    ) -> Result<(), locket_platform::PlatformError> {
+        self.keys
+            .lock()
+            .map_err(|_| locket_platform::PlatformError::MemoryPoisoned)?
+            .insert(project_id.to_owned(), zeroize::Zeroizing::new(*master_key));
+        Ok(())
+    }
+
+    fn load_master_key(
+        &self,
+        project_id: &str,
+    ) -> Result<zeroize::Zeroizing<locket_crypto::KeyBytes>, locket_platform::PlatformError> {
+        let guard = self.keys.lock().map_err(|_| locket_platform::PlatformError::MemoryPoisoned)?;
+        guard.get(project_id).cloned().ok_or(locket_platform::PlatformError::MasterKeyNotFound)
+    }
+
+    fn delete_master_key(&self, project_id: &str) -> Result<(), locket_platform::PlatformError> {
+        self.keys
+            .lock()
+            .map_err(|_| locket_platform::PlatformError::MemoryPoisoned)?
+            .remove(project_id);
+        Ok(())
+    }
+}
+
+#[test]
+fn policy_doctor_marks_differing_vs_matching_nested_project_overlap_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let nested = root.join("apps/api");
+    fs::create_dir_all(&nested)?;
+
+    let root_ctx =
+        test_context_with_key_store(&directory, Arc::new(MultiProjectTestKeyStore::default()));
+    let nested_ctx = RuntimeContext { cwd: nested, ..root_ctx.clone() };
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "api-app", "--profile", "dev"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "root-app", "--profile", "dev"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+
+    // Import distinct DATABASE_URL values and identical SHARED_KEY values.
+    fs::write(
+        root.join("apps/api/.env"),
+        "DATABASE_URL=postgres://nested-secret-value\nSHARED_KEY=same-secret-value\n",
+    )?;
+    fs::write(
+        root.join(".env"),
+        "DATABASE_URL=postgres://root-secret-value\nSHARED_KEY=same-secret-value\n",
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--keep"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--keep"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "dev", "--", "/usr/bin/true"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "require", "dev", "DATABASE_URL", "SHARED_KEY"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+
+    let mut doctor_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "doctor"])?,
+        &root_ctx,
+        &mut doctor_out,
+    )?;
+    let doctor_text = String::from_utf8(doctor_out)?;
+    assert!(doctor_text.contains("1 differ: DATABASE_URL; 1 match"), "{doctor_text}");
+    assert!(!doctor_text.contains("root-secret-value"), "{doctor_text}");
+    assert!(!doctor_text.contains("nested-secret-value"), "{doctor_text}");
+    assert!(!doctor_text.contains("same-secret-value"), "{doctor_text}");
+    Ok(())
+}
+
+#[test]
+fn policy_allow_extra_args_supports_named_and_argv_prefix_and_enforces_secret_acls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let context = test_context(&directory);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "hh-app", "--profile", "dev"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    fs::write(root.join(".env"), "RPC_URL=https://rpc.example\n")?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--keep"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // Policy with allow_extra_args enabled.
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "policy",
+            "add",
+            "hh",
+            "--allow-extra-args",
+            "--",
+            "/bin/echo",
+            "run",
+        ])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "require", "hh", "RPC_URL"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // Policy without allow_extra_args.
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "strict", "--", "/bin/echo", "fixed"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let Err(strict_err) = run_with_context(
+        Cli::try_parse_from(["locket", "run", "strict", "--", "extra"])?,
+        &context,
+        &mut Vec::new(),
+    ) else {
+        return Err("strict policy should reject extra arguments".into());
+    };
+    assert!(strict_err.to_string().contains("does not allow extra arguments"), "{strict_err}");
+
+    // Named policy + trailing extra arguments.
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "run",
+            "hh",
+            "--",
+            "scripts/deploy.ts",
+            "--network",
+            "sepolia",
+        ])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // Explicit argv matching the prefix policy without re-approval.
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "run",
+            "--",
+            "/bin/echo",
+            "run",
+            "scripts/verify.ts",
+            "--network",
+            "sepolia",
+        ])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // Secret ACL allow_argv is enforced against the FULL argv including extra args.
+    let mut toml_text = fs::read_to_string(root.join(crate::LOCKET_TOML))?;
+    toml_text.push_str("\n[secrets.RPC_URL]\nallow_argv = [[\"/bin/echo\", \"run\", \"scripts/*\", \"--network\", \"sepolia\"]]\n");
+    fs::write(root.join(crate::LOCKET_TOML), toml_text)?;
+    let refresh_ctx = context_with_confirmation(&context, "hh\n");
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "refresh", "hh"])?,
+        &refresh_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "run",
+            "hh",
+            "--",
+            "scripts/deploy.ts",
+            "--network",
+            "sepolia",
+        ])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let Err(acl_err) = run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "run",
+            "hh",
+            "--",
+            "scripts/deploy.ts",
+            "--network",
+            "mainnet",
+        ])?,
+        &context,
+        &mut Vec::new(),
+    ) else {
+        return Err("secret ACL should block disallowed extra args".into());
+    };
+    assert_eq!(acl_err.exit_code(), locket_core::LocketError::InvalidPolicy.exit_code());
+    assert!(acl_err.to_string().contains("secret ACL denied"), "{acl_err}");
+    Ok(())
+}
+
+#[test]
+fn init_here_creates_nested_project_and_policy_remove_trims_keys()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let nested = root.join("packages/db");
+    fs::create_dir_all(&nested)?;
+
+    let root_ctx =
+        test_context_with_key_store(&directory, Arc::new(MultiProjectTestKeyStore::default()));
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "root-repo", "--profile", "dev"])?,
+        &root_ctx,
+        &mut Vec::new(),
+    )?;
+
+    let nested_ctx = RuntimeContext { cwd: nested.clone(), ..root_ctx };
+    let mut reuse_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "db-pkg", "--profile", "dev"])?,
+        &nested_ctx,
+        &mut reuse_out,
+    )?;
+    let reuse_text = String::from_utf8(reuse_out)?;
+    assert!(
+        reuse_text.contains("parent directory") && reuse_text.contains("locket init --here"),
+        "{reuse_text}"
+    );
+    assert!(!nested.join(crate::LOCKET_TOML).exists());
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--here", "--name", "db-pkg", "--profile", "dev"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    assert!(nested.join(crate::LOCKET_TOML).is_file());
+
+    // `policy remove` / `policy revoke` removes keys from required/optional lists.
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "test", "--", "/usr/bin/true"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "require", "test", "KEEP_KEY", "MNEMONIC"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "allow", "test", "PRIVATE_KEY"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "remove", "test", "MNEMONIC", "PRIVATE_KEY"])?,
+        &nested_ctx,
+        &mut Vec::new(),
+    )?;
+    let doc = locket_core::PolicyDocument::from_toml_str(&fs::read_to_string(
+        nested.join(crate::LOCKET_TOML),
+    )?)?;
+    let policy = &doc.commands["test"];
+    assert_eq!(policy.required_secrets.len(), 1);
+    assert_eq!(policy.required_secrets[0].as_str(), "KEEP_KEY");
+    assert_eq!(policy.optional_secrets, [] as [locket_core::SecretName; 0]);
+    Ok(())
+}
+
+#[test]
+fn profile_create_fails_closed_without_leaving_orphan_profile_when_master_key_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "orphan-check", "--profile", "dev"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+
+    // Swap in an empty key store to simulate an inaccessible/locked keychain.
+    let locked_ctx = test_context_with_key_store(
+        &directory,
+        Arc::new(locket_platform::MemoryMasterKeyStore::default()),
+    );
+    let Err(_) = run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "prod"])?,
+        &locked_ctx,
+        &mut Vec::new(),
+    ) else {
+        return Err("profile create should fail when master key is unavailable".into());
+    };
+
+    // Confirm `prod` was NOT left behind as a broken orphan in SQLite.
+    let mut list_out = Vec::new();
+    run_with_context(Cli::try_parse_from(["locket", "profile", "list"])?, &context, &mut list_out)?;
+    let list_text = String::from_utf8(list_out)?;
+    assert!(!list_text.contains("prod"), "orphan profile left in store: {list_text}");
+
+    // Now create `prod` with the real key store and confirm it succeeds cleanly.
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "prod"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let mut list_out2 = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "list"])?,
+        &context,
+        &mut list_out2,
+    )?;
+    assert!(String::from_utf8(list_out2)?.contains("prod"));
+    Ok(())
+}

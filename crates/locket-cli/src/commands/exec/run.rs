@@ -44,10 +44,10 @@ use crate::support::secret_helpers::{
     PolicySecretSelection, decrypt_secret_version, policy_secret_selections,
 };
 use crate::{
-    EffectiveCommandPolicy, ResolvedProject, RunArgs, effective_command_policy,
-    effective_command_policy_for_argv, effective_policy_profile, ensure_trusted_project_root,
-    now_unix_nanos, open_store, require_project, write_runtime_policy_audit_if_available,
-    write_runtime_policy_denial_audit_if_available,
+    EffectiveCommandPolicy, ResolvedProject, RunArgs, effective_command_policy_for_argv,
+    effective_command_policy_with_extra_args, effective_policy_profile,
+    ensure_trusted_project_root, now_unix_nanos, open_store, require_project,
+    write_runtime_policy_audit_if_available, write_runtime_policy_denial_audit_if_available,
 };
 use locket_core::dotenv::{DotenvOptions, parse_dotenv};
 
@@ -579,6 +579,106 @@ pub fn approve_project_command(
     Ok(())
 }
 
+fn is_builtin_runner(name: &str) -> bool {
+    matches!(
+        name,
+        "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "cargo"
+            | "make"
+            | "just"
+            | "task"
+            | "python"
+            | "poetry"
+            | "uv"
+    )
+}
+
+fn find_matching_argv_policy<'a>(
+    document: &'a PolicyDocument,
+    argv: &[String],
+) -> Option<&'a CommandPolicy> {
+    if let Some(exact) = document
+        .commands
+        .get("dev")
+        .filter(|policy| policy.command == CommandSpec::Argv(argv.to_vec()))
+        .or_else(|| {
+            document
+                .commands
+                .values()
+                .find(|policy| policy.command == CommandSpec::Argv(argv.to_vec()))
+        })
+    {
+        return Some(exact);
+    }
+    let mut best: Option<(&CommandPolicy, usize)> = None;
+    for policy in document.commands.values() {
+        if !policy.allow_extra_args || !policy.matches_argv(argv) {
+            continue;
+        }
+        let CommandSpec::Argv(prefix) = &policy.command else { continue };
+        let prefix_len = prefix.len();
+        let replace = match best {
+            None => true,
+            Some((current, best_len)) => {
+                prefix_len > best_len
+                    || (prefix_len == best_len && policy.name == "dev" && current.name != "dev")
+            }
+        };
+        if replace {
+            best = Some((policy, prefix_len));
+        }
+    }
+    best.map(|(policy, _)| policy)
+}
+
+fn resolve_named_policy_with_extra_args(
+    context: &RuntimeContext,
+    store: &mut Store,
+    resolved: &ResolvedProject,
+    run_args: &RunArgs,
+) -> Result<ApprovedRunPolicy, CliError> {
+    let mut extra = run_args.runner_args.clone();
+    extra.extend(run_args.argv.iter().cloned());
+    let approved = load_command_policy_with_extra_args_or_audit_denial(
+        context,
+        store,
+        resolved,
+        &run_args.policy,
+        &extra,
+    )?;
+    argv_reference_access(&approved.effective.policy.command, run_args.allow_insecure_argv)?;
+    Ok(approved)
+}
+
+fn resolve_matched_argv_policy(
+    context: &RuntimeContext,
+    store: &mut Store,
+    resolved: &ResolvedProject,
+    policy: &CommandPolicy,
+    argv: &[String],
+    allow_insecure_argv: bool,
+) -> Result<ApprovedRunPolicy, CliError> {
+    let CommandSpec::Argv(prefix) = &policy.command else {
+        return Err(invalid_policy_error("command configuration changed; retry the command"));
+    };
+    let extra = argv.get(prefix.len()..).unwrap_or(&[]);
+    let approved = load_command_policy_with_extra_args_or_audit_denial(
+        context,
+        store,
+        resolved,
+        &policy.name,
+        extra,
+    )?;
+    if approved.effective.policy.command != CommandSpec::Argv(argv.to_vec()) {
+        return Err(invalid_policy_error("command configuration changed; retry the command"));
+    }
+    argv_reference_access(&approved.effective.policy.command, allow_insecure_argv)?;
+    Ok(approved)
+}
+
 fn resolve_run_policy(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -590,27 +690,26 @@ fn resolve_run_policy(
     if !explicit_argv && run_args.runner_args.is_empty() && run_args.argv.is_empty() {
         return load_command_policy_or_audit_denial(context, store, resolved, &run_args.policy);
     }
-    let argv = requested_run_argv(run_args, &resolved.root)?;
-    argv_reference_access(&CommandSpec::Argv(argv.clone()), run_args.allow_insecure_argv)?;
     let source = read_locket_toml(&resolved.root.join(crate::LOCKET_TOML))?;
     let document = PolicyDocument::from_toml_value(&source)
         .map_err(|error| invalid_policy_error(error.to_string()))?;
-    let matched = document
-        .commands
-        .get("dev")
-        .filter(|policy| policy.command == CommandSpec::Argv(argv.clone()))
-        .or_else(|| {
-            document
-                .commands
-                .values()
-                .find(|policy| policy.command == CommandSpec::Argv(argv.clone()))
-        });
-    if let Some(policy) = matched {
-        let approved = load_command_policy_or_audit_denial(context, store, resolved, &policy.name)?;
-        if approved.effective.policy.command != CommandSpec::Argv(argv) {
-            return Err(invalid_policy_error("command configuration changed; retry the command"));
-        }
-        return Ok(approved);
+    if !explicit_argv
+        && document.commands.contains_key(&run_args.policy)
+        && (run_args.runner_args.is_empty() || !is_builtin_runner(&run_args.policy))
+    {
+        return resolve_named_policy_with_extra_args(context, store, resolved, run_args);
+    }
+    let argv = requested_run_argv(run_args, &resolved.root)?;
+    argv_reference_access(&CommandSpec::Argv(argv.clone()), run_args.allow_insecure_argv)?;
+    if let Some(policy) = find_matching_argv_policy(&document, &argv) {
+        return resolve_matched_argv_policy(
+            context,
+            store,
+            resolved,
+            policy,
+            &argv,
+            run_args.allow_insecure_argv,
+        );
     }
     let policy_name = next_command_name(&document);
     // Match and persist authorization using the same resolved directory. In
@@ -1195,7 +1294,13 @@ pub(super) fn require_vault_unlocked(
         let command = if project_id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
             "locket unlock --shared".to_owned()
         } else {
-            format!("locket unlock --project {project_id}")
+            let store = Store::open_read_only(&context.store_path).ok();
+            let selector = crate::commands::discovery::preferred_unlock_selector(
+                store.as_ref(),
+                project_id,
+                None,
+            );
+            format!("locket unlock --project {}", crate::support::handoff::shell_quote(&selector))
         };
         return Err(typed_cli_error(
             LocketError::UnlockRequired,
@@ -1717,9 +1822,18 @@ fn unlock_agent_for_policy(
         "unlock agent for policy execution",
     ).map_err(|error| {
         if let CliError::Typed { kind: LocketError::UnlockRequired, message } = error {
+            let store = Store::open_read_only(&context.store_path).ok();
+            let selector = crate::commands::discovery::preferred_unlock_selector(
+                store.as_ref(),
+                resolved.config.project_id.as_str(),
+                Some(resolved.config.name.as_str()),
+            );
             typed_cli_error(
                 LocketError::UnlockRequired,
-                format!("unlock the policy's project vault with `locket unlock --project {}` before executing: {message}", resolved.config.project_id),
+                format!(
+                    "unlock the policy's project vault with `locket unlock --project {}` before executing: {message}",
+                    crate::support::handoff::shell_quote(&selector)
+                ),
             )
         } else {
             error
@@ -2541,10 +2655,25 @@ fn load_command_policy_or_audit_denial(
     resolved: &ResolvedProject,
     policy_name: &str,
 ) -> Result<ApprovedRunPolicy, CliError> {
+    load_command_policy_with_extra_args_or_audit_denial(context, store, resolved, policy_name, &[])
+}
+
+fn load_command_policy_with_extra_args_or_audit_denial(
+    context: &RuntimeContext,
+    store: &mut Store,
+    resolved: &ResolvedProject,
+    policy_name: &str,
+    extra_args: &[String],
+) -> Result<ApprovedRunPolicy, CliError> {
     let load = || {
         let source = require_approved_policy_source(store, resolved, policy_name)?;
-        let effective =
-            effective_command_policy(&source.document, resolved, policy_name, &context.cwd)?;
+        let effective = effective_command_policy_with_extra_args(
+            &source.document,
+            resolved,
+            policy_name,
+            extra_args,
+            &context.cwd,
+        )?;
         Ok(ApprovedRunPolicy { source, effective })
     };
     match load() {
