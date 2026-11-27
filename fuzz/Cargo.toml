@@ -111,3 +111,10 @@ path = "fuzz_targets/fuzz_device_descriptor.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_argv_prefix_acl"
+path = "fuzz_targets/fuzz_argv_prefix_acl.rs"
+test = false
+doc = false
+bench = false

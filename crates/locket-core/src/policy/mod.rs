@@ -1404,6 +1404,106 @@ mod proptest_policy {
                 "allowed must be superset of required+optional"
             );
         }
+
+        #[test]
+        fn allow_extra_args_prefix_matching_and_shell_rejection(
+            prefix in prop::collection::vec("[a-z0-9_-]{1,8}", 1..5),
+            extra in prop::collection::vec("[a-z0-9_./-]{1,8}", 0..5),
+            allow_extra in any::<bool>(),
+            script in "[a-z0-9 _-]{1,16}",
+        ) {
+            let quoted_prefix = prefix
+                .iter()
+                .map(|s| format!("\"{s}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let toml_text = format!(
+                "schema_version = 1\n[commands.run]\nargv = [{quoted_prefix}]\nallow_extra_args = {allow_extra}\n"
+            );
+            let doc = PolicyDocument::from_toml_str(&toml_text).unwrap();
+            let policy = &doc.commands["run"];
+            prop_assert_eq!(policy.allow_extra_args, allow_extra);
+            prop_assert!(policy.matches_argv(&prefix));
+
+            let mut full = prefix.clone();
+            full.extend(extra.iter().cloned());
+            prop_assert_eq!(policy.matches_argv(&full), extra.is_empty() || allow_extra);
+
+            if prefix.len() > 1 {
+                prop_assert!(!policy.matches_argv(&prefix[..prefix.len() - 1]));
+            }
+
+            // Round-trip via command_policy_value + render_policy_document preserves equality,
+            // and toggling allow_extra_args changes the source digest.
+            let raw: toml::Value = toml::from_str(&toml_text).unwrap();
+            let d_before = super::policy_source_digest(&raw, "run").unwrap();
+            let mut desired = raw;
+            desired["commands"]["run"] = super::command_policy_value(policy);
+            let rendered = super::render_policy_document(&toml_text, &desired).unwrap();
+            let reparsed = PolicyDocument::from_toml_str(&rendered).unwrap();
+            let reparsed_policy = &reparsed.commands["run"];
+            prop_assert_eq!(&reparsed_policy.command, &policy.command);
+            prop_assert_eq!(reparsed_policy.allow_extra_args, policy.allow_extra_args);
+            prop_assert_eq!(&reparsed_policy.allowed_secrets, &policy.allowed_secrets);
+            prop_assert_eq!(reparsed_policy.ttl.as_secs(), policy.ttl.as_secs());
+            prop_assert_eq!(reparsed_policy.env_mode, policy.env_mode);
+            prop_assert_eq!(reparsed_policy.override_behavior, policy.override_behavior);
+            // Canonical rendering is idempotent on a second round-trip.
+            let mut desired2: toml::Value = toml::from_str(&rendered).unwrap();
+            desired2["commands"]["run"] = super::command_policy_value(reparsed_policy);
+            let rendered2 = super::render_policy_document(&rendered, &desired2).unwrap();
+            prop_assert_eq!(
+                &PolicyDocument::from_toml_str(&rendered2).unwrap().commands["run"],
+                reparsed_policy
+            );
+
+            let flipped_toml = format!(
+                "schema_version = 1\n[commands.run]\nargv = [{quoted_prefix}]\nallow_extra_args = {}\n",
+                !allow_extra
+            );
+            let flipped_raw: toml::Value = toml::from_str(&flipped_toml).unwrap();
+            let d_flipped = super::policy_source_digest(&flipped_raw, "run").unwrap();
+            prop_assert_ne!(d_before, d_flipped);
+
+            // Shell policies must always reject allow_extra_args = true.
+            if !script.trim().is_empty() {
+                let shell_toml = format!(
+                    "schema_version = 1\n[commands.sh]\nshell = \"{script}\"\nallow_extra_args = true\n"
+                );
+                prop_assert!(PolicyDocument::from_toml_str(&shell_toml).is_err());
+            }
+        }
+
+        #[test]
+        fn secret_acl_monotonicity_and_traversal_rejection(
+            pat1 in prop::collection::vec("[a-z*]{1,5}", 1..4),
+            pat2 in prop::collection::vec("[a-z*]{1,5}", 1..4),
+            argv in prop::collection::vec("[a-z]{1,5}", 1..5),
+            sub in "[a-z]{1,5}",
+        ) {
+            let name = crate::SecretName::new("PROP_KEY").unwrap();
+            let narrow = crate::SecretAccessPolicy {
+                name: name.clone(),
+                allow_commands: vec!["cmd".to_owned()],
+                allow_argv: vec![pat1.clone()],
+                allow_paths: vec![format!("{sub}/**")],
+            };
+            let broad = crate::SecretAccessPolicy {
+                name,
+                allow_commands: vec!["*".to_owned()],
+                allow_argv: vec![pat1, pat2],
+                allow_paths: Vec::new(),
+            };
+            let rel_path = std::path::PathBuf::from(format!("{sub}/nested"));
+            if narrow.allows("cmd", Some(&argv), &rel_path) {
+                prop_assert!(broad.allows("cmd", Some(&argv), &rel_path));
+            }
+            prop_assert!(!narrow.allows("cmd", None, &rel_path));
+            let escape_rel = std::path::PathBuf::from(format!("../{sub}"));
+            let escape_abs = std::path::PathBuf::from(format!("/{sub}"));
+            prop_assert!(!narrow.allows("cmd", Some(&argv), &escape_rel));
+            prop_assert!(!narrow.allows("cmd", Some(&argv), &escape_abs));
+        }
     }
 }
 

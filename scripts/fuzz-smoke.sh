@@ -24,6 +24,7 @@ required_targets=(
   fuzz_scanner_tokenization
   fuzz_env_merge
   fuzz_device_descriptor
+  fuzz_argv_prefix_acl
 )
 default_targets="${required_targets[*]} fuzz_secret_name"
 targets="${FUZZ_TARGETS:-${default_targets}}"

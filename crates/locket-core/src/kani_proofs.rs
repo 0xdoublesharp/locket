@@ -116,3 +116,39 @@ fn bounded_acl_matching_is_panic_free() {
     assert!(!acl.allows("c", Some(&argv), Path::new("/s")));
     assert!(acl.allows("c", Some(&argv), Path::new("s/a")));
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn bounded_prefix_policy_matches_iff_prefix_and_rejects_shell_extra_args() {
+    let allow_extra: bool = kani::any();
+    let has_extra: bool = kani::any();
+    let first_matches: bool = kani::any();
+
+    let policy = crate::CommandPolicy {
+        name: "p".to_owned(),
+        command: crate::CommandSpec::Argv(vec!["a".to_owned(), "b".to_owned()]),
+        allowed_secrets: Vec::new(),
+        required_secrets: Vec::new(),
+        optional_secrets: Vec::new(),
+        shared_secrets: Vec::new(),
+        inherit_env: Vec::new(),
+        env_mode: crate::EnvMode::Minimal,
+        override_behavior: crate::EnvOverrideMode::Locket,
+        override_source: crate::PolicyFieldSource::Defaulted,
+        external_env_sources: Vec::new(),
+        allow_remote_docker: false,
+        confirm: false,
+        require_user_verification: false,
+        require_agent: false,
+        allow_extra_args: allow_extra,
+        ttl: crate::Duration::from_secs(60),
+    };
+
+    let mut argv =
+        vec![if first_matches { "a".to_owned() } else { "x".to_owned() }, "b".to_owned()];
+    if has_extra {
+        argv.push("c".to_owned());
+    }
+    let expected = first_matches && (!has_extra || allow_extra);
+    assert_eq!(policy.matches_argv(&argv), expected);
+}
