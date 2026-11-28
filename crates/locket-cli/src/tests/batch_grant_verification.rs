@@ -87,6 +87,11 @@ impl Enforced {
         Ok(())
     }
 
+    /// Grants the agent still holds once a command has finished.
+    fn live_grants(&self) -> TestResult<usize> {
+        self.agent.as_ref().ok_or("agent stopped")?.live_grant_count()
+    }
+
     fn grant_rows(&self) -> TestResult<Vec<serde_json::Value>> {
         Ok(audit_rows(&self.fleet.base, "AGENT_GRANT")?.into_iter().map(|(_, row)| row).collect())
     }
@@ -148,6 +153,7 @@ fn archive_fleet_over_two_projects_and_four_files_verifies_once() -> TestResult 
     let grants = enforced.grant_rows()?;
     assert_eq!(grants.len(), 8, "{grants:?}");
     assert!(grants.iter().all(|row| row["batch_size"] == 8), "{grants:?}");
+    assert_eq!(enforced.live_grants()?, 0, "the batch must not outlive the command");
     Ok(())
 }
 
@@ -168,6 +174,7 @@ fn fleet_verify_over_three_runs_verifies_once() -> TestResult {
     for name in ["alpha", "beta", "gamma"] {
         assert_eq!(fleet.state(name)?, "ready_to_archive");
     }
+    assert_eq!(enforced.live_grants()?, 0, "the batch must not outlive the command");
     Ok(())
 }
 
@@ -184,6 +191,20 @@ fn import_archive_if_matching_verifies_once() -> TestResult {
     assert!(!alpha.cwd.join(".env").exists());
     assert_eq!(enforced.verifier.calls(), 1, "{out}");
     assert_eq!(enforced.grant_rows()?.len(), 2);
+    assert_eq!(enforced.live_grants()?, 0, "the batch must not outlive the command");
+    Ok(())
+}
+
+#[test]
+fn a_malformed_file_asks_for_no_grant() -> TestResult {
+    let enforced = Enforced::new()?;
+    let alpha = enforced.fleet.project("alpha")?;
+    enforced.unlock(&[&alpha])?;
+    fs::write(alpha.cwd.join(".env"), "API_KEY='unterminated\n")?;
+    let args = ["import", ".env", "--archive", "backups", "--archive-if-matching"];
+    let (_, out) = cli_result(&alpha, &args)?;
+    assert_eq!(enforced.verifier.calls(), 0, "{out}");
+    assert!(alpha.cwd.join(".env").exists(), "{out}");
     Ok(())
 }
 
@@ -226,6 +247,7 @@ fn a_declined_approval_archives_and_runs_nothing() -> TestResult {
     assert!(result.is_err(), "{out}");
     assert!(alpha.cwd.join(".env").exists());
     assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    assert_eq!(enforced.live_grants()?, 0);
     Ok(())
 }
 
@@ -234,10 +256,10 @@ fn a_slow_approval_outlasts_the_short_rpc_deadline() -> TestResult {
     let enforced = Enforced::new()?;
     let alpha = enforced.fleet.project("alpha")?;
     enforced.unlock(&[&alpha])?;
-    // Scaled: answering takes twice the deadline every other call gets.
-    *enforced.verifier.delay.lock().map_err(|_| "poisoned")? = Duration::from_secs(2);
+    // Scaled: answering takes longer than the deadline every other call gets.
+    *enforced.verifier.delay.lock().map_err(|_| "poisoned")? = Duration::from_secs(5);
     crate::commands::exec::run::DEFAULT_RPC_DEADLINE.with(|deadline| {
-        deadline.set(Duration::from_secs(1));
+        deadline.set(Duration::from_secs(3));
     });
     let result =
         cli_result(&alpha, &["import", ".env", "--archive", "backups", "--archive-if-matching"]);

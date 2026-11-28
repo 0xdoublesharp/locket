@@ -122,3 +122,23 @@ pub fn take_preissued(context: &RuntimeContext, request: &RequestGrantPayload) -
     let now = crate::now_unix_nanos().ok().map(i128::from)?;
     context.preissued_grants.take(request, now).map(|grant| grant.grant_id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::old_agent_error;
+    use crate::runtime::error::typed_cli_error;
+    use locket_core::LocketError;
+
+    #[test]
+    fn an_agent_without_batches_gets_a_restart_hint() {
+        for message in [
+            "AgentUnavailable: ProtocolError: unknown agent method",
+            "AgentUnavailable: ProtocolError: method RequestGrantBatch is not implemented in this build",
+        ] {
+            let error = old_agent_error(typed_cli_error(LocketError::AgentUnavailable, message));
+            assert!(error.to_string().contains("locket agent restart"), "{error}");
+        }
+        let refused = typed_cli_error(LocketError::UnlockRequired, "UnlockRequired: grant 1 of 2");
+        assert_eq!(old_agent_error(refused).locket_kind(), Some(LocketError::UnlockRequired));
+    }
+}

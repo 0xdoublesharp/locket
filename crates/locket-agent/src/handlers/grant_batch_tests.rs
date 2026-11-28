@@ -240,10 +240,18 @@ async fn one_unauthorized_item_refuses_the_batch_before_verifying() {
         (
             vec![item("one", "ImportDotenv"), item("two", "ImportDotenv")],
             "UnlockRequired",
-            "grant 2 of 2",
+            "grant 2 of 2 (project two)",
         ),
-        (vec![dangerous, item("three", "ImportDotenv")], "ConfirmationFailed", "grant 1 of 2"),
-        (vec![item("three", "ImportDotenv"), foreign], "AccessDenied", "grant 2 of 2"),
+        (
+            vec![dangerous, item("three", "ImportDotenv")],
+            "ConfirmationFailed",
+            "grant 1 of 2 (project one)",
+        ),
+        (
+            vec![item("three", "ImportDotenv"), foreign],
+            "AccessDenied",
+            "grant 2 of 2 (project one)",
+        ),
     ];
     for (items, expected, position) in cases {
         let (code, message) = error_of(fixture.batch(items).await);
@@ -357,4 +365,9 @@ async fn an_audit_failure_revokes_every_grant_in_the_batch() {
     assert_eq!(code, "AuditIntegrityFailed");
     assert_eq!(fixture.verifications().len(), 1);
     assert!(fixture.state.grants.lock().await.is_empty(), "no grant may survive a failed batch");
+    // Rows appended before the failure stay in the append-only log, naming
+    // grants that were revoked before the batch was published.
+    let rows = fixture.grant_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["batch_size"], 2);
 }

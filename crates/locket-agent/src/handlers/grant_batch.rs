@@ -78,7 +78,7 @@ async fn issue_batch(
             RequestEnvelope::new(envelope.id.clone(), AgentMethod::RequestGrant, item.clone());
         let mut grant = authorize_grant_request(&item_envelope, state, peer, false)
             .await
-            .map_err(|response| item_error(envelope, index, total, response))?;
+            .map_err(|response| item_error(envelope, index, total, item, response))?;
         let project_id = grant.payload.project_id.clone();
         let required = grant.requires_verification();
         if let Some(check) = grant.secret.as_mut() {
@@ -116,7 +116,9 @@ async fn issue_batch(
                 && let Some(writer) =
                     finish_secret_grant(envelope, state, &payload, check, verification.clone())
                         .await
-                        .map_err(|response| item_error(envelope, index, total, response))?
+                        .map_err(|response| {
+                            item_error(envelope, index, total, &items[index], response)
+                        })?
             {
                 writers.insert(payload.project_id.clone(), writer);
             }
@@ -177,13 +179,15 @@ fn item_error(
     envelope: &RequestEnvelope,
     index: usize,
     total: usize,
+    item: &Value,
     response: ResponseEnvelope,
 ) -> ResponseEnvelope {
+    let project = item.get("project_id").and_then(Value::as_str).unwrap_or("?");
     match response {
         ResponseEnvelope::Error(error) => error_response(
             envelope,
             &error.error,
-            &format!("grant {} of {total}: {}", index + 1, error.message),
+            &format!("grant {} of {total} (project {project}): {}", index + 1, error.message),
         ),
         other @ ResponseEnvelope::Success(_) => other,
     }

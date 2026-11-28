@@ -162,6 +162,12 @@ impl FixtureAgent {
         }))
     }
 
+    /// How many grants the agent still holds.
+    pub(super) fn live_grant_count(&self) -> Result<usize, Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        Ok(runtime.block_on(async { self.state.grants.lock().await.len() }))
+    }
+
     pub(super) fn stop(self) -> Result<(), Box<dyn std::error::Error>> {
         self.shutdown.notify_waiters();
         self.handle.join().map_err(|_| "agent thread panicked")??;

@@ -243,12 +243,42 @@ pub fn archive_if_matching_grant_requests(
     let resolved = require_import_project(context, &selection)?;
     let store = require_metadata_store(context)?;
     let target = resolve_import_target(context, &store, resolved.as_ref(), &args, &selection)?;
+    // A file the import would refuse, or send down the local path, needs no grant.
+    let path = absolutize(&context.cwd, Path::new(&args.file));
+    check_env_file_profile_alignment(&store, &target, &path, args.profile.as_deref())?;
+    if env_file_has_syntax_errors(&open_env_file(&path)?, args.literal)? {
+        return Ok(Vec::new());
+    }
     let root = resolve_import_root(context, &store, &target, resolved, &selection)?;
     let options = build_import_options(&args, &selection, selection.confirm_dangerous.clone());
     let agent_vault = probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?;
     let planned =
         PlannedImport { store: &store, target: &target, root: root.as_deref(), agent_vault };
     archive_grant_requests(context, &planned, &options, &selection)
+}
+
+/// Asks once for the grants of an archiving agent import of `file`. A file
+/// with syntax errors takes the local path, so it asks for nothing.
+fn request_archive_grants(
+    context: &RuntimeContext,
+    planned: &PlannedImport<'_>,
+    file: &fs::File,
+    options: &EnvImportOptions,
+    selection: &ImportSelectionArgs,
+) -> Result<Option<crate::commands::grant_batch::GrantBatch>, CliError> {
+    let requests = archive_grant_requests(context, planned, options, selection)?;
+    if requests.is_empty() || env_file_has_syntax_errors(file, options.literal)? {
+        return Ok(None);
+    }
+    let verify_seconds = selection
+        .verify_policy
+        .as_ref()
+        .map_or(0, |_| verification_limit(selection).duration().as_secs());
+    crate::commands::grant_batch::request_grant_batch(
+        context,
+        requests,
+        crate::commands::grant_batch::batch_ttl_seconds(120, verify_seconds, 1),
+    )
 }
 
 /// A resolved import target and what the agent holds for it.
@@ -483,30 +513,21 @@ fn import_cli(
     }
     let root = resolve_import_root(context, &store, &target, resolved, selection)?;
     let options = build_import_options(args, selection, confirmed_profiles);
-    // An archiving agent import asks for all of its grants at once, so it
-    // costs one approval; a fleet archive has already asked for them.
-    // One status probe routes both the grant plan and the import. An agent
-    // from another version would apply its own import rules (an older one
-    // lacks the link-aware skip and shadows linked names).
-    let agent_vault = probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?;
-    let planned =
-        PlannedImport { store: &store, target: &target, root: root.as_deref(), agent_vault };
-    let requests = archive_grant_requests(context, &planned, &options, selection)?;
-    let verify_seconds = selection
-        .verify_policy
-        .as_ref()
-        .map_or(0, |_| verification_limit(selection).duration().as_secs());
-    let _grants = crate::commands::grant_batch::request_grant_batch(
-        context,
-        requests,
-        crate::commands::grant_batch::batch_ttl_seconds(120, verify_seconds, 1),
-    )?;
     let file = open_env_file(&path)?;
     let archive_source = options
         .archive
         .filter(|_| !selection.dry_run)
         .map(|_| Ok::<_, io::Error>((file.try_clone()?, file.metadata()?)))
         .transpose()?;
+    // One status probe routes both the grant plan and the import. An agent
+    // from another version would apply its own import rules (an older one
+    // lacks the link-aware skip and shadows linked names).
+    let agent_vault = probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?;
+    let planned =
+        PlannedImport { store: &store, target: &target, root: root.as_deref(), agent_vault };
+    // An archiving agent import asks for all of its grants at once, so it
+    // costs one approval; a fleet archive has already asked for them.
+    let _grants = request_archive_grants(context, &planned, &file, &options, selection)?;
     let mut report = import_agent_first(
         context,
         &mut store,
