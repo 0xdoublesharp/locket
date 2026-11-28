@@ -350,6 +350,62 @@ pub(super) fn ready_project(fleet: &Fleet, name: &str) -> TestResult<RuntimeCont
     Ok(ctx)
 }
 
+fn verified_runs(fleet: &Fleet, name: &str) -> TestResult<u64> {
+    let status = fleet.status()?;
+    let row = status["projects"]
+        .as_array()
+        .ok_or("projects")?
+        .iter()
+        .find(|row| row["name"] == name)
+        .ok_or_else(|| format!("{name} missing from {status}"))?;
+    Ok(row["verified_runs"].as_u64().ok_or("verified_runs")?)
+}
+
+#[test]
+fn a_run_of_a_replaced_policy_stops_counting_once_a_new_revision_is_approved() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    assert_eq!(verified_runs(&fleet, "alpha")?, 1);
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    let rows = audit_rows(&alpha, "RUN_POLICY")?;
+    let first_digest = rows[0].1["policy_digest"].as_str().ok_or("digest")?.to_owned();
+    assert!(rows[0].1["run_id"].as_str().is_some_and(|id| id.starts_with("lk_run_")));
+
+    // Replace the policy and approve the new revision: the old success was a
+    // run of a policy that no longer exists.
+    let toml_path = alpha.cwd.join("locket.toml");
+    let source = fs::read_to_string(&toml_path)?;
+    assert!(source.contains("[commands.test]\n"), "{source}");
+    fs::write(
+        &toml_path,
+        source.replace("[commands.test]\n", "[commands.test]\nttl = \"120s\"\n"),
+    )?;
+    super::approve_test_policy(&alpha, "test")?;
+    assert_eq!(verified_runs(&fleet, "alpha")?, 0);
+    assert_ne!(fleet.state("alpha")?, "ready_to_archive");
+
+    // A run of the approved revision counts again.
+    cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    assert_eq!(verified_runs(&fleet, "alpha")?, 1);
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    let rows = audit_rows(&alpha, "RUN_POLICY")?;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[1].1["policy_digest"], first_digest.as_str());
+    Ok(())
+}
+
+#[test]
+fn exec_rows_show_a_profile_is_runnable_but_never_verify_it() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    cli(&alpha, &["exec", "--secret", "API_KEY", "--", "true"])?;
+    assert_eq!(audit_rows(&alpha, "EXEC")?.len(), 1);
+    assert_eq!(verified_runs(&fleet, "alpha")?, 0);
+    assert_ne!(fleet.state("alpha")?, "ready_to_archive");
+    Ok(())
+}
+
 #[test]
 fn value_mismatch_skips_the_archive_and_leaves_the_file() -> TestResult {
     let fleet = Fleet::new()?;

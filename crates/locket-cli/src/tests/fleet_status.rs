@@ -81,7 +81,15 @@ fn seed_audit(ctx: &RuntimeContext, profile: &str, action: &str, status: &str) -
     let profile = store.get_profile_by_name(project_id, profile)?.ok_or("profile")?;
     let audit_key =
         crate::load_project_key(ctx, &store, project_id, locket_crypto::KeyPurpose::Audit)?;
-    let meta = json!({"schema_version": 1, "action": action, "status": status, "command": "run"});
+    let mut meta =
+        json!({"schema_version": 1, "action": action, "status": status, "command": "run"});
+    // A seeded run is a run of the currently approved `dev` policy revision.
+    if action == "RUN_POLICY"
+        && let Some(index) = store.get_command_policy_index(project_id, "dev")?
+    {
+        meta["policy"] = json!("dev");
+        meta["policy_digest"] = index.normalized_json["source_digest"].clone();
+    }
     store.append_audit(
         audit_key.as_ref(),
         &locket_store::AuditWrite {

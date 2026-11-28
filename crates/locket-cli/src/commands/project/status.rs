@@ -597,21 +597,34 @@ fn inspect_fleet_project(
     })
 }
 
-/// Counts policy runs per profile from the audit log.
+/// Counts policy runs per profile from the audit log, metadata only.
 ///
 /// `RUN_POLICY` (`locket run`, `import --verify-policy`) and `EXEC` rows record
-/// the child's outcome. `PREPARE_EXEC` is written when a grant is issued, before
-/// the child runs, so it says nothing about the outcome and is not counted.
+/// the child's outcome and count as attempts. Only a `RUN_POLICY` `SUCCESS`
+/// whose recorded `policy_digest` is the policy's currently approved revision
+/// counts as verified, so a run of a policy that was since replaced and
+/// re-approved no longer counts. `EXEC` runs an arbitrary command with no
+/// policy or revision, so it shows the profile is runnable but never verifies
+/// it. `PREPARE_EXEC` is written when a grant is issued, before the child
+/// runs, so it says nothing about the outcome and is not counted.
 fn count_policy_runs_by_profile(
     store: &locket_store::Store,
     project_id: &str,
 ) -> std::collections::BTreeMap<String, ProfileRunCounts> {
     let mut counts = std::collections::BTreeMap::new();
+    // A row without a digest, or a policy no longer approved, compares as
+    // NULL and is never verified.
     let Ok(mut stmt) = store.connection().prepare(
-        "SELECT COALESCE(profile_id, ''), COUNT(*), \
-         COALESCE(SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END), 0) FROM audit_log \
-         WHERE project_id = ?1 AND action IN ('RUN_POLICY', 'EXEC') \
-         GROUP BY profile_id",
+        "SELECT COALESCE(a.profile_id, ''), COUNT(*), \
+         COALESCE(SUM(CASE WHEN a.action = 'RUN_POLICY' AND a.status = 'SUCCESS' \
+           AND json_extract(a.metadata_json, '$.policy_digest') = \
+               json_extract(c.normalized_json, '$.source_digest') \
+           THEN 1 ELSE 0 END), 0) \
+         FROM audit_log a LEFT JOIN command_policies c \
+           ON c.project_id = a.project_id \
+          AND c.name = json_extract(a.metadata_json, '$.policy') \
+         WHERE a.project_id = ?1 AND a.action IN ('RUN_POLICY', 'EXEC') \
+         GROUP BY a.profile_id",
     ) else {
         return counts;
     };
