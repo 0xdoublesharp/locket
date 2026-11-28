@@ -277,8 +277,10 @@ fn import_cli(
         refresh_import_project_files(context, root.as_deref())?;
     }
     if selection.dry_run && options.archive.is_none() {
-        report.archive_consumer_warnings =
-            detect_archive_consumers(&path, root.as_deref(), &report.env_names);
+        report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
+            root.as_deref(),
+            detect_archive_consumers(&path, root.as_deref(), &report.env_names),
+        );
     }
     let archive_error =
         options.archive.zip(selection.archive.as_ref()).and_then(|(policy, destination)| {
@@ -346,7 +348,10 @@ fn finalize_archive_action(
     root: Option<&Path>,
     verification: Option<ArchiveVerification<'_>>,
 ) -> Result<(), CliError> {
-    report.archive_consumer_warnings = detect_archive_consumers(path, root, &report.env_names);
+    report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
+        root,
+        detect_archive_consumers(path, root, &report.env_names),
+    );
     report.archive_directory = Some(destination.display().to_string());
     report.archive_blocked_reason = report.archive_blocker(policy);
     if !report.dry_run && report.archive_blocked_reason.is_some() {

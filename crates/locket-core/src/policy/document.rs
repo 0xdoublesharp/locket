@@ -37,6 +37,7 @@ const ALLOWED_ROOT_KEYS: &[&str] = &[
     "example",
     "run",
     "variables",
+    "import",
 ];
 
 /// Whether a vault-backed command filters its child output.
@@ -84,6 +85,8 @@ pub struct PolicyDocument {
     pub path_scopes: BTreeMap<String, PathEnvSet>,
     /// Secret-level command/path ACLs keyed by `[secrets.<NAME>]`.
     pub secret_access: BTreeMap<String, SecretAccessPolicy>,
+    /// Reviewed consumer warning patterns suppressed under `[import] ignore_warnings`.
+    pub ignore_import_warnings: Vec<String>,
 }
 
 impl PolicyDocument {
@@ -184,6 +187,7 @@ impl PolicyDocument {
 
         let variables = super::variable_contract::parse_variables(root.get("variables"))?;
         let output_redaction = parse_run_redaction(root.get("run"))?;
+        let ignore_import_warnings = parse_import_ignore_warnings(root.get("import"))?;
         Ok(Self {
             schema_version,
             output_redaction,
@@ -191,6 +195,7 @@ impl PolicyDocument {
             commands,
             path_scopes,
             secret_access,
+            ignore_import_warnings,
         })
     }
 
@@ -222,6 +227,29 @@ fn parse_run_redaction(
     run.get("redact_output")
         .map(|mode| mode.as_str().ok_or(PolicyParseError::InvalidRunRedaction)?.parse())
         .transpose()
+}
+
+fn parse_import_ignore_warnings(
+    value: Option<&toml::Value>,
+) -> Result<Vec<String>, PolicyParseError> {
+    let Some(value) = value else { return Ok(Vec::new()) };
+    let table = value.as_table().ok_or(PolicyParseError::InvalidImportSettings)?;
+    if table.keys().any(|key| key != "ignore_warnings") {
+        return Err(PolicyParseError::InvalidImportSettings);
+    }
+    let Some(list) = table.get("ignore_warnings") else {
+        return Ok(Vec::new());
+    };
+    let array = list.as_array().ok_or(PolicyParseError::InvalidImportSettings)?;
+    let mut patterns = Vec::with_capacity(array.len());
+    for entry in array {
+        let pattern = entry.as_str().ok_or(PolicyParseError::InvalidImportSettings)?;
+        if pattern.trim().is_empty() || pattern.chars().any(char::is_control) {
+            return Err(PolicyParseError::InvalidImportSettings);
+        }
+        patterns.push(pattern.to_owned());
+    }
+    Ok(patterns)
 }
 
 fn parse_secret_access(

@@ -17,9 +17,9 @@ const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
 const MAX_SCRIPTS: usize = 16;
 const MAX_ANCESTORS: usize = 8;
-const MAX_SUBDIR_DEPTH: usize = 6;
-const MAX_SUBDIRS: usize = 256;
-const MAX_SUBDIR_FILES: usize = 256;
+const MAX_SUBDIR_DEPTH: usize = 8;
+const MAX_SUBDIRS: usize = 512;
+const MAX_SUBDIR_FILES: usize = 512;
 const MAX_INTERPOLATION_KEYS: usize = 12;
 const MAX_STATIC_WORD_BYTES: usize = 4096;
 const MAX_SUBST_DEPTH: usize = 4;
@@ -165,7 +165,89 @@ pub(super) fn detect_archive_consumers(
     }
     scan.warnings.sort_unstable();
     scan.warnings.dedup();
-    scan.warnings
+    group_folder_script_warnings(scan.warnings)
+}
+
+/// Filters consumer warnings against `[import] ignore_warnings = [...]` in `locket.toml`.
+pub(super) fn filter_ignored_archive_warnings(
+    root: Option<&Path>,
+    warnings: Vec<String>,
+) -> Vec<String> {
+    let Some(root) = root else {
+        return warnings;
+    };
+    let config_path = root.join(crate::LOCKET_TOML);
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
+        return warnings;
+    };
+    let Ok(doc) = locket_core::PolicyDocument::from_toml_str(&text) else {
+        return warnings;
+    };
+    if doc.ignore_import_warnings.is_empty() {
+        return warnings;
+    }
+    warnings
+        .into_iter()
+        .filter(|warning| {
+            !doc.ignore_import_warnings.iter().any(|pattern| warning.contains(pattern.as_str()))
+        })
+        .collect()
+}
+
+/// Groups 3+ identical-category script warnings in the same directory into a single summary line.
+fn group_folder_script_warnings(warnings: Vec<String>) -> Vec<String> {
+    const GROUP_THRESHOLD: usize = 3;
+    const MAX_SHOWN: usize = 3;
+
+    let mut grouped: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut ungrouped = Vec::new();
+
+    for warning in warnings {
+        let split = warning
+            .find(" loads ")
+            .or_else(|| warning.find(" may still read "))
+            .or_else(|| warning.find(" may rewrite "));
+        if let Some(idx) = split {
+            let path_part = &warning[..idx];
+            let suffix = &warning[idx..];
+            if let Some((dir, file)) = path_part.rsplit_once('/')
+                && !dir.is_empty()
+                && !file.is_empty()
+                && !path_part.contains(' ')
+            {
+                grouped
+                    .entry((dir.to_owned(), suffix.to_owned()))
+                    .or_default()
+                    .push(file.to_owned());
+                continue;
+            }
+        }
+        ungrouped.push(warning);
+    }
+
+    for ((dir, suffix), mut files) in grouped {
+        files.sort_unstable();
+        files.dedup();
+        if files.len() < GROUP_THRESHOLD {
+            for file in files {
+                ungrouped.push(format!("{dir}/{file}{suffix}"));
+            }
+        } else {
+            let shown = files.iter().take(MAX_SHOWN).cloned().collect::<Vec<_>>().join(", ");
+            let summary = if files.len() > MAX_SHOWN {
+                format!("{shown}, +{} more", files.len() - MAX_SHOWN)
+            } else {
+                shown
+            };
+            let plural_suffix = suffix
+                .strip_prefix(" loads ")
+                .map_or_else(|| suffix.clone(), |rest| format!(" load {rest}"));
+            ungrouped.push(format!("{dir}/ ({} scripts: {summary}){plural_suffix}", files.len()));
+        }
+    }
+
+    ungrouped.sort_unstable();
+    ungrouped
 }
 
 struct ConsumerScan<'a> {
@@ -760,6 +842,10 @@ fn has_scannable_subdir(directory: &InputDirectory, names: &[std::ffi::OsString]
 fn js_file_guards_env_load(text: &str) -> bool {
     text.contains("existsSync")
         || text.contains("statSync")
+        || text.contains("accessSync")
+        || text.contains(".access(")
+        || text.contains("lstatSync")
+        || text.contains(".lstat(")
         || (text.contains("try") && text.contains("catch") && text.contains("loadEnvFile"))
 }
 
@@ -791,19 +877,83 @@ fn python_file_loads_env(
 
 fn script_file_rewrites_env(text: &str, matches_source: &impl Fn(&str) -> bool) -> bool {
     const WRITE_APIS: &[&str] = &[
-        "writeFileSync",
-        "writeFile",
-        "copyFileSync",
-        "copyFile",
-        "appendFileSync",
-        "appendFile",
-        "renameSync",
-        "rename",
+        "writeFileSync(",
+        "writeFile(",
+        "copyFileSync(",
+        "copyFile(",
+        "appendFileSync(",
+        "appendFile(",
+        "renameSync(",
+        "rename(",
     ];
     if !WRITE_APIS.iter().any(|api| text.contains(api)) {
         return false;
     }
-    quoted_literals_match_source(text, matches_source)
+    if !quoted_literals_match_source(text, matches_source) {
+        return false;
+    }
+
+    // Collect identifiers bound to the target .env path (e.g. `const envPath = path.resolve('.env')`).
+    let env_vars = collect_env_bound_vars(text, matches_source);
+
+    // Verify a write API call actually targets the .env literal or a variable bound to it.
+    let mut targets_env = false;
+    let mut uses_copy = false;
+    for api in WRITE_APIS {
+        let mut rest = text;
+        while let Some(idx) = rest.find(api) {
+            let after = &rest[idx + api.len()..];
+            let end = after.find(')').unwrap_or(after.len()).min(256);
+            let args = &after[..end];
+            let hits_literal = quoted_literals_match_source(args, matches_source);
+            let hits_var = env_vars.iter().any(|var| contains_ident_token(args, var));
+            if hits_literal || hits_var {
+                targets_env = true;
+                if api.starts_with("copyFile") {
+                    uses_copy = true;
+                }
+                break;
+            }
+            rest = after;
+        }
+    }
+    if !targets_env {
+        return false;
+    }
+
+    // If the script only modifies an existing .env guarded by an existence check
+    // (and does NOT copy from a template or recreate on `!existsSync`), it won't
+    // recreate an archived .env file.
+    let recreates_when_missing = uses_copy
+        || text.contains("!existsSync")
+        || text.contains("!fs.existsSync")
+        || text.contains("!hasEnv");
+    if !recreates_when_missing && js_file_guards_env_load(text) {
+        return false;
+    }
+    true
+}
+
+fn contains_ident_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0_usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        };
+        let right_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 fn config_file_loads_env(
@@ -814,6 +964,11 @@ fn config_file_loads_env(
     if implicit_dotenv && text.contains("process.loadEnvFile()") {
         return true;
     }
+    let has_env_loader_api = text.contains("dotenv")
+        || text.contains("loadEnvFile")
+        || text.contains("loadEnv")
+        || text.contains("parseEnv");
+    let has_direct_env_read = js_read_api_targets_env(text, matches_source);
     let mut chars = text.chars();
     let mut quoted_matches_source = false;
     while let Some(ch) = chars.next() {
@@ -840,7 +995,55 @@ fn config_file_loads_env(
             }
         }
     }
-    quoted_matches_source
+    (has_env_loader_api && quoted_matches_source) || has_direct_env_read
+}
+
+fn js_read_api_targets_env(text: &str, matches_source: &impl Fn(&str) -> bool) -> bool {
+    const READ_APIS: &[&str] = &["readFileSync(", "readFile(", "createReadStream("];
+    if !READ_APIS.iter().any(|api| text.contains(api))
+        || !quoted_literals_match_source(text, matches_source)
+    {
+        return false;
+    }
+    let env_vars = collect_env_bound_vars(text, matches_source);
+    for api in READ_APIS {
+        let mut rest = text;
+        while let Some(idx) = rest.find(api) {
+            let after = &rest[idx + api.len()..];
+            let end = after.find(')').unwrap_or(after.len()).min(256);
+            let args = &after[..end];
+            if quoted_literals_match_source(args, matches_source)
+                || env_vars.iter().any(|var| contains_ident_token(args, var))
+            {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+fn collect_env_bound_vars(text: &str, matches_source: &impl Fn(&str) -> bool) -> BTreeSet<String> {
+    let mut env_vars = BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !quoted_literals_match_source(trimmed, matches_source) {
+            continue;
+        }
+        for kw in ["const ", "let ", "var "] {
+            if let Some(after_kw) = trimmed.strip_prefix(kw)
+                && let Some((lhs, _)) = after_kw.split_once('=')
+            {
+                let ident = lhs.trim();
+                if !ident.is_empty()
+                    && ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                {
+                    env_vars.insert(ident.to_owned());
+                }
+            }
+        }
+    }
+    env_vars
 }
 
 fn quoted_literals_match_source(text: &str, matches_source: &impl Fn(&str) -> bool) -> bool {
@@ -1987,8 +2190,8 @@ mod tests {
             "import path from 'node:path'; dotenv.config({ path: path.resolve(__dirname, '../../.env') });\n",
         )?;
 
-        // Beyond depth 6 -> must report truncation instead of missing silently.
-        fs::create_dir_all(root.join("l1/l2/l3/l4/l5/l6/l7"))?;
+        // Beyond depth 8 -> must report truncation instead of missing silently.
+        fs::create_dir_all(root.join("l1/l2/l3/l4/l5/l6/l7/l8/l9"))?;
 
         let warnings = detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
         assert!(
@@ -2144,6 +2347,63 @@ mod tests {
 
         let warnings = detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
         assert!(warnings.is_empty(), "expected zero warnings, got: {warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_scan_avoids_rewrite_false_positives_groups_folders_and_honors_ignore_warnings()
+    -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "DATABASE_URL=postgres://localhost/app\n")?;
+        fs::write(
+            root.join("compose.yaml"),
+            "services:\n  app:\n    environment:\n      DATABASE_URL: ${DATABASE_URL}\n",
+        )?;
+        fs::write(
+            root.join("locket.toml"),
+            "schema_version = 1\nproject_id = \"lk_proj_test\"\nname = \"demo\"\ndefault_profile = \"dev\"\n\n[import]\nignore_warnings = [\"compose.yaml\"]\n",
+        )?;
+
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&scripts)?;
+        // Guarded via fs.access -> won't recreate missing .env -> 0 warnings.
+        fs::write(
+            scripts.join("prepare.mjs"),
+            "import fs from 'node:fs/promises';\nconst envPath = path.resolve('.env');\nconst hasEnvFile = await fs.access(envPath).then(() => true, () => false);\nif (hasEnvFile) { await fs.writeFile(envPath, 'X=1'); }\n",
+        )?;
+        // Unrelated writeFile + .env in copy filter -> 0 warnings.
+        fs::write(
+            scripts.join("prepare-site-runtime.mjs"),
+            "import fs from 'node:fs/promises';\nawait fs.writeFile('.sha', 'abc');\nconst keep = (part) => !part.startsWith('.env');\n",
+        )?;
+        // Unrelated writeFileSync + .env path listed -> 0 warnings.
+        fs::write(
+            scripts.join("local-ci.mjs"),
+            "import { writeFileSync } from 'node:fs';\nconst ignored = ['.env', '.env.local'];\nwriteFileSync('cache.json', '{}');\n",
+        )?;
+
+        // 4 Python scripts in one folder loading .env -> grouped into 1 line!
+        let py_dir = root.join("backend/scripts");
+        fs::create_dir_all(&py_dir)?;
+        for name in ["a.py", "b.py", "c.py", "d.py"] {
+            fs::write(py_dir.join(name), "from dotenv import load_dotenv\nload_dotenv()\n")?;
+        }
+
+        let names = BTreeSet::from(["DATABASE_URL".to_owned()]);
+        let raw = detect_archive_consumers(&root.join(".env"), Some(root), &names);
+        assert!(!raw.iter().any(|w| w.contains("prepare.mjs")), "{raw:?}");
+        assert!(!raw.iter().any(|w| w.contains("prepare-site-runtime.mjs")), "{raw:?}");
+        assert!(!raw.iter().any(|w| w.contains("local-ci.mjs")), "{raw:?}");
+        let grouped_py: Vec<_> = raw.iter().filter(|w| w.starts_with("backend/scripts/")).collect();
+        assert_eq!(grouped_py.len(), 1, "expected 1 grouped line, got: {grouped_py:?}");
+        assert!(grouped_py[0].contains("4 scripts: a.py, b.py, c.py, +1 more"), "{grouped_py:?}");
+        assert!(raw.iter().any(|w| w.contains("compose.yaml")), "{raw:?}");
+
+        let filtered = filter_ignored_archive_warnings(Some(root), raw);
+        assert!(!filtered.iter().any(|w| w.contains("compose.yaml")), "{filtered:?}");
+        assert_eq!(filtered.len(), 1, "{filtered:?}");
         Ok(())
     }
 }

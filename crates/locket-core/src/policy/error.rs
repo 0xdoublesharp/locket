@@ -34,6 +34,11 @@ pub enum PolicyParseError {
     /// The run settings contain an unknown key or malformed value.
     #[error("run must be a table containing only redact_output set to auto, always, or never")]
     InvalidRunRedaction,
+    /// The import settings contain an unknown key or malformed value.
+    #[error(
+        "import must be a table containing only ignore_warnings as a list of non-empty strings"
+    )]
+    InvalidImportSettings,
     /// A command table key was empty.
     #[error("command name must not be empty")]
     EmptyCommandName,
