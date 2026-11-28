@@ -32,6 +32,13 @@ const MAX_ENV_BYTES: u64 = 1024 * 1024;
 const MAX_POLICY_BYTES: usize = 65_536;
 static MUTATION_LOCK: Mutex<()> = Mutex::new(());
 
+/// Fail-closed message when verifying a skipped name requires the linked
+/// Global Vault value and the agent does not hold `@shared` unlocked.
+///
+/// Matches the local CLI import path so both routes report the same text.
+pub const SHARED_LINK_UNLOCK_REQUIRED_MESSAGE: &str =
+    "unlock the Global Vault with `locket unlock --shared` before accessing shared secrets";
+
 /// Exact vault, trusted folder, profile and process-bound grant for a mutation.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct MutationScope {
@@ -183,6 +190,10 @@ pub struct ImportDotenvResponse {
     /// Metadata-only list of skipped secret names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_names: Vec<String>,
+    /// Subset of `skipped_names` that resolve through a Global Vault link.
+    /// They keep the link and never get a shadowing local copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_linked_names: Vec<String>,
     /// Metadata-only list of skipped secret names verified equal to vault values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_matching_names: Vec<String>,
@@ -702,6 +713,9 @@ fn import_dotenv_in_store(
         }
     }
     document.entries = active_entries;
+    // Like the local path, verify skipped values only when the whole file is in scope.
+    let verify_skipped = request.verify_skipped && filtered_out_names.is_empty();
+    let verify = SkipVerification { request, source_name, master, shared_ctx, timestamp };
     let shared_fp = shared_ctx.and_then(|(cache, identity)| {
         crate::shared_links::shared_fingerprint_key_from_cache(
             &store,
@@ -719,6 +733,7 @@ fn import_dotenv_in_store(
         imported_names: Vec::new(),
         overwritten_names: Vec::new(),
         skipped_names: Vec::new(),
+        skipped_linked_names: Vec::new(),
         verified_matching_names: Vec::new(),
         mismatched_names: Vec::new(),
         filtered_out_names,
@@ -769,19 +784,10 @@ fn import_dotenv_in_store(
                 match plan_import_entry(&store, request, source_name, &entry.key, timestamp)? {
                     ImportEntryAction::Link { .. } => result.linked += 1,
                     ImportEntryAction::Promote(_) => result.promoted += 1,
-                    ImportEntryAction::Skip => {
-                        result.skipped += 1;
-                        result.skipped_names.push(entry.key.clone());
-                        if request.verify_skipped {
-                            verify_skipped_value(
-                                &store,
-                                request,
-                                source_name,
-                                &entry.key,
-                                &entry.value,
-                                master,
-                                &mut result,
-                            )?;
+                    action @ (ImportEntryAction::Skip | ImportEntryAction::SkipLinked) => {
+                        record_skip(&mut result, &entry.key, &action);
+                        if verify_skipped {
+                            verify.check(&store, &entry.key, &entry.value, &mut result)?;
                         }
                     }
                     ImportEntryAction::Write { rotate: true } => {
@@ -1028,18 +1034,9 @@ fn import_dotenv_in_store(
             }
 
             let ImportEntryAction::Write { rotate } = action else {
-                result.skipped += 1;
-                result.skipped_names.push(entry.key.clone());
-                if request.verify_skipped {
-                    verify_skipped_value(
-                        store,
-                        request,
-                        source_name,
-                        &entry.key,
-                        &value,
-                        master,
-                        &mut result,
-                    )?;
+                record_skip(&mut result, &entry.key, &action);
+                if verify_skipped {
+                    verify.check(store, &entry.key, &value, &mut result)?;
                 }
                 continue;
             };
@@ -1093,52 +1090,135 @@ fn import_dotenv_in_store(
 enum ImportEntryAction<'a> {
     Write { rotate: bool },
     Skip,
+    /// The name has no local value for the import source and resolves through
+    /// an active Global Vault link. Importing would shadow the link.
+    SkipLinked,
     Link { target_secret: Box<locket_store::SecretRecord> },
     Promote(&'a str),
 }
 
-fn verify_skipped_value(
+fn record_skip(result: &mut ImportDotenvResponse, name: &str, action: &ImportEntryAction<'_>) {
+    result.skipped += 1;
+    result.skipped_names.push(name.to_owned());
+    if matches!(action, ImportEntryAction::SkipLinked) {
+        result.skipped_linked_names.push(name.to_owned());
+    }
+}
+
+/// Compares skipped values with the vault inside the agent and records only names.
+struct SkipVerification<'a> {
+    request: &'a ImportDotenvRequest,
+    source_name: &'a str,
+    master: &'a KeyBytes,
+    shared_ctx: Option<(&'a crate::UnlockCache, &'a crate::keys::StoreFileIdentity)>,
+    timestamp: i64,
+}
+
+impl SkipVerification<'_> {
+    fn check(
+        &self,
+        store: &Store,
+        name: &str,
+        candidate: &str,
+        result: &mut ImportDotenvResponse,
+    ) -> Result<(), MutationError> {
+        let project_id = &self.request.scope.project_id;
+        let profile_id = &self.request.scope.profile_id;
+        let decrypted = if let Some(existing) =
+            store.get_active_secret(project_id, profile_id, name, self.source_name)?
+        {
+            self.decrypt_local(store, &existing)?
+        } else {
+            match effective_skipped_secret(store, project_id, profile_id, name)? {
+                None => return Ok(()),
+                Some((secret, false)) => self.decrypt_local(store, &secret)?,
+                Some((secret, true)) => self.decrypt_linked(store, &secret)?,
+            }
+        };
+        if constant_time_equal(candidate.as_bytes(), decrypted.as_bytes()) {
+            result.verified_matching_names.push(name.to_owned());
+        } else {
+            result.mismatched_names.push(name.to_owned());
+        }
+        Ok(())
+    }
+
+    fn decrypt_local(
+        &self,
+        store: &Store,
+        secret: &locket_store::SecretRecord,
+    ) -> Result<Zeroizing<String>, MutationError> {
+        crate::reveal::decrypt_secret(
+            store,
+            &self.request.scope.project_id,
+            &self.request.scope.profile_id,
+            secret,
+            secret.current_version,
+            self.master,
+        )
+        .map_err(|_| storage())
+    }
+
+    /// Decrypts a linked `@shared` value with the Global Vault key from the
+    /// unlock cache, failing closed when the agent does not hold it.
+    fn decrypt_linked(
+        &self,
+        store: &Store,
+        target: &locket_store::SecretRecord,
+    ) -> Result<Zeroizing<String>, MutationError> {
+        let locked = || failure("UnlockRequired", SHARED_LINK_UNLOCK_REQUIRED_MESSAGE);
+        let (cache, identity) = self.shared_ctx.ok_or_else(locked)?;
+        let entry = cache
+            .lookup(&target.project_id, i128::from(self.timestamp))
+            .filter(|entry| entry.store_identity.as_ref().is_none_or(|pin| pin == identity))
+            .ok_or_else(locked)?;
+        let shared_master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
+        crate::reveal::decrypt_secret(
+            store,
+            &target.project_id,
+            &target.profile_id,
+            target,
+            target.current_version,
+            &shared_master,
+        )
+        .map_err(|_| storage())
+    }
+}
+
+/// Resolves the value a skipped name currently reads, with the same source
+/// precedence as value access. The flag is `true` for a Global Vault link.
+fn effective_skipped_secret(
     store: &Store,
-    request: &ImportDotenvRequest,
-    source_name: &str,
+    project_id: &str,
+    profile_id: &str,
     name: &str,
-    candidate: &str,
-    master: &KeyBytes,
-    result: &mut ImportDotenvResponse,
-) -> Result<(), MutationError> {
-    let Some(existing) = store.get_active_secret(
-        &request.scope.project_id,
-        &request.scope.profile_id,
-        name,
-        source_name,
-    )?
-    else {
-        return Ok(());
-    };
-    let decrypted = crate::reveal::decrypt_secret(
-        store,
-        &request.scope.project_id,
-        &request.scope.profile_id,
-        &existing,
-        existing.current_version,
-        master,
-    )
-    .map_err(|_| storage())?;
-    let a = candidate.as_bytes();
-    let b = decrypted.as_bytes();
-    let equal = a.len() == b.len() && {
+) -> Result<Option<(locket_store::SecretRecord, bool)>, MutationError> {
+    let active_local = store
+        .list_secrets_by_name(project_id, profile_id, name)?
+        .into_iter()
+        .filter(|secret| secret.state == "active")
+        .max_by_key(|secret| locket_core::source_precedence(&secret.source));
+    let link = store.resolve_active_secret_link(project_id, profile_id, name)?;
+    Ok(match (active_local, link) {
+        (Some(local), Some(link))
+            if locket_core::source_precedence("shared-link")
+                > locket_core::source_precedence(&local.source) =>
+        {
+            Some((link.target_secret, true))
+        }
+        (None, Some(link)) => Some((link.target_secret, true)),
+        (local, _) => local.map(|local| (local, false)),
+    })
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && {
         let mut diff = 0_u8;
-        for (&lhs, &rhs) in a.iter().zip(b) {
+        for (&lhs, &rhs) in left.iter().zip(right) {
             diff |= std::hint::black_box(lhs ^ rhs);
         }
         diff == 0
-    };
-    if equal {
-        result.verified_matching_names.push(name.to_owned());
-    } else {
-        result.mismatched_names.push(name.to_owned());
     }
-    Ok(())
 }
 
 fn plan_import_entry<'a>(
@@ -1191,6 +1271,11 @@ fn plan_import_entry<'a>(
             Err(failure("SecretDeleted", "an imported name has a deleted source"))
         }
         Some(_) if !request.overwrite => Ok(ImportEntryAction::Skip),
+        None if !request.overwrite
+            && store.resolve_active_secret_link(project_id, profile_id, name)?.is_some() =>
+        {
+            Ok(ImportEntryAction::SkipLinked)
+        }
         _ => Ok(ImportEntryAction::Write { rotate: existing.is_some() }),
     }
 }

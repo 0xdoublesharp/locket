@@ -2299,3 +2299,83 @@ async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
     Ok(())
 }
+
+async fn import_with_fresh_grant(
+    fixture: &Fixture,
+    state: &crate::AgentSocketState,
+    request: &ImportDotenvRequest,
+) -> ResponseEnvelope {
+    fixture.grant(state, GrantAction::ImportDotenv).await;
+    let response =
+        handle_import_dotenv(&envelope(AgentMethod::ImportDotenv, request), state, NOW).await;
+    assert!(!serde_json::to_string(&response).unwrap().contains(CANARY));
+    response
+}
+
+#[tokio::test]
+async fn dotenv_import_skips_linked_names_and_verifies_them_against_the_global_vault()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::SetSecret).await;
+    let shared = seed_shared_vault(&fixture, &state).await?;
+    set_link_fixture_value(&state, &shared, "GLOBAL_TOKEN", "user-local", CANARY).await;
+    link_fixture_token(&state, &fixture).await;
+    let store = fixture.store();
+
+    // A plain import keeps the link and never writes a shadowing local copy.
+    let plain = fixture.import(&format!("TOKEN={CANARY}\nNEW=fresh-fixture\n"), false);
+    let imported = success(import_with_fresh_grant(&fixture, &state, &plain).await);
+    assert_eq!(imported["imported_names"], json!(["NEW"]));
+    assert_eq!(imported["skipped_names"], json!(["TOKEN"]));
+    assert_eq!(imported["skipped_linked_names"], json!(["TOKEN"]));
+    assert!(imported.get("verified_matching_names").is_none());
+    assert!(store.get_active_secret(PROJECT, PROFILE, "TOKEN", "user-local")?.is_none());
+    assert!(store.resolve_active_secret_link(PROJECT, PROFILE, "TOKEN")?.is_some());
+
+    // Verification compares the linked `@shared` value, in previews and imports.
+    for dry_run in [true, false] {
+        let mut matching = fixture.import(&format!("TOKEN={CANARY}\n"), false);
+        matching.verify_skipped = true;
+        matching.dry_run = dry_run;
+        let verified = success(import_with_fresh_grant(&fixture, &state, &matching).await);
+        assert_eq!(verified["skipped_linked_names"], json!(["TOKEN"]));
+        assert_eq!(verified["verified_matching_names"], json!(["TOKEN"]));
+        assert!(verified.get("mismatched_names").is_none());
+
+        let mut changed = fixture.import("TOKEN=changed-linked-fixture\n", false);
+        changed.verify_skipped = true;
+        changed.dry_run = dry_run;
+        let mismatched = success(import_with_fresh_grant(&fixture, &state, &changed).await);
+        assert_eq!(mismatched["mismatched_names"], json!(["TOKEN"]));
+        assert!(mismatched.get("verified_matching_names").is_none());
+        assert!(!mismatched.to_string().contains("changed-linked-fixture"));
+    }
+    assert!(store.get_active_secret(PROJECT, PROFILE, "TOKEN", "user-local")?.is_none());
+
+    // Filtered imports never verify, so they need no Global Vault key.
+    state.unlock_cache.lock().await.evict(SHARED_PROJECT);
+    let mut filtered = fixture.import(&format!("TOKEN={CANARY}\nOTHER=x\n"), false);
+    filtered.verify_skipped = true;
+    filtered.exclude = vec!["OTHER".into()];
+    let filtered = success(import_with_fresh_grant(&fixture, &state, &filtered).await);
+    assert_eq!(filtered["skipped_linked_names"], json!(["TOKEN"]));
+    assert!(filtered.get("verified_matching_names").is_none());
+    assert!(filtered.get("mismatched_names").is_none());
+
+    // With `@shared` locked, verification fails closed and rolls back earlier writes.
+    let mut locked = fixture.import(&format!("FIRST=rolled-back-fixture\nTOKEN={CANARY}\n"), false);
+    locked.verify_skipped = true;
+    let ResponseEnvelope::Error(error) = import_with_fresh_grant(&fixture, &state, &locked).await else {
+        panic!("a locked Global Vault must refuse linked verification");
+    };
+    assert_eq!(error.error, "UnlockRequired");
+    assert_eq!(error.message, SHARED_LINK_UNLOCK_REQUIRED_MESSAGE);
+    assert!(store.get_active_secret(PROJECT, PROFILE, "FIRST", "user-local")?.is_none());
+
+    // The in-process path has no unlock cache and refuses the same way.
+    let error = import_dotenv_with_master(&locked, &MASTER, 1).unwrap_err();
+    assert_eq!(error.code, "UnlockRequired");
+    assert_eq!(error.message, SHARED_LINK_UNLOCK_REQUIRED_MESSAGE);
+    assert!(store.get_active_secret(PROJECT, PROFILE, "FIRST", "user-local")?.is_none());
+    Ok(())
+}
