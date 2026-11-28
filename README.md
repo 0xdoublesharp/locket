@@ -476,4 +476,27 @@ covered Rust crates are generated from locked Cargo metadata at
 `target/quality/THIRD_PARTY_NOTICES.md`; release artifacts must include that
 file or an equivalent notice/source-availability document.
 
+### Test isolation
+
+Tests must never read or write the host's real Locket state: the instance
+data and config directories, the agent socket directory, or the OS Keychain.
+Debug builds use the dev instance, but that is still a real vault on the
+developer's machine.
+
+- Give every store, config, and socket path a temp directory. Build agent
+  states with `AgentSocketState::locked` or `with_stores`. They keep master
+  keys in memory and passphrase envelopes in a temp directory.
+  `AgentSocketState::for_canonical_store` is for daemons only.
+- Inject in-memory key stores (`MemoryMasterKeyStore`, `MockMasterKeyStore`).
+  Only the `locket` and desktop binaries install the OS credential store. Real
+  Keychain tests run only with `LOCKET_KEYRING_HOST_TEST=1`.
+- Tests that spawn the `locket` binary set `HOME` and the XDG directories to a
+  temp directory, because the CLI resolves every path from them. A test that
+  starts an agent installs a drop guard that stops it before the temp
+  directory goes away.
+- Guard tests built on `locket_platform::test_isolation` re-run agent and
+  desktop fixtures with `HOME` pointed at an empty sandbox. They fail if any
+  Locket-named path appears there. When you add a module that hosts agents in
+  process, add it to a guard's filter list.
+
 Full design specs live in [`docs/specs/index.md`](docs/specs/index.md).

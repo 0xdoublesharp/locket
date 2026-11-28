@@ -16,8 +16,9 @@ use std::sync::{Arc, OnceLock};
 
 use locket_crypto::KeyBytes;
 use locket_platform::{
-    KeychainAccessReport, KeyringMasterKeyStore, LocalUserVerificationMethod, LocalUserVerificationRequest,
-    LocalUserVerifier, MasterKeyStore, PassphraseFallbackMasterKeyStore, PlatformError,
+    KeychainAccessReport, KeyringMasterKeyStore, LocalUserVerificationMethod,
+    LocalUserVerificationRequest, LocalUserVerifier, MasterKeyStore,
+    PassphraseFallbackMasterKeyStore, PlatformError,
 };
 use locket_store::{Store, StoreError};
 #[cfg(unix)]

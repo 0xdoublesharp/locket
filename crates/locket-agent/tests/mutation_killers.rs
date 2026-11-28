@@ -563,3 +563,21 @@ fn success_payload(response: ResponseEnvelope) -> Result<Value, Box<dyn std::err
         ResponseEnvelope::Error(error) => Err(format!("{}: {}", error.error, error.message).into()),
     }
 }
+
+/// Re-runs every test in this binary with `HOME` and the XDG directories in an
+/// empty sandbox and fails if any of them created Locket state there, which
+/// would mean they write the host's real dev-instance app data.
+#[cfg(unix)]
+#[test]
+fn agent_fixtures_leave_host_locket_state_untouched() -> Result<(), Box<dyn std::error::Error>> {
+    if locket_platform::test_isolation::in_host_sandbox() {
+        return Ok(());
+    }
+    let sandbox = tempfile::tempdir()?;
+    locket_platform::test_isolation::run_tests_in_host_sandbox(
+        sandbox.path(),
+        "agent_fixtures_leave_host_locket_state_untouched",
+        &[],
+    )?;
+    Ok(())
+}

@@ -94,9 +94,6 @@ mod tests {
     fn locket_home_never_guesses_without_a_store_path() {
         assert_eq!(locket_home(None), None);
         assert_eq!(locket_home(Some(Path::new("store.db"))), None);
-        assert_eq!(
-            locket_home(Some(Path::new("/vault/store.db"))),
-            Some(PathBuf::from("/vault"))
-        );
+        assert_eq!(locket_home(Some(Path::new("/vault/store.db"))), Some(PathBuf::from("/vault")));
     }
 }
