@@ -56,5 +56,6 @@ locket-agent = { version = "0.3.20", path = "../locket-agent" }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 
 [dev-dependencies]
+locket-agent = { version = "0.3.20", path = "../locket-agent", features = ["test-seams"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }

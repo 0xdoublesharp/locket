@@ -175,6 +175,17 @@ impl FixtureAgent {
         Ok(runtime.block_on(async { self.state.run_audits.lock().await.len() }))
     }
 
+    /// Makes the agent's next `count` `RUN_POLICY` appends fail as a
+    /// transient store error would.
+    pub(super) fn fail_next_run_audit_appends(
+        &self,
+        count: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        runtime.block_on(async { self.state.run_audits.lock().await.fail_next_appends(count) });
+        Ok(())
+    }
+
     /// Whether the agent still holds `project_id` unlocked.
     pub(super) fn is_unlocked(&self, project_id: &str) -> Result<bool, Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

@@ -8,8 +8,10 @@
 //! so no keychain dialog appears after a long run ends.
 //!
 //! Each run carries a run id chosen before the spawn, and every writer
-//! appends at most one row per run id. If the agent committed the row but its
-//! reply was lost, the local fallback finds that row and writes no second one.
+//! appends at most one row per run id. The agent keeps a reservation until
+//! its row commits, so the CLI retries a failed record once before falling
+//! back. If the agent committed the row but its reply was lost, the local
+//! fallback finds that row and writes no second one.
 //! If the reservation is gone (an explicit lock) and the keychain refuses,
 //! the run reports that its row could not be written; no row is left behind
 //! and nothing marks the run as pending.
@@ -83,13 +85,18 @@ impl RunAuditWriter {
                     binding,
                     audit: audit.clone(),
                 };
-                let recorded: Result<locket_agent::RecordRunPolicyResponse, _> = agent_invoke(
-                    context,
-                    locket_agent::AgentMethod::RecordRunPolicy,
-                    &request,
-                    "record policy run through the agent",
-                );
-                let Err(error) = recorded else { return Ok(()) };
+                let record = || -> Result<locket_agent::RecordRunPolicyResponse, CliError> {
+                    agent_invoke(
+                        context,
+                        locket_agent::AgentMethod::RecordRunPolicy,
+                        &request,
+                        "record policy run through the agent",
+                    )
+                };
+                // The agent keeps the reservation until the row commits and
+                // records idempotently on the run id, so one retry recovers a
+                // transient append failure without reading the keychain.
+                let Err(error) = record().or_else(|_| record()) else { return Ok(()) };
                 // The agent may have committed the row before its reply was
                 // lost. Look before loading the key, so a refusing keychain
                 // cannot turn a recorded run into an error.

@@ -2696,6 +2696,35 @@ async fn run_audit_reservation_survives_idle_expiry_and_is_idempotent_and_proces
     Ok(())
 }
 
+#[tokio::test]
+async fn a_failed_run_audit_append_keeps_the_reservation_for_a_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    approve_policy(&fixture, "dev")?;
+    let calls = RunAuditCalls::new(&fixture)?;
+    let state = crate::AgentSocketState::locked("test");
+    unlock_fixture(&state, PROJECT, &MASTER).await;
+    run_policy_grant(&state, "lk_grant_run", PROFILE, "dev", &calls.binding("dev")).await;
+    let reserved =
+        success(calls.reserve(&state, &calls.request(PROFILE, "dev", "lk_grant_run")).await);
+    let request = RecordRunPolicyRequest {
+        reservation_id: reserved["reservation_id"].as_str().ok_or("reservation id")?.to_owned(),
+        binding: calls.binding("dev"),
+        audit: run_audit_fields("dev"),
+    };
+
+    state.run_audits.lock().await.fail_next_appends(1);
+    assert!(matches!(calls.record(&state, &request).await, ResponseEnvelope::Error(_)));
+    assert_eq!(run_policy_row_count(&fixture)?, 0);
+    assert_eq!(state.run_audits.lock().await.len(), 1, "the reservation survived the failure");
+
+    assert_eq!(success(calls.record(&state, &request).await)["recorded"], true);
+    assert_eq!(success(calls.record(&state, &request).await)["recorded"], true);
+    assert_eq!(run_policy_row_count(&fixture)?, 1);
+    assert!(state.run_audits.lock().await.is_empty());
+    Ok(())
+}
+
 async fn import_with_fresh_grant(
     fixture: &Fixture,
     state: &crate::AgentSocketState,

@@ -87,6 +87,30 @@ fn agent_unlocked_run_writes_its_audit_row_without_keychain_reads() -> TestResul
 }
 
 #[test]
+fn a_transient_agent_append_failure_is_retried_without_keychain_reads() -> TestResult {
+    let fixture = fixture()?;
+    let agent = FixtureAgent::start(&fixture.context)?;
+    FixtureAgent::unlock(&fixture.context)?;
+    run(&fixture.context, &["policy", "add", "dev", "--", "/bin/sh", "-c", "exit 0"])?;
+    fixture.keys.start_refusing();
+    // The agent's first append fails; the reservation must survive it.
+    agent.fail_next_run_audit_appends(1)?;
+
+    let result = run(&fixture.context, &["run", "dev"]);
+    let loads = fixture.keys.loads();
+    let live = agent.live_run_audits();
+    agent.stop()?;
+    let (code, output) = result?;
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(loads, 0, "a retried record must not fall back to the keychain");
+    assert_eq!(live?, 0, "the retry consumed the reservation");
+    let rows = run_policy_rows(&fixture.context)?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "SUCCESS");
+    Ok(())
+}
+
+#[test]
 fn run_that_outlives_the_agent_unlock_still_writes_its_audit_row() -> TestResult {
     let fixture = fixture()?;
     let started = fixture.project.path().join("started");

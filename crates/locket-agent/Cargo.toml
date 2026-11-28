@@ -30,6 +30,11 @@ todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 
+[features]
+# Failure injection for in-process agents in other crates' tests. Never
+# enabled by a normal build.
+test-seams = []
+
 [dependencies]
 locket-crypto = { version = "0.3.20", path = "../locket-crypto" }
 locket-core = { version = "0.3.20", path = "../locket-core" }

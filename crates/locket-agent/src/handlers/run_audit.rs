@@ -7,11 +7,12 @@
 //! agent unwraps only the project's audit key and keeps it against a
 //! single-use reservation bound to the launching CLI process, project,
 //! profile, policy, approved policy revision, and run id. When the child
-//! ends, `RecordRunPolicy` consumes the reservation and the agent builds and
-//! appends the row itself, stamped with the approved revision, so the CLI
-//! never reads the OS keychain and a run that outlives the unlock TTL still
-//! records its outcome. Recording is idempotent on the run id: a retry after
-//! a lost reply returns `recorded` without a second row.
+//! ends, `RecordRunPolicy` has the agent build and append the row itself,
+//! stamped with the approved revision, so the CLI never reads the OS keychain
+//! and a run that outlives the unlock TTL still records its outcome. The
+//! reservation is consumed only once the row commits: a failed append leaves
+//! it in place for the CLI's retry. Recording is idempotent on the run id: a
+//! retry after a lost reply returns `recorded` without a second row.
 //!
 //! The reserved key can only append audit rows: it cannot decrypt secrets.
 //! An idle-timeout expiry keeps reservations so long dev servers still record
@@ -407,6 +408,31 @@ struct RecordedRun {
 pub struct RunAuditReservations {
     entries: BTreeMap<String, RunAuditReservation>,
     recorded: BTreeMap<String, RecordedRun>,
+    #[cfg(any(test, feature = "test-seams"))]
+    failing_appends: usize,
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+impl RunAuditReservations {
+    /// Test seam: the next `count` `RUN_POLICY` appends fail as a transient
+    /// store error would, after the request is validated.
+    pub const fn fail_next_appends(&mut self, count: usize) {
+        self.failing_appends = count;
+    }
+
+    const fn injected_append_failure(&mut self) -> bool {
+        let failing = self.failing_appends > 0;
+        self.failing_appends = self.failing_appends.saturating_sub(1);
+        failing
+    }
+}
+
+#[cfg(not(any(test, feature = "test-seams")))]
+impl RunAuditReservations {
+    #[allow(clippy::unused_self)]
+    const fn injected_append_failure(&self) -> bool {
+        false
+    }
 }
 
 impl RunAuditReservations {
@@ -610,7 +636,8 @@ pub async fn handle_reserve_run_audit(
     super::response(request, result)
 }
 
-/// Append the reserved `RUN_POLICY` row; consumes the reservation.
+/// Append the reserved `RUN_POLICY` row. The reservation is consumed only
+/// once the row commits, so a transient append failure leaves it for a retry.
 pub async fn handle_record_run_policy(
     request: &RequestEnvelope,
     state: &crate::AgentSocketState,
@@ -624,41 +651,44 @@ pub async fn handle_record_run_policy(
             return Err(failure("AccessDenied", "binding does not match the connecting process"));
         }
         let missing = || failure("GrantRequired", "a matching run audit reservation is required");
-        // Validate before consuming, so a malformed request cannot burn the
-        // reservation of the run that owns it.
-        let reservation = {
-            let mut reservations = state.run_audits.lock().await;
-            // A retry after a lost reply: the row is already committed.
-            if reservations.already_recorded(
-                &typed.reservation_id,
-                &typed.binding,
-                &typed.audit.run_id,
-                now,
-            ) {
-                return Ok(RecordRunPolicyResponse { recorded: true });
-            }
-            let entry = reservations
-                .entries
-                .get(&typed.reservation_id)
-                .filter(|entry| entry.binding == typed.binding && entry.expires_at > now)
-                .ok_or_else(missing)?;
-            typed.audit.validate(&entry.policy_name)?;
-            if typed.audit.run_id != entry.run_id {
-                return Err(failure("AccessDenied", "run audit run id does not match reservation"));
-            }
-            reservations.take(&typed.reservation_id).ok_or_else(missing)?
-        };
-        let mut audit = typed.audit;
-        audit.policy_digest = Some(reservation.policy_digest.clone());
-        let recorded = state
-            .open_store(&reservation.store_path, Some(&reservation.store_identity), false)
-            .map_err(|_| failure("AccessDenied", "could not verify run audit store"))
-            .and_then(|(mut store, _)| {
-                append_run_policy_row(&mut store, &reservation, &audit, now)
-            });
-        if recorded.is_ok() {
-            state.run_audits.lock().await.mark_recorded(typed.reservation_id, &reservation);
+        // The guard is held through the append, so no lock or retry can race
+        // the row: the reservation leaves the table only once it commits.
+        let mut reservations = state.run_audits.lock().await;
+        // A retry after a lost reply: the row is already committed.
+        if reservations.already_recorded(
+            &typed.reservation_id,
+            &typed.binding,
+            &typed.audit.run_id,
+            now,
+        ) {
+            return Ok(RecordRunPolicyResponse { recorded: true });
         }
+        let entry = reservations
+            .entries
+            .get(&typed.reservation_id)
+            .filter(|entry| entry.binding == typed.binding && entry.expires_at > now)
+            .ok_or_else(missing)?;
+        typed.audit.validate(&entry.policy_name)?;
+        if typed.audit.run_id != entry.run_id {
+            return Err(failure("AccessDenied", "run audit run id does not match reservation"));
+        }
+        let mut audit = typed.audit;
+        audit.policy_digest = Some(entry.policy_digest.clone());
+        let recorded = if reservations.injected_append_failure() {
+            Err(storage())
+        } else {
+            let entry = reservations.entries.get(&typed.reservation_id).ok_or_else(missing)?;
+            state
+                .open_store(&entry.store_path, Some(&entry.store_identity), false)
+                .map_err(|_| failure("AccessDenied", "could not verify run audit store"))
+                .and_then(|(mut store, _)| append_run_policy_row(&mut store, entry, &audit, now))
+        };
+        if recorded.is_ok()
+            && let Some(reservation) = reservations.take(&typed.reservation_id)
+        {
+            reservations.mark_recorded(typed.reservation_id, &reservation);
+        }
+        drop(reservations);
         recorded
     }
     .await;
