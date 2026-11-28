@@ -3354,5 +3354,49 @@ fn import_refuses_env_profile_mismatch_and_fleet_checks_per_profile_and_non_dote
     let actions =
         crate::open_store(&ctx)?.list_recent_audit_actions(proj.config.project_id.as_str(), 10)?;
     assert!(actions.iter().any(|a| a == "ENV_ARCHIVE"), "{actions:?}");
+
+    // 4. Custom suffix `.env.local-admin` matches existing `admin` profile, and `[import] ignore_files` hides `.env.docker`.
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "admin"])?,
+        &ctx,
+        &mut Vec::new(),
+    )?;
+    fs::write(proj_dir.join(".env.local-admin"), "ADMIN_KEY=1\n")?;
+    let Err(custom_err) = run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env.local-admin", "--keep"])?,
+        &ctx,
+        &mut Vec::new(),
+    ) else {
+        return Err("expected .env.local-admin without --profile to fail".into());
+    };
+    assert!(custom_err.to_string().contains("--profile admin"), "{custom_err}");
+
+    fs::write(proj_dir.join(".env.docker"), "DOCKER_ONLY=1\n")?;
+    let toml_path = proj_dir.join("locket.toml");
+    let current_toml = fs::read_to_string(&toml_path)?;
+    fs::write(&toml_path, format!("{current_toml}\n[import]\nignore_files = [\".env.docker\"]\n"))?;
+    fs::write(unmanaged_deep.join(".env.example.txt"), "EXAMPLE=1\n")?;
+
+    let mut custom_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "status",
+            "--fleet",
+            "--scan-unmanaged",
+            &workspace.path().display().to_string(),
+            "--json",
+        ])?,
+        &base_ctx,
+        &mut custom_out,
+    )?;
+    let custom_fleet: serde_json::Value = serde_json::from_str(&String::from_utf8(custom_out)?)?;
+    let app_files = custom_fleet["projects"][0]["env_files_on_disk"].as_array().ok_or("files")?;
+    assert_eq!(app_files.len(), 1);
+    assert_eq!(app_files[0]["path"], serde_json::json!(".env.local-admin"));
+    assert_eq!(app_files[0]["target_profile"], serde_json::json!("admin"));
+    let unmanaged_files =
+        custom_fleet["unmanaged"][0]["env_files"].as_array().ok_or("unmanaged")?;
+    assert!(!unmanaged_files.iter().any(|f| f == ".env.example.txt"));
     Ok(())
 }

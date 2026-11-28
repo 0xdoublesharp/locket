@@ -87,6 +87,8 @@ pub struct PolicyDocument {
     pub secret_access: BTreeMap<String, SecretAccessPolicy>,
     /// Reviewed consumer warning patterns suppressed under `[import] ignore_warnings`.
     pub ignore_import_warnings: Vec<String>,
+    /// Template or non-secret dotenv file paths suppressed from fleet readiness checks under `[import] ignore_files`.
+    pub ignore_import_files: Vec<String>,
 }
 
 impl PolicyDocument {
@@ -187,7 +189,8 @@ impl PolicyDocument {
 
         let variables = super::variable_contract::parse_variables(root.get("variables"))?;
         let output_redaction = parse_run_redaction(root.get("run"))?;
-        let ignore_import_warnings = parse_import_ignore_warnings(root.get("import"))?;
+        let (ignore_import_warnings, ignore_import_files) =
+            parse_import_settings(root.get("import"))?;
         Ok(Self {
             schema_version,
             output_redaction,
@@ -196,6 +199,7 @@ impl PolicyDocument {
             path_scopes,
             secret_access,
             ignore_import_warnings,
+            ignore_import_files,
         })
     }
 
@@ -229,15 +233,11 @@ fn parse_run_redaction(
         .transpose()
 }
 
-fn parse_import_ignore_warnings(
-    value: Option<&toml::Value>,
+fn parse_import_string_list(
+    table: &toml::value::Table,
+    key: &str,
 ) -> Result<Vec<String>, PolicyParseError> {
-    let Some(value) = value else { return Ok(Vec::new()) };
-    let table = value.as_table().ok_or(PolicyParseError::InvalidImportSettings)?;
-    if table.keys().any(|key| key != "ignore_warnings") {
-        return Err(PolicyParseError::InvalidImportSettings);
-    }
-    let Some(list) = table.get("ignore_warnings") else {
+    let Some(list) = table.get(key) else {
         return Ok(Vec::new());
     };
     let array = list.as_array().ok_or(PolicyParseError::InvalidImportSettings)?;
@@ -250,6 +250,20 @@ fn parse_import_ignore_warnings(
         patterns.push(pattern.to_owned());
     }
     Ok(patterns)
+}
+
+fn parse_import_settings(
+    value: Option<&toml::Value>,
+) -> Result<(Vec<String>, Vec<String>), PolicyParseError> {
+    let Some(value) = value else { return Ok((Vec::new(), Vec::new())) };
+    let table = value.as_table().ok_or(PolicyParseError::InvalidImportSettings)?;
+    if table.keys().any(|key| key != "ignore_warnings" && key != "ignore_files") {
+        return Err(PolicyParseError::InvalidImportSettings);
+    }
+    Ok((
+        parse_import_string_list(table, "ignore_warnings")?,
+        parse_import_string_list(table, "ignore_files")?,
+    ))
 }
 
 fn parse_secret_access(

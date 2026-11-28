@@ -222,7 +222,8 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     }
 
     /// Verifies each wrapped entry in `master-keys.v1.json` can unwrap under
-    /// `root:local-v1`, then deletes its legacy per-project Keychain item.
+    /// `root:local-v1`, then deletes its legacy per-project Keychain item
+    /// (or lists verified candidates without deleting when `dry_run` is `true`).
     ///
     /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly.
     ///
@@ -230,7 +231,10 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     ///
     /// Returns [`PlatformError`] if the wrapped key file or `root:local-v1`
     /// cannot be read.
-    pub fn prune_verified_legacy_keys(&self) -> Result<LegacyKeyPruneReport, PlatformError> {
+    pub fn prune_verified_legacy_keys(
+        &self,
+        dry_run: bool,
+    ) -> Result<LegacyKeyPruneReport, PlatformError> {
         let doc = {
             let _guard = WRAPPED_KEYS_FILE_LOCK
                 .get_or_init(|| Mutex::new(()))
@@ -243,13 +247,17 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         }
         with_cached_root_kek(|| {
             let kek = self.load_root_kek()?;
-            let mut report = LegacyKeyPruneReport::default();
+            let mut report = LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() };
             for (project_id, record) in &doc.entries {
                 if unwrap_project_key(&kek, project_id, record).is_err() {
                     report.failed += 1;
                     continue;
                 }
                 report.verified_wrapped += 1;
+                report.verified_project_ids.push(project_id.clone());
+                if dry_run {
+                    continue;
+                }
                 match self.legacy_store.delete_master_key(project_id) {
                     Ok(()) => report.pruned_legacy += 1,
                     Err(PlatformError::MasterKeyNotFound) => report.already_absent += 1,
@@ -262,10 +270,14 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
 }
 
 /// Summary returned by [`prune_verified_legacy_master_keys`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LegacyKeyPruneReport {
+    /// Whether this run only verified wrapped entries without deleting legacy items.
+    pub dry_run: bool,
     /// Wrapped project keys verified to unwrap under `root:local-v1`.
     pub verified_wrapped: usize,
+    /// Project IDs verified under `root:local-v1` (candidates for legacy removal).
+    pub verified_project_ids: Vec<String>,
     /// Legacy `master:<project_id>` Keychain entries deleted after verification.
     pub pruned_legacy: usize,
     /// Verified projects whose legacy Keychain entry was already absent.
@@ -292,22 +304,25 @@ pub fn wrapped_master_key_count() -> Result<usize, PlatformError> {
 }
 
 /// Verifies every wrapped project master key in `master-keys.v1.json` unwraps
-/// under `root:local-v1`, then deletes its legacy per-project OS Keychain item.
+/// under `root:local-v1`, then deletes its legacy per-project OS Keychain item
+/// unless `dry_run` is `true`.
 ///
 /// # Errors
 ///
 /// Returns [`PlatformError`] when `master-keys.v1.json` or `root:local-v1`
 /// cannot be accessed.
-pub fn prune_verified_legacy_master_keys() -> Result<LegacyKeyPruneReport, PlatformError> {
+pub fn prune_verified_legacy_master_keys(
+    dry_run: bool,
+) -> Result<LegacyKeyPruneReport, PlatformError> {
     let Some(path) = wrapped_keys_file_path() else {
-        return Ok(LegacyKeyPruneReport::default());
+        return Ok(LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() });
     };
     let store = WrappedMasterKeyStore::new(
         path,
         RawKeyringStore { root_mode: true },
         RawKeyringStore { root_mode: false },
     );
-    store.prune_verified_legacy_keys()
+    store.prune_verified_legacy_keys(dry_run)
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeyStore<R, L> {

@@ -160,9 +160,14 @@ pub fn doctor_command(
     output: &mut impl Write,
     prune_runtime_session_secret_names: bool,
     prune_legacy_keychain: bool,
+    prune_dry_run: bool,
 ) -> Result<u8, CliError> {
-    let report =
-        collect_diagnostics(context, prune_runtime_session_secret_names, prune_legacy_keychain);
+    let report = collect_diagnostics(
+        context,
+        prune_runtime_session_secret_names,
+        prune_legacy_keychain,
+        prune_dry_run,
+    );
     write_doctor_audit_if_available(context, &report)?;
     write_doctor_report(output, &report)?;
     Ok(report.exit_code())
@@ -180,7 +185,7 @@ pub fn debug_bundle_command(
         ));
     }
 
-    let diagnostics = collect_diagnostics(context, false, false);
+    let diagnostics = collect_diagnostics(context, false, false, false);
     let project = resolve_project(&context.cwd)?;
     let redact_names = privacy_redact_names_enabled(context, false)?;
     let alias_replacements =
@@ -319,6 +324,7 @@ fn collect_diagnostics(
     context: &RuntimeContext,
     prune_runtime_session_secret_names: bool,
     prune_legacy_keychain: bool,
+    prune_dry_run: bool,
 ) -> DiagnosticReport {
     let mut checks = Vec::new();
 
@@ -441,7 +447,7 @@ fn collect_diagnostics(
     checks.push(check_degraded_audit_log_perms(context));
     checks.push(check_hardening(agent_snapshot.as_ref()));
     checks.push(check_degraded_audit_log(context));
-    checks.push(check_master_key_wrapping(prune_legacy_keychain));
+    checks.push(check_master_key_wrapping(prune_legacy_keychain, prune_dry_run));
     for check in SKIPPED_LOCKED_CHECKS {
         checks.push(DiagnosticCheck::skip(check, "locked-safe metadata-only invocation"));
     }
@@ -449,7 +455,7 @@ fn collect_diagnostics(
     DiagnosticReport::new(checks)
 }
 
-fn check_master_key_wrapping(prune_legacy_keychain: bool) -> DiagnosticCheck {
+fn check_master_key_wrapping(prune_legacy_keychain: bool, dry_run: bool) -> DiagnosticCheck {
     if !prune_legacy_keychain {
         return match locket_platform::wrapped_master_key_count() {
             Ok(0) => DiagnosticCheck::pass(
@@ -459,14 +465,31 @@ fn check_master_key_wrapping(prune_legacy_keychain: bool) -> DiagnosticCheck {
             Ok(count) => DiagnosticCheck::pass(
                 "master_key_wrapping",
                 format!(
-                    "{count} wrapped project key(s) under root:local-v1; run `locket doctor --prune-legacy-keychain` after verifying unlocks to remove legacy per-project keychain items"
+                    "{count} wrapped project key(s) under root:local-v1; preview with `locket doctor --prune-legacy-keychain --dry-run` or remove legacy entries with `locket doctor --prune-legacy-keychain`"
                 ),
             ),
             Err(error) => DiagnosticCheck::warn("master_key_wrapping", error.to_string()),
         };
     }
 
-    match locket_platform::prune_verified_legacy_master_keys() {
+    match locket_platform::prune_verified_legacy_master_keys(dry_run) {
+        Ok(report) if report.dry_run && report.failed == 0 => DiagnosticCheck::pass(
+            "master_key_wrapping",
+            format!(
+                "dry_run=yes verified={} would_prune_projects=[{}]",
+                report.verified_wrapped,
+                report.verified_project_ids.join(", ")
+            ),
+        ),
+        Ok(report) if report.dry_run => DiagnosticCheck::warn(
+            "master_key_wrapping",
+            format!(
+                "dry_run=yes verified={} failed={} would_prune_projects=[{}] (failed entries would be kept)",
+                report.verified_wrapped,
+                report.failed,
+                report.verified_project_ids.join(", ")
+            ),
+        ),
         Ok(report) if report.failed == 0 => DiagnosticCheck::pass(
             "master_key_wrapping",
             format!(

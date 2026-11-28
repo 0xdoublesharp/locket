@@ -1201,14 +1201,20 @@ fn prune_verified_legacy_keys_deletes_only_verified_wrapped_entries() -> Result<
     // Loading migrates lk_proj_a into master-keys.v1.json; lk_proj_b is NOT migrated yet.
     assert_eq!(*wrapped.load_master_key("lk_proj_a")?, key_a);
 
-    let report = wrapped.prune_verified_legacy_keys()?;
+    let dry = wrapped.prune_verified_legacy_keys(true)?;
+    assert!(dry.dry_run);
+    assert_eq!(dry.verified_wrapped, 1);
+    assert_eq!(dry.pruned_legacy, 0);
+    assert_eq!(dry.verified_project_ids, vec!["lk_proj_a".to_owned()]);
+
+    let report = wrapped.prune_verified_legacy_keys(false)?;
     assert_eq!(report.verified_wrapped, 1);
     assert_eq!(report.pruned_legacy, 1);
     assert_eq!(report.already_absent, 0);
     assert_eq!(report.failed, 0);
 
     // Second prune sees lk_proj_a already absent from legacy store.
-    let second = wrapped.prune_verified_legacy_keys()?;
+    let second = wrapped.prune_verified_legacy_keys(false)?;
     assert_eq!(second.verified_wrapped, 1);
     assert_eq!(second.pruned_legacy, 0);
     assert_eq!(second.already_absent, 1);

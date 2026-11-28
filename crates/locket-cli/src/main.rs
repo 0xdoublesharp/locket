@@ -454,6 +454,9 @@ struct DoctorArgs {
     /// their legacy per-project OS Keychain entries.
     #[arg(long)]
     prune_legacy_keychain: bool,
+    /// Preview which verified wrapped keys would have their legacy OS Keychain entries removed without deleting anything.
+    #[arg(long, requires = "prune_legacy_keychain")]
+    dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -1998,6 +2001,7 @@ fn run_with_context(
                 output,
                 args.prune_runtime_session_secret_names,
                 args.prune_legacy_keychain,
+                args.dry_run,
             );
         }
         Command::Debug { command } => debug::debug_command(context, output, command)?,

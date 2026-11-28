@@ -36,7 +36,7 @@ pub enum PolicyParseError {
     InvalidRunRedaction,
     /// The import settings contain an unknown key or malformed value.
     #[error(
-        "import must be a table containing only ignore_warnings as a list of non-empty strings"
+        "import must be a table containing only ignore_warnings and/or ignore_files as lists of non-empty strings"
     )]
     InvalidImportSettings,
     /// A command table key was empty.

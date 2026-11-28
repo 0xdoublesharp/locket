@@ -322,6 +322,7 @@ struct FleetProjectRow {
 struct UnmanagedEnvFile {
     name: String,
     is_non_dotenv: bool,
+    is_git_tracked: bool,
 }
 
 struct UnmanagedEnvDir {
@@ -393,14 +394,16 @@ fn inspect_project_policies(
     store: &locket_store::Store,
     project_id: &str,
     resolved: &ResolvedProject,
-) -> (usize, Vec<String>) {
+) -> (usize, Vec<String>, Vec<String>) {
     let toml_path = resolved.root.join(LOCKET_TOML);
     let mut policies_total = 0_usize;
     let mut pending_policies = Vec::new();
+    let mut ignore_files = Vec::new();
     if let Ok(raw) = crate::commands::policy::read_locket_toml(&toml_path)
         && let Ok(parsed) = locket_core::PolicyDocument::from_toml_value(&raw)
     {
         policies_total = parsed.commands.len();
+        ignore_files = parsed.ignore_import_files;
         for name in parsed.commands.keys() {
             let approved = locket_core::policy::policy_source_digest(&raw, name)
                 .ok()
@@ -418,7 +421,7 @@ fn inspect_project_policies(
             }
         }
     }
-    (policies_total, pending_policies)
+    (policies_total, pending_policies, ignore_files)
 }
 
 fn inspect_fleet_project(
@@ -477,10 +480,14 @@ fn inspect_fleet_project(
     };
 
     let default_profile = resolved.config.default_profile.as_str();
-    let env_files_on_disk =
-        list_live_env_files_recursive(&resolved.root, default_profile, &profile_infos);
-    let (policies_total, pending_policies) =
+    let (policies_total, pending_policies, ignore_files) =
         inspect_project_policies(store, &project.id, &resolved);
+    let env_files_on_disk = list_live_env_files_recursive(
+        &resolved.root,
+        default_profile,
+        &profile_infos,
+        &ignore_files,
+    );
 
     let any_unready_file = env_files_on_disk.iter().any(|file| {
         file.missing_keys_in_profile > 0
@@ -559,8 +566,9 @@ fn is_live_env_filename(name: &str) -> bool {
     !lower.is_empty()
         && !matches!(lower.as_str(), "example" | "sample" | "template" | "schema" | "dist")
         && !lower.starts_with("locket-backup")
-        && !lower.ends_with(".example")
-        && !lower.ends_with(".sample")
+        && !lower.contains("example")
+        && !lower.contains("sample")
+        && !lower.contains("template")
 }
 
 fn count_missing_env_keys(path: &Path, vault_keys: &std::collections::BTreeSet<String>) -> usize {
@@ -601,6 +609,7 @@ fn list_live_env_files_recursive(
     root: &Path,
     default_profile: &str,
     profile_infos: &std::collections::BTreeMap<String, FleetProfileInfo>,
+    ignore_files: &[String],
 ) -> Vec<FleetEnvFile> {
     const MAX_DEPTH: usize = 4;
     const MAX_DIRS: usize = 128;
@@ -653,6 +662,9 @@ fn list_live_env_files_recursive(
                 let rel_path = path
                     .strip_prefix(root)
                     .map_or_else(|_| name.to_owned(), |p| p.display().to_string());
+                if ignore_files.iter().any(|pat| pat == &rel_path || pat == name) {
+                    continue;
+                }
                 let is_non_dotenv = is_non_dotenv_env_filename(name);
                 let (target_profile, info) = if let Some((canonical, aliases)) =
                     crate::commands::secrets::import::env_file_profile_hint(name)
@@ -662,6 +674,14 @@ fn list_live_env_files_recursive(
                         .find_map(|alias| profile_infos.get(&alias.to_ascii_lowercase()));
                     let label = matched.map_or_else(|| canonical.to_owned(), |i| i.name.clone());
                     (label, matched)
+                } else if let Some(custom) =
+                    crate::commands::secrets::import::match_custom_env_file_profile(
+                        name,
+                        profile_infos.values().map(|i| i.name.as_str()),
+                    )
+                {
+                    let matched = profile_infos.get(&custom.to_ascii_lowercase());
+                    (custom, matched)
                 } else {
                     let matched = profile_infos.get(&default_profile.to_ascii_lowercase());
                     (default_profile.to_owned(), matched)
@@ -736,12 +756,17 @@ fn find_unmanaged_env_dirs(
                 env_files.push(UnmanagedEnvFile {
                     name: name.to_owned(),
                     is_non_dotenv: is_non_dotenv_env_filename(name),
+                    is_git_tracked: false,
                 });
             } else if meta.is_dir() && !name.starts_with('.') && !SKIP.contains(&name) {
                 subdirs.push(path);
             }
         }
         if !env_files.is_empty() {
+            let tracked = git_tracked_filenames_in_dir(&dir, &env_files);
+            for file in &mut env_files {
+                file.is_git_tracked = tracked.contains(&file.name);
+            }
             env_files.sort_by(|left, right| left.name.cmp(&right.name));
             found.push(UnmanagedEnvDir { path: dir.display().to_string(), env_files });
         }
@@ -758,6 +783,34 @@ fn find_unmanaged_env_dirs(
     }
     found.sort_by(|left, right| left.path.cmp(&right.path));
     found
+}
+
+fn git_tracked_filenames_in_dir(
+    dir: &Path,
+    files: &[UnmanagedEnvFile],
+) -> std::collections::BTreeSet<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["ls-files", "--"]);
+    for file in files {
+        cmd.arg(&file.name);
+    }
+    let Ok(output) = cmd.output() else {
+        return std::collections::BTreeSet::new();
+    };
+    if !output.status.success() {
+        return std::collections::BTreeSet::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn build_fleet_next_commands(summary: &FleetSummary) -> (Vec<String>, Option<String>) {
@@ -830,6 +883,7 @@ pub fn fleet_status_json(
                     json!({
                         "name": f.name,
                         "format": if f.is_non_dotenv { "non_dotenv" } else { "dotenv" },
+                        "git_tracked": f.is_git_tracked,
                     })
                 })
                 .collect();
@@ -949,10 +1003,17 @@ pub fn fleet_status_text(
                 .env_files
                 .iter()
                 .map(|file| {
+                    let mut tags = Vec::new();
                     if file.is_non_dotenv {
-                        format!("{} [not dotenv format, cannot be imported]", file.name)
-                    } else {
+                        tags.push("not dotenv format, cannot be imported");
+                    }
+                    if file.is_git_tracked {
+                        tags.push("git-tracked: template or leak, check it");
+                    }
+                    if tags.is_empty() {
                         file.name.clone()
+                    } else {
+                        format!("{} [{}]", file.name, tags.join(", "))
                     }
                 })
                 .collect::<Vec<_>>()

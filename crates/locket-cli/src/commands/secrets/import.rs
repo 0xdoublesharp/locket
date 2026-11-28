@@ -230,6 +230,32 @@ pub fn env_file_profile_hint(file_name: &str) -> Option<(&'static str, &'static 
     }
 }
 
+/// Matches a custom dotenv suffix such as `.env.local-admin` or `.env.operator`
+/// against existing profile names in a project (checking both exact suffix and
+/// `local-<profile>`).
+pub fn match_custom_env_file_profile<'a>(
+    file_name: &str,
+    profile_names: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let suffix = file_name.strip_prefix(".env.")?;
+    let lower = suffix.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix(".local").unwrap_or(&lower);
+    if trimmed.is_empty() || matches!(trimmed, "local" | "dev" | "development") {
+        return None;
+    }
+    let without_local_prefix = trimmed.strip_prefix("local-");
+    let candidates: Vec<&str> = match without_local_prefix {
+        Some(stripped) if !stripped.is_empty() => vec![trimmed, stripped],
+        _ => vec![trimmed],
+    };
+    for name in profile_names {
+        if candidates.iter().any(|cand| name.eq_ignore_ascii_case(cand)) {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
 fn check_env_file_profile_alignment(
     store: &Store,
     target: &WriteTarget,
@@ -242,26 +268,35 @@ fn check_env_file_profile_alignment(
     let Some(file_name) = file_path.file_name().and_then(OsStr::to_str) else {
         return Ok(());
     };
-    let Some((canonical, aliases)) = env_file_profile_hint(file_name) else {
-        return Ok(());
-    };
-    if aliases.iter().any(|alias| target.profile.name.eq_ignore_ascii_case(alias)) {
-        return Ok(());
-    }
-    let matching_profile = store
-        .list_profiles(&target.project.id)?
-        .into_iter()
-        .find(|profile| aliases.iter().any(|alias| profile.name.eq_ignore_ascii_case(alias)));
-    if let Some(existing) = matching_profile {
+    let profiles = store.list_profiles(&target.project.id)?;
+    if let Some((canonical, aliases)) = env_file_profile_hint(file_name) {
+        if aliases.iter().any(|alias| target.profile.name.eq_ignore_ascii_case(alias)) {
+            return Ok(());
+        }
+        let matching_profile = profiles
+            .iter()
+            .find(|profile| aliases.iter().any(|alias| profile.name.eq_ignore_ascii_case(alias)));
+        if let Some(existing) = matching_profile {
+            return Err(metadata_invalid_error(format!(
+                "refusing to import {file_name} into default profile '{}' without --profile; pass `--profile {}` (or `--profile {}` explicitly to override)",
+                target.profile.name, existing.name, target.profile.name
+            )));
+        }
         return Err(metadata_invalid_error(format!(
-            "refusing to import {file_name} into default profile '{}' without --profile; pass `--profile {}` (or `--profile {}` explicitly to override)",
-            target.profile.name, existing.name, target.profile.name
+            "refusing to import {file_name} into default profile '{}' without --profile; create a matching profile first (`locket profile create {canonical} && locket import {file_name} --profile {canonical}`), or pass `--profile {}` explicitly to override",
+            target.profile.name, target.profile.name
         )));
     }
-    Err(metadata_invalid_error(format!(
-        "refusing to import {file_name} into default profile '{}' without --profile; create a matching profile first (`locket profile create {canonical} && locket import {file_name} --profile {canonical}`), or pass `--profile {}` explicitly to override",
-        target.profile.name, target.profile.name
-    )))
+    if let Some(matched) =
+        match_custom_env_file_profile(file_name, profiles.iter().map(|p| p.name.as_str()))
+        && !matched.eq_ignore_ascii_case(&target.profile.name)
+    {
+        return Err(metadata_invalid_error(format!(
+            "refusing to import {file_name} into default profile '{}' without --profile; pass `--profile {matched}` (or `--profile {}` explicitly to override)",
+            target.profile.name, target.profile.name
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
