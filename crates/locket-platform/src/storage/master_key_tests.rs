@@ -337,14 +337,13 @@ fn migration_never_replaces_an_entry_saved_after_its_snapshot() -> TestResult {
         MapStore::with(&[("lk_proj_a", [1; KEY_LEN])]),
     );
     store.store_master_key("lk_proj_a", &[2; KEY_LEN])?;
-    let kek = store.load_root_kek()?;
-    assert!(!store.migrate_one(&kek, "lk_proj_a", &[1; KEY_LEN])?);
+    assert!(!store.migrate_one("lk_proj_a", &[1; KEY_LEN])?);
     assert!(!store.save_wrapped_entry("lk_proj_a", &[1; KEY_LEN], true)?);
     assert_eq!(*store.load_master_key("lk_proj_a")?, [2; KEY_LEN]);
     // An unconditional store does replace it.
     assert!(store.save_wrapped_entry("lk_proj_a", &[3; KEY_LEN], false)?);
     assert_eq!(*store.load_master_key("lk_proj_a")?, [3; KEY_LEN]);
-    assert!(store.migrate_one(&kek, "lk_proj_b", &[4; KEY_LEN])?);
+    assert!(store.migrate_one("lk_proj_b", &[4; KEY_LEN])?);
     assert_eq!(*store.load_master_key("lk_proj_b")?, [4; KEY_LEN]);
     Ok(())
 }
@@ -493,4 +492,146 @@ fn lock_waits_retry_after_a_signal_and_report_other_errors() {
     });
     assert_eq!(result.map_err(|error| error.kind()), Err(std::io::ErrorKind::PermissionDenied));
     assert_eq!(calls, 1);
+}
+
+type Hook = Box<dyn FnOnce() -> Result<(), PlatformError> + Send>;
+
+/// Store that runs a one-shot hook after its next successful load, standing in
+/// for another process acting between this one's pre-lock Keychain read and
+/// its locked write.
+struct HookStore {
+    inner: std::sync::Arc<MapStore>,
+    after_load: Mutex<Option<Hook>>,
+}
+
+impl HookStore {
+    fn new(inner: std::sync::Arc<MapStore>, hook: Hook) -> Self {
+        Self { inner, after_load: Mutex::new(Some(hook)) }
+    }
+}
+
+impl MasterKeyStore for HookStore {
+    fn store_master_key(&self, id: &str, key: &KeyBytes) -> Result<(), PlatformError> {
+        self.inner.store_master_key(id, key)
+    }
+
+    fn load_master_key(&self, id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        let loaded = self.inner.load_master_key(id)?;
+        let hook = self.after_load.lock().map_err(|_| PlatformError::MemoryPoisoned)?.take();
+        if let Some(hook) = hook {
+            hook()?;
+        }
+        Ok(loaded)
+    }
+
+    fn delete_master_key(&self, id: &str) -> Result<(), PlatformError> {
+        self.inner.delete_master_key(id)
+    }
+}
+
+/// Deletes the shared root item, then has another writer (with its own,
+/// uncached view of the Keychain) save `project` into the now-empty file,
+/// which mints a replacement root.
+fn delete_root_and_save(
+    shared: &std::sync::Arc<MapStore>,
+    path: &Path,
+    project: &'static str,
+    key: KeyBytes,
+) -> Hook {
+    let shared = std::sync::Arc::clone(shared);
+    let path = path.to_path_buf();
+    Box::new(move || {
+        shared.delete_master_key(super::ROOT_KEK_ACCOUNT)?;
+        WrappedMasterKeyStore::new(path, std::sync::Arc::clone(&shared), MapStore::default())
+            .store_master_key(project, &key)
+    })
+}
+
+fn current_root_unwraps_every_entry(
+    shared: &std::sync::Arc<MapStore>,
+    path: &Path,
+    expected: &[(&str, KeyBytes)],
+) -> TestResult {
+    let reader = WrappedMasterKeyStore::new(
+        path.to_path_buf(),
+        std::sync::Arc::clone(shared),
+        MapStore::default(),
+    );
+    assert_eq!(entry_ids(path)?.len(), expected.len());
+    for (project, key) in expected {
+        assert_eq!(*reader.load_master_key(project)?, *key, "{project} is orphaned");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_root_replaced_after_the_pre_lock_read_is_never_used_to_wrap() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let shared = std::sync::Arc::new(MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [0x51; KEY_LEN])]));
+    let store = WrappedMasterKeyStore::new(
+        path.clone(),
+        HookStore::new(
+            std::sync::Arc::clone(&shared),
+            delete_root_and_save(&shared, &path, "lk_proj_b", [2; KEY_LEN]),
+        ),
+        MapStore::default(),
+    );
+    store.store_master_key("lk_proj_a", &[1; KEY_LEN])?;
+    assert_ne!(*shared.load_master_key(super::ROOT_KEK_ACCOUNT)?, [0x51; KEY_LEN]);
+    current_root_unwraps_every_entry(
+        &shared,
+        &path,
+        &[("lk_proj_a", [1; KEY_LEN]), ("lk_proj_b", [2; KEY_LEN])],
+    )
+}
+
+#[test]
+fn a_root_deleted_after_the_pre_lock_read_is_recreated_not_reused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let shared = std::sync::Arc::new(MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [0x51; KEY_LEN])]));
+    let deleting = std::sync::Arc::clone(&shared);
+    let store = WrappedMasterKeyStore::new(
+        path.clone(),
+        HookStore::new(
+            std::sync::Arc::clone(&shared),
+            Box::new(move || deleting.delete_master_key(super::ROOT_KEK_ACCOUNT)),
+        ),
+        MapStore::default(),
+    );
+    store.store_master_key("lk_proj_a", &[1; KEY_LEN])?;
+    current_root_unwraps_every_entry(&shared, &path, &[("lk_proj_a", [1; KEY_LEN])])
+}
+
+#[test]
+fn a_batch_cached_root_replaced_mid_migration_is_revalidated() -> TestResult {
+    use crate::{LegacyKeyMigrationStatus, with_cached_root_kek};
+
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let shared = std::sync::Arc::new(MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [0x51; KEY_LEN])]));
+    // The root is read (and cached) before any legacy read; the replacement
+    // happens during the first legacy read, while the file is still empty.
+    let legacy = HookStore::new(
+        std::sync::Arc::new(MapStore::with(&[
+            ("lk_proj_l1", [0x11; KEY_LEN]),
+            ("lk_proj_l2", [0x12; KEY_LEN]),
+        ])),
+        delete_root_and_save(&shared, &path, "lk_proj_b", [2; KEY_LEN]),
+    );
+    let store = WrappedMasterKeyStore::new(path.clone(), std::sync::Arc::clone(&shared), legacy);
+    let report = with_cached_root_kek(|| {
+        store.migrate_legacy_keys(&["lk_proj_l1".to_owned(), "lk_proj_l2".to_owned()])
+    })?;
+    assert_eq!(report.count(LegacyKeyMigrationStatus::Migrated), 2, "{report:?}");
+    current_root_unwraps_every_entry(
+        &shared,
+        &path,
+        &[
+            ("lk_proj_b", [2; KEY_LEN]),
+            ("lk_proj_l1", [0x11; KEY_LEN]),
+            ("lk_proj_l2", [0x12; KEY_LEN]),
+        ],
+    )
 }

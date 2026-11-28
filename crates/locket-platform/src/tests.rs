@@ -1291,7 +1291,10 @@ fn keychain_migrate_wraps_39_legacy_keys_with_one_root_create_and_is_idempotent(
     assert_eq!(counts.legacy_reads, 39);
     assert_eq!(counts.migrated, 39);
     // The root lookup before the create found no item, so it raised no dialog.
-    assert_eq!(counts.root_reads, 0);
+    // The first write found the file still empty, so it re-read the root this
+    // process had just created (another process could have replaced it once
+    // the lock was released); later writes verify it against that entry.
+    assert_eq!(counts.root_reads, 1);
     assert_eq!(store.wrapped_project_ids()?.len(), 39);
 
     let (second, counts) = with_keychain_access_report(|| store.migrate_legacy_keys(&ids));

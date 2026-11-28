@@ -270,23 +270,50 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         }
     }
 
-    /// Returns `preloaded` or, when the root was absent before the lock was
-    /// taken, creates it under the lock.
+    /// Reads the root wrapping key from the Keychain, bypassing and then
+    /// refreshing an active [`with_cached_root_kek`] cache.
+    fn reload_root_kek(&self) -> Result<Option<Zeroizing<KeyBytes>>, PlatformError> {
+        let loaded = match self.root_store.load_master_key(ROOT_KEK_ACCOUNT) {
+            Ok(kek) => Some(kek),
+            Err(PlatformError::MasterKeyNotFound) => None,
+            Err(error) => return Err(error),
+        };
+        SCOPED_ROOT_KEK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if !matches!(*guard, RootKekScope::Inactive) {
+                *guard = loaded.clone().map_or(RootKekScope::Empty, RootKekScope::Cached);
+            }
+        });
+        Ok(loaded)
+    }
+
+    /// Returns the root wrapping key to wrap new entries under, given the
+    /// root read before the lock was taken (`preloaded`, possibly from a
+    /// batch cache) and `doc`, read under the same lock.
     ///
-    /// Creation re-checks that the root is still absent (another process may
-    /// have created it while this one waited) and that `doc`, read under the
-    /// same lock, holds no wrapped entries. A new root would orphan existing
-    /// entries, so that case is [`PlatformError::RootWrappingKeyMissing`].
+    /// The pre-lock root may be stale: the item can be deleted, and a new
+    /// root minted by another process into an empty file, between that read
+    /// and this lock. So `preloaded` is used only when it unwraps an entry
+    /// already in `doc` (every entry shares one root, and no root is minted
+    /// while entries exist). Otherwise the root is re-read under the lock, and
+    /// minted only when it is still absent and `doc` holds no entries. A new
+    /// root would orphan existing entries, so that case is
+    /// [`PlatformError::RootWrappingKeyMissing`].
     fn root_kek_locked(
         &self,
         _lock: &WrappedKeysLock,
         preloaded: Option<Zeroizing<KeyBytes>>,
         doc: &WrappedMasterKeyFile,
     ) -> Result<Zeroizing<KeyBytes>, PlatformError> {
-        if let Some(kek) = preloaded {
+        if let Some(kek) = preloaded
+            && doc
+                .entries
+                .iter()
+                .any(|(project_id, record)| unwrap_project_key(&kek, project_id, record).is_ok())
+        {
             return Ok(kek);
         }
-        if let Some(kek) = self.try_load_root_kek()? {
+        if let Some(kek) = self.reload_root_kek()? {
             return Ok(kek);
         }
         if !doc.entries.is_empty() {
@@ -304,7 +331,8 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     }
 
     /// Loads the root wrapping key, creating it only under the lock and only
-    /// while no wrapped entries exist.
+    /// while no wrapped entries exist. Writers still revalidate the result
+    /// under their own lock with [`Self::root_kek_locked`].
     fn load_or_create_root_kek(&self) -> Result<Zeroizing<KeyBytes>, PlatformError> {
         if let Some(kek) = self.try_load_root_kek()? {
             return Ok(kek);
@@ -336,27 +364,27 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         Ok(true)
     }
 
-    /// Wraps one legacy key under `kek`, verifies the unwrap before and after
-    /// the write, and saves it unless another writer saved an entry for the
-    /// project first (`Ok(false)`).
-    fn migrate_one(
-        &self,
-        kek: &KeyBytes,
-        project_id: &str,
-        legacy_key: &KeyBytes,
-    ) -> Result<bool, PlatformError> {
-        let record = wrap_project_key(kek, project_id, legacy_key)?;
-        verify_wrapped_record(kek, project_id, Some(&record), legacy_key)?;
+    /// Wraps one legacy key under the root revalidated under the lock,
+    /// verifies the unwrap before and after the write, and saves it unless
+    /// another writer saved an entry for the project first (`Ok(false)`).
+    ///
+    /// Inside a [`with_cached_root_kek`] scope the pre-lock root comes from
+    /// the cache, and a revalidation that re-reads the root refreshes it.
+    fn migrate_one(&self, project_id: &str, legacy_key: &KeyBytes) -> Result<bool, PlatformError> {
+        let preloaded = self.try_load_root_kek()?;
         let lock = self.lock()?;
         let mut doc = read_wrapped_file(&self.file_path)?;
         if doc.entries.contains_key(project_id) {
             return Ok(false);
         }
+        let kek = self.root_kek_locked(&lock, preloaded, &doc)?;
+        let record = wrap_project_key(&kek, project_id, legacy_key)?;
+        verify_wrapped_record(&kek, project_id, Some(&record), legacy_key)?;
         doc.entries.insert(project_id.to_owned(), record);
         write_wrapped_file(&self.file_path, &doc)?;
         let saved = read_wrapped_file(&self.file_path)?.entries.remove(project_id);
         drop(lock);
-        verify_wrapped_record(kek, project_id, saved.as_ref(), legacy_key)?;
+        verify_wrapped_record(&kek, project_id, saved.as_ref(), legacy_key)?;
         Ok(true)
     }
 
@@ -559,23 +587,22 @@ impl<R: MasterKeyStore, L: MasterKeyStore> LegacyKeychainMigration for WrappedMa
             return Ok(report);
         }
         with_cached_root_kek(|| {
-            // One root access before any legacy read. A new root is minted
-            // only under the lock and only while no wrapped entries exist.
-            let kek = self.load_or_create_root_kek()?;
+            // One root access before any legacy read, so its dialog comes
+            // first. A new root is minted only under the lock and only while
+            // no wrapped entries exist; each write revalidates it.
+            self.load_or_create_root_kek()?;
             for index in pending {
                 let outcome = &mut report.outcomes[index];
                 // Legacy reads can raise dialogs, so they run outside the lock.
                 match self.legacy_store.load_master_key(&outcome.project_id) {
-                    Ok(legacy_key) => {
-                        match self.migrate_one(&kek, &outcome.project_id, &legacy_key) {
-                            Ok(true) => {
-                                outcome.status = LegacyKeyMigrationStatus::Migrated;
-                                record_keychain_access(|counts| counts.migrated += 1);
-                            }
-                            Ok(false) => outcome.status = LegacyKeyMigrationStatus::AlreadyWrapped,
-                            Err(error) => outcome.detail = Some(error.to_string()),
+                    Ok(legacy_key) => match self.migrate_one(&outcome.project_id, &legacy_key) {
+                        Ok(true) => {
+                            outcome.status = LegacyKeyMigrationStatus::Migrated;
+                            record_keychain_access(|counts| counts.migrated += 1);
                         }
-                    }
+                        Ok(false) => outcome.status = LegacyKeyMigrationStatus::AlreadyWrapped,
+                        Err(error) => outcome.detail = Some(error.to_string()),
+                    },
                     Err(PlatformError::MasterKeyNotFound) => {
                         outcome.status = LegacyKeyMigrationStatus::MissingLegacy;
                     }
