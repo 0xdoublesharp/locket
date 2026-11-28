@@ -86,6 +86,30 @@ check_model() {
     printf '  %s states, 0 errors, 0 warnings\n' "$counts"
 }
 
+# A negative canary must report exactly the named invariant violation. TLC
+# exits nonzero on parse errors too, so the exit status alone does not count.
+check_violation() {
+    local model=$1 config=$2 invariant=$3
+    local dir="$work/$config" log="$work/$config.log"
+    printf 'Checking %s with TLC (expects %s to fail)\n' "$config" "$invariant"
+    mkdir -- "$dir"
+    cp -- "$root/formal/tla/$model.tla" "$root/formal/tla/$config.cfg" "$dir/"
+    # One worker keeps the breadth-first counterexample deterministic.
+    if (
+        cd -- "$dir"
+        "$java_bin" -Xmx512m -XX:+UseParallelGC -Djava.io.tmpdir="$work" \
+            -cp "$jar" tlc2.TLC -deadlock -workers 1 -metadir "$dir/states" \
+            -config "$config.cfg" "$model.tla"
+    ) >"$log" 2>&1 ||
+        ! grep -Fxq "Error: Invariant $invariant is violated." "$log" ||
+        grep -Fq 'No error has been found' "$log" ||
+        grep -Eiq '(^|[[:space:]])warning:' "$log"; then
+        cat -- "$log" >&2
+        die "$config did not report the expected $invariant violation"
+    fi
+    printf '  TLC found the expected %s counterexample\n' "$invariant"
+}
+
 check_model AgentUnlockGrantLifecycle
 check_model AgentAuthzProtocol
 check_model AutomationClientAuth
@@ -98,6 +122,10 @@ check_model SharedSecretLinks
 check_model AgentDaemonLifecycle
 check_model McpAndDesktopBoundary
 check_model PolicyLifecycleAndExecution
+check_model MasterKeyWrapping
+# Without the cross-process lock, a stale whole-file write drops another
+# process's wrapped entry and leaves a new vault without a usable key.
+check_violation MasterKeyWrapping MasterKeyWrappingUnlocked KeyRecoverable
 
 # Build the exact sources in the temporary directory to keep Lake's artifacts out of the checkout.
 lean_project="$work/formal/lean"
@@ -108,4 +136,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all twelve TLC models and all thirteen Lean modules.\n'
+printf 'Formal checks passed for all thirteen TLC models, the unlocked wrapped-key canary, and all thirteen Lean modules.\n'

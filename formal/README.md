@@ -16,11 +16,16 @@ installed and uses only the bundled standard library.
 
 `./scripts/formal-trace-check.sh` runs live Rust tests in
 [tla_trace_conformance.rs](../crates/locket-agent/tests/tla_trace_conformance.rs)
-to emit concrete transition traces and replays observations against all eleven
-models. The runner builds the CLI offline for the Unix process-level tests and
+to emit concrete transition traces and replays observations against all twelve
+trace models. The runner builds the CLI offline for the Unix process-level tests and
 uses Python 3 to locate the built executable.
 The negative canary removes the audit row from a real secret mutation and
 requires TLC to reject the first transition.
+
+`./scripts/formal-check.sh` also runs one negative model canary.
+[MasterKeyWrappingUnlocked](tla/MasterKeyWrappingUnlocked.cfg) removes the
+cross-process lock, and the check fails unless TLC reports a `KeyRecoverable`
+violation.
 
 | Trace model | Observed behavior |
 | --- | --- |
@@ -35,6 +40,7 @@ requires TLC to reject the first transition.
 | SharedSecretLinks | Live link and usage RPCs, dual-vault reads, stale and locked-consumer deletion refusals, atomic cascade with consumer audits, and signed Team Sync export isolation. |
 | AgentDaemonLifecycle | A competing worker fails while the primary PID and socket remain live. The primary removes its endpoint on shutdown. |
 | McpAndDesktopBoundary | MCP env-file inspection returns a key name from a regular file and refuses an out-of-root symlink. |
+| MasterKeyWrapping | The real `WrappedMasterKeyStore` over mock Keychain items creates the first root with a new vault, lazily migrates a legacy vault, prunes legacy items only after their wrapped copies unwrap, and deletes a vault. |
 
 `./scripts/kani-check.sh` runs bounded checks of crypto framing, single-bit
 tag corruption on a fixed fixture, name and URI parsing, and ACL matching.
@@ -62,6 +68,7 @@ declarations and placeholders, and treats TLC and Lean warnings as failures.
 | [SharedSecretLinks](tla/SharedSecretLinks.tla) | 759,296 | 47,496 | Dual-vault linked reads, reviewed unlink-all authorization, dangerous-profile gates, atomic unlink audits, and exclusion of links and local dedup tags from Team Sync. | [Link usage RPC](../crates/locket-agent/src/handlers/shared_links.rs), [deletion handler](../crates/locket-agent/src/handlers/desktop_crud.rs), [store transaction](../crates/locket-store/src/secret/links.rs), and [Team Sync snapshot](../crates/locket-agent/src/team_sync/snapshot.rs). |
 | [AgentDaemonLifecycle](tla/AgentDaemonLifecycle.tla) | 24,673 | 5,332 | Concurrent agent startup/shutdown, live PID/socket preservation against racing secondary workers, UID-checked stale-socket cleanup, terminal status-stream error disposal, and bounded-queue cancellation liveness under weak fairness. | [Agent lifecycle CLI](../crates/locket-cli/src/commands/agent.rs) and [desktop agent client](../crates/locket-app/src-tauri/src/agent_client.rs). |
 | [McpAndDesktopBoundary](tla/McpAndDesktopBoundary.tla) | 55,561 | 5,033 | Trusted-root and checked-handle (`O_NOFOLLOW`) reads against concurrent symlink TOCTOU, zero-plaintext MCP/IPC metadata boundary, transactional dangerous-profile overwrite confirmation, and privacy-mode name hiding. | [MCP server](../crates/locket-cli/src/commands/mcp.rs), [dotenv discovery](../crates/locket-cli/src/commands/secrets/env_files.rs), and [dotenv import](../crates/locket-cli/src/commands/secrets/import.rs). |
+| [MasterKeyWrapping](tla/MasterKeyWrapping.tla) | 336,097 | 148,677 | Two processes share `root:local-v1`, legacy `master:<project>` items, and `master-keys.v1.json` across new-vault store, lazy migration, `keychain migrate`, delete, prune, and first-time root creation. Checks key recoverability, no root re-mint over wrapped entries, prune safety, no lost wrapped entries, and cross-process lock exclusion. | [Wrapped master-key store](../crates/locket-platform/src/storage/master_key.rs). |
 | [PolicyLifecycleAndExecution](tla/PolicyLifecycleAndExecution.tla) | 32,309 | 2,488 | Command policy authoring (`argv` vs `shell`), opt-in `allow_extra_args`, `policy remove`/`revoke`, non-interactive approval isolation, full-argv secret ACL gating at execution, and atomic `profile create` preventing keyless orphan profiles. | [Command policy](../crates/locket-core/src/policy/command.rs), [policy CLI](../crates/locket-cli/src/commands/policy.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [profile CLI](../crates/locket-cli/src/commands/trust/profile.rs). |
 
 The [agent configuration](tla/AgentUnlockGrantLifecycle.cfg) covers two projects,
@@ -143,6 +150,22 @@ makes an earlier review stale. The cascade models the Desktop flow that submits
 the reviewed IDs with `unlink_all`. The linked read abstracts the dual-vault
 gate shared by reveal, run, and Docker resolution.
 
+The [wrapped-key configuration](tla/MasterKeyWrapping.cfg) runs two
+symmetric processes (CLI and agent), each able to run every operation, over
+three symmetric vaults and at most two root keys. Startup can have no root,
+a present root, or a root that went missing while wrapped entries remained.
+Vaults start absent or live with a legacy item, a wrapped entry, or both.
+Every Keychain read and set and every file read and write is a separate step.
+The model follows the locked design: the root is read before the
+`master-keys.v1.lock` lock and reused under it. A root that was absent is
+read again under the lock, and a new root is minted only while the root is
+still absent and the file has no entries; otherwise the operation fails.
+`CrossProcessLock = FALSE` keeps those steps and drops only the lock.
+`KeyRecoverable` treats a root item missing since startup as restorable.
+Key bytes and AEAD are abstract: an entry records the root that wrapped it,
+and it unwraps exactly under that root. Read-only loads of wrapped entries,
+dry-run prune, and Keychain dialogs and failures are not modeled.
+
 ## Lean proofs
 
 The Lean package builds thirteen proof modules.
@@ -160,7 +183,7 @@ The Lean package builds thirteen proof modules.
 | [PathScopeAndContract](lean/LocketProofs/PathScopeAndContract.lean) | 4 | 4 | Unique order-independent deepest monorepo path-scope selection, rejection of parent traversal, absolute paths, and prefix tricks, non-bypass of secret ACLs by public defaults, and fail-closed `shared_secrets` collisions. See [path_scope.rs](../crates/locket-core/src/policy/path_scope.rs) and [lean_conformance.rs](../crates/locket-core/tests/lean_conformance.rs). |
 | [DotenvMetadataNonInterference](lean/LocketProofs/DotenvMetadataNonInterference.lean) | 4 | 7 | Value-replacement non-interference for `.env` key inspection and workspace shared-candidate scanning, `--only`/`--exclude` filter soundness, and exact dry-run vs. live-import partition equivalence. See [env_files.rs](../crates/locket-cli/src/commands/secrets/env_files.rs) and [formal_noninterference_conformance.rs](../crates/locket-cli/tests/formal_noninterference_conformance.rs). |
 | [PrivacyModeNonInterference](lean/LocketProofs/PrivacyModeNonInterference.lean) | 4 | 9 | Kind-scoped canonical alias preimage injectivity, rendered alias injectivity under hash injectivity, and projection-first privacy non-interference preventing raw-name search oracles. See [privacy.rs](../crates/locket-core/src/configuration/privacy.rs) and [discovery.rs](../crates/locket-agent/src/handlers/discovery.rs). |
-| [MigrationSafety](lean/LocketProofs/MigrationSafety.lean) | 15 | 19 | Replacing parsed dotenv values preserves the Compose interpolation overlap and warning decision, as well as the migrated, staged, and uninitialized project counts. Non-interactive policy mutations (`LOCKET_NO_PROMPT` or non-TTY stdin) leave the approved digest unchanged, so new or edited policies remain unapproved until an explicit interactive refresh. The verification gate requires an existing, approved policy to exit zero before the deadline with the vault unlocked. A timeout blocks archiving. Dry-run and live archive destination checks reject symlinks, non-directories, and unconfirmed Git ignore coverage inside worktrees regardless of Locket configuration. Secret-file protection uses tracked repository coverage or a successful local ignore write. Rule order keeps `.env.example`, `.env.sample`, and `.env.*.example` visible while ignoring other `.env.*` basenames. Batch preparation resolves every selector and caps the deduplicated plan at eight vaults before prompting. With one authorization for the batch, cancellation unlocks no vaults, and the authorization can unlock only the vaults on the plan. The per-vault authorization model attempts each vault at most once and stops at the first denial. See [policy authoring](../crates/locket-cli/src/commands/policy.rs), [dotenv import](../crates/locket-cli/src/commands/secrets/import.rs), [archive consumer detection](../crates/locket-cli/src/commands/secrets/consumers.rs), [workspace discovery](../crates/locket-cli/src/commands/secrets/env_files.rs), [secret-file ignore rules](../crates/locket-platform/src/storage/policy_file.rs), and [vault unlock](../crates/locket-cli/src/commands/vault/lock.rs). |
+| [MigrationSafety](lean/LocketProofs/MigrationSafety.lean) | 15 | 19 | Replacing parsed dotenv values preserves the Compose interpolation overlap and warning decision, as well as the migrated, staged, and uninitialized project counts. Non-interactive policy mutations (`LOCKET_NO_PROMPT` or non-TTY stdin) leave the approved digest unchanged, so new or edited policies remain unapproved until an explicit interactive refresh. The verification gate requires an existing, approved policy to exit zero before the deadline with the vault unlocked. A timeout blocks archiving. Dry-run and live archive destination checks reject symlinks, non-directories, and unconfirmed Git ignore coverage inside worktrees regardless of Locket configuration. Secret-file protection uses tracked repository coverage or a successful local ignore write. Rule order keeps `.env.example`, `.env.sample`, and `.env.*.example` visible while ignoring other `.env.*` basenames. Batch preparation resolves every selector and caps the deduplicated plan at eight vaults before prompting. `locket unlock --all` instead resolves every vault in one request, capped at 256. Explicit `--project` lists keep the eight-vault limit, and the proofs cover that limit only. With one authorization for the batch, cancellation unlocks no vaults, and the authorization can unlock only the vaults on the plan. The per-vault authorization model attempts each vault at most once and stops at the first denial. See [policy authoring](../crates/locket-cli/src/commands/policy.rs), [dotenv import](../crates/locket-cli/src/commands/secrets/import.rs), [archive consumer detection](../crates/locket-cli/src/commands/secrets/consumers.rs), [workspace discovery](../crates/locket-cli/src/commands/secrets/env_files.rs), [secret-file ignore rules](../crates/locket-platform/src/storage/policy_file.rs), and [vault unlock](../crates/locket-cli/src/commands/vault/lock.rs). |
 | [PolicyAndProfileSafety](lean/LocketProofs/PolicyAndProfileSafety.lean) | 18 | 21 | Rejects `allow_extra_args = true` on shell policies, proves exact vs. prefix matching equivalence (`exact_policy_matches_iff_equal`, `prefix_policy_matches_iff_prefix`), proves longest-prefix selection maximality (`selectLongestPrefix_maximal`), and proves full-argv ACL evaluation blocks disallowed extra arguments. Proves `policy remove`/`revoke` elimination, preservation, and idempotence. Proves nested-project overlap partition conservation and locked-vault value non-interference. Proves atomic `profile create` never leaves keyless orphans on key failure and repairs legacy orphans without duplication. Proves `preferred_unlock_selector` always resolves unambiguously and dotenv mode-file classification excludes template basenames. See [command.rs](../crates/locket-core/src/policy/command.rs), [policy.rs](../crates/locket-cli/src/commands/policy.rs), [run.rs](../crates/locket-cli/src/commands/exec/run.rs), [profile.rs](../crates/locket-cli/src/commands/trust/profile.rs), [discovery.rs](../crates/locket-cli/src/commands/discovery.rs), and [consumers.rs](../crates/locket-cli/src/commands/secrets/consumers.rs). |
 
 The migration model takes Git and filesystem observations, Compose key
@@ -256,6 +279,28 @@ for the same rollback guarantee.
   snapshots.
   [Snapshot rotation and reconciliation](../crates/locket-agent/src/team_sync/snapshot.rs)
   and [package verification](../crates/locket-core/src/formats/team_package.rs)
+- **Wrapped master keys need a cross-process lock.** On `main` at
+  `f9946cc3`, only an in-process mutex guards each read-modify-write of
+  `master-keys.v1.json`, and both the CLI and the agent write it. With
+  `CrossProcessLock = FALSE`, TLC finds a stale whole-file write by one
+  process that drops another process's new wrapped entry, leaving that vault
+  with no usable key. The locked design removes the counterexample in the
+  gated configuration.
+  [Wrapped master-key store](../crates/locket-platform/src/storage/master_key.rs)
+- **A root read before the lock can be stale.** The locked design reuses a
+  root read before the lock without reading it again under the lock. With
+  `ExternalRootLoss = TRUE`, TLC finds this sequence: the file has no entries
+  while root `r1` exists. Process A reads `r1`, then `root:local-v1` is
+  deleted. Process B mints `r2` under the lock and saves its vault under it.
+  A then takes the lock and saves its vault under `r1`, which no longer
+  exists, so that vault cannot be unlocked. The gated configuration therefore
+  permits root loss only at startup. A candidate fix passes a scratch run with
+  mid-run root loss and up to three root keys: under the lock, use the
+  pre-lock root only if the file has entries and an existing entry unwraps
+  under it. Otherwise, read the root again under the lock. `migrate_one` needs
+  the same check. One entry suffices because `SingleRootFile` keeps every
+  entry under one root. That fix is not part of the gated model.
+  [Wrapped master-key store](../crates/locket-platform/src/storage/master_key.rs)
 - **Witness verification needs an independent anchor.** The receipt parser
   compares a nonce with the immediate predecessor. Store insertion checks
   reuse across the project and verifies the receipt link, but it does not
