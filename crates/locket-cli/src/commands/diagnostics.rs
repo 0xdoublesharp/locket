@@ -1153,6 +1153,7 @@ fn write_doctor_audit_if_available(
         // skips it instead of failing doctor with an unrelated vault's unlock hint.
         Err(
             CliError::Platform(_)
+            | CliError::UnlockRequired { .. }
             | CliError::Typed { kind: locket_core::LocketError::UnlockRequired, .. },
         ) => return Ok(()),
         Err(error) => return Err(error),
