@@ -109,6 +109,7 @@ check_model TeamSyncAndAuditWitness
 check_model EgressProxyAndRedaction
 check_model AgentDaemonLifecycle
 check_model McpAndDesktopBoundary
+check_model MasterKeyWrapping
 
 # Keep the actual first create's after-state and strip only its audit event.
 # TLC must report deadlock at the initial observation. Parse failures, failed
