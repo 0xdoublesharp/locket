@@ -475,3 +475,22 @@ fn lock_file_is_owner_only_and_never_followed_through_a_symlink() -> TestResult 
     assert!(!linked.root_store.inner().contains(super::ROOT_KEK_ACCOUNT));
     Ok(())
 }
+
+#[test]
+fn lock_waits_retry_after_a_signal_and_report_other_errors() {
+    let mut calls = 0;
+    let result = super::retry_interrupted(|| {
+        calls += 1;
+        if calls < 3 { Err(std::io::ErrorKind::Interrupted.into()) } else { Ok(()) }
+    });
+    assert!(result.is_ok());
+    assert_eq!(calls, 3);
+
+    let mut calls = 0;
+    let result = super::retry_interrupted(|| {
+        calls += 1;
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    });
+    assert_eq!(result.map_err(|error| error.kind()), Err(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(calls, 1);
+}

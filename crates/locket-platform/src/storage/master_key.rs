@@ -59,14 +59,20 @@ impl WrappedKeysLock {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let file = open_lock_file(lock_path)?;
-        loop {
-            match file.lock() {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(PlatformError::Io(error)),
-            }
-        }
+        retry_interrupted(|| file.lock())?;
         Ok(Self { _file: file, _thread: thread })
+    }
+}
+
+/// Runs `operation` until it returns anything other than
+/// [`io::ErrorKind::Interrupted`]; a blocking lock wait can be cut short by a
+/// signal.
+fn retry_interrupted(mut operation: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
     }
 }
 
