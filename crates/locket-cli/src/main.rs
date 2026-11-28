@@ -124,7 +124,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode as ProcessExitCode;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use commands::policy::PolicyCommand;
 use support::time::NANOS_PER_SECOND;
@@ -583,6 +583,16 @@ struct ImportSelectionArgs {
         default_value_t = 60
     )]
     pub verify_timeout: u64,
+    /// Verify a long-running `--verify-policy` such as a dev server: stop it after this long
+    /// (for example 20s or 2m; 1s to 600s) and pass if it stayed up until then.
+    #[arg(
+        long = "verify-for",
+        value_name = "DURATION",
+        requires = "verify_policy",
+        conflicts_with = "verify_timeout",
+        value_parser = parse_verify_for
+    )]
+    pub verify_for: Option<Duration>,
     /// Plan the import without writing. Shared deduplication needs the Global Vault fingerprint key.
     #[arg(long)]
     dry_run: bool,
@@ -778,6 +788,10 @@ pub struct RunArgs {
     /// Run without OS-level kernel outbound network containment for egress bindings.
     #[arg(long, requires = "egress_host")]
     pub allow_uncontained_egress: bool,
+    /// Verify a long-running command such as a dev server: interrupt it after this long
+    /// (for example 20s or 2m; 1s to 600s) and record a verified run if it stayed up.
+    #[arg(long, value_name = "DURATION", value_parser = parse_verify_for)]
+    pub verify_for: Option<Duration>,
     /// Command policy name, or a runner adapter such as npm, pnpm, yarn, bun, cargo, make, just, task, poetry, uv, or python.
     #[arg(default_value = "")]
     pub policy: String,
@@ -1883,6 +1897,8 @@ fn main() -> ProcessExitCode {
     // hardening gaps separately.
     let _ = locket_platform::disable_core_dumps();
     let _ = locket_platform::lock_process_memory();
+    // Let `locket run` outlive a terminal Ctrl-C so it can audit the child.
+    commands::exec::child_signals::enable();
 
     let mut output = io::stdout();
     let cli = match Cli::parse().command {
@@ -3400,6 +3416,16 @@ pub(crate) fn write_project_config(path: &Path, config: &ProjectConfig) -> Resul
     Ok(())
 }
 
+/// Metadata-only description of how a policy child ended.
+pub(crate) struct RunEndAudit {
+    /// `exit`, `interrupt`, `deadline`, or `timeout`.
+    pub ended_by: &'static str,
+    /// Time from spawn until the child was seen to exit.
+    pub uptime: Duration,
+    /// Uptime an interrupted or stopped run needed to count as verified.
+    pub ready_after: Option<Duration>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_runtime_policy_audit_if_available(
     context: &RuntimeContext,
@@ -3415,6 +3441,7 @@ pub(crate) fn write_runtime_policy_audit_if_available(
     user_verification: Option<&locket_platform::LocalUserVerification>,
     run_policy_grant: Option<&commands::exec::run::RunPolicyGrantMetadata>,
     insecure_argv: bool,
+    run_end: Option<&RunEndAudit>,
 ) -> Result<(), CliError> {
     if store.get_project(resolved.config.project_id.as_str())?.is_none() {
         return Ok(());
@@ -3473,6 +3500,11 @@ pub(crate) fn write_runtime_policy_audit_if_available(
     });
     if insecure_argv {
         metadata["delivery_mode"] = json!("insecure_argv");
+    }
+    if let Some(run_end) = run_end {
+        metadata["ended_by"] = json!(run_end.ended_by);
+        metadata["uptime_ms"] = json!(duration_millis(run_end.uptime));
+        metadata["ready_after_ms"] = json!(run_end.ready_after.map(duration_millis));
     }
     if let Some(grant) = run_policy_grant
         && let Some(metadata) = metadata.as_object_mut()
@@ -3606,6 +3638,30 @@ fn policy_secret_audit_entries(selections: &[PolicySecretSelection]) -> Vec<Valu
 fn absolutize(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
 }
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Parses `--verify-for`: a whole number of seconds or a single-unit duration
+/// such as `20s` or `2m`, from 1 to 600 seconds.
+fn parse_verify_for(value: &str) -> Result<Duration, String> {
+    let seconds = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse::<u64>().ok()
+    } else {
+        LocketDuration::from_str(value).ok().map(|duration| duration.as_secs())
+    };
+    seconds
+        .filter(|seconds| (1..=MAX_VERIFY_FOR_SECONDS).contains(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!(
+                "expected 1s to {MAX_VERIFY_FOR_SECONDS}s, such as 20s, 2m, or a whole number of seconds"
+            )
+        })
+}
+
+const MAX_VERIFY_FOR_SECONDS: u64 = 600;
 
 fn grace_until_from_args(value: Option<&str>, timestamp: i64) -> Result<Option<i64>, CliError> {
     let Some(value) = value else {

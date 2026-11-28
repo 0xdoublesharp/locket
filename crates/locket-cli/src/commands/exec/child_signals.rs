@@ -1,0 +1,275 @@
+//! Signal supervision for `locket run` children.
+//!
+//! Ctrl-C in a terminal reaches the whole foreground process group. Without
+//! supervision, Locket dies alongside the child it launched and never writes
+//! the `RUN_POLICY` audit row. While a supervised child runs, Locket catches
+//! `SIGINT` and `SIGTERM` instead, so it can wait for the child and record
+//! how the run ended.
+//!
+//! Supervision is opt-in per process. The real `main` enables it; in-process
+//! tests leave it disabled because the handler is process-global and other
+//! tests deliver signals to the test binary on purpose.
+//!
+//! The handler stays installed once registered: `unsafe_code` is forbidden,
+//! so the original disposition cannot be reinstated. Instead, a signal that
+//! arrives while no child is supervised terminates Locket with the
+//! conventional `128 + signal` exit code, which emulates the default action.
+//! Handlers are caught rather than ignored, so the exec'd child starts with
+//! default dispositions.
+//!
+//! Windows has no supervision: the console delivers Ctrl-C to every attached
+//! process and Locket keeps its default handling there.
+
+#[cfg(unix)]
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables child signal supervision for the rest of this process.
+pub fn enable() {
+    ENABLED.store(true, Ordering::SeqCst);
+}
+
+/// Signals Locket sends or forwards to a supervised child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChildSignal {
+    /// `SIGINT`, the terminal interrupt.
+    Interrupt,
+    /// `SIGTERM`, a polite termination request.
+    Terminate,
+    /// `SIGKILL`.
+    Kill,
+}
+
+/// Process or process group that receives signals for a supervised child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignalTarget {
+    /// Child process ID. Also the process group ID when `group` is set.
+    pub pid: u32,
+    /// Whether the child leads its own process group.
+    pub group: bool,
+}
+
+/// Sends `signal` to `target`. On Windows only [`ChildSignal::Kill`] has an
+/// equivalent, and callers terminate the child handle directly instead.
+pub fn send_signal(target: SignalTarget, signal: ChildSignal) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+
+        let Some(pid) = i32::try_from(target.pid).ok().and_then(Pid::from_raw) else {
+            return false;
+        };
+        let signal = match signal {
+            ChildSignal::Interrupt => Signal::INT,
+            ChildSignal::Terminate => Signal::TERM,
+            ChildSignal::Kill => Signal::KILL,
+        };
+        if target.group { kill_process_group(pid, signal) } else { kill_process(pid, signal) }
+            .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, signal);
+        false
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    target: Option<SignalTarget>,
+    pending: Vec<ChildSignal>,
+    finished: bool,
+}
+
+struct WatchState {
+    interrupted: AtomicBool,
+    forward_interrupt: bool,
+    slot: Mutex<Slot>,
+}
+
+impl WatchState {
+    #[cfg(unix)]
+    fn receive(&self, signal: ChildSignal) {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.finished {
+            return;
+        }
+        self.interrupted.store(true, Ordering::SeqCst);
+        // The terminal never sends SIGTERM to the foreground group, so a
+        // SIGTERM addressed to Locket is always forwarded. Otherwise
+        // `kill <locket-pid>` could not stop the run.
+        if signal != ChildSignal::Terminate && !self.forward_interrupt {
+            return;
+        }
+        match slot.target {
+            Some(target) => {
+                send_signal(target, signal);
+            }
+            None => slot.pending.push(signal),
+        }
+    }
+}
+
+/// Supervises one child run. While the watch is alive, `SIGINT` and
+/// `SIGTERM` mark the run interrupted instead of terminating Locket. Keep it
+/// alive until the run's audit row is written.
+pub struct ChildSignalWatch {
+    state: Option<Arc<WatchState>>,
+    #[cfg(unix)]
+    id: u64,
+}
+
+impl ChildSignalWatch {
+    /// Starts supervision before the child is spawned. When supervision is
+    /// disabled or unavailable, the watch is inert and Locket keeps the
+    /// default signal behaviour.
+    ///
+    /// `forward_interrupt` forwards `SIGINT` to the child, for runs where the
+    /// terminal does not deliver it: stdin is not a terminal, or the child
+    /// leads its own process group.
+    #[must_use]
+    pub fn begin(forward_interrupt: bool) -> Self {
+        #[cfg(unix)]
+        {
+            if ENABLED.load(Ordering::SeqCst) && listener::ensure_running() {
+                let state = Arc::new(WatchState {
+                    interrupted: AtomicBool::new(false),
+                    forward_interrupt,
+                    slot: Mutex::new(Slot::default()),
+                });
+                let id = listener::register(Arc::clone(&state));
+                return Self { state: Some(state), id };
+            }
+            Self { state: None, id: 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = forward_interrupt;
+            Self { state: None }
+        }
+    }
+
+    /// Records the spawned child and delivers signals that arrived before it
+    /// existed.
+    pub fn attach(&self, target: SignalTarget) {
+        let Some(state) = &self.state else { return };
+        let pending = {
+            let mut slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.target = Some(target);
+            std::mem::take(&mut slot.pending)
+        };
+        for signal in pending {
+            send_signal(target, signal);
+        }
+    }
+
+    /// Stops forwarding once the child has been reaped, so a recycled PID
+    /// never receives a forwarded signal.
+    pub fn finish(&self) {
+        let Some(state) = &self.state else { return };
+        let mut slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.target = None;
+        slot.pending.clear();
+        slot.finished = true;
+    }
+
+    /// Whether Locket received `SIGINT` or `SIGTERM` while the child ran.
+    #[must_use]
+    pub fn interrupted(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.interrupted.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for ChildSignalWatch {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.state.is_some() {
+            listener::unregister(self.id);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod listener {
+    use super::{Arc, AtomicU64, BTreeMap, ChildSignal, Mutex, Ordering, PoisonError, WatchState};
+    use std::sync::OnceLock;
+
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    static WATCHES: Mutex<BTreeMap<u64, Arc<WatchState>>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn ensure_running() -> bool {
+        *RUNNING.get_or_init(start)
+    }
+
+    pub(super) fn register(state: Arc<WatchState>) -> u64 {
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        WATCHES.lock().unwrap_or_else(PoisonError::into_inner).insert(id, state);
+        id
+    }
+
+    pub(super) fn unregister(id: u64) {
+        WATCHES.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+    }
+
+    fn start() -> bool {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("locket-run-signals".to_owned()).spawn(
+            move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_io().build()
+                else {
+                    let _ignored = ready_tx.send(false);
+                    return;
+                };
+                runtime.block_on(listen(ready_tx));
+            },
+        );
+        spawned.is_ok() && ready_rx.recv().unwrap_or(false)
+    }
+
+    async fn listen(ready: std::sync::mpsc::Sender<bool>) {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let (Ok(mut interrupt), Ok(mut terminate)) =
+            (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
+        else {
+            let _ignored = ready.send(false);
+            return;
+        };
+        let _ignored = ready.send(true);
+        loop {
+            let received = tokio::select! {
+                Some(()) = interrupt.recv() => ChildSignal::Interrupt,
+                Some(()) = terminate.recv() => ChildSignal::Terminate,
+                else => return,
+            };
+            dispatch(received);
+        }
+    }
+
+    fn dispatch(signal: ChildSignal) {
+        let watches = WATCHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        if watches.is_empty() {
+            // No supervised child: emulate the default terminating action.
+            let code = match signal {
+                ChildSignal::Interrupt => 130,
+                ChildSignal::Terminate => 143,
+                ChildSignal::Kill => 137,
+            };
+            std::process::exit(code);
+        }
+        for watch in watches {
+            watch.receive(signal);
+        }
+    }
+}

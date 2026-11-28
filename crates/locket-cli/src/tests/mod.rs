@@ -487,6 +487,7 @@ mod parsers;
 mod passphrase_recovery_hooks;
 mod policy_doctor;
 mod policy_profile_project;
+mod run_supervision;
 mod proptest_device_descriptor;
 mod proptest_dotenv;
 mod recovery;

@@ -45,7 +45,7 @@ use crate::commands::discovery::{
     error_json, require_metadata_store, trusted_project_configs, write_json_result,
 };
 use crate::commands::exec::run::{
-    VerificationPolicyError, require_linked_secret_access, run_verification_policy,
+    ChildLimit, VerificationPolicyError, require_linked_secret_access, run_verification_policy,
 };
 use crate::commands::policy::require_approved_policy_source;
 use crate::runtime::RuntimeContext;
@@ -396,7 +396,7 @@ fn import_cli(
                 selection
                     .verify_policy
                     .as_deref()
-                    .map(|name| (name, Duration::from_secs(selection.verify_timeout))),
+                    .map(|name| (name, verification_limit(selection))),
                 selection.archive_without_verify,
             )
             .err()
@@ -699,7 +699,7 @@ fn finalize_archive_action(
     destination: &Path,
     path: &Path,
     root: Option<&Path>,
-    verify_policy: Option<(&str, Duration)>,
+    verify_policy: Option<(&str, ChildLimit)>,
     archive_without_verify: bool,
 ) -> Result<(), CliError> {
     report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
@@ -730,8 +730,8 @@ fn finalize_archive_action(
         if let Err(error) = prepared {
             report.block_archive(&error);
         }
-        if let Some((name, timeout)) = verify_policy {
-            let verification = ArchiveVerification { context, store, name, timeout };
+        if let Some((name, limit)) = verify_policy {
+            let verification = ArchiveVerification { context, store, name, limit };
             report.verify_policy = Some(name.to_owned());
             report.verify_policy_status =
                 Some(match verification.preview(root, &report.project_id) {
@@ -761,12 +761,13 @@ fn finalize_archive_action(
     };
     let (directory, prefix, suffix) = prepared.map_err(archive_failure)?;
     let verified_policy_name = verify_policy.map(|(name, _)| name.to_owned());
-    if let Some((name, timeout)) = verify_policy {
-        let verification = ArchiveVerification { context, store, name, timeout };
+    if let Some((name, limit)) = verify_policy {
+        let verification = ArchiveVerification { context, store, name, limit };
         report.verify_policy = Some(name.to_owned());
         match verification.run(root, &report.project_id) {
-            Ok(status) if status.success() => report.verify_policy_status = Some("passed"),
-            Ok(status) => {
+            Ok(run) if run.verified => report.verify_policy_status = Some("passed"),
+            Ok(run) => {
+                let status = run.status;
                 report.verify_policy_status = Some("failed");
                 report.verify_policy_exit_code =
                     status.code().and_then(|code| u8::try_from(code).ok());
@@ -899,7 +900,7 @@ struct ArchiveVerification<'a> {
     context: &'a RuntimeContext,
     store: &'a Store,
     name: &'a str,
-    timeout: Duration,
+    limit: ChildLimit,
 }
 
 impl ArchiveVerification<'_> {
@@ -944,12 +945,20 @@ impl ArchiveVerification<'_> {
         self,
         root: Option<&Path>,
         project_id: &str,
-    ) -> Result<std::process::ExitStatus, VerificationPolicyError> {
+    ) -> Result<crate::commands::exec::run::VerificationRun, VerificationPolicyError> {
         let (project, cwd) =
             self.resolve(root, project_id).map_err(VerificationPolicyError::Failed)?;
         let run_context = RuntimeContext { cwd, ..self.context.clone() };
-        run_verification_policy(&run_context, &project, self.name, self.timeout)
+        run_verification_policy(&run_context, &project, self.name, self.limit)
     }
+}
+
+/// `--verify-for` verifies a long-running policy by uptime; otherwise the
+/// policy must finish within `--verify-timeout`.
+fn verification_limit(selection: &ImportSelectionArgs) -> ChildLimit {
+    selection
+        .verify_for
+        .map_or(ChildLimit::Timeout(Duration::from_secs(selection.verify_timeout)), ChildLimit::VerifyFor)
 }
 
 fn write_import_diagnostics(

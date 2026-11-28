@@ -1,0 +1,362 @@
+//! `locket run` supervision: interrupts, `--verify-for` deadlines, and the
+//! uptime rule that scores service runs.
+#[allow(unused_imports)]
+use super::*;
+use std::time::Duration;
+
+fn run_args(args: &[&str]) -> Result<crate::RunArgs, Box<dyn std::error::Error>> {
+    match Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?.command {
+        Some(crate::Command::Run(args)) => Ok(args),
+        _ => Err("expected a run command".into()),
+    }
+}
+
+#[test]
+fn verify_for_parses_before_or_after_the_policy_and_runner() -> Result<(), Box<dyn std::error::Error>>
+{
+    let after = run_args(&["run", "dev", "--verify-for", "20s"])?;
+    assert_eq!(after.policy, "dev");
+    assert!(after.runner_args.is_empty(), "{:?}", after.runner_args);
+    assert_eq!(after.verify_for, Some(Duration::from_secs(20)));
+
+    let before = run_args(&["run", "--verify-for", "2m", "dev"])?;
+    assert_eq!(before.policy, "dev");
+    assert_eq!(before.verify_for, Some(Duration::from_secs(120)));
+
+    let runner = run_args(&["run", "--verify-for", "15", "npm", "dev"])?;
+    assert_eq!(runner.policy, "npm");
+    assert_eq!(runner.runner_args, ["dev"]);
+    assert_eq!(runner.verify_for, Some(Duration::from_secs(15)));
+    Ok(())
+}
+
+#[test]
+fn verify_for_rejects_out_of_range_and_malformed_durations() {
+    for value in ["0", "0s", "601", "11m", "1h", "", "20x", "-5", "1.5s"] {
+        let parsed = Cli::try_parse_from(["locket", "run", "dev", "--verify-for", value]);
+        let error = parsed.err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(error.contains("expected 1s to 600s"), "{value:?}: {error}");
+    }
+    for value in ["1", "1s", "600", "600s", "10m"] {
+        assert!(
+            Cli::try_parse_from(["locket", "run", "dev", "--verify-for", value]).is_ok(),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn import_verify_for_requires_verify_policy_and_excludes_verify_timeout() {
+    let base = ["locket", "import", ".env", "--archive", "backups"];
+    let missing_policy = Cli::try_parse_from([&base[..], &["--verify-for", "20s"]].concat());
+    assert!(missing_policy.is_err());
+    let both = Cli::try_parse_from(
+        [&base[..], &["--verify-policy", "dev", "--verify-for", "20s", "--verify-timeout", "5"]]
+            .concat(),
+    );
+    assert!(both.is_err());
+    assert!(
+        Cli::try_parse_from([&base[..], &["--verify-policy", "dev", "--verify-for", "20s"]].concat())
+            .is_ok()
+    );
+}
+
+#[test]
+fn run_verified_applies_the_uptime_rule() {
+    use crate::commands::exec::run::{DEFAULT_READY_AFTER, EndedBy, run_verified};
+
+    let ready = Some(DEFAULT_READY_AFTER);
+    let before = Duration::from_secs(3);
+    let after = Duration::from_secs(16);
+    // A child that exits on its own is scored by its exit status alone.
+    assert!(run_verified(EndedBy::Exit, true, before, ready));
+    assert!(!run_verified(EndedBy::Exit, false, after, ready));
+    // Interrupts and deadlines pass only after the threshold, whatever the exit status.
+    assert!(run_verified(EndedBy::Interrupt, false, after, ready));
+    assert!(run_verified(EndedBy::Interrupt, false, DEFAULT_READY_AFTER, ready));
+    assert!(!run_verified(EndedBy::Interrupt, false, before, ready));
+    assert!(!run_verified(EndedBy::Interrupt, true, before, ready));
+    assert!(run_verified(EndedBy::Deadline, false, after, ready));
+    assert!(!run_verified(EndedBy::Deadline, true, before, ready));
+    // Finite verification has no uptime threshold, and timeouts never pass.
+    assert!(!run_verified(EndedBy::Interrupt, true, after, None));
+    assert!(!run_verified(EndedBy::Timeout, true, after, ready));
+}
+
+#[test]
+fn classify_child_end_distinguishes_deadlines_interrupts_and_exits() {
+    use crate::commands::exec::run::{ChildLimit, EndedBy, classify_child_end};
+
+    let verify_for = Some(ChildLimit::VerifyFor(Duration::from_secs(2)));
+    let timeout = Some(ChildLimit::Timeout(Duration::from_secs(2)));
+    assert_eq!(classify_child_end(verify_for, true, false, None), EndedBy::Deadline);
+    assert_eq!(classify_child_end(verify_for, true, true, Some(130)), EndedBy::Deadline);
+    assert_eq!(classify_child_end(timeout, true, false, None), EndedBy::Timeout);
+    assert_eq!(classify_child_end(verify_for, false, false, Some(1)), EndedBy::Exit);
+    assert_eq!(classify_child_end(None, false, true, Some(1)), EndedBy::Interrupt);
+    assert_eq!(classify_child_end(None, false, true, None), EndedBy::Interrupt);
+    assert_eq!(classify_child_end(None, false, false, Some(130)), EndedBy::Interrupt);
+    assert_eq!(classify_child_end(None, false, false, Some(143)), EndedBy::Interrupt);
+    assert_eq!(classify_child_end(None, false, false, Some(0)), EndedBy::Exit);
+    assert_eq!(classify_child_end(None, false, false, None), EndedBy::Exit);
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::time::Instant;
+
+    fn locket(context: &RuntimeContext, args: &[&str]) -> Result<u8, crate::CliError> {
+        let cli = Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))
+            .map_err(|error| crate::runtime::error::metadata_invalid_error(error.to_string()))?;
+        run_with_context(cli, context, &mut Vec::new())
+    }
+
+    fn init_with_policy(
+        context: &RuntimeContext,
+        script: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        locket(context, &["init", "--no-device", "--no-passkey"])?;
+        locket(context, &["policy", "add", "serve", "--", test_shell(), "-c", script])?;
+        Ok(())
+    }
+
+    fn last_run_policy(root: &Path) -> Result<(String, serde_json::Value), Box<dyn std::error::Error>> {
+        let store = locket_store::Store::open(root.join("store.db"))?;
+        let (status, metadata): (String, String) = store.connection().query_row(
+            "SELECT status, metadata_json FROM audit_log WHERE action = 'RUN_POLICY'
+             ORDER BY sequence DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((status, serde_json::from_str(&metadata)?))
+    }
+
+    #[test]
+    fn verify_for_stops_a_server_at_the_deadline_and_records_success()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempdir()?;
+        let context = test_context(&project);
+        // The server ignores nothing: SIGINT to its process group ends it.
+        init_with_policy(&context, "touch started; exec /bin/sleep 30")?;
+        let start = Instant::now();
+        let code = locket(&context, &["run", "serve", "--verify-for", "2s"])?;
+        let elapsed = start.elapsed();
+        assert_eq!(code, 0);
+        assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+        assert!(project.path().join("started").is_file());
+        let (status, metadata) = last_run_policy(project.path())?;
+        assert_eq!(status, "SUCCESS");
+        assert_eq!(metadata["ended_by"], "deadline");
+        assert_eq!(metadata["ready_after_ms"], 2000);
+        assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime >= 2000), "{metadata}");
+        Ok(())
+    }
+
+    #[test]
+    fn verify_for_escalates_to_sigkill_when_the_server_ignores_the_interrupt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempdir()?;
+        let context = test_context(&project);
+        init_with_policy(&context, "trap '' INT; while :; do /bin/sleep 1; done")?;
+        let start = Instant::now();
+        let code = locket(&context, &["run", "serve", "--verify-for", "1"])?;
+        let elapsed = start.elapsed();
+        assert_eq!(code, 0);
+        assert!(elapsed >= Duration::from_secs(6), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        let (status, metadata) = last_run_policy(project.path())?;
+        assert_eq!(status, "SUCCESS");
+        assert_eq!(metadata["ended_by"], "deadline");
+        Ok(())
+    }
+
+    #[test]
+    fn verify_for_fails_a_server_that_exits_before_the_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempdir()?;
+        let context = test_context(&project);
+        init_with_policy(&context, "/bin/sleep 0.5; exit 1")?;
+        let start = Instant::now();
+        let error = locket(&context, &["run", "serve", "--verify-for", "2s"])
+            .err()
+            .ok_or("a crashing server must fail verification")?;
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert_eq!(error.exit_code(), 1);
+        let (status, metadata) = last_run_policy(project.path())?;
+        assert_eq!(status, "FAILED");
+        assert_eq!(metadata["ended_by"], "exit");
+        assert_eq!(metadata["child_exit"], 1);
+        assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 2000), "{metadata}");
+        Ok(())
+    }
+
+    #[test]
+    fn plain_run_records_exit_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempdir()?;
+        let context = test_context(&project);
+        init_with_policy(&context, "exit 0")?;
+        assert_eq!(locket(&context, &["run", "serve"])?, 0);
+        let (status, metadata) = last_run_policy(project.path())?;
+        assert_eq!(status, "SUCCESS");
+        assert_eq!(metadata["ended_by"], "exit");
+        assert_eq!(metadata["ready_after_ms"], 15_000);
+        assert!(metadata["uptime_ms"].is_u64());
+        Ok(())
+    }
+
+    const SIGNAL_FIXTURE_ROOT: &str = "LOCKET_RUN_SIGNAL_FIXTURE_ROOT";
+
+    /// Runs `locket run serve` in a child test process with supervision
+    /// enabled, as the real binary does. The parent test signals it.
+    #[test]
+    fn run_signal_fixture() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(root) = std::env::var_os(SIGNAL_FIXTURE_ROOT).map(PathBuf::from) else {
+            return Ok(());
+        };
+        crate::commands::exec::child_signals::enable();
+        let scratch = tempdir()?;
+        let context = RuntimeContext {
+            cwd: root.clone(),
+            store_path: root.join("store.db"),
+            config_path: root.join("config.toml"),
+            template_dir: root.join(".locket").join("templates"),
+            ..test_context(&scratch)
+        };
+        init_with_policy(&context, "touch ready; exec /bin/sleep 30")?;
+        let result = locket(&context, &["run", "serve"]);
+        let code = result.map_or_else(|error| error.exit_code(), |code| code);
+        fs::write(root.join("fixture-exit"), code.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn sigint_to_locket_run_still_writes_an_interrupt_audit_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+        use std::os::unix::process::CommandExt as _;
+
+        // Both a terminal-style Ctrl-C to the whole process group and a
+        // SIGINT addressed only to Locket (forwarded because stdin is not a TTY).
+        for whole_group in [true, false] {
+            let project = tempdir()?;
+            let root = project.path().canonicalize()?;
+            let mut fixture = TestCommand::new(std::env::current_exe()?);
+            fixture
+                .args(["--exact", "tests::run_supervision::unix::run_signal_fixture", "--nocapture"])
+                .env(SIGNAL_FIXTURE_ROOT, &root)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if whole_group {
+                fixture.process_group(0);
+            }
+            let mut fixture = fixture.spawn()?;
+            let start = Instant::now();
+            while !root.join("ready").is_file() {
+                if fixture.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(30) {
+                    let _ignored = fixture.kill();
+                    let output = fixture.wait_with_output()?;
+                    return Err(format!(
+                        "fixture never started its child: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                    .into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pid = Pid::from_child(&fixture);
+            if whole_group {
+                kill_process_group(pid, Signal::INT)?;
+            } else {
+                kill_process(pid, Signal::INT)?;
+            }
+            let interrupted_at = Instant::now();
+            while fixture.try_wait()?.is_none() {
+                if interrupted_at.elapsed() > Duration::from_secs(10) {
+                    let _ignored = fixture.kill();
+                    return Err("locket run did not finish after SIGINT".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let output = fixture.wait_with_output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            assert_eq!(fs::read_to_string(root.join("fixture-exit"))?, "130");
+            let (status, metadata) = last_run_policy(&root)?;
+            // Interrupted well before the 15 s threshold, so not verified.
+            assert_eq!(status, "FAILED", "{metadata}");
+            assert_eq!(metadata["ended_by"], "interrupt");
+            assert_eq!(metadata["ready_after_ms"], 15_000);
+            assert!(
+                metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 15_000),
+                "{metadata}"
+            );
+        }
+        Ok(())
+    }
+
+    fn import_json(
+        context: &RuntimeContext,
+        args: &[&str],
+    ) -> Result<(u8, serde_json::Value), Box<dyn std::error::Error>> {
+        let mut output = Vec::new();
+        let cli = Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?;
+        let code = run_with_context(cli, context, &mut output)?;
+        Ok((code, serde_json::from_slice(&output)?))
+    }
+
+    #[test]
+    fn import_verify_for_archives_after_a_server_stays_up() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // A server that stays up, one that crashes early, and one whose
+        // leader crashes while a background process keeps the output open.
+        for (script, verified) in [
+            ("test -n \"$TOKEN\" || exit 2; touch started; exec /bin/sleep 30", true),
+            ("touch started; /bin/sleep 0.3; exit 1", false),
+            ("touch started; /bin/sleep 30 & exit 1", false),
+        ] {
+            let project = tempdir()?;
+            let context = test_context(&project);
+            let source = project.path().join(".env");
+            fs::write(&source, "TOKEN=verify-for-import-fixture\n")?;
+            init_with_policy(&context, script)?;
+            locket(&context, &["policy", "require", "serve", "TOKEN"])?;
+            let args = [
+                "import",
+                ".env",
+                "--archive",
+                "backups",
+                "--json",
+                "--verify-policy",
+                "serve",
+                "--verify-for",
+                "2s",
+            ];
+            let start = Instant::now();
+            let (code, report) = import_json(&context, &args)?;
+            assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+            assert!(project.path().join("started").is_file(), "{script}");
+            let (status, metadata) = last_run_policy(project.path())?;
+            if verified {
+                assert_eq!(code, 0, "{report}");
+                assert_eq!(report["verify_policy_status"], "passed");
+                assert_eq!(report["delete_env"], "archived");
+                assert!(!source.exists());
+                assert_eq!(status, "SUCCESS");
+                assert_eq!(metadata["ended_by"], "deadline");
+            } else {
+                assert_eq!(code, 1, "{script}: {report}");
+                assert_eq!(report["verify_policy_status"], "failed");
+                assert_eq!(report["verify_policy_exit_code"], 1);
+                assert_eq!(report["delete_env"], "kept");
+                assert!(source.is_file());
+                assert_eq!(status, "FAILED");
+                assert_eq!(metadata["ended_by"], "exit", "{script}");
+            }
+        }
+        Ok(())
+    }
+}

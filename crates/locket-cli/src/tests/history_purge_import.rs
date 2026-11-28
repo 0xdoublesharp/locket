@@ -1999,7 +1999,7 @@ fn import_verify_policy_timeout_keeps_source_and_reports_import()
             run_env_command(&context, &[args.as_slice(), extra_args].concat(), &[canary])?;
         assert!(start.elapsed() < Duration::from_secs(6), "verification exceeded its timeout");
         assert_ne!(code, 0);
-        let message = "verify policy 'check' timed out after 1s; use a finite check policy such as test, typecheck, or build instead of a long-running server";
+        let message = "verify policy 'check' timed out after 1s; use a finite check policy such as test, typecheck, or build, or pass --verify-for for a long-running server";
         if extra_args.contains(&"--json") {
             let report: serde_json::Value = serde_json::from_str(&output)?;
             assert_eq!(report["imported_names"], serde_json::json!(["TOKEN"]));

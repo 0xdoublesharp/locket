@@ -1,5 +1,6 @@
 //! Execution commands: exec, run, env, compose.
 
+pub(crate) mod child_signals;
 pub mod compose;
 pub mod docker;
 mod docker_context;

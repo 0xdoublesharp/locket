@@ -28,6 +28,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use super::child_signals::{ChildSignal, ChildSignalWatch, SignalTarget, send_signal};
 use crate::commands::agent::{ensure_agent_running_for_execution, request_project_status_snapshot};
 use crate::commands::config::spec::{config_get_value, read_user_config};
 use crate::commands::policy::{
@@ -99,11 +100,160 @@ struct RunPolicyGrant {
 
 /// Result of a runtime child execution.
 pub struct RuntimeExecutionOutcome {
-    /// Child exit status.
-    pub status: ExitStatus,
+    /// Child exit status, or the error from waiting for it.
+    status: io::Result<ExitStatus>,
+    /// Failure after the child ran (session bookkeeping or output redaction).
+    /// Reported only after the run's audit row is written.
+    deferred_error: Option<CliError>,
     /// Metadata-only grant fields when a policy run issued a live grant.
     pub run_policy_grant: Option<RunPolicyGrantMetadata>,
-    timed_out: bool,
+    ended_by: EndedBy,
+    uptime: Duration,
+}
+
+impl RuntimeExecutionOutcome {
+    fn exit_code(&self) -> Option<i32> {
+        self.status.as_ref().ok().and_then(ExitStatus::code)
+    }
+
+    /// Whether the run counts as verified under the uptime rule.
+    fn verified(&self, ready_after: Option<Duration>) -> bool {
+        self.status.as_ref().is_ok_and(|status| {
+            run_verified(self.ended_by, status.success(), self.uptime, ready_after)
+        })
+    }
+
+    fn into_status(self) -> Result<ExitStatus, CliError> {
+        let status = self.status?;
+        self.deferred_error.map_or(Ok(status), Err)
+    }
+}
+
+/// How a supervised child run ended, recorded as `ended_by` in `RUN_POLICY`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EndedBy {
+    /// The child exited on its own.
+    Exit,
+    /// Locket received `SIGINT` or `SIGTERM`, or the child exited with 130 or 143.
+    Interrupt,
+    /// Locket stopped the child at its `--verify-for` deadline.
+    Deadline,
+    /// A finite verification policy exceeded `--verify-timeout`.
+    Timeout,
+}
+
+impl EndedBy {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exit => "exit",
+            Self::Interrupt => "interrupt",
+            Self::Deadline => "deadline",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+/// How long an interactive run must stay up before an interrupt counts as a
+/// verified run (D1 uptime rule).
+pub(crate) const DEFAULT_READY_AFTER: Duration = Duration::from_secs(15);
+
+/// Grace period between the `--verify-for` interrupt and `SIGKILL`.
+const VERIFY_FOR_KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// Scores a run: a child that exits on its own must exit 0. A run that was
+/// interrupted or stopped at its deadline passes only after staying up for
+/// `ready_after`, whatever its exit status, so a server that exits cleanly on
+/// an early Ctrl-C still fails. Timeouts never pass.
+pub(crate) fn run_verified(
+    ended_by: EndedBy,
+    exit_success: bool,
+    uptime: Duration,
+    ready_after: Option<Duration>,
+) -> bool {
+    match ended_by {
+        EndedBy::Exit => exit_success,
+        EndedBy::Interrupt | EndedBy::Deadline => {
+            ready_after.is_some_and(|ready_after| uptime >= ready_after)
+        }
+        EndedBy::Timeout => false,
+    }
+}
+
+/// Classifies how a child ended. `limit_reached` means Locket's deadline
+/// fired while the child was still running; `interrupted` means Locket
+/// received `SIGINT` or `SIGTERM` before the child ended.
+pub(crate) fn classify_child_end(
+    limit: Option<ChildLimit>,
+    limit_reached: bool,
+    interrupted: bool,
+    exit_code: Option<i32>,
+) -> EndedBy {
+    match limit {
+        Some(ChildLimit::Timeout(_)) if limit_reached => EndedBy::Timeout,
+        Some(ChildLimit::VerifyFor(_)) if limit_reached => EndedBy::Deadline,
+        _ if interrupted || matches!(exit_code, Some(130 | 143)) => EndedBy::Interrupt,
+        _ => EndedBy::Exit,
+    }
+}
+
+/// Deadline applied to a runtime child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChildLimit {
+    /// Finite check: kill the process group at the deadline; the run fails.
+    Timeout(Duration),
+    /// Service check: interrupt the child at the deadline, `SIGKILL` it after
+    /// a grace period, and score the run by its uptime.
+    VerifyFor(Duration),
+}
+
+impl ChildLimit {
+    const fn duration(self) -> Duration {
+        match self {
+            Self::Timeout(duration) | Self::VerifyFor(duration) => duration,
+        }
+    }
+
+    /// Uptime that makes an interrupted or stopped run count as verified.
+    const fn ready_after(limit: Option<Self>) -> Option<Duration> {
+        match limit {
+            None => Some(DEFAULT_READY_AFTER),
+            Some(Self::VerifyFor(duration)) => Some(duration),
+            Some(Self::Timeout(_)) => None,
+        }
+    }
+}
+
+/// How `run_policy_status` loads the policy and bounds the child.
+#[derive(Clone, Copy, Debug)]
+struct RunMode {
+    /// Import verification: load an approved policy without prompting and
+    /// require the vault to be unlocked already.
+    verification: bool,
+    limit: Option<ChildLimit>,
+}
+
+/// Process supervision for one runtime child.
+#[derive(Default)]
+struct ChildSupervision<'a> {
+    limit: Option<ChildLimit>,
+    signals: Option<&'a ChildSignalWatch>,
+}
+
+impl ChildSupervision<'_> {
+    /// Bounded children lead their own process group so the deadline signal
+    /// reaches every descendant, such as the server behind `npm run dev`.
+    const fn own_process_group(&self) -> bool {
+        self.limit.is_some()
+    }
+}
+
+/// Outcome of a policy run after its audit row is written.
+pub(in crate::commands) struct PolicyRun {
+    pub(in crate::commands) status: ExitStatus,
+    pub(in crate::commands) verified: bool,
+    pub(in crate::commands) ended_by: EndedBy,
+    pub(in crate::commands) uptime: Duration,
+    ready_after: Option<Duration>,
 }
 
 pub(in crate::commands) enum VerificationPolicyError {
@@ -372,14 +522,54 @@ pub fn run_command_with_diagnostics(
     run_args: &RunArgs,
 ) -> Result<(), CliError> {
     let resolved = require_project(context)?;
-    let status =
-        run_policy_status(context, output, diagnostics, &resolved, run_args, io::stdout(), None)?
-            .status;
-    if status.success() {
+    let mode = RunMode { verification: false, limit: run_args.verify_for.map(ChildLimit::VerifyFor) };
+    let run = run_policy_status(context, output, diagnostics, &resolved, run_args, io::stdout(), mode)?;
+    if run.ended_by != EndedBy::Exit {
+        write_run_verdict(diagnostics, &run)?;
+    }
+    if run.status.success() || (run.verified && run.ended_by == EndedBy::Deadline) {
         return Ok(());
     }
-    writeln!(output, "child exited with status {status}")?;
-    Err(child_exit_error(status))
+    writeln!(output, "child exited with status {}", run.status)?;
+    Err(run_exit_error(run.status))
+}
+
+/// Reports how an interrupted or deadline-stopped run was scored.
+fn write_run_verdict(diagnostics: &mut impl Write, run: &PolicyRun) -> io::Result<()> {
+    let uptime = run.uptime.as_secs();
+    let ended_by = run.ended_by.as_str();
+    match run.ready_after {
+        Some(ready_after) if run.verified => writeln!(
+            diagnostics,
+            "run verified: ended_by={ended_by}, stayed up {uptime}s (needed {}s)",
+            ready_after.as_secs()
+        ),
+        Some(ready_after) => writeln!(
+            diagnostics,
+            "run not verified: ended_by={ended_by} after {uptime}s; it must stay up at least {}s",
+            ready_after.as_secs()
+        ),
+        None => writeln!(diagnostics, "run not verified: ended_by={ended_by} after {uptime}s"),
+    }
+}
+
+/// Exit error for a failed child. A child killed by a signal maps to the
+/// shell convention `128 + signal`.
+fn run_exit_error(status: ExitStatus) -> CliError {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(code) = status.signal().and_then(|signal| u8::try_from(128 + signal).ok()) {
+            return CliError::ChildExit(code);
+        }
+    }
+    child_exit_error(status)
+}
+
+/// Result of an import verification run.
+pub(in crate::commands) struct VerificationRun {
+    pub(in crate::commands) status: ExitStatus,
+    pub(in crate::commands) verified: bool,
 }
 
 /// Runs a saved policy for import verification, keeping child output off stdout.
@@ -387,33 +577,39 @@ pub(in crate::commands) fn run_verification_policy(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
     policy_name: &str,
-    timeout: Duration,
-) -> Result<ExitStatus, VerificationPolicyError> {
+    limit: ChildLimit,
+) -> Result<VerificationRun, VerificationPolicyError> {
     let args = RunArgs {
         policy: policy_name.to_owned(),
         output_redaction: crate::OutputRedactionArgs { redact_output: true, ..Default::default() },
         ..Default::default()
     };
-    let outcome = run_policy_status(
+    let run = run_policy_status(
         context,
         &mut io::stderr(),
         &mut io::stderr(),
         resolved,
         &args,
         io::stderr(),
-        Some(timeout),
+        RunMode { verification: true, limit: Some(limit) },
     )
     .map_err(VerificationPolicyError::Failed)?;
-    if outcome.timed_out {
-        return Err(VerificationPolicyError::TimedOut(typed_cli_error(
+    match run.ended_by {
+        EndedBy::Timeout => Err(VerificationPolicyError::TimedOut(typed_cli_error(
             LocketError::PolicyValidationIncomplete,
             format!(
-                "verify policy '{policy_name}' timed out after {}s; use a finite check policy such as test, typecheck, or build instead of a long-running server",
-                timeout.as_secs(),
+                "verify policy '{policy_name}' timed out after {}s; use a finite check policy such as test, typecheck, or build, or pass --verify-for for a long-running server",
+                limit.duration().as_secs(),
             ),
-        )));
+        ))),
+        EndedBy::Interrupt if !run.verified && run.status.success() => {
+            Err(VerificationPolicyError::Failed(typed_cli_error(
+                LocketError::PolicyValidationIncomplete,
+                format!("verify policy '{policy_name}' was interrupted before it finished"),
+            )))
+        }
+        _ => Ok(VerificationRun { status: run.status, verified: run.verified }),
     }
-    Ok(outcome.status)
 }
 
 fn run_policy_status(
@@ -423,11 +619,11 @@ fn run_policy_status(
     resolved: &ResolvedProject,
     run_args: &RunArgs,
     child_stdout: impl Write + Send,
-    timeout: Option<Duration>,
-) -> Result<RuntimeExecutionOutcome, CliError> {
+    mode: RunMode,
+) -> Result<PolicyRun, CliError> {
     let mut store = open_store(context)?;
     ensure_trusted_project_root(&store, resolved)?;
-    let approved = if timeout.is_some() {
+    let approved = if mode.verification {
         load_command_policy_or_audit_denial(context, &mut store, resolved, &run_args.policy)?
     } else {
         resolve_run_policy(context, output, &mut store, resolved, run_args)?
@@ -462,7 +658,7 @@ fn run_policy_status(
         approved.source.document.output_redaction,
         !run_args.egress_host.is_empty(),
     )?;
-    let vault_access = if timeout.is_some() {
+    let vault_access = if mode.verification {
         require_verification_vault_unlocked(context, &profile.project_id)
     } else {
         Ok(())
@@ -481,6 +677,11 @@ fn run_policy_status(
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
     let protection = RunProtection::configure(run_args, &mut prepared_policy, redaction)?;
+    let supervision = ChildSupervision { limit: mode.limit, signals: None };
+    // Catch Ctrl-C only once the child is about to start, so prompts above
+    // still end Locket. The watch lives until the audit row is written.
+    let forward_interrupt = supervision.own_process_group() || !io::stdin().is_terminal();
+    let signals = ChildSignalWatch::begin(forward_interrupt);
     let outcome = execute_runtime_child(
         context,
         &RuntimeExecutionRequest {
@@ -499,11 +700,12 @@ fn run_policy_status(
         },
         protection,
         child_stdout,
-        timeout,
+        ChildSupervision { signals: Some(&signals), ..supervision },
     )?;
-    let status = outcome.status;
-    let audit_status = if status.success() && !outcome.timed_out { "SUCCESS" } else { "FAILED" };
-    write_runtime_policy_audit_if_available(
+    let ready_after = ChildLimit::ready_after(mode.limit);
+    let verified = outcome.verified(ready_after);
+    let audit_status = if verified { "SUCCESS" } else { "FAILED" };
+    let audit = write_runtime_policy_audit_if_available(
         context,
         &mut store,
         resolved,
@@ -512,13 +714,23 @@ fn run_policy_status(
         audit_status,
         &prepared_policy.selections,
         &prepared_policy.external_env_names,
-        status.code(),
+        outcome.exit_code(),
         confirmation_source,
         user_verification.as_ref(),
         outcome.run_policy_grant.as_ref(),
         insecure_argv,
-    )?;
-    Ok(outcome)
+        Some(&crate::RunEndAudit {
+            ended_by: outcome.ended_by.as_str(),
+            uptime: outcome.uptime,
+            ready_after,
+        }),
+    );
+    drop(signals);
+    let ended_by = outcome.ended_by;
+    let uptime = outcome.uptime;
+    let status = outcome.into_status()?;
+    audit?;
+    Ok(PolicyRun { status, verified, ended_by, uptime, ready_after })
 }
 
 fn authorize_run_invocation(
@@ -2267,8 +2479,14 @@ pub(super) fn execute_exec_child(
 ) -> Result<ExitStatus, CliError> {
     if !request.secret_names.is_empty() {
         let protection = redactor.map(|redactor| RunProtection { redactor, broker: None });
-        return execute_runtime_child(context, request, protection, io::stdout(), None)
-            .map(|outcome| outcome.status);
+        return execute_runtime_child(
+            context,
+            request,
+            protection,
+            io::stdout(),
+            ChildSupervision::default(),
+        )?
+        .into_status();
     }
     let mut command = request.prepared.command();
     if let Some(current_dir) = request.current_dir {
@@ -2290,7 +2508,7 @@ fn execute_runtime_child(
     request: &RuntimeExecutionRequest<'_>,
     protection: Option<RunProtection>,
     child_stdout: impl Write + Send,
-    timeout: Option<Duration>,
+    supervision: ChildSupervision<'_>,
 ) -> Result<RuntimeExecutionOutcome, CliError> {
     let started_at = now_unix_nanos()?;
     let session_id = SessionId::generate()
@@ -2305,10 +2523,16 @@ fn execute_runtime_child(
     if protection.is_some() {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
+    let own_group = supervision.own_process_group();
     #[cfg(unix)]
-    if timeout.is_some() {
+    if own_group {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
+        // A background process group that reads the terminal would stop on
+        // SIGTTIN and look alive until the deadline.
+        if io::stdin().is_terminal() {
+            command.stdin(Stdio::null());
+        }
     }
     let run_policy_grant = request
         .run_policy_grant
@@ -2325,7 +2549,12 @@ fn execute_runtime_child(
             return Err(error);
         }
     };
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let spawned_at = Instant::now();
+    let target = SignalTarget { pid: child.id(), group: cfg!(unix) && own_group };
+    if let Some(signals) = supervision.signals {
+        signals.attach(target);
+    }
+    let limit = supervision.limit.map(|limit| (limit, spawned_at + limit.duration()));
     drop(command);
     let process_id = child.id();
     let session = RuntimeSessionRecord {
@@ -2345,19 +2574,21 @@ fn execute_runtime_child(
 
     if let Err(error) = request.store.insert_runtime_session(&session) {
         revoke_run_policy_grant(context, run_policy_grant.as_ref());
-        if deadline.is_some() {
-            terminate_timed_child(&mut child);
-        } else {
-            let _ignored = child.kill();
-        }
+        kill_runtime_child(&mut child, target);
         let _ignored = child.wait();
+        if let Some(signals) = supervision.signals {
+            signals.finish();
+        }
         return Err(error.into());
     }
 
     let (redactor, broker) = protection
         .map_or((None, None), |protection| (Some(protection.redactor), protection.broker));
-    let (status, redaction, timed_out) =
-        wait_for_runtime_child(&mut child, child_stdout, redactor, deadline);
+    let waited = wait_for_runtime_child(&mut child, child_stdout, redactor, limit, target);
+    let interrupted = supervision.signals.is_some_and(ChildSignalWatch::interrupted);
+    if let Some(signals) = supervision.signals {
+        signals.finish();
+    }
     let blocked = broker.map_or(0, |broker| {
         broker
             .shutdown()
@@ -2366,39 +2597,54 @@ fn execute_runtime_child(
             .count()
     });
     revoke_run_policy_grant(context, run_policy_grant.as_ref());
-    let status = status?;
-    request.store.mark_runtime_session_completed(
-        &session.id,
-        now_unix_nanos()?,
-        status.code(),
-        None,
-    )?;
-    if !timed_out {
-        redaction?;
-    }
+    let exit_code = waited.status.as_ref().ok().and_then(ExitStatus::code);
+    let ended_by =
+        classify_child_end(supervision.limit, waited.limit_reached, interrupted, exit_code);
+    let completion = now_unix_nanos().and_then(|ended_at| {
+        Ok(request.store.mark_runtime_session_completed(&session.id, ended_at, exit_code, None)?)
+    });
+    // A child stopped at a deadline can leave a reader with a broken pipe.
+    let redaction = if matches!(ended_by, EndedBy::Timeout | EndedBy::Deadline) {
+        Ok(())
+    } else {
+        waited.redaction
+    };
     if blocked > 0 {
         let _ignored =
             writeln!(io::stderr(), "warning: Locket blocked {blocked} egress request(s)");
     }
     Ok(RuntimeExecutionOutcome {
-        status,
+        status: waited.status,
+        deferred_error: completion.err().or_else(|| redaction.err().map(CliError::from)),
         run_policy_grant: run_policy_grant.map(|grant| grant.metadata),
-        timed_out,
+        ended_by,
+        uptime: waited.exited_at.saturating_duration_since(spawned_at),
     })
+}
+
+struct ChildWait {
+    status: io::Result<ExitStatus>,
+    redaction: io::Result<()>,
+    /// Locket's deadline fired while the child was still running.
+    limit_reached: bool,
+    /// When the child was first seen to have exited.
+    exited_at: Instant,
 }
 
 fn wait_for_runtime_child(
     child: &mut Child,
     child_stdout: impl Write + Send,
     redactor: Option<StreamingRedactorConfig>,
-    deadline: Option<Instant>,
-) -> (io::Result<ExitStatus>, io::Result<()>, bool) {
-    if let Some(deadline) = deadline {
+    limit: Option<(ChildLimit, Instant)>,
+    target: SignalTarget,
+) -> ChildWait {
+    if let Some(limit) = limit {
         return if let Some(redactor) = redactor {
-            wait_with_timed_redaction(child, child_stdout, redactor, deadline)
+            wait_with_timed_redaction(child, child_stdout, redactor, limit, target)
         } else {
-            let (status, timed_out) = wait_for_timed_child(child, deadline, || true);
-            (status, Ok(()), timed_out)
+            let (status, limit_reached, exited_at) =
+                wait_for_timed_child(child, limit, target, || true);
+            ChildWait { status, redaction: Ok(()), limit_reached, exited_at }
         };
     }
     let redaction = redactor.map_or(Ok(()), |redactor| {
@@ -2407,15 +2653,17 @@ fn wait_for_runtime_child(
     if redaction.is_err() {
         let _ignored = child.kill();
     }
-    (child.wait(), redaction, false)
+    let status = child.wait();
+    ChildWait { status, redaction, limit_reached: false, exited_at: Instant::now() }
 }
 
 fn wait_with_timed_redaction(
     child: &mut Child,
     child_stdout: impl Write + Send,
     redactor: StreamingRedactorConfig,
-    deadline: Instant,
-) -> (io::Result<ExitStatus>, io::Result<()>, bool) {
+    limit: (ChildLimit, Instant),
+    target: SignalTarget,
+) -> ChildWait {
     thread::scope(|scope| {
         let mut stdout_worker = None;
         let mut stderr_worker = None;
@@ -2433,21 +2681,21 @@ fn wait_with_timed_redaction(
             })?);
             Ok(())
         })();
-        let (status, timed_out) = if start_readers.is_ok() {
-            wait_for_timed_child(child, deadline, || {
+        let (status, limit_reached, exited_at) = if start_readers.is_ok() {
+            wait_for_timed_child(child, limit, target, || {
                 stdout_worker.as_ref().is_some_and(thread::ScopedJoinHandle::is_finished)
                     && stderr_worker.as_ref().is_some_and(thread::ScopedJoinHandle::is_finished)
             })
         } else {
-            terminate_timed_child(child);
-            (child.wait(), false)
+            kill_runtime_child(child, target);
+            (child.wait(), false, Instant::now())
         };
         let mut redaction = start_readers;
         for worker in [stdout_worker, stderr_worker].into_iter().flatten() {
             let result = worker.join().map_err(|_| io::Error::other("redaction worker failed"));
             redaction = redaction.and_then(|()| result.flatten());
         }
-        (status, redaction, timed_out)
+        ChildWait { status, redaction, limit_reached, exited_at }
     })
 }
 
@@ -2468,41 +2716,101 @@ fn redact_verification_stream(
     }
 }
 
+/// Waits for a bounded child. Returns its status, whether the deadline fired
+/// while it was still running, and when it was first seen to have exited.
+///
+/// For [`ChildLimit::Timeout`] the deadline counts whenever output is still
+/// open, as before. For [`ChildLimit::VerifyFor`] a child that exited before
+/// the deadline is scored by its own exit even when a descendant still holds
+/// an output pipe.
 fn wait_for_timed_child(
     child: &mut Child,
-    deadline: Instant,
+    (limit, deadline): (ChildLimit, Instant),
+    target: SignalTarget,
     output_finished: impl Fn() -> bool,
-) -> (io::Result<ExitStatus>, bool) {
+) -> (io::Result<ExitStatus>, bool, Instant) {
+    let mut exited_at = None;
+    let mut kill_at = None;
     loop {
+        if exited_at.is_none() && child_has_exited(child) {
+            exited_at = Some(Instant::now());
+        }
+        let limit_reached = |now: Instant| match limit {
+            ChildLimit::Timeout(_) => now >= deadline,
+            ChildLimit::VerifyFor(_) => exited_at.is_none_or(|exited| exited >= deadline),
+        };
         // Keep the process group ID reserved while descendants can hold either pipe open.
         if output_finished() {
             match child.try_wait() {
-                Ok(Some(status)) => return (Ok(status), false),
+                Ok(Some(status)) => {
+                    let now = Instant::now();
+                    let reached = kill_at.is_some() && limit_reached(now);
+                    return (Ok(status), reached, exited_at.unwrap_or(now));
+                }
                 Ok(None) => {}
                 Err(error) => {
-                    terminate_timed_child(child);
+                    kill_runtime_child(child, target);
                     let _ignored = child.wait();
-                    return (Err(error), false);
+                    return (Err(error), false, Instant::now());
                 }
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            terminate_timed_child(child);
-            return (child.wait(), true);
+        let now = Instant::now();
+        match (limit, kill_at) {
+            (ChildLimit::Timeout(_), _) if now >= deadline => {
+                kill_runtime_child(child, target);
+                let status = child.wait();
+                let now = Instant::now();
+                return (status, true, exited_at.unwrap_or(now));
+            }
+            (ChildLimit::VerifyFor(_), None) if now >= deadline => {
+                if !interrupt_runtime_child(target) {
+                    kill_runtime_child(child, target);
+                }
+                kill_at = Some(now + VERIFY_FOR_KILL_GRACE);
+            }
+            (ChildLimit::VerifyFor(_), Some(kill_at)) if now >= kill_at => {
+                kill_runtime_child(child, target);
+                let status = child.wait();
+                let now = Instant::now();
+                return (status, limit_reached(now), exited_at.unwrap_or(now));
+            }
+            _ => {}
         }
-        thread::sleep(remaining.min(Duration::from_millis(10)));
+        let next = kill_at.unwrap_or(deadline);
+        thread::sleep(next.saturating_duration_since(now).min(Duration::from_millis(10)));
     }
 }
 
-fn terminate_timed_child(child: &mut Child) {
+/// Reports whether the child has exited without reaping it, so its process
+/// group ID stays reserved.
+fn child_has_exited(child: &Child) -> bool {
     #[cfg(unix)]
-    if rustix::process::kill_process_group(
-        rustix::process::Pid::from_child(child),
-        rustix::process::Signal::KILL,
-    )
-    .is_ok()
     {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        matches!(
+            waitid(
+                WaitId::Pid(Pid::from_child(child)),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ),
+            Ok(Some(_))
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child;
+        false
+    }
+}
+
+/// Sends the `--verify-for` interrupt. Returns false where there is no
+/// interrupt to send (Windows), and the caller terminates the child instead.
+fn interrupt_runtime_child(target: SignalTarget) -> bool {
+    cfg!(unix) && send_signal(target, ChildSignal::Interrupt)
+}
+
+fn kill_runtime_child(child: &mut Child, target: SignalTarget) {
+    if target.group && send_signal(target, ChildSignal::Kill) {
         return;
     }
     let _ignored = child.kill();
