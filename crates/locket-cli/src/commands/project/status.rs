@@ -1455,6 +1455,10 @@ pub fn fleet_status_text(
 }
 
 #[cfg(test)]
+#[path = "status_formal_tests.rs"]
+mod formal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         FleetEnvFile, NON_RUNNABLE_PROFILE_NAMES, ReadyBy, file_ready_by, glob_segment_matches,

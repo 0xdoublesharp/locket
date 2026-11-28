@@ -140,4 +140,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all fifteen TLC models, three negative canaries, and all thirteen Lean modules.\n'
+printf 'Formal checks passed for all fifteen TLC models, three negative canaries, and all sixteen Lean modules.\n'

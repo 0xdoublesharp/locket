@@ -3292,6 +3292,10 @@ pub fn write_configuration_warnings(
 }
 
 #[cfg(test)]
+#[path = "run_formal_tests.rs"]
+mod formal_tests;
+
+#[cfg(test)]
 mod approval_tests {
     use clap::Parser;
     use std::collections::VecDeque;

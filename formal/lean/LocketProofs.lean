@@ -11,3 +11,6 @@ import LocketProofs.DotenvMetadataNonInterference
 import LocketProofs.PrivacyModeNonInterference
 import LocketProofs.MigrationSafety
 import LocketProofs.PolicyAndProfileSafety
+import LocketProofs.FleetReadiness
+import LocketProofs.RunScoring
+import LocketProofs.MasterKeyPruneSafety
