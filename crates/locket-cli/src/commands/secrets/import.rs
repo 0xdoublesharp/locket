@@ -1175,19 +1175,33 @@ fn finalize_archive_action(
 
 /// Puts an archived source back after its `SUCCESS` row failed, without
 /// replacing a file created at `path` meanwhile.
+///
+/// The copy goes to a sibling temporary file that is synced and then
+/// hard-linked into place, so `path` either appears whole or not at all. The
+/// temporary name is not an env file name, and it is removed either way.
 fn restore_archived_source(staged: &Path, path: &Path, original: &fs::Metadata) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    let (directory, _) = input_parent(path).map_err(io::Error::other)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".locket-restore-").suffix(".tmp").rand_bytes(12);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        options.mode(original.permissions().mode() & 0o777);
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(original.permissions().mode() & 0o777));
     }
     #[cfg(not(unix))]
     let _ = original;
-    let mut restored = options.open(path)?;
-    io::copy(&mut fs::File::open(staged)?, &mut restored)?;
-    restored.sync_all()
+    let mut restored = builder.tempfile_in(directory)?;
+    io::copy(&mut fs::File::open(staged)?, restored.as_file_mut())?;
+    #[cfg(test)]
+    if archive_test_seam::fail_restore() {
+        return Err(io::Error::other("fixture restore failure"));
+    }
+    restored.as_file().sync_all()?;
+    fs::hard_link(restored.path(), path)?;
+    drop(restored);
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 /// Removes the copied dotenv source, unless it changed since it was copied.
@@ -1222,6 +1236,16 @@ pub mod archive_test_seam {
     thread_local! {
         static AFTER_ROW: RefCell<Option<Hook>> = RefCell::new(None);
         static STOP_AFTER_PENDING: Cell<bool> = const { Cell::new(false) };
+        static FAIL_RESTORE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fails the next restore of an archived source after its copy.
+    pub fn set_fail_restore() {
+        FAIL_RESTORE.with(|fail| fail.set(true));
+    }
+
+    pub(super) fn fail_restore() -> bool {
+        FAIL_RESTORE.with(|fail| fail.replace(false))
     }
 
     /// Runs `hook` with the source path after the next archive copy, before
@@ -2652,4 +2676,38 @@ fn unquote_env_value(value: &str) -> String {
         }
     }
     value.to_owned()
+}
+
+#[cfg(all(test, unix))]
+mod restore_tests {
+    use std::fs;
+
+    use super::{archive_test_seam, restore_archived_source};
+
+    #[test]
+    fn a_restore_that_fails_mid_copy_leaves_no_partial_env_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let staged = workspace.path().join("archived-copy");
+        fs::write(&staged, "TOKEN=restore-fixture\n")?;
+        let original = fs::metadata(&staged)?;
+        let project = workspace.path().join("project");
+        fs::create_dir(&project)?;
+        let path = project.join(".env");
+
+        archive_test_seam::set_fail_restore();
+        assert!(restore_archived_source(&staged, &path, &original).is_err());
+        assert!(!path.exists(), "a partial .env was left behind");
+        assert_eq!(fs::read_dir(&project)?.count(), 0, "the temporary copy was left behind");
+
+        restore_archived_source(&staged, &path, &original)?;
+        assert_eq!(fs::read_to_string(&path)?, "TOKEN=restore-fixture\n");
+        assert_eq!(fs::read_dir(&project)?.count(), 1);
+        // A file created meanwhile is never replaced.
+        fs::write(&path, "NEW=1\n")?;
+        assert!(restore_archived_source(&staged, &path, &original).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "NEW=1\n");
+        assert_eq!(fs::read_dir(&project)?.count(), 1);
+        Ok(())
+    }
 }
