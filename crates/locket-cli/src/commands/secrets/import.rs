@@ -1465,9 +1465,9 @@ impl<'a> ImportPlanner<'a> {
                     ImportAction::Overwrite(Box::new(secret))
                 }
                 (None, Some(_)) => ImportAction::Skip,
+                // A local copy would shadow the Global Vault link.
                 (None, None)
-                    if self.options.archive.is_some()
-                        && !self.options.overwrite
+                    if !self.options.overwrite
                         && store
                             .resolve_active_secret_link(project_id, profile_id, name)?
                             .is_some() =>

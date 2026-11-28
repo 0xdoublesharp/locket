@@ -640,3 +640,18 @@ fn agent_routed_linked_verification_fails_closed_while_the_global_vault_is_locke
     assert_eq!(archived_files(&fixture.project.path().join("backups"))?, 0);
     Ok(())
 }
+
+#[test]
+fn local_import_skips_linked_names_like_the_agent() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture()?;
+    link_api_token(&fixture, &format!("API_TOKEN={LINKED_VALUE}\nDB_URL=agent-first-db\n"))?;
+
+    let (code, output) = run(&fixture.local, &["import", ".env", "--keep", "--json"])?;
+    assert_eq!(code, 0, "{output}");
+    assert!(!output.contains(LINKED_VALUE));
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["imported_names"], serde_json::json!(["DB_URL"]));
+    assert_eq!(report["skipped_names"], serde_json::json!(["API_TOKEN"]));
+    assert_eq!(api_token_state(&fixture)?, (false, true), "linked name must not be shadowed");
+    Ok(())
+}
