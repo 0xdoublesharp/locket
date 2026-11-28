@@ -296,7 +296,8 @@ fn keyring_store_round_trips_against_host_keychain() -> Result<(), PlatformError
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     );
-    let store = KeyringMasterKeyStore;
+    let data_dir = tempfile::tempdir()?;
+    let store = KeyringMasterKeyStore::in_data_dir(data_dir.path());
 
     assert!(matches!(store.load_master_key(&project_id), Err(PlatformError::MasterKeyNotFound)));
 
@@ -1149,6 +1150,7 @@ fn without_keyring_user_interaction_is_reentrant() {
 
 #[test]
 fn prune_verified_legacy_keys_deletes_only_verified_wrapped_entries() -> Result<(), PlatformError> {
+    use crate::LegacyKeychainMigration as _;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -1222,5 +1224,157 @@ fn prune_verified_legacy_keys_deletes_only_verified_wrapped_entries() -> Result<
     // lk_proj_a still loads via wrapped file; lk_proj_b still loads via untouched legacy entry.
     assert_eq!(*wrapped.load_master_key("lk_proj_a")?, key_a);
     assert_eq!(*wrapped.load_master_key("lk_proj_b")?, key_b);
+    Ok(())
+}
+
+#[derive(Default)]
+struct MapStore(std::sync::Mutex<std::collections::BTreeMap<String, zeroize::Zeroizing<[u8; KEY_LEN]>>>);
+
+impl MasterKeyStore for MapStore {
+    fn store_master_key(&self, id: &str, key: &[u8; KEY_LEN]) -> Result<(), PlatformError> {
+        self.0
+            .lock()
+            .map_err(|_| PlatformError::MemoryPoisoned)?
+            .insert(id.to_owned(), zeroize::Zeroizing::new(*key));
+        Ok(())
+    }
+    fn load_master_key(&self, id: &str) -> Result<zeroize::Zeroizing<[u8; KEY_LEN]>, PlatformError> {
+        self.0
+            .lock()
+            .map_err(|_| PlatformError::MemoryPoisoned)?
+            .get(id)
+            .cloned()
+            .ok_or(PlatformError::MasterKeyNotFound)
+    }
+    fn delete_master_key(&self, id: &str) -> Result<(), PlatformError> {
+        self.0.lock().map_err(|_| PlatformError::MemoryPoisoned)?.remove(id);
+        Ok(())
+    }
+}
+
+fn legacy_fixture(count: u8) -> Result<(MapStore, Vec<String>), PlatformError> {
+    let legacy = MapStore::default();
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let id = format!("lk_proj_legacy_{index:02}");
+        legacy.store_master_key(&id, &[index; KEY_LEN])?;
+        ids.push(id);
+    }
+    Ok((legacy, ids))
+}
+
+#[test]
+fn keychain_migrate_wraps_39_legacy_keys_with_one_root_create_and_is_idempotent()
+-> Result<(), PlatformError> {
+    use crate::{
+        KeychainAccessReport, LegacyKeyMigrationStatus, LegacyKeychainMigration as _,
+        with_cached_root_kek, with_keychain_access_report,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (legacy, ids) = legacy_fixture(39)?;
+    let store = super::WrappedMasterKeyStore::new(
+        dir.path().join("master-keys.v1.json"),
+        MapStore::default(),
+        legacy,
+    );
+
+    let (first, counts) = with_keychain_access_report(|| store.migrate_legacy_keys(&ids));
+    let first = first?;
+    assert_eq!(first.count(LegacyKeyMigrationStatus::Migrated), 39);
+    assert_eq!(counts.root_creates, 1);
+    assert_eq!(counts.legacy_reads, 39);
+    assert_eq!(counts.migrated, 39);
+    // The single root lookup that found no item, before the create.
+    assert_eq!(counts.root_reads, 1);
+    assert_eq!(store.wrapped_project_ids()?.len(), 39);
+
+    let (second, counts) = with_keychain_access_report(|| store.migrate_legacy_keys(&ids));
+    let second = second?;
+    assert_eq!(second.count(LegacyKeyMigrationStatus::AlreadyWrapped), 39);
+    assert_eq!(counts, KeychainAccessReport::default());
+
+    // After migration, loading every vault in one scope reads only the root item, once.
+    let (loaded, counts) = with_keychain_access_report(|| {
+        with_cached_root_kek(|| -> Result<(), PlatformError> {
+            for (index, id) in ids.iter().enumerate() {
+                let expected = u8::try_from(index).map_err(|_| PlatformError::InvalidMasterKey)?;
+                assert_eq!(*store.load_master_key(id)?, [expected; KEY_LEN]);
+            }
+            Ok(())
+        })
+    });
+    loaded?;
+    assert_eq!(counts, KeychainAccessReport { root_reads: 1, ..KeychainAccessReport::default() });
+    Ok(())
+}
+
+#[test]
+fn keychain_migrate_reports_missing_and_failed_items_without_writing_them()
+-> Result<(), PlatformError> {
+    use crate::{LegacyKeyMigrationStatus, LegacyKeychainMigration as _, with_keychain_access_report};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("master-keys.v1.json");
+    let (legacy, mut ids) = legacy_fixture(2)?;
+    ids.push("lk_proj_passphrase_only".to_owned());
+    ids.push(ids[0].clone());
+    let store = super::WrappedMasterKeyStore::new(path.clone(), MapStore::default(), legacy);
+    let (report, counts) = with_keychain_access_report(|| store.migrate_legacy_keys(&ids));
+    let report = report?;
+    assert_eq!(report.outcomes.len(), 3, "duplicates are migrated once");
+    assert_eq!(report.count(LegacyKeyMigrationStatus::Migrated), 2);
+    assert_eq!(report.outcomes[2].status, LegacyKeyMigrationStatus::MissingLegacy);
+    assert_eq!(counts.legacy_reads, 3);
+
+    // A refused legacy item is reported as failed and nothing is written for it.
+    let refusing = MockMasterKeyStore::default();
+    refusing.set_load_failure(Some(MockMasterKeyStoreFailure::KeyringInteractionRequired))?;
+    let other = super::WrappedMasterKeyStore::new(
+        dir.path().join("other.json"),
+        MapStore::default(),
+        refusing,
+    );
+    let report = other.migrate_legacy_keys(&["lk_proj_refused".to_owned()])?;
+    assert_eq!(report.outcomes[0].status, LegacyKeyMigrationStatus::Failed);
+    assert!(report.outcomes[0].detail.as_deref().is_some_and(|d| d.contains("interactive")));
+    assert!(other.wrapped_project_ids()?.is_empty());
+
+    // A missing root item with existing wrapped entries is an error, not a new root.
+    let orphaned = super::WrappedMasterKeyStore::new(path, MapStore::default(), MapStore::default());
+    assert!(matches!(
+        orphaned.migrate_legacy_keys(&["lk_proj_new".to_owned()]),
+        Err(PlatformError::MasterKeyNotFound)
+    ));
+    Ok(())
+}
+
+#[test]
+fn keychain_access_scopes_nest_and_ignore_unscoped_calls() -> Result<(), PlatformError> {
+    use crate::{KeychainAccessReport, with_keychain_access_report};
+
+    let dir = tempfile::tempdir()?;
+    let (legacy, ids) = legacy_fixture(2)?;
+    let store = super::WrappedMasterKeyStore::new(
+        dir.path().join("master-keys.v1.json"),
+        MapStore::default(),
+        legacy,
+    );
+    // Unscoped: lazy migration of the first vault is not counted anywhere.
+    store.load_master_key(&ids[0])?;
+    let ((inner, inner_counts), outer_counts) = with_keychain_access_report(|| {
+        with_keychain_access_report(|| store.load_master_key(&ids[1]).map(|_| ()))
+    });
+    inner?;
+    // Legacy read, then the root read that wraps the migrated copy.
+    let expected = KeychainAccessReport {
+        root_reads: 1,
+        root_creates: 0,
+        legacy_reads: 1,
+        migrated: 1,
+    };
+    assert_eq!(inner_counts, expected);
+    assert_eq!(outer_counts, expected);
+    assert_eq!(expected.reads(), 2);
     Ok(())
 }

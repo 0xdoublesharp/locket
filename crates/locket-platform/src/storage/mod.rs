@@ -3,6 +3,7 @@ pub mod automation_client_key;
 pub mod clipboard;
 pub mod device_private_key;
 pub mod fs_helpers;
+pub mod keychain_access;
 pub mod locked_vault_audit;
 pub mod master_key;
 pub mod passphrase;

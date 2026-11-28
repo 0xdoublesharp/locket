@@ -1,11 +1,11 @@
 //! Master-key store trait and OS keyring / in-memory implementations.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use data_encoding::BASE64URL_NOPAD;
 use keyring_core::Entry;
@@ -19,12 +19,16 @@ use zeroize::Zeroizing;
 use crate::LocketInstance;
 use crate::error::PlatformError;
 use crate::storage::fs_helpers::write_user_only_file;
+use crate::storage::keychain_access::{CountingKeychainStore, KeychainItem, record_keychain_access};
 
 const MASTER_KEY_ACCOUNT_PREFIX: &str = "master:";
 const ROOT_KEK_ACCOUNT: &str = "root:local-v1";
 const ROOT_WRAP_AAD_PREFIX: &[u8] = b"locket-root-master-wrap-v1";
 const ROOT_WRAP_SCHEMA_V1: u16 = 1;
-const WRAPPED_MASTER_KEYS_FILE: &str = "master-keys.v1.json";
+/// File name of the wrapped project master keys, stored beside `store.db`.
+pub const WRAPPED_MASTER_KEYS_FILE: &str = "master-keys.v1.json";
+/// Name of the single OS Keychain item that wraps every local project master key.
+pub const ROOT_KEK_ITEM: &str = ROOT_KEK_ACCOUNT;
 
 static WRAPPED_KEYS_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -83,16 +87,6 @@ struct WrappedMasterKeyFile {
 struct WrappedMasterKeyRecord {
     nonce: String,
     ciphertext: String,
-}
-
-fn wrapped_keys_file_path() -> Option<PathBuf> {
-    if let Some(override_path) = std::env::var_os("LOCKET_WRAPPED_KEYS_FILE")
-        && !override_path.is_empty()
-    {
-        return Some(PathBuf::from(override_path));
-    }
-    let dirs = LocketInstance::current().project_dirs()?;
-    Some(dirs.data_local_dir().join(WRAPPED_MASTER_KEYS_FILE))
 }
 
 fn read_wrapped_file(path: &Path) -> Result<WrappedMasterKeyFile, PlatformError> {
@@ -155,10 +149,14 @@ fn unwrap_project_key(
 
 /// Testable single-root wrapped master-key store backed by an arbitrary root KEK
 /// loader/creator, a `master-keys.v1.json` file, and an optional legacy fallback.
+///
+/// Both Keychain stores are wrapped in a [`CountingKeychainStore`], so every
+/// root or legacy Keychain call is recorded in the active
+/// [`crate::with_keychain_access_report`] scope.
 pub struct WrappedMasterKeyStore<R, L> {
     file_path: PathBuf,
-    root_store: R,
-    legacy_store: L,
+    root_store: CountingKeychainStore<R>,
+    legacy_store: CountingKeychainStore<L>,
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
@@ -166,7 +164,25 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     /// the single `"root:local-v1"` key and `legacy_store` for pre-0.3.18 fallback.
     #[must_use]
     pub const fn new(file_path: PathBuf, root_store: R, legacy_store: L) -> Self {
-        Self { file_path, root_store, legacy_store }
+        Self {
+            file_path,
+            root_store: CountingKeychainStore::new(root_store, KeychainItem::Root),
+            legacy_store: CountingKeychainStore::new(legacy_store, KeychainItem::Legacy),
+        }
+    }
+
+    /// Path of the `master-keys.v1.json` file this store reads and writes.
+    #[must_use]
+    pub fn file_path(&self) -> &Path {
+        &self.file_path
+    }
+
+    fn read_wrapped_doc(&self) -> Result<WrappedMasterKeyFile, PlatformError> {
+        let _guard = WRAPPED_KEYS_FILE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| PlatformError::MemoryPoisoned)?;
+        read_wrapped_file(&self.file_path)
     }
 
     fn load_root_kek(&self) -> Result<Zeroizing<KeyBytes>, PlatformError> {
@@ -221,20 +237,37 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         write_wrapped_file(&self.file_path, &doc)
     }
 
-    /// Verifies each wrapped entry in `master-keys.v1.json` can unwrap under
-    /// `root:local-v1`, then deletes its legacy per-project Keychain item
-    /// (or lists verified candidates without deleting when `dry_run` is `true`).
-    ///
-    /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PlatformError`] if the wrapped key file or `root:local-v1`
-    /// cannot be read.
-    pub fn prune_verified_legacy_keys(
+    /// Wraps one legacy key under `kek`, verifies the unwrap before and after
+    /// the write, and saves it.
+    fn migrate_one(
         &self,
-        dry_run: bool,
-    ) -> Result<LegacyKeyPruneReport, PlatformError> {
+        kek: &KeyBytes,
+        project_id: &str,
+        legacy_key: &KeyBytes,
+    ) -> Result<(), PlatformError> {
+        let record = wrap_project_key(kek, project_id, legacy_key)?;
+        if *unwrap_project_key(kek, project_id, &record)? != *legacy_key {
+            return Err(PlatformError::InvalidMasterKey);
+        }
+        let _guard = WRAPPED_KEYS_FILE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| PlatformError::MemoryPoisoned)?;
+        let mut doc = read_wrapped_file(&self.file_path)?;
+        doc.entries.insert(project_id.to_owned(), record);
+        write_wrapped_file(&self.file_path, &doc)?;
+        let saved = read_wrapped_file(&self.file_path)?
+            .entries
+            .remove(project_id)
+            .ok_or(PlatformError::InvalidMasterKey)?;
+        if *unwrap_project_key(kek, project_id, &saved)? != *legacy_key {
+            return Err(PlatformError::InvalidMasterKey);
+        }
+        Ok(())
+    }
+
+    /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly.
+    fn prune_verified(&self, dry_run: bool) -> Result<LegacyKeyPruneReport, PlatformError> {
         let doc = {
             let _guard = WRAPPED_KEYS_FILE_LOCK
                 .get_or_init(|| Mutex::new(()))
@@ -269,7 +302,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     }
 }
 
-/// Summary returned by [`prune_verified_legacy_master_keys`].
+/// Summary returned by [`LegacyKeychainMigration::prune_verified_legacy_keys`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LegacyKeyPruneReport {
     /// Whether this run only verified wrapped entries without deleting legacy items.
@@ -286,43 +319,166 @@ pub struct LegacyKeyPruneReport {
     pub failed: usize,
 }
 
-/// Counts wrapped project master keys currently stored in `master-keys.v1.json`.
-///
-/// # Errors
-///
-/// Returns [`PlatformError`] when `master-keys.v1.json` exists but cannot be
-/// parsed.
-pub fn wrapped_master_key_count() -> Result<usize, PlatformError> {
-    let Some(path) = wrapped_keys_file_path() else {
-        return Ok(0);
-    };
-    let _guard = WRAPPED_KEYS_FILE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|_| PlatformError::MemoryPoisoned)?;
-    Ok(read_wrapped_file(&path)?.entries.len())
+/// Outcome of migrating one project in [`LegacyKeychainMigration::migrate_legacy_keys`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyKeyMigrationStatus {
+    /// The legacy key was read once, wrapped, verified and saved.
+    Migrated,
+    /// `master-keys.v1.json` already held a wrapped key; the Keychain was not read.
+    AlreadyWrapped,
+    /// No legacy `master:<project_id>` item exists (for example, a passphrase-only vault).
+    MissingLegacy,
+    /// Reading, wrapping, verifying or saving the key failed; nothing was written for it.
+    Failed,
 }
 
-/// Verifies every wrapped project master key in `master-keys.v1.json` unwraps
-/// under `root:local-v1`, then deletes its legacy per-project OS Keychain item
-/// unless `dry_run` is `true`.
-///
-/// # Errors
-///
-/// Returns [`PlatformError`] when `master-keys.v1.json` or `root:local-v1`
-/// cannot be accessed.
-pub fn prune_verified_legacy_master_keys(
-    dry_run: bool,
-) -> Result<LegacyKeyPruneReport, PlatformError> {
-    let Some(path) = wrapped_keys_file_path() else {
-        return Ok(LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() });
-    };
-    let store = WrappedMasterKeyStore::new(
-        path,
-        RawKeyringStore { root_mode: true },
-        RawKeyringStore { root_mode: false },
-    );
-    store.prune_verified_legacy_keys(dry_run)
+impl LegacyKeyMigrationStatus {
+    /// Stable snake-case label used in text and JSON output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Migrated => "migrated",
+            Self::AlreadyWrapped => "already_wrapped",
+            Self::MissingLegacy => "missing_legacy",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Per-project result of a legacy Keychain migration.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LegacyKeyMigrationOutcome {
+    /// Project whose master key was examined.
+    pub project_id: String,
+    /// What happened to it.
+    pub status: LegacyKeyMigrationStatus,
+    /// Metadata-only failure detail, when `status` is `Failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Result of [`LegacyKeychainMigration::migrate_legacy_keys`], in input order.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct LegacyKeyMigrationReport {
+    /// One outcome per distinct requested project.
+    pub outcomes: Vec<LegacyKeyMigrationOutcome>,
+}
+
+impl LegacyKeyMigrationReport {
+    /// Number of outcomes with `status`.
+    #[must_use]
+    pub fn count(&self, status: LegacyKeyMigrationStatus) -> usize {
+        self.outcomes.iter().filter(|outcome| outcome.status == status).count()
+    }
+}
+
+/// Wrapped-key bookkeeping for stores that still carry legacy per-project
+/// Keychain items next to the single `root:local-v1` wrapping key.
+pub trait LegacyKeychainMigration {
+    /// Project IDs that already have a wrapped key in `master-keys.v1.json`.
+    /// Reads only the file, never the Keychain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the file exists but cannot be parsed.
+    fn wrapped_project_ids(&self) -> Result<BTreeSet<String>, PlatformError>;
+
+    /// Wraps the legacy key of every listed project that has no wrapped entry,
+    /// inside one root wrapping-key scope. Each legacy item is read at most
+    /// once and left intact. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when `master-keys.v1.json` cannot be read or
+    /// `root:local-v1` cannot be read or created. Per-project failures are
+    /// reported as [`LegacyKeyMigrationStatus::Failed`] instead.
+    fn migrate_legacy_keys(
+        &self,
+        project_ids: &[String],
+    ) -> Result<LegacyKeyMigrationReport, PlatformError>;
+
+    /// Verifies each wrapped entry unwraps under `root:local-v1`, then deletes
+    /// its legacy per-project item unless `dry_run` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] if the wrapped key file or `root:local-v1`
+    /// cannot be read.
+    fn prune_verified_legacy_keys(
+        &self,
+        dry_run: bool,
+    ) -> Result<LegacyKeyPruneReport, PlatformError>;
+}
+
+impl<R: MasterKeyStore, L: MasterKeyStore> LegacyKeychainMigration for WrappedMasterKeyStore<R, L> {
+    fn wrapped_project_ids(&self) -> Result<BTreeSet<String>, PlatformError> {
+        Ok(self.read_wrapped_doc()?.entries.into_keys().collect())
+    }
+
+    fn migrate_legacy_keys(
+        &self,
+        project_ids: &[String],
+    ) -> Result<LegacyKeyMigrationReport, PlatformError> {
+        let wrapped = self.wrapped_project_ids()?;
+        let mut seen = BTreeSet::new();
+        let mut report = LegacyKeyMigrationReport::default();
+        let mut pending = Vec::new();
+        for project_id in project_ids {
+            if !seen.insert(project_id.as_str()) {
+                continue;
+            }
+            if wrapped.contains(project_id) {
+                report.outcomes.push(LegacyKeyMigrationOutcome {
+                    project_id: project_id.clone(),
+                    status: LegacyKeyMigrationStatus::AlreadyWrapped,
+                    detail: None,
+                });
+            } else {
+                pending.push(report.outcomes.len());
+                report.outcomes.push(LegacyKeyMigrationOutcome {
+                    project_id: project_id.clone(),
+                    status: LegacyKeyMigrationStatus::Failed,
+                    detail: None,
+                });
+            }
+        }
+        if pending.is_empty() {
+            return Ok(report);
+        }
+        with_cached_root_kek(|| {
+            // One root access before any legacy read. Never mint a new root
+            // while wrapped entries exist: they would no longer unwrap.
+            let kek =
+                if wrapped.is_empty() { self.load_or_create_root_kek()? } else { self.load_root_kek()? };
+            for index in pending {
+                let outcome = &mut report.outcomes[index];
+                match self.legacy_store.load_master_key(&outcome.project_id) {
+                    Ok(legacy_key) => {
+                        match self.migrate_one(&kek, &outcome.project_id, &legacy_key) {
+                            Ok(()) => {
+                                outcome.status = LegacyKeyMigrationStatus::Migrated;
+                                record_keychain_access(|counts| counts.migrated += 1);
+                            }
+                            Err(error) => outcome.detail = Some(error.to_string()),
+                        }
+                    }
+                    Err(PlatformError::MasterKeyNotFound) => {
+                        outcome.status = LegacyKeyMigrationStatus::MissingLegacy;
+                    }
+                    Err(error) => outcome.detail = Some(error.to_string()),
+                }
+            }
+            Ok(report)
+        })
+    }
+
+    fn prune_verified_legacy_keys(
+        &self,
+        dry_run: bool,
+    ) -> Result<LegacyKeyPruneReport, PlatformError> {
+        self.prune_verified(dry_run)
+    }
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeyStore<R, L> {
@@ -349,8 +505,14 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
         // Fallback for legacy pre-0.3.18 per-project Keychain items: load once and
         // auto-migrate a wrapped copy under `root:local-v1` (keeping the legacy item intact).
         let legacy_key = self.legacy_store.load_master_key(project_id)?;
-        let _ignored = self.save_wrapped_entry(project_id, &legacy_key);
+        if self.save_wrapped_entry(project_id, &legacy_key).is_ok() {
+            record_keychain_access(|report| report.migrated += 1);
+        }
         Ok(legacy_key)
+    }
+
+    fn legacy_migration(&self) -> Option<&dyn LegacyKeychainMigration> {
+        Some(self)
     }
 
     fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
@@ -458,15 +620,92 @@ pub trait MasterKeyStore {
     ///
     /// Returns [`PlatformError`] when the backend rejects deletion.
     fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError>;
+
+    /// Wrapped-key migration hooks, for stores that keep legacy per-project
+    /// Keychain items beside `root:local-v1`. Other stores return `None`.
+    fn legacy_migration(&self) -> Option<&dyn LegacyKeychainMigration> {
+        None
+    }
+}
+
+impl<T: MasterKeyStore + ?Sized> MasterKeyStore for Arc<T> {
+    fn store_master_key(
+        &self,
+        project_id: &str,
+        master_key: &KeyBytes,
+    ) -> Result<(), PlatformError> {
+        (**self).store_master_key(project_id, master_key)
+    }
+
+    fn load_master_key(&self, project_id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        (**self).load_master_key(project_id)
+    }
+
+    fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
+        (**self).delete_master_key(project_id)
+    }
+
+    fn legacy_migration(&self) -> Option<&dyn LegacyKeychainMigration> {
+        (**self).legacy_migration()
+    }
 }
 
 /// OS keychain-backed master-key store.
 ///
 /// Uses a single `"root:local-v1"` Keychain wrapping key and `0600` local
-/// wrapped project keys, with seamless fallback and auto-migration for legacy
-/// per-project Keychain items.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct KeyringMasterKeyStore;
+/// wrapped project keys in `master-keys.v1.json` beside `store.db`, with
+/// fallback and auto-migration for legacy per-project Keychain items.
+pub struct KeyringMasterKeyStore {
+    wrapped: WrappedMasterKeyStore<RawKeyringStore, RawKeyringStore>,
+}
+
+impl std::fmt::Debug for KeyringMasterKeyStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KeyringMasterKeyStore")
+            .field("wrapped_keys_file", &self.wrapped.file_path)
+            .finish()
+    }
+}
+
+impl KeyringMasterKeyStore {
+    /// Keeps wrapped keys in `data_dir/master-keys.v1.json`.
+    #[must_use]
+    pub fn in_data_dir(data_dir: &Path) -> Self {
+        Self {
+            wrapped: WrappedMasterKeyStore::new(
+                data_dir.join(WRAPPED_MASTER_KEYS_FILE),
+                RawKeyringStore { root_mode: true },
+                RawKeyringStore { root_mode: false },
+            ),
+        }
+    }
+
+    /// Keeps wrapped keys beside `store_path` (the runtime data directory).
+    #[must_use]
+    pub fn beside_store(store_path: &Path) -> Self {
+        Self::in_data_dir(store_path.parent().unwrap_or_else(|| Path::new(".")))
+    }
+
+    /// Resolves the data directory the way the agent resolves `${LOCKET_HOME}`
+    /// without a store path: `LOCKET_HOME` when set, otherwise the current
+    /// instance's platform data directory. Returns `None` when neither resolves.
+    #[must_use]
+    pub fn default_location() -> Option<Self> {
+        if let Some(home) = std::env::var_os("LOCKET_HOME")
+            && !home.is_empty()
+        {
+            return Some(Self::in_data_dir(Path::new(&home)));
+        }
+        LocketInstance::current().project_dirs().map(|dirs| Self::in_data_dir(dirs.data_dir()))
+    }
+
+    /// Path of the `master-keys.v1.json` file this store uses.
+    #[must_use]
+    pub fn wrapped_keys_file(&self) -> &Path {
+        &self.wrapped.file_path
+    }
+}
 
 impl MasterKeyStore for KeyringMasterKeyStore {
     fn store_master_key(
@@ -474,39 +713,19 @@ impl MasterKeyStore for KeyringMasterKeyStore {
         project_id: &str,
         master_key: &KeyBytes,
     ) -> Result<(), PlatformError> {
-        if let Some(path) = wrapped_keys_file_path() {
-            let store = WrappedMasterKeyStore::new(
-                path,
-                RawKeyringStore { root_mode: true },
-                RawKeyringStore { root_mode: false },
-            );
-            return store.store_master_key(project_id, master_key);
-        }
-        RawKeyringStore { root_mode: false }.store_master_key(project_id, master_key)
+        self.wrapped.store_master_key(project_id, master_key)
     }
 
     fn load_master_key(&self, project_id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
-        if let Some(path) = wrapped_keys_file_path() {
-            let store = WrappedMasterKeyStore::new(
-                path,
-                RawKeyringStore { root_mode: true },
-                RawKeyringStore { root_mode: false },
-            );
-            return store.load_master_key(project_id);
-        }
-        RawKeyringStore { root_mode: false }.load_master_key(project_id)
+        self.wrapped.load_master_key(project_id)
     }
 
     fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
-        if let Some(path) = wrapped_keys_file_path() {
-            let store = WrappedMasterKeyStore::new(
-                path,
-                RawKeyringStore { root_mode: true },
-                RawKeyringStore { root_mode: false },
-            );
-            return store.delete_master_key(project_id);
-        }
-        RawKeyringStore { root_mode: false }.delete_master_key(project_id)
+        self.wrapped.delete_master_key(project_id)
+    }
+
+    fn legacy_migration(&self) -> Option<&dyn LegacyKeychainMigration> {
+        Some(&self.wrapped)
     }
 }
 
@@ -568,6 +787,8 @@ pub enum MockMasterKeyStoreFailure {
     InvalidMasterKey,
     /// Return [`PlatformError::MemoryPoisoned`].
     MemoryPoisoned,
+    /// Return [`PlatformError::KeyringInteractionRequired`].
+    KeyringInteractionRequired,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -583,6 +804,7 @@ impl MockMasterKeyStoreFailure {
             Self::MasterKeyNotFound => PlatformError::MasterKeyNotFound,
             Self::InvalidMasterKey => PlatformError::InvalidMasterKey,
             Self::MemoryPoisoned => PlatformError::MemoryPoisoned,
+            Self::KeyringInteractionRequired => PlatformError::KeyringInteractionRequired,
         }
     }
 }

@@ -18,12 +18,9 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
     // this mock or can install a host backend while these adapters are running.
     const CHILD: &str = "LOCKET_PLATFORM_MOCK_KEYRING_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let dir = tempfile::tempdir()?;
-        let wrapped_file = dir.path().join("master-keys.v1.json");
         let output = Command::new(std::env::current_exe()?)
             .args(["production_keyring_adapters_use_the_process_local_mock", "--nocapture"])
             .env(CHILD, "1")
-            .env("LOCKET_WRAPPED_KEYS_FILE", &wrapped_file)
             .env_remove("LOCKET_KEYRING_HOST_TEST")
             .output()?;
         let transcript = String::from_utf8_lossy(&output.stdout);
@@ -32,13 +29,14 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
         return Ok(());
     }
 
+    let data_dir = tempfile::tempdir()?;
     keyring_core::unset_default_store();
     assert!(matches!(
-        KeyringMasterKeyStore.load_master_key("missing-store"),
+        KeyringMasterKeyStore::in_data_dir(data_dir.path()).load_master_key("missing-store"),
         Err(PlatformError::Keyring(Error::NoDefaultStore))
     ));
     keyring_core::set_default_store(mock::Store::new()?);
-    exercise_master_adapter()?;
+    exercise_master_adapter(data_dir.path())?;
     exercise_automation_adapter()?;
     #[cfg(target_os = "macos")]
     {
@@ -56,8 +54,8 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
     Ok(())
 }
 
-fn exercise_master_adapter() -> Result<(), Box<dyn std::error::Error>> {
-    let store = KeyringMasterKeyStore;
+fn exercise_master_adapter(data_dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let store = KeyringMasterKeyStore::in_data_dir(data_dir);
     let project = "lk_proj_mock_provider";
     let root_entry = Entry::new(LocketInstance::current().keyring_service(), "root:local-v1")?;
     let legacy_entry =
@@ -65,6 +63,8 @@ fn exercise_master_adapter() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(store.load_master_key(project), Err(PlatformError::MasterKeyNotFound)));
 
     store.store_master_key(project, &KEY)?;
+    assert_eq!(store.wrapped_keys_file(), data_dir.join("master-keys.v1.json"));
+    assert!(data_dir.join("master-keys.v1.json").is_file());
     assert_eq!(*store.load_master_key(project)?, KEY);
     assert!(matches!(store.load_master_key("another"), Err(PlatformError::MasterKeyNotFound)));
     // Master keys are wrapped under the single root:local-v1 Keychain item.
@@ -98,6 +98,54 @@ fn exercise_master_adapter() -> Result<(), Box<dyn std::error::Error>> {
         store.delete_master_key(project),
         Err(PlatformError::Keyring(Error::NoEntry))
     ));
+    Ok(())
+}
+
+#[test]
+fn wrapped_keys_follow_locket_home_and_the_store_directory() -> Result<(), Box<dyn std::error::Error>>
+{
+    // A store under LOCKET_HOME must never write wrapped keys into the default
+    // instance data directory. The child owns the process-global mock store and
+    // its environment.
+    const CHILD: &str = "LOCKET_PLATFORM_LOCKET_HOME_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir()?;
+        let output = Command::new(std::env::current_exe()?)
+            .args(["wrapped_keys_follow_locket_home_and_the_store_directory", "--nocapture"])
+            .env(CHILD, "1")
+            .env("LOCKET_HOME", home.path())
+            .env_remove("LOCKET_KEYRING_HOST_TEST")
+            .output()?;
+        let transcript = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{transcript}");
+        assert!(transcript.contains("1 passed"), "{transcript}");
+        assert!(home.path().join("master-keys.v1.json").is_file(), "{transcript}");
+        return Ok(());
+    }
+
+    keyring_core::set_default_store(mock::Store::new()?);
+    let home = std::path::PathBuf::from(
+        std::env::var_os("LOCKET_HOME").ok_or_else(|| io::Error::other("LOCKET_HOME unset"))?,
+    );
+    let default_dir = LocketInstance::current().project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    let default_file = default_dir.map(|dir| dir.join("master-keys.v1.json"));
+    let default_before = default_file.as_ref().map(|file| std::fs::metadata(file).ok().map(|m| m.len()));
+
+    let store = KeyringMasterKeyStore::default_location()
+        .ok_or_else(|| io::Error::other("no default data directory"))?;
+    assert_eq!(store.wrapped_keys_file(), home.join("master-keys.v1.json"));
+    store.store_master_key("lk_proj_locket_home", &KEY)?;
+    assert!(home.join("master-keys.v1.json").is_file());
+    assert_eq!(*store.load_master_key("lk_proj_locket_home")?, KEY);
+
+    // A store path selects its own directory regardless of LOCKET_HOME.
+    let other = tempfile::tempdir()?;
+    let beside = KeyringMasterKeyStore::beside_store(&other.path().join("store.db"));
+    beside.store_master_key("lk_proj_beside_store", &KEY)?;
+    assert!(other.path().join("master-keys.v1.json").is_file());
+
+    let default_after = default_file.as_ref().map(|file| std::fs::metadata(file).ok().map(|m| m.len()));
+    assert_eq!(default_before, default_after, "default instance data directory was written");
     Ok(())
 }
 

@@ -15,7 +15,8 @@ mod verification;
 pub(crate) use hardening::{core_dumps, memory_lock};
 pub(crate) use ipc::{agent_pipe, process};
 pub(crate) use storage::{
-    automation_client_key, device_private_key, fs_helpers, locked_vault_audit, master_key,
+    automation_client_key, device_private_key, fs_helpers, keychain_access, locked_vault_audit,
+    master_key,
     passphrase, recovery,
 };
 #[cfg(target_os = "linux")]
@@ -49,10 +50,14 @@ pub use locked_vault_audit::{
     DEGRADED_AUDIT_LOG_SCHEMA_VERSION, LockedVaultAuditLogger, LockedVaultDenialRow,
     permission_mode as locked_vault_audit_permission_mode,
 };
+pub use keychain_access::{
+    CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
+};
 pub use master_key::{
-    KeyringMasterKeyStore, LegacyKeyPruneReport, MasterKeyStore, MemoryMasterKeyStore,
-    MockMasterKeyStore, MockMasterKeyStoreFailure, WrappedMasterKeyStore,
-    prune_verified_legacy_master_keys, with_cached_root_kek, wrapped_master_key_count,
+    KeyringMasterKeyStore, LegacyKeyMigrationOutcome, LegacyKeyMigrationReport,
+    LegacyKeyMigrationStatus, LegacyKeyPruneReport, LegacyKeychainMigration, MasterKeyStore,
+    MemoryMasterKeyStore, MockMasterKeyStore, MockMasterKeyStoreFailure, ROOT_KEK_ITEM,
+    WRAPPED_MASTER_KEYS_FILE, WrappedMasterKeyStore, with_cached_root_kek,
 };
 pub use memory_lock::{
     LockedBytes, MemoryLockHardening, lock_process_memory, memory_lock_hardening_state,
