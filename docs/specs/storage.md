@@ -11,6 +11,7 @@ Default local layout:
   config.toml
   store.db
   master-keys.v1.json  (0600 owner-only, beside store.db; per-project master keys wrapped under root:local-v1)
+  master-keys.v1.lock  (0600 owner-only, empty; cross-process writer lock for master-keys.v1.json)
   agent.sock           (Unix; on Windows: \\.\pipe\locket-agent-<sid>)
   agent.pid
 ```
@@ -18,6 +19,8 @@ Default local layout:
 Local per-project master keys are wrapped with XChaCha20-Poly1305 (domain-separated AAD bound to `project_id`) in `master-keys.v1.json` under a single OS Keychain wrapping key (`root:local-v1`). **Security tradeoff:** consolidating to one OS Keychain entry avoids per-project Keychain ACL prompts across rebuilds and multi-project unlocks, which means one OS Keychain approval for `root:local-v1` grants local access to unwrap all locally stored project master keys on this machine (appropriate for a single-user workstation; per-command grants and human-presence unlock policies remain enforced per project). Legacy pre-0.3.18 per-project `master:<project_id>` Keychain entries auto-migrate into `master-keys.v1.json` on first load and can be removed once verified with `locket doctor --prune-legacy-keychain`.
 
 `master-keys.v1.json` lives in the same directory as `store.db`, so the CLI and the agent serving that store read and write the same file. An agent started without a store path uses `LOCKET_HOME` when set, then the instance data directory.
+
+Every writer holds an exclusive advisory lock on the sibling `master-keys.v1.lock` (created `0600`, never followed through a symlink, never removed) for each read-modify-write of `master-keys.v1.json`: storing a key, lazy and batch migration, deletion, and the whole verify-and-delete loop of `--prune-legacy-keychain`. Writers re-read the file under the lock and replace it atomically, so readers take no lock. Migration inserts a key only when no other writer saved one for that vault first. Keychain reads that can raise a dialog (`root:local-v1` when it exists, legacy items) happen before the lock is taken; only prune's legacy deletes run under it. `root:local-v1` is created only under the lock, after re-checking that it is still absent and that `master-keys.v1.json` holds no wrapped keys. When the root is missing but wrapped keys exist, Locket never creates a new one, because it could not unwrap them: storing or migrating a key fails with an error that asks for the original `root:local-v1` item or recovery of each vault with `locket recover`.
 
 ### Migrating legacy Keychain items
 

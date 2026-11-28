@@ -40,7 +40,7 @@ Coverage failures must be handled by adding meaningful tests, not by lowering th
 - Aim for full practical coverage on `locket-core`, `locket-crypto`, `locket-store`, `locket-agent`, `locket-exec`, and parsers.
 - The repository coverage gate starts at 90% line coverage and should ratchet upward as real code lands.
 - Security-critical crates (`locket-core`, `locket-crypto`, `locket-store`, `locket-agent`, and `locket-exec`) start with a 90% branch coverage gate once branch reporting is wired. Authorization, deny-by-default policy, key unwrap/wrap, AAD validation, audit verification, grant validation, and env merge code must have explicit negative-path tests for every typed failure branch even if global branch tooling cannot attribute them perfectly.
-- Mutation testing must cover policy evaluation, env merge, typed error mapping, and authorization boundaries before public release. Surviving mutants in those areas are treated as missing tests unless the mutant is demonstrably equivalent and documented inline in the mutation report.
+- Mutation testing must cover policy evaluation, env merge, typed error mapping, authorization boundaries, and local master-key wrapping before public release. Surviving mutants in those areas are treated as missing tests unless the mutant is demonstrably equivalent and documented inline in the mutation report.
 - Coverage exclusions require an inline reason and should be rare.
 
 Coverage tooling:

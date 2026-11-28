@@ -37,7 +37,7 @@ class MutationSmokeTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             invocations = [json.loads(line) for line in calls.read_text().splitlines()]
-            self.assertEqual(len(invocations), 4)
+            self.assertEqual(len(invocations), 5)
             expected = [
                 {"crates/locket-core/src/policy/command.rs",
                  "crates/locket-agent/src/handlers/policies.rs"},
@@ -48,6 +48,8 @@ class MutationSmokeTests(unittest.TestCase):
                 {"crates/locket-agent/src/handlers/auth.rs",
                  "crates/locket-agent/src/state/grant.rs",
                  "crates/locket-store/src/access/grants.rs"},
+                {"crates/locket-platform/src/storage/master_key.rs",
+                 "crates/locket-platform/src/storage/keychain_access.rs"},
             ]
             for arguments, required in zip(invocations, expected):
                 selected = set()

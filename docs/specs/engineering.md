@@ -33,7 +33,7 @@ The implementation should expose these checks through `make` targets so local de
 - Rust lints: `cargo clippy --workspace --all-targets --all-features -- -D warnings` plus the production panic/printing bans listed above.
 - Rust tests: `cargo nextest run --workspace --all-features` is the preferred default runner; `cargo test --workspace --all-targets --all-features` remains required for doctests and compatibility.
 - Coverage: `cargo llvm-cov` is the canonical coverage backend because it reports line and branch coverage consistently across the workspace.
-- Mutation checks: `cargo mutants` or an equivalent mutation-testing tool must run on policy evaluation, env merge, typed error mapping, and authorization boundaries before public release and whenever those areas receive risky changes.
+- Mutation checks: `cargo mutants` or an equivalent mutation-testing tool must run on policy evaluation, env merge, typed error mapping, authorization boundaries, and local master-key wrapping before public release and whenever those areas receive risky changes.
 - Dependency hygiene: `cargo machete` or `cargo udeps` should run regularly to remove unused dependencies; unused dependencies in security-critical crates are review blockers.
 - Unsafe inventory: `cargo geiger` or equivalent must run before public releases and after any dependency change that touches crypto, IPC, platform verification, or storage.
 - Frontend quality once `locket-app` exists: `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm build` must pass before merging app changes. UI tests that exercise reveal/copy/tray flows must assert that secret values never enter persistent app state.
