@@ -24,6 +24,41 @@ const MAX_INTERPOLATION_KEYS: usize = 12;
 const MAX_STATIC_WORD_BYTES: usize = 4096;
 const MAX_SUBST_DEPTH: usize = 4;
 
+/// Directories that contain tests, static assets, docs, or deep UI component trees
+/// rather than runtime dotenv consumers/loaders.
+const CONSUMER_SKIP_DIRS: &[&str] = &[
+    "test",
+    "tests",
+    "__tests__",
+    "fixtures",
+    "__fixtures__",
+    "e2e",
+    "cypress",
+    "storybook",
+    "stories",
+    "public",
+    "static",
+    "assets",
+    "migrations",
+    "docs",
+    "components",
+    "pages",
+    "styles",
+    "icons",
+    "images",
+    "fonts",
+    "generated",
+];
+
+fn is_skipped_consumer_dir(name: &str) -> bool {
+    name.starts_with('.') || SKIP_DIRECTORIES.contains(&name) || CONSUMER_SKIP_DIRS.contains(&name)
+}
+
+fn is_test_script_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".test.") || lower.contains(".spec.") || lower.contains("_test.")
+}
+
 const TOOL_CONFIG_FILES: &[&str] = &[
     "prisma.config.ts",
     "prisma.config.mts",
@@ -236,7 +271,7 @@ impl ConsumerScan<'_> {
             .to_string();
         for entry in names {
             let Some(name) = entry.to_str() else { continue };
-            if name.starts_with('.') || SKIP_DIRECTORIES.contains(&name) {
+            if is_skipped_consumer_dir(name) {
                 continue;
             }
             if !directory.is_directory(&entry) {
@@ -362,7 +397,7 @@ impl ConsumerScan<'_> {
                 || normalized_path(&root.join(literal)) == source
         };
         for file in names.iter().filter_map(|name| name.to_str()) {
-            if TOOL_CONFIG_FILES.contains(&file) {
+            if TOOL_CONFIG_FILES.contains(&file) || is_test_script_file(file) {
                 continue;
             }
             let Some((_, ext)) = file.rsplit_once('.') else { continue };
@@ -414,6 +449,9 @@ impl ConsumerScan<'_> {
                 || normalized_path(&root.join(literal)) == source
         };
         for file in names.iter().filter_map(|name| name.to_str()) {
+            if is_test_script_file(file) {
+                continue;
+            }
             let Some((_, ext)) = file.rsplit_once('.') else { continue };
             let is_code = matches!(ext, "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" | "py");
             let is_shell = matches!(ext, "sh" | "bash");
@@ -462,7 +500,9 @@ impl ConsumerScan<'_> {
     ) {
         if script_file_rewrites_env(text, matches_source) {
             self.warnings.push(format!("{path} may rewrite {source_name}"));
-        } else if config_file_loads_env(text, matches_source, implicit_dotenv) {
+        } else if config_file_loads_env(text, matches_source, implicit_dotenv)
+            && !js_file_guards_env_load(text)
+        {
             self.warnings.push(format!(
                 "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
             ));
@@ -485,6 +525,7 @@ impl ConsumerScan<'_> {
         if local_script_recreates(text, path_ctx, matches_source) {
             self.warnings.push(format!("{path} may recreate {source_name}"));
         } else {
+            let guarded_read = shell_script_guards_env_read(text);
             let mut reads = false;
             for line in text.lines() {
                 let line = line.trim_start();
@@ -499,7 +540,7 @@ impl ConsumerScan<'_> {
                     break;
                 }
             }
-            if reads {
+            if reads && !guarded_read {
                 self.warnings.push(format!("{path} may still read {source_name}"));
             }
         }
@@ -710,11 +751,28 @@ fn is_dotenv_mode_file(name: &OsStr) -> bool {
 
 fn has_scannable_subdir(directory: &InputDirectory, names: &[std::ffi::OsString]) -> bool {
     names.iter().any(|entry| {
-        entry.to_str().is_some_and(|name| {
-            !name.starts_with('.')
-                && !SKIP_DIRECTORIES.contains(&name)
-                && directory.is_directory(entry)
-        })
+        entry
+            .to_str()
+            .is_some_and(|name| !is_skipped_consumer_dir(name) && directory.is_directory(entry))
+    })
+}
+
+fn js_file_guards_env_load(text: &str) -> bool {
+    text.contains("existsSync")
+        || text.contains("statSync")
+        || (text.contains("try") && text.contains("catch") && text.contains("loadEnvFile"))
+}
+
+fn shell_script_guards_env_read(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with('#')
+            && (trimmed.contains("[ -f ")
+                || trimmed.contains("[[ -f ")
+                || trimmed.contains("test -f ")
+                || trimmed.contains("[ -r ")
+                || trimmed.contains("[[ -r "))
+            && trimmed.contains(".env")
     })
 }
 
@@ -2050,6 +2108,42 @@ mod tests {
         let template = detect_archive_consumers(&root.join(".env.example"), Some(root), &names);
         assert!(!template.iter().any(|w| w.contains("auto-loads")), "{template:?}");
         assert!(!template.iter().any(|w| w.contains("depends on dotenv")), "{template:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_scan_reaches_zero_warnings_for_guarded_loaders_tests_and_ui_dirs() -> io::Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "DATABASE_URL=postgres://localhost/app\n")?;
+        fs::write(root.join("package.json"), r#"{"scripts":{"build":"node scripts/build.mjs"}}"#)?;
+
+        // Guarded JS loaders (both existsSync and try/catch around loadEnvFile) -> 0 warnings.
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&scripts)?;
+        fs::write(
+            scripts.join("build.mjs"),
+            "import fs from 'node:fs'; if (fs.existsSync('.env')) { process.loadEnvFile('.env'); }\n",
+        )?;
+        fs::write(
+            scripts.join("optional-load.mjs"),
+            "try { process.loadEnvFile('.env'); } catch {}\n",
+        )?;
+        // Guarded shell script -> 0 warnings.
+        fs::write(scripts.join("dev.sh"), "#!/bin/sh\nif [ -f .env ]; then\n  source .env\nfi\n")?;
+        // Test files loading .env -> skipped -> 0 warnings.
+        fs::write(scripts.join("env.test.ts"), "import 'dotenv/config';\n")?;
+        fs::create_dir_all(root.join("tests"))?;
+        fs::write(root.join("tests/setup.mjs"), "process.loadEnvFile('.env');\n")?;
+        // Deep UI component tree (> depth 6) inside skipped `components/` -> 0 depth warnings.
+        let deep_ui = root.join("src/components/a/b/c/d/e/f/g");
+        fs::create_dir_all(&deep_ui)?;
+        fs::write(deep_ui.join("Button.tsx"), "export const Button = () => null;\n")?;
+
+        let warnings = detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
+        assert!(warnings.is_empty(), "expected zero warnings, got: {warnings:?}");
         Ok(())
     }
 }
