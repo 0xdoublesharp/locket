@@ -11,7 +11,8 @@ use locket_store::{ProfileRecord, Store};
 
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{
-    CliError, profile_not_found_error, project_not_found_error, typed_cli_error,
+    CliError, keychain_interaction_required_error, profile_not_found_error,
+    project_not_found_error, typed_cli_error,
 };
 
 #[derive(Clone, Copy)]
@@ -96,12 +97,9 @@ pub fn load_master_key(
                         None,
                     );
                     let quoted = crate::support::handoff::shell_quote(&selector);
-                    return Err(typed_cli_error(
-                        LocketError::UnlockRequired,
-                        format!(
-                            "OS keychain requires interactive approval for vault {selector}; run `locket unlock --project {quoted}` from an interactive terminal or unlock in Locket Desktop"
-                        ),
-                    ));
+                    return Err(keychain_interaction_required_error(format!(
+                        "OS keychain requires interactive approval for vault {selector}; run `locket unlock --project {quoted}` from an interactive terminal or unlock in Locket Desktop"
+                    )));
                 }
                 return Err(primary_error.into());
             }

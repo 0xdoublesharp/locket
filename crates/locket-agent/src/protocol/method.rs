@@ -95,6 +95,8 @@ pub enum AgentMethod {
     ListDuplicates,
     /// Import a selected dotenv file with an agent-owned key.
     ImportDotenv,
+    /// Record a completed dotenv archive as an agent-built `ENV_ARCHIVE` audit row.
+    RecordEnvArchive,
     /// Persist a selected project policy edit.
     ApplyPolicy,
     /// Switch the active project profile.
@@ -166,6 +168,7 @@ impl AgentMethod {
             Self::ListSharedUsages => "ListSharedUsages",
             Self::ListDuplicates => "ListDuplicates",
             Self::ImportDotenv => "ImportDotenv",
+            Self::RecordEnvArchive => "RecordEnvArchive",
             Self::ApplyPolicy => "ApplyPolicy",
             Self::SetActiveProfile => "SetActiveProfile",
             Self::RegisterIdeEnvSession => "RegisterIdeEnvSession",
@@ -229,6 +232,7 @@ impl FromStr for AgentMethod {
             "ListSharedUsages" => Ok(Self::ListSharedUsages),
             "ListDuplicates" => Ok(Self::ListDuplicates),
             "ImportDotenv" => Ok(Self::ImportDotenv),
+            "RecordEnvArchive" => Ok(Self::RecordEnvArchive),
             "ApplyPolicy" => Ok(Self::ApplyPolicy),
             "SetActiveProfile" => Ok(Self::SetActiveProfile),
             "RegisterIdeEnvSession" => Ok(Self::RegisterIdeEnvSession),

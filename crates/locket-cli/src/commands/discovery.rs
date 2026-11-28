@@ -228,6 +228,7 @@ pub fn write_json_result(
 pub fn error_json(error: &CliError) -> Value {
     let (code, message) = match error {
         CliError::Typed { kind, .. } => (format!("{kind:?}"), error.to_string()),
+        CliError::UnlockRequired { .. } => ("UnlockRequired".to_owned(), error.to_string()),
         CliError::Platform(locket_platform::PlatformError::KeyringInteractionRequired) => {
             ("UnlockRequired".to_owned(), error.to_string())
         }

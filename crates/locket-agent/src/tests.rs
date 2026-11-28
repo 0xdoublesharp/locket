@@ -84,6 +84,8 @@ fn agent_methods_round_trip_through_wire_names() -> Result<(), UnknownMethod> {
         AgentMethod::ImportBundle,
         AgentMethod::VerifyBundle,
         AgentMethod::RecoveryRotate,
+        AgentMethod::ImportDotenv,
+        AgentMethod::RecordEnvArchive,
     ];
 
     for method in methods {

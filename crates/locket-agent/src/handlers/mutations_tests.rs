@@ -2240,3 +2240,62 @@ async fn explicit_profile_import_verify_skipped_and_orphan_profile_repair_work_i
     assert!(!serialized.contains("alpha") && !serialized.contains("CHANGED"));
     Ok(())
 }
+
+#[tokio::test]
+async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let mut request = RecordEnvArchiveRequest {
+        scope: fixture.scope.clone(),
+        source_file: ".env.production".into(),
+        verified_policy: Some("check".into()),
+        archive_without_verify: false,
+    };
+    let call = |state: &crate::AgentSocketState, request: &RecordEnvArchiveRequest| {
+        let envelope = envelope(AgentMethod::RecordEnvArchive, request);
+        let state = state.clone();
+        async move { handle_record_env_archive(&envelope, &state, NOW).await }
+    };
+    let state = fixture.state(GrantAction::ApplyPolicy).await;
+    assert_eq!(code(call(&state, &request).await), "GrantRequired");
+
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    for bad in ["", ".", "..", "../.env", "nested/.env", "nested\\.env", "a\nb"] {
+        request.source_file = bad.into();
+        assert_eq!(code(call(&state, &request).await), "MetadataInvalid", "{bad:?}");
+    }
+    request.source_file = ".env.production".into();
+    request.verified_policy = Some("check\u{1b}[2J".into());
+    assert_eq!(code(call(&state, &request).await), "MetadataInvalid");
+    request.verified_policy = Some("check".into());
+
+    let ResponseEnvelope::Success(success) = call(&state, &request).await else {
+        panic!("record failed")
+    };
+    assert_eq!(success.payload["recorded"], true);
+    assert_eq!(code(call(&state, &request).await), "GrantRequired", "grant must be single-use");
+
+    let store = fixture.store();
+    let metadata: String = store.connection().query_row(
+        "SELECT metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'",
+        [],
+        |row| row.get(0),
+    )?;
+    let metadata: Value = serde_json::from_str(&metadata)?;
+    assert_eq!(
+        metadata,
+        json!({
+            "schema_version": 1,
+            "action": "ENV_ARCHIVE",
+            "status": "SUCCESS",
+            "command": "import",
+            "profile_id": PROFILE,
+            "profile_name": "dev",
+            "source_file": ".env.production",
+            "verified_policy": "check",
+            "archive_without_verify": false,
+        })
+    );
+    assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    Ok(())
+}

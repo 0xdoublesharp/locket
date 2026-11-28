@@ -7,6 +7,7 @@ use locket_crypto::KeyPurpose;
 use locket_store::{AuditWrite, ProfileRecord, Store};
 use serde_json::{Value, json};
 
+use crate::commands::agent::AgentVaultState;
 use crate::runtime::user_verification::{UserVerificationAudit, configured_user_verification};
 use crate::{
     CliError, LOCKET_TOML, ProfileCommand, ProfileCreateArgs, ProfileNameArgs, RuntimeContext,
@@ -133,6 +134,20 @@ fn create_profile(
         None
     };
 
+    // Agent first: when the running agent already holds this vault unlocked,
+    // create (or repair) the profile there and never read the OS keychain.
+    let agent_vault = crate::commands::agent::probe_agent_vault(context, project_id);
+    if agent_vault == AgentVaultState::Unlocked
+        && let Some(created) = try_create_profile_via_unlocked_agent(
+            context,
+            &store,
+            project_id,
+            profile_name.as_str(),
+        )?
+    {
+        return write_profile_created(output, &created);
+    }
+
     // Verify vault key access BEFORE writing the profile row to SQLite so a locked
     // or inaccessible keychain never leaves a keyless orphan profile behind.
     let (master_key, _) = match load_master_key_verified_by_project_key(
@@ -143,31 +158,20 @@ fn create_profile(
     ) {
         Ok(pair) => pair,
         Err(error)
-            if error.exit_code() == locket_core::LocketError::UnlockRequired.exit_code()
-                && error.to_string().contains("OS keychain requires interactive approval") =>
+            if error.is_keychain_interaction_required()
+                && agent_vault != AgentVaultState::Unlocked
+                && crate::commands::agent::probe_agent_vault(context, project_id)
+                    == AgentVaultState::Unlocked =>
         {
-            if let Some(created) = try_create_profile_via_unlocked_agent(
+            // The vault was unlocked in the agent after the first probe.
+            let created = try_create_profile_via_unlocked_agent(
                 context,
                 &store,
                 project_id,
                 profile_name.as_str(),
-            )? {
-                if created.created {
-                    writeln!(
-                        output,
-                        "created profile {} ({})",
-                        created.profile_name, created.profile_id
-                    )?;
-                } else {
-                    writeln!(
-                        output,
-                        "repaired profile keys for {} ({})",
-                        created.profile_name, created.profile_id
-                    )?;
-                }
-                return Ok(());
-            }
-            return Err(error);
+            )?
+            .ok_or(error)?;
+            return write_profile_created(output, &created);
         }
         Err(error) => return Err(error),
     };
@@ -219,23 +223,25 @@ fn create_profile(
     Ok(())
 }
 
+fn write_profile_created(
+    output: &mut impl Write,
+    created: &locket_agent::CreateProfileResponse,
+) -> Result<(), CliError> {
+    let verb = if created.created { "created profile" } else { "repaired profile keys for" };
+    writeln!(output, "{verb} {} ({})", created.profile_name, created.profile_id)?;
+    Ok(())
+}
+
+/// Creates or repairs `profile_name` through an agent that holds the vault unlocked.
+///
+/// Callers check the agent lock state first. Returns `None` when the project has
+/// no trusted folder or anchor profile the agent can scope the grant to.
 fn try_create_profile_via_unlocked_agent(
     context: &RuntimeContext,
     store: &Store,
     project_id: &str,
     profile_name: &str,
 ) -> Result<Option<locket_agent::CreateProfileResponse>, CliError> {
-    let Ok(snapshot) = crate::commands::agent::request_project_status_snapshot(
-        &crate::agent_socket_path(context),
-        project_id,
-    ) else {
-        return Ok(None);
-    };
-    if snapshot["project_id"].as_str() != Some(project_id)
-        || snapshot["lock_state"].as_str() != Some("unlocked")
-    {
-        return Ok(None);
-    }
     let Some(resolved) = crate::commands::discovery::trusted_project_config(store, project_id)?
     else {
         return Ok(None);

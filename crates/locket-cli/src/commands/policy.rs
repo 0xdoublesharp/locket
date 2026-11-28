@@ -1660,10 +1660,7 @@ fn record_fatal_or_failed(
     policy: &CommandPolicy,
     error: &CliError,
 ) -> PolicyDoctorReport {
-    let kind = match error {
-        CliError::Typed { kind, .. } => Some(*kind),
-        _ => None,
-    };
+    let kind = error.locket_kind();
     let message = error.to_string();
     if matches!(kind, Some(LocketError::AgentUnavailable)) {
         validation.fatal_error = Some(FatalDoctorError::AgentUnavailable);

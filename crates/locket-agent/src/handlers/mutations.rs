@@ -98,6 +98,32 @@ pub struct ImportDotenvRequest {
     pub verify_skipped: bool,
 }
 
+/// Request to record that the CLI archived an imported dotenv source.
+///
+/// Carries metadata only. The agent builds the `ENV_ARCHIVE` audit row itself
+/// and accepts no client-supplied action, status, or metadata blob.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct RecordEnvArchiveRequest {
+    /// Authorized scope with a live `ImportDotenv` grant for the target profile.
+    #[serde(flatten)]
+    pub scope: MutationScope,
+    /// Bare file name of the archived dotenv source, such as `.env.production`.
+    pub source_file: String,
+    /// Verification policy that passed before the archive, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_policy: Option<String>,
+    /// Whether the user archived without running a verification policy.
+    #[serde(default)]
+    pub archive_without_verify: bool,
+}
+
+/// Metadata-only result of [`RecordEnvArchiveRequest`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RecordEnvArchiveResponse {
+    /// `true` once the audit row is committed.
+    pub recorded: bool,
+}
+
 /// Safe parser diagnostic.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ImportDiagnostic {
@@ -477,6 +503,98 @@ pub async fn handle_import_dotenv(
     }
     .await;
     response(request, result)
+}
+
+/// Record an `ENV_ARCHIVE` audit row using a live import grant and the unlock cache.
+pub async fn handle_record_env_archive(
+    request: &RequestEnvelope,
+    state: &crate::AgentSocketState,
+    now: i128,
+) -> ResponseEnvelope {
+    let result = async {
+        let typed: RecordEnvArchiveRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| metadata())?;
+        let (cache_guard, master) =
+            authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?;
+        let pin = cache_guard
+            .lookup(&typed.scope.project_id, now)
+            .and_then(|entry| entry.store_identity.as_ref());
+        let (mut store, _) = state
+            .open_store(&typed.scope.store_path, pin, false)
+            .map_err(|_| failure("AccessDenied", "could not verify mutation store"))?;
+        let recorded = record_env_archive_in_store(
+            &mut store,
+            &typed,
+            &master,
+            i64::try_from(now).map_err(|_| storage())?,
+        )?;
+        drop(cache_guard);
+        if let Some(grant) = typed.scope.grant_id.as_deref() {
+            state.grants.lock().await.revoke(grant);
+        }
+        Ok(recorded)
+    }
+    .await;
+    response(request, result)
+}
+
+fn archive_source_file_name(value: &str) -> Result<&str, MutationError> {
+    let invalid = || failure("MetadataInvalid", "archive source must be a bare file name");
+    if value.is_empty()
+        || value.len() > 255
+        || value == "."
+        || value == ".."
+        || value.chars().any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn archive_policy_name(value: &str) -> Result<&str, MutationError> {
+    // Policy names are free-form TOML keys; only bound the size and reject control characters.
+    if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(failure("MetadataInvalid", "verification policy name is invalid"));
+    }
+    Ok(value)
+}
+
+fn record_env_archive_in_store(
+    store: &mut Store,
+    request: &RecordEnvArchiveRequest,
+    master: &KeyBytes,
+    timestamp: i64,
+) -> Result<RecordEnvArchiveResponse, MutationError> {
+    let _guard = MUTATION_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let verified = context(store, &request.scope)?;
+    let source_file = archive_source_file_name(&request.source_file)?;
+    let verified_policy =
+        request.verified_policy.as_deref().map(archive_policy_name).transpose()?;
+    let audit_key = unwrap_audit_key_with_master(store, &request.scope.project_id, master)
+        .map_err(|_| storage())?;
+    let metadata_json = json!({
+        "schema_version": 1,
+        "action": "ENV_ARCHIVE",
+        "status": "SUCCESS",
+        "command": "import",
+        "profile_id": verified.profile.id,
+        "profile_name": verified.profile.name,
+        "source_file": source_file,
+        "verified_policy": verified_policy,
+        "archive_without_verify": request.archive_without_verify,
+    });
+    let audit = AuditWrite {
+        project_id: &request.scope.project_id,
+        profile_id: Some(&verified.profile.id),
+        action: "ENV_ARCHIVE",
+        status: "SUCCESS",
+        secret_name: None,
+        command: Some("import"),
+        metadata_json: &metadata_json,
+        timestamp,
+    };
+    store.append_audit(audit_key.as_ref(), &audit)?;
+    Ok(RecordEnvArchiveResponse { recorded: true })
 }
 
 /// Handle a durable editor mutation and publish its committed policy metadata.

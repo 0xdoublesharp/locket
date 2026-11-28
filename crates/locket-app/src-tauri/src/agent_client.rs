@@ -404,6 +404,7 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
     let mutation = matches!(
         method,
         AgentMethod::ImportDotenv
+            | AgentMethod::RecordEnvArchive
             | AgentMethod::ApplyPolicy
             | AgentMethod::WriteConfig
             | AgentMethod::SetActiveProfile

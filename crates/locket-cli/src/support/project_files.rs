@@ -90,7 +90,7 @@ pub fn refresh_example_for_project_if_enabled(context: &RuntimeContext) {
     if let Err(error) = refresh_example(context) {
         // TOML diagnostics can quote the source line. Only report metadata here.
         let reason = match error {
-            CliError::Typed { message, .. } => message,
+            CliError::Typed { message, .. } | CliError::UnlockRequired { message, .. } => message,
             CliError::Io(error) => error.to_string(),
             CliError::TomlDe(_) => "invalid example configuration".to_owned(),
             _ => "could not read secret metadata".to_owned(),

@@ -779,6 +779,50 @@ pub fn request_status_snapshot(endpoint: &Path) -> Result<Value, io::Error> {
 }
 
 /// Probes only the selected project's unlock state without starting the daemon.
+/// Lock state of one vault as reported by the running agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgentVaultState {
+    /// The agent holds the vault unlocked; route key work through agent RPCs.
+    Unlocked,
+    /// The agent is running and reports the vault locked.
+    Locked,
+    /// No agent is listening.
+    Absent,
+    /// The agent socket exists but the status request failed.
+    Unavailable,
+}
+
+/// Asks the running agent, once, whether `project_id` is unlocked.
+///
+/// Reads metadata only; never touches the OS keychain.
+pub fn probe_agent_vault(context: &RuntimeContext, project_id: &str) -> AgentVaultState {
+    // Unit tests without an explicit agent directory never probe a socket.
+    #[cfg(test)]
+    if context.agent_data_dir.is_none() {
+        return AgentVaultState::Absent;
+    }
+    match request_project_status_snapshot(&crate::agent_socket_path(context), project_id) {
+        Ok(snapshot)
+            if snapshot["project_id"].as_str() == Some(project_id)
+                && snapshot["lock_state"].as_str() == Some("unlocked") =>
+        {
+            AgentVaultState::Unlocked
+        }
+        Ok(_) => AgentVaultState::Locked,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::Unsupported
+            ) =>
+        {
+            AgentVaultState::Absent
+        }
+        Err(_) => AgentVaultState::Unavailable,
+    }
+}
+
 pub fn request_project_status_snapshot(
     endpoint: &Path,
     project_id: &str,

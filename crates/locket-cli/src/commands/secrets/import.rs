@@ -40,7 +40,7 @@ use super::set::{
     NewSecret, Rotation, SecretWriteKeys, WriteTarget, confirm_write, create_value, rotate_value,
     select_target,
 };
-use crate::commands::agent::request_project_status_snapshot;
+use crate::commands::agent::{AgentVaultState, probe_agent_vault};
 use crate::commands::discovery::{
     error_json, require_metadata_store, trusted_project_configs, write_json_result,
 };
@@ -128,7 +128,7 @@ pub(crate) fn import_env_to_target(
     env_file: fs::File,
     options: &EnvImportOptions,
 ) -> Result<Value, CliError> {
-    let report = run_import(context, store, target, env_file, options, |_, _| Ok(()))?;
+    let report = run_import(context, store, target, env_file, options, None, |_, _| Ok(()))?;
     Ok(serde_json::to_value(report)?)
 }
 
@@ -360,34 +360,17 @@ fn import_cli(
         .filter(|_| !selection.dry_run)
         .map(|_| Ok::<_, io::Error>((file.try_clone()?, file.metadata()?)))
         .transpose()?;
-    let mut report =
-        match run_import(context, &mut store, &target, file, &options, |warnings, errors| {
-            if selection.json { Ok(()) } else { write_import_diagnostics(output, warnings, errors) }
-        }) {
-            Ok(report) => report,
-            Err(error)
-                if error.exit_code() == LocketError::UnlockRequired.exit_code()
-                    && error.to_string().contains("OS keychain requires interactive approval")
-                    && !options.link_shared
-                    && !options.promote_duplicates =>
-            {
-                if let Some(agent_report) = try_import_via_unlocked_agent(
-                    context,
-                    &store,
-                    &target,
-                    root.as_deref(),
-                    &path,
-                    &options,
-                    selection,
-                    output,
-                )? {
-                    agent_report
-                } else {
-                    return Err(error);
-                }
-            }
-            Err(error) => return Err(error),
-        };
+    let mut report = import_agent_first(
+        context,
+        &mut store,
+        &target,
+        root.as_deref(),
+        &path,
+        file,
+        &options,
+        selection,
+        output,
+    )?;
     if !selection.dry_run {
         refresh_import_project_files(context, root.as_deref())?;
     }
@@ -422,6 +405,108 @@ fn import_cli(
     Ok((report, archive_error))
 }
 
+/// Imports through the running agent when it already holds the target vault
+/// unlocked, and only otherwise loads keys from the OS keychain.
+///
+/// Shared-vault deduplication (`--link-shared`, `--promote-duplicates`) stays
+/// on the local path: it needs a second vault and its own consent grants.
+/// Profiles with `@shared` links also stay local: the agent import treats a
+/// link-only name as new and cannot verify linked values, while the local
+/// path skips it and checks the Global Vault unlock (failing closed).
+#[allow(clippy::too_many_arguments)]
+fn import_agent_first(
+    context: &RuntimeContext,
+    store: &mut Store,
+    target: &WriteTarget,
+    root: Option<&Path>,
+    path: &Path,
+    file: fs::File,
+    options: &EnvImportOptions,
+    selection: &ImportSelectionArgs,
+    output: &mut impl Write,
+) -> Result<ImportReport, CliError> {
+    let agent_eligible = !options.link_shared
+        && !options.promote_duplicates
+        && store
+            .list_active_secret_links_by_profile(&target.project.id, &target.profile.id)?
+            .is_empty();
+    let agent_vault = probe_agent_vault(context, &target.project.id);
+    // A file with syntax errors takes the local path, which reports per-line
+    // diagnostics and fails before any key is loaded.
+    if agent_eligible
+        && agent_vault == AgentVaultState::Unlocked
+        && !env_file_has_syntax_errors(&file, options.literal)?
+        && let Some(report) = try_import_via_unlocked_agent(
+            context, store, target, root, path, options, selection, output,
+        )?
+    {
+        return Ok(report);
+    }
+    let local =
+        run_import(context, store, target, file, options, Some(agent_vault), |warnings, errors| {
+            if selection.json { Ok(()) } else { write_import_diagnostics(output, warnings, errors) }
+        });
+    match local {
+        Err(error)
+            if error.is_keychain_interaction_required()
+                && agent_eligible
+                && agent_vault != AgentVaultState::Unlocked
+                && probe_agent_vault(context, &target.project.id) == AgentVaultState::Unlocked =>
+        {
+            // The vault was unlocked in the agent after the first probe.
+            try_import_via_unlocked_agent(
+                context, store, target, root, path, options, selection, output,
+            )?
+            .ok_or(error)
+        }
+        result => result,
+    }
+}
+
+/// Parses the open file in place and rewinds it, so the caller can read it again.
+fn env_file_has_syntax_errors(file: &fs::File, literal: bool) -> Result<bool, CliError> {
+    let mut handle = file.try_clone()?;
+    handle.rewind()?;
+    let parsed = read_env_file(handle.try_clone()?, literal);
+    handle.rewind()?;
+    Ok(!parsed?.errors.is_empty())
+}
+
+fn agent_project_root(project_id: &str, root: Option<&Path>) -> Option<PathBuf> {
+    if project_id.starts_with("lk_proj_shared_") {
+        Some(PathBuf::new())
+    } else {
+        root.map(Path::to_path_buf)
+    }
+}
+
+/// Requests a short live `ImportDotenv` grant bound to this process.
+fn request_import_grant(
+    context: &RuntimeContext,
+    target: &WriteTarget,
+    confirm_dangerous: bool,
+) -> Result<Option<(String, locket_agent::GrantBinding)>, CliError> {
+    let proc_binding = locket_platform::current_process_binding()?;
+    let binding =
+        locket_agent::GrantBinding::new(proc_binding.pid, proc_binding.process_start_time);
+    let grant_payload = locket_agent::RequestGrantPayload {
+        project_id: target.project.id.clone(),
+        profile_id: target.profile.id.clone(),
+        policy_name: None,
+        action: locket_agent::GrantAction::ImportDotenv,
+        confirm_dangerous,
+        ttl_seconds: 60,
+        binding: binding.clone(),
+    };
+    let grant: Value = crate::commands::exec::run::agent_invoke(
+        context,
+        locket_agent::AgentMethod::RequestGrant,
+        &grant_payload,
+        "request import grant",
+    )?;
+    Ok(grant["grant_id"].as_str().map(|grant_id| (grant_id.to_owned(), binding)))
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_import_via_unlocked_agent(
     context: &RuntimeContext,
@@ -434,48 +519,17 @@ fn try_import_via_unlocked_agent(
     output: &mut impl Write,
 ) -> Result<Option<ImportReport>, CliError> {
     let project_id = &target.project.id;
-    let Ok(snapshot) =
-        request_project_status_snapshot(&crate::agent_socket_path(context), project_id)
-    else {
-        return Ok(None);
-    };
-    if snapshot["project_id"].as_str() != Some(project_id.as_str())
-        || snapshot["lock_state"].as_str() != Some("unlocked")
-    {
-        return Ok(None);
-    }
-    let project_root = if project_id.starts_with("lk_proj_shared_") {
-        PathBuf::new()
-    } else if let Some(root) = root {
-        root.to_path_buf()
-    } else {
+    let Some(project_root) = agent_project_root(project_id, root) else {
         return Ok(None);
     };
 
     let only = import_filter(&options.only)?;
     let exclude = import_filter(&options.exclude)?;
-    let proc_binding = locket_platform::current_process_binding()?;
-    let binding =
-        locket_agent::GrantBinding::new(proc_binding.pid, proc_binding.process_start_time);
     let dangerous_confirmed = !target.profile.dangerous
         || !options.overwrite
         || profile_is_confirmed(&options.confirmed_profiles, &target.profile);
-    let grant_payload = locket_agent::RequestGrantPayload {
-        project_id: project_id.clone(),
-        profile_id: target.profile.id.clone(),
-        policy_name: None,
-        action: locket_agent::GrantAction::ImportDotenv,
-        confirm_dangerous: dangerous_confirmed,
-        ttl_seconds: 60,
-        binding: binding.clone(),
-    };
-    let grant: Value = crate::commands::exec::run::agent_invoke(
-        context,
-        locket_agent::AgentMethod::RequestGrant,
-        &grant_payload,
-        "request import grant",
-    )?;
-    let Some(grant_id) = grant["grant_id"].as_str() else {
+    let Some((grant_id, binding)) = request_import_grant(context, target, dangerous_confirmed)?
+    else {
         return Ok(None);
     };
     let confirmation = options
@@ -491,7 +545,7 @@ fn try_import_via_unlocked_agent(
             project_root,
             project_id: project_id.clone(),
             profile_id: target.profile.id.clone(),
-            grant_id: Some(grant_id.to_owned()),
+            grant_id: Some(grant_id),
             binding: Some(binding),
             allow_explicit_profile: true,
         },
@@ -733,10 +787,40 @@ fn finalize_archive_action(
         .map_err(archive_failure)?;
     report.delete_env = "archived";
     report.archived_to = Some(archived.display().to_string());
+    let archive = EnvArchiveRecord {
+        source_file: path.file_name().and_then(OsStr::to_str).unwrap_or(".env"),
+        verified_policy: verified_policy_name.as_deref(),
+        archive_without_verify,
+    };
+    record_env_archive(context, store, target, root, &archive);
+    Ok(())
+}
+
+struct EnvArchiveRecord<'a> {
+    source_file: &'a str,
+    verified_policy: Option<&'a str>,
+    archive_without_verify: bool,
+}
+
+/// Writes the best-effort `ENV_ARCHIVE` audit row after a successful archive.
+///
+/// When the agent holds the vault unlocked the agent builds and appends the
+/// row, so the OS keychain is never read. Otherwise the audit key is loaded
+/// locally as before. Failures never undo the completed archive.
+fn record_env_archive(
+    context: &RuntimeContext,
+    store: &mut Store,
+    target: &WriteTarget,
+    root: Option<&Path>,
+    archive: &EnvArchiveRecord<'_>,
+) {
+    if probe_agent_vault(context, &target.project.id) == AgentVaultState::Unlocked {
+        let _ignored = record_env_archive_via_agent(context, target, root, archive);
+        return;
+    }
     if let Ok(audit_key) = load_project_key(context, store, &target.project.id, KeyPurpose::Audit)
         && let Ok(timestamp) = now_unix_nanos()
     {
-        let source_file = path.file_name().and_then(OsStr::to_str).unwrap_or(".env");
         let metadata = serde_json::json!({
             "schema_version": 1,
             "action": "ENV_ARCHIVE",
@@ -744,9 +828,9 @@ fn finalize_archive_action(
             "command": "import",
             "profile_id": target.profile.id,
             "profile_name": target.profile.name,
-            "source_file": source_file,
-            "verified_policy": verified_policy_name,
-            "archive_without_verify": archive_without_verify,
+            "source_file": archive.source_file,
+            "verified_policy": archive.verified_policy,
+            "archive_without_verify": archive.archive_without_verify,
         });
         let audit = AuditWrite {
             project_id: &target.project.id,
@@ -760,6 +844,40 @@ fn finalize_archive_action(
         };
         let _ignored = store.append_audit(audit_key.as_ref(), &audit);
     }
+}
+
+fn record_env_archive_via_agent(
+    context: &RuntimeContext,
+    target: &WriteTarget,
+    root: Option<&Path>,
+    archive: &EnvArchiveRecord<'_>,
+) -> Result<(), CliError> {
+    let project_root = agent_project_root(&target.project.id, root)
+        .ok_or_else(|| metadata_invalid_error("archive audit requires a trusted project root"))?;
+    // Recording an audit row is not a dangerous write, so no profile confirmation applies.
+    let Some((grant_id, binding)) = request_import_grant(context, target, true)? else {
+        return Err(metadata_invalid_error("agent returned no import grant"));
+    };
+    let request = locket_agent::RecordEnvArchiveRequest {
+        scope: locket_agent::MutationScope {
+            store_path: context.store_path.clone(),
+            project_root,
+            project_id: target.project.id.clone(),
+            profile_id: target.profile.id.clone(),
+            grant_id: Some(grant_id),
+            binding: Some(binding),
+            allow_explicit_profile: true,
+        },
+        source_file: archive.source_file.to_owned(),
+        verified_policy: archive.verified_policy.map(str::to_owned),
+        archive_without_verify: archive.archive_without_verify,
+    };
+    let _: locket_agent::RecordEnvArchiveResponse = crate::commands::exec::run::agent_invoke(
+        context,
+        locket_agent::AgentMethod::RecordEnvArchive,
+        &request,
+        "record dotenv archive through unlocked agent",
+    )?;
     Ok(())
 }
 
@@ -1063,6 +1181,7 @@ fn run_import(
     target: &WriteTarget,
     file: fs::File,
     options: &EnvImportOptions,
+    agent_vault: Option<AgentVaultState>,
     diagnostics: impl FnOnce(&[Diagnostic], &[Diagnostic]) -> Result<(), CliError>,
 ) -> Result<ImportReport, CliError> {
     let only = import_filter(&options.only)?;
@@ -1102,7 +1221,14 @@ fn run_import(
         let mut plan = planner.plan(store, &values)?;
         let verify_skipped = matches!(options.archive, Some(ArchivePolicy::VerifySkipped))
             && filtered_out_names.is_empty();
-        let counts = planner.summarize(context, store, &values, &plan.actions, verify_skipped)?;
+        let counts = planner.summarize(
+            context,
+            store,
+            &values,
+            &plan.actions,
+            verify_skipped,
+            agent_vault,
+        )?;
         planner.collect_passive_duplicate_matches(context, store, &values, &mut plan)?;
         profile_names
             .extend(counts.imported.iter().chain(&counts.linked).chain(&counts.promoted).cloned());
@@ -1389,6 +1515,7 @@ impl<'a> ImportPlanner<'a> {
         values: &[(String, Zeroizing<String>)],
         actions: &[ImportAction],
         verify_skipped: bool,
+        agent_vault: Option<AgentVaultState>,
     ) -> Result<ImportNames, CliError> {
         let mut names = ImportNames::default();
         let mut consumer_unlock_verified = None;
@@ -1403,8 +1530,10 @@ impl<'a> ImportPlanner<'a> {
                         let unlock_verified = if let Some(verified) = consumer_unlock_verified {
                             verified
                         } else {
-                            let verified =
-                                verify_import_vault_unlock(context, &consumer.project_id)?;
+                            let state = agent_vault.unwrap_or_else(|| {
+                                probe_agent_vault(context, &consumer.project_id)
+                            });
+                            let verified = verify_import_vault_unlock(state)?;
                             consumer_unlock_verified = Some(verified);
                             verified
                         };
@@ -1450,33 +1579,12 @@ impl<'a> ImportPlanner<'a> {
     }
 }
 
-fn verify_import_vault_unlock(
-    context: &RuntimeContext,
-    project_id: &str,
-) -> Result<bool, CliError> {
-    #[cfg(test)]
-    if context.agent_data_dir.is_none() {
-        return Ok(false);
-    }
-    match request_project_status_snapshot(&crate::agent_socket_path(context), project_id) {
-        Ok(snapshot)
-            if snapshot["project_id"].as_str() == Some(project_id)
-                && snapshot["lock_state"].as_str() == Some("unlocked") =>
-        {
-            Ok(true)
-        }
-        Ok(_) => Err(import_verification_unlock_required()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(_) => Err(typed_cli_error(
+fn verify_import_vault_unlock(state: AgentVaultState) -> Result<bool, CliError> {
+    match state {
+        AgentVaultState::Unlocked => Ok(true),
+        AgentVaultState::Locked => Err(import_verification_unlock_required()),
+        AgentVaultState::Absent => Ok(false),
+        AgentVaultState::Unavailable => Err(typed_cli_error(
             LocketError::AgentUnavailable,
             "could not verify the project vault unlock with the running agent",
         )),

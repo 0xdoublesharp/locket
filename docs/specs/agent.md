@@ -97,6 +97,7 @@ Required agent RPC methods:
 - `ResolveReference`: resolves authorized `lk://` references for an execution/reveal/copy/redaction context.
 - `PrepareExec`: resolves a command policy into allowed env names, command kind, TTL, and a process-bound `PrepareExec` grant id; secret values are resolved only by follow-up `ResolveReference` calls.
 - `ScanKnownValues`: provides in-memory known-secret matching for scanner calls without persisting values.
+- `RecordEnvArchive`: after `locket import --archive` moves a dotenv file aside through an unlocked agent, writes the `ENV_ARCHIVE` audit row with the agent-held audit key. It requires a live `ImportDotenv` grant for the target profile and consumes it. The client sends only the bare source file name, the verified policy name, and the `archive_without_verify` flag. The agent reads the profile name from the store and builds the row itself, so clients cannot choose the action, status, or metadata.
 - `Reveal` and `Copy`: perform gated value access for CLI/UI/tray/VS Code flows.
 - `SubscribeStatus`: streams metadata-only status updates to UI, tray, shell, and VS Code.
 - `CancelSubscription`: closes a status stream by request id; closing the socket is also a valid cancellation path.

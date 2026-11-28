@@ -2052,8 +2052,9 @@ fn import_verify_policy_refuses_a_locked_vault()
     fs::set_permissions(agent.path(), fs::Permissions::from_mode(0o700))?;
     let context = RuntimeContext { agent_data_dir: Some(agent.path().into()), ..context };
     let socket = crate::agent_socket_path(&context);
+    // One Status request routes the import (agent first), one gates the verify policy.
     let server =
-        super::agent_lifecycle::serve_status_requests(socket.clone(), env!("CARGO_PKG_VERSION"), 1);
+        super::agent_lifecycle::serve_status_requests(socket.clone(), env!("CARGO_PKG_VERSION"), 2);
     let deadline = Instant::now() + Duration::from_secs(3);
     while !socket.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));

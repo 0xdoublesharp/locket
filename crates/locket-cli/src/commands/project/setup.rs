@@ -162,9 +162,11 @@ pub fn offer_interactive_setup(
             CliError::Store(error) => {
                 format!("Vault storage failed ({:?}).", error.locket_error())
             }
-            CliError::Typed { .. } | CliError::Io(_) | CliError::Crypto(_) | CliError::Time => {
-                error.to_string()
-            }
+            CliError::Typed { .. }
+            | CliError::UnlockRequired { .. }
+            | CliError::Io(_)
+            | CliError::Crypto(_)
+            | CliError::Time => error.to_string(),
             _ => "vault operation failed".to_owned(),
         };
         writeln!(output, "setup_error: {}", detail.escape_debug())?;

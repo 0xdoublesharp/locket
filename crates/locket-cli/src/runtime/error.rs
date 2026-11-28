@@ -7,10 +7,28 @@ use std::io;
 use locket_core::LocketError;
 use locket_store::StoreError;
 
+/// Why a vault needs an explicit unlock before the command can continue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnlockRequiredCause {
+    /// The OS keychain refused a non-interactive read and needs user approval.
+    KeychainInteraction,
+}
+
 #[derive(Debug)]
 pub enum CliError {
-    ConfigurationValidation { code: u8, message: String },
-    Typed { kind: LocketError, message: String },
+    ConfigurationValidation {
+        code: u8,
+        message: String,
+    },
+    Typed {
+        kind: LocketError,
+        message: String,
+    },
+    /// `LocketError::UnlockRequired` with a structured cause callers can match on.
+    UnlockRequired {
+        cause: UnlockRequiredCause,
+        message: String,
+    },
     ChildExit(u8),
     Io(io::Error),
     Store(StoreError),
@@ -30,11 +48,26 @@ impl CliError {
                 LocketError::InvalidReference.exit_code()
             }
             Self::Typed { kind, .. } => kind.exit_code(),
+            Self::UnlockRequired { .. } => LocketError::UnlockRequired.exit_code(),
             Self::Io(_) | Self::Time => LocketError::CorruptDb.exit_code(),
             Self::Store(error) => error.locket_error().exit_code(),
             Self::Crypto(error) => crypto_error_exit_code(*error),
             Self::Platform(error) => platform_error_exit_code(error),
         }
+    }
+
+    /// Returns the typed Locket error kind for typed variants.
+    pub const fn locket_kind(&self) -> Option<LocketError> {
+        match self {
+            Self::Typed { kind, .. } => Some(*kind),
+            Self::UnlockRequired { .. } => Some(LocketError::UnlockRequired),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the OS keychain refused a non-interactive read.
+    pub const fn is_keychain_interaction_required(&self) -> bool {
+        matches!(self, Self::UnlockRequired { cause: UnlockRequiredCause::KeychainInteraction, .. })
     }
 }
 
@@ -172,6 +205,13 @@ pub fn unlock_required_error(message: impl Into<String>) -> CliError {
     typed_cli_error(LocketError::UnlockRequired, message)
 }
 
+pub fn keychain_interaction_required_error(message: impl Into<String>) -> CliError {
+    CliError::UnlockRequired {
+        cause: UnlockRequiredCause::KeychainInteraction,
+        message: message.into(),
+    }
+}
+
 pub fn scan_finding_blocked_error(message: impl Into<String>) -> CliError {
     typed_cli_error(LocketError::ScanFindingBlocked, message)
 }
@@ -227,9 +267,9 @@ pub fn child_exit_error(status: std::process::ExitStatus) -> CliError {
 impl Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Typed { message, .. } | Self::ConfigurationValidation { message, .. } => {
-                formatter.write_str(message)
-            }
+            Self::Typed { message, .. }
+            | Self::UnlockRequired { message, .. }
+            | Self::ConfigurationValidation { message, .. } => formatter.write_str(message),
             Self::ChildExit(code) => write!(formatter, "child process exited with code {code}"),
             Self::Io(error) => error.fmt(formatter),
             Self::Store(error) => error.fmt(formatter),
