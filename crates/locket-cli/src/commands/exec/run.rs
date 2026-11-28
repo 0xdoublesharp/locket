@@ -202,7 +202,7 @@ pub const fn classify_child_end(
 
 /// Whether a child status looks like the end of an interrupt: exit code 130
 /// or 143, or death by `SIGINT` or `SIGTERM`.
-fn is_interrupt_exit(status: &ExitStatus) -> bool {
+fn is_interrupt_exit(status: ExitStatus) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
@@ -2624,7 +2624,7 @@ fn execute_runtime_child(
     });
     revoke_run_policy_grant(context, run_policy_grant.as_ref());
     let exit_code = waited.status.as_ref().ok().and_then(ExitStatus::code);
-    let interrupt_exit = waited.status.as_ref().is_ok_and(is_interrupt_exit);
+    let interrupt_exit = waited.status.as_ref().is_ok_and(|status| is_interrupt_exit(*status));
     let ended_by =
         classify_child_end(supervision.limit, waited.limit_reached, interrupted, interrupt_exit);
     let completion = now_unix_nanos().and_then(|ended_at| {
