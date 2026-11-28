@@ -512,6 +512,11 @@ fn import_cli(
         }
     }
     let root = resolve_import_root(context, &store, &target, resolved, selection)?;
+    if let Some(name) = selection.verify_policy.as_deref() {
+        // Refuse before anything is written or a grant is asked for.
+        ArchiveVerification { context, store: &store, name, limit: verification_limit(selection) }
+            .require_target_profile(root.as_deref(), &target)?;
+    }
     let options = build_import_options(args, selection, confirmed_profiles);
     let file = open_env_file(&path)?;
     let archive_source = options
@@ -1022,7 +1027,7 @@ fn finalize_archive_action(
             let verification = ArchiveVerification { context, store, name, limit };
             report.verify_policy = Some(name.to_owned());
             report.verify_policy_status =
-                Some(match verification.preview(root, &report.project_id) {
+                Some(match verification.preview(root, target) {
                     Ok(()) => "would-run",
                     Err(error) => {
                         report.verify_policy_blocked_reason =
@@ -1052,7 +1057,7 @@ fn finalize_archive_action(
     if let Some((name, limit)) = verify_policy {
         let verification = ArchiveVerification { context, store, name, limit };
         report.verify_policy = Some(name.to_owned());
-        match verification.run(root, &report.project_id) {
+        match verification.run(root, target) {
             Ok(run) if run.verified => report.verify_policy_status = Some("passed"),
             Ok(run) => {
                 let status = run.status;
@@ -1412,21 +1417,51 @@ impl ArchiveVerification<'_> {
         Ok((project, cwd))
     }
 
-    fn preview(&self, root: Option<&Path>, project_id: &str) -> Result<(), CliError> {
+    /// The profile the approved policy runs under, from the same project and
+    /// working directory as [`Self::run`].
+    fn policy_profile(
+        &self,
+        root: Option<&Path>,
+        project_id: &str,
+    ) -> Result<ProfileRecord, CliError> {
         let (project, cwd) = self.resolve(root, project_id)?;
         let source = require_approved_policy_source(self.store, &project, self.name)?;
         let effective = effective_command_policy(&source.document, &project, self.name, &cwd)?;
-        effective_policy_profile(self.store, &project, &effective)?;
-        Ok(())
+        effective_policy_profile(self.store, &project, &effective)
+    }
+
+    /// Refuses a policy that runs under another profile than the import's
+    /// target: its run says nothing about the values the archive would drop.
+    fn require_target_profile(
+        &self,
+        root: Option<&Path>,
+        target: &WriteTarget,
+    ) -> Result<(), CliError> {
+        match self.policy_profile(root, &target.project.id) {
+            Ok(profile) if profile.id != target.profile.id => {
+                Err(metadata_invalid_error(format!(
+                    "--verify-policy {} runs under profile '{}', not the import's target profile '{}'; verify with a policy that runs under '{}'",
+                    self.name, profile.name, target.profile.name, target.profile.name
+                )))
+            }
+            // Other failures are reported where the policy is previewed or run.
+            _ => Ok(()),
+        }
+    }
+
+    fn preview(&self, root: Option<&Path>, target: &WriteTarget) -> Result<(), CliError> {
+        self.policy_profile(root, &target.project.id)?;
+        self.require_target_profile(root, target)
     }
 
     fn run(
         self,
         root: Option<&Path>,
-        project_id: &str,
+        target: &WriteTarget,
     ) -> Result<crate::commands::exec::run::VerificationRun, VerificationPolicyError> {
+        self.require_target_profile(root, target).map_err(VerificationPolicyError::Failed)?;
         let (project, cwd) =
-            self.resolve(root, project_id).map_err(VerificationPolicyError::Failed)?;
+            self.resolve(root, &target.project.id).map_err(VerificationPolicyError::Failed)?;
         let run_context = RuntimeContext { cwd, ..self.context.clone() };
         run_verification_policy(&run_context, &project, self.name, self.limit)
     }

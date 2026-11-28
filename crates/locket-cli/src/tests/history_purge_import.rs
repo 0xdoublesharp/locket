@@ -2748,3 +2748,52 @@ fn import_overwrite_checks_the_current_profile_policy_before_mutating()
     assert_eq!(report["overwritten"], 1);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn import_verify_policy_under_another_profile_is_refused() -> Result<(), Box<dyn std::error::Error>>
+{
+    let project = tempdir()?;
+    let context = test_context(&project);
+    let canary = "verify-policy-profile-fixture";
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &[])?;
+    run_env_command(&context, &["profile", "create", "prod"], &[])?;
+    let source = project.path().join(".env.prod");
+    fs::write(&source, format!("TOKEN={canary}\n"))?;
+    run_env_command(
+        &context,
+        &["policy", "add", "check", "--", "/bin/sh", "-c", "touch verification-ran"],
+        &[],
+    )?;
+    // `check` runs under the default profile, so it cannot verify a prod import.
+    let args = [
+        "import",
+        ".env.prod",
+        "--profile",
+        "prod",
+        "--archive",
+        "backups",
+        "--json",
+        "--verify-policy",
+        "check",
+    ];
+    for extra_args in [&["--dry-run"][..], &[][..]] {
+        let (code, report) = run_env_json(&context, &[&args[..], extra_args].concat(), &[canary])?;
+        assert_ne!(code, 0, "{report}");
+        let message = report["error"]["message"].as_str().unwrap_or_default().to_owned();
+        assert!(message.contains("profile 'prod'"), "{report}");
+        assert_ne!(report["delete_env"], "archived", "{report}");
+    }
+    let store = locket_store::Store::open(&context.store_path)?;
+    let project_id = crate::require_project(&context)?.config.project_id;
+    let prod = store.get_profile_by_name(project_id.as_str(), "prod")?.ok_or("prod")?;
+    assert!(
+        store.get_active_secret(project_id.as_str(), &prod.id, "TOKEN", "user-local")?.is_none(),
+        "the refused import wrote a value"
+    );
+    for path in ["verification-ran", "backups"] {
+        assert!(!project.path().join(path).exists());
+    }
+    assert!(source.is_file());
+    Ok(())
+}
