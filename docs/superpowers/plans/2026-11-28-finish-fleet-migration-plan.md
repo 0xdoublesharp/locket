@@ -166,3 +166,4 @@ Measured on `main` at `5c0448b4`, before WP7.
 - **Windows** wrapped-key file path moved from Local to Roaming app data with no migration. Windows clippy lint at `locket-platform/src/lib.rs:176`.
 - **Plain `locket run`** still decrypts values locally (only verification runs are agent-first). `policy setup --fleet` / `policy refresh --all` approval reads the Keychain from the CLI.
 - **Pre-existing flaky test** `mutation_killers::egress_requires_kernel_containment_unless_explicitly_disabled` (about 1 in 10 hits its 10 s deadline). It may perform a real Keychain lookup.
+- **No-keychain machines can't unlock through the agent.** `locket init` falls back to the passphrase store on any keychain error, but the agent's `resolve_master_key` (and the CLI's `unlock_agent`) only try the passphrase envelope when the keychain reports "not found". With no usable keychain the agent returns `KeychainUnavailable`. Found while fixing the egress trace fixture.
