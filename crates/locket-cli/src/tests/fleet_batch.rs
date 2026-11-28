@@ -1433,5 +1433,12 @@ fn a_source_that_cannot_be_put_back_is_named_by_doctor() -> TestResult {
     let line = out.lines().find(|line| line.contains("stranded_env_archives")).ok_or("check")?;
     assert!(line.contains(&copy.display().to_string()), "{out}");
     assert!(!out.contains("fixture-value"), "{out}");
+    // A shareable debug bundle counts them without naming local paths.
+    let bundle_path = fleet.root().join("bundle.tar.gz");
+    let bundle_arg = bundle_path.to_str().ok_or("path")?;
+    cli(&alpha, &["debug", "bundle", "--redacted", "--output", bundle_arg])?;
+    let bundle = super::read_debug_bundle_json(&bundle_path)?;
+    assert!(bundle.contains("1 dotenv archive(s) stopped"), "{bundle}");
+    assert!(!bundle.contains(&copy.display().to_string()), "{bundle}");
     Ok(())
 }

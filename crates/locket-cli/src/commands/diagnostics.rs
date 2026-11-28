@@ -173,6 +173,7 @@ pub fn doctor_command(
         prune_runtime_session_secret_names,
         prune_legacy_keychain,
         prune_dry_run,
+        true,
     );
     write_doctor_audit_if_available(context, &report)?;
     write_doctor_report(output, &report)?;
@@ -191,7 +192,8 @@ pub fn debug_bundle_command(
         ));
     }
 
-    let diagnostics = collect_diagnostics(context, false, false, false);
+    // A bundle is meant to be shared: no local file paths in check details.
+    let diagnostics = collect_diagnostics(context, false, false, false, false);
     let project = resolve_project(&context.cwd)?;
     let redact_names = privacy_redact_names_enabled(context, false)?;
     let alias_replacements =
@@ -331,6 +333,7 @@ fn collect_diagnostics(
     prune_runtime_session_secret_names: bool,
     prune_legacy_keychain: bool,
     prune_dry_run: bool,
+    local_paths: bool,
 ) -> DiagnosticReport {
     let mut checks = Vec::new();
 
@@ -392,6 +395,7 @@ fn collect_diagnostics(
                     checks.push(check_stranded_env_archives(
                         &store,
                         project.config.project_id.as_str(),
+                        local_paths,
                     ));
                     checks.push(
                         match store.get_profile_by_name(
@@ -683,7 +687,14 @@ fn check_bundle_conflict_index(store: &locket_store::Store) -> DiagnosticCheck {
 /// copy they recorded still exists: Locket stopped (or could not put the
 /// source back) between the move and its `SUCCESS` row, so the source may be
 /// missing from the project.
-fn check_stranded_env_archives(store: &locket_store::Store, project_id: &str) -> DiagnosticCheck {
+///
+/// `local_paths` names the copies; without it (a shareable debug bundle) the
+/// detail gives only their count.
+fn check_stranded_env_archives(
+    store: &locket_store::Store,
+    project_id: &str,
+    local_paths: bool,
+) -> DiagnosticCheck {
     const NAME: &str = "stranded_env_archives";
     let stranded = (|| {
         let mut statement = store.connection().prepare(
@@ -705,14 +716,23 @@ fn check_stranded_env_archives(store: &locket_store::Store, project_id: &str) ->
     })();
     match stranded {
         Ok(paths) if paths.is_empty() => DiagnosticCheck::pass(NAME, "none"),
-        Ok(paths) => DiagnosticCheck::warn(
-            NAME,
-            format!(
-                "{} dotenv archive(s) stopped after the copy and before the SUCCESS row; if the source is missing from the project, move it back from: {}",
-                paths.len(),
-                paths.join(", ")
-            ),
-        ),
+        Ok(paths) => {
+            let count = format!(
+                "{} dotenv archive(s) stopped after the copy and before the SUCCESS row",
+                paths.len()
+            );
+            DiagnosticCheck::warn(
+                NAME,
+                if local_paths {
+                    format!(
+                        "{count}; if the source is missing from the project, move it back from: {}",
+                        paths.join(", ")
+                    )
+                } else {
+                    format!("{count}; run `locket doctor` for their paths")
+                },
+            )
+        }
         Err(error) => DiagnosticCheck::fail(NAME, false, error.to_string()),
     }
 }
