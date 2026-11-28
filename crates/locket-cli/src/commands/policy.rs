@@ -17,7 +17,9 @@ use crate::commands::config::spec::{
     config_get_value, read_user_config, validate_config_key, validate_stored_config_value,
 };
 use crate::commands::exec::run::agent_invoke;
-use crate::commands::project::detect::{detect_policy_commands, suggest_project_keys};
+use crate::commands::project::detect::{
+    PolicyCommandTarget, detect_policy_commands, suggest_project_keys,
+};
 use crate::commands::scan::scanner::{ScanPolicy, read_scan_policy};
 use crate::runtime::error::{tty_required_error, typed_cli_error};
 use crate::{
@@ -43,9 +45,12 @@ pub enum PolicyCommand {
         /// Emit JSON for agents and automation.
         #[arg(long)]
         json: bool,
-        /// Statically scan source files to suggest which secret keys to require (metadata-only).
+        /// Statically scan each command's scope to suggest optional secret keys (metadata-only).
         #[arg(long)]
         suggest_keys: bool,
+        /// Restrict --suggest-keys to a single policy name (configured or detected).
+        #[arg(long, value_name = "NAME", requires = "suggest_keys")]
+        policy: Option<String>,
     },
     /// Append optional secret names to a policy.
     Allow(PolicySecretsArgs),
@@ -127,7 +132,9 @@ pub fn command(
     match command {
         PolicyCommand::Apply => apply_editor_command(context, output),
         PolicyCommand::Add(args) => add(context, output, args),
-        PolicyCommand::Detect { json, suggest_keys } => detect(context, output, json, suggest_keys),
+        PolicyCommand::Detect { json, suggest_keys, policy } => {
+            detect(context, output, json, suggest_keys, policy.as_deref())
+        }
         PolicyCommand::Allow(args) => allow(context, output, args),
         PolicyCommand::Require(args) => require(context, output, args),
         PolicyCommand::Remove(args) => remove(context, output, args),
@@ -169,11 +176,49 @@ fn collect_vault_key_names_metadata_only(
     keys
 }
 
+fn collect_policy_command_targets(
+    root: &Path,
+    detected: &[crate::commands::project::detect::PolicyDetection],
+    filter_policy: Option<&str>,
+) -> Vec<PolicyCommandTarget> {
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    if let Ok(text) = fs::read_to_string(root.join(LOCKET_TOML))
+        && let Ok(doc) = PolicyDocument::from_toml_str(&text)
+    {
+        for (name, policy) in doc.commands {
+            if filter_policy.is_some_and(|want| want != name) {
+                continue;
+            }
+            let (argv, shell) = match policy.command {
+                CommandSpec::Argv(argv) => (argv, None),
+                CommandSpec::Shell(shell) => (Vec::new(), Some(shell)),
+            };
+            seen.insert(name.clone());
+            targets.push(PolicyCommandTarget { name, argv, shell });
+        }
+    }
+
+    for row in detected {
+        if filter_policy.is_some_and(|want| want != row.name) || !seen.insert(row.name.clone()) {
+            continue;
+        }
+        targets.push(PolicyCommandTarget {
+            name: row.name.clone(),
+            argv: row.argv.iter().map(|&s| s.to_owned()).collect(),
+            shell: None,
+        });
+    }
+    targets
+}
+
 fn detect(
     context: &RuntimeContext,
     output: &mut impl Write,
     json_output: bool,
     suggest_keys: bool,
+    policy_filter: Option<&str>,
 ) -> Result<(), CliError> {
     let cwd = context.cwd.canonicalize()?;
     let config_root = cwd.ancestors().find(|root| root.join(LOCKET_TOML).is_file());
@@ -181,7 +226,8 @@ fn detect(
     let detected = detect_policy_commands(scan_root, true)?;
     let suggestions = suggest_keys.then(|| {
         let vault_keys = collect_vault_key_names_metadata_only(context, scan_root);
-        suggest_project_keys(scan_root, &vault_keys, &detected)
+        let targets = collect_policy_command_targets(scan_root, &detected, policy_filter);
+        suggest_project_keys(scan_root, &vault_keys, &targets)
     });
 
     if json_output {
@@ -196,79 +242,106 @@ fn detect(
         }
         writeln!(output)?;
     } else {
-        if detected.is_empty() {
-            writeln!(output, "No runnable commands detected.")?;
-        } else {
-            for row in &detected {
-                writeln!(
-                    output,
-                    "{}: {} (source_file={}, already_configured={})",
-                    row.name, row.command_preview, row.source_file, row.already_configured
-                )?;
-                if !row.already_configured {
-                    writeln!(output, "  add: {}", row.suggested_command)?;
-                }
-            }
-            if detected.iter().any(|row| !row.already_configured) {
-                writeln!(
-                    output,
-                    "next: grant required secrets explicitly with `locket policy require <name> <KEY>...`"
-                )?;
-                writeln!(
-                    output,
-                    "tip: use finite, offline check commands that do not install packages \
-                     (such as test, typecheck, build, or `pnpm --offline ...`) \
-                     with `locket import --verify-policy <name>`"
-                )?;
-            }
-        }
+        write_detected_commands_text(output, &detected)?;
         if let Some(suggestions) = suggestions {
+            write_key_suggestions_text(output, &suggestions)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_detected_commands_text(
+    output: &mut impl Write,
+    detected: &[crate::commands::project::detect::PolicyDetection],
+) -> Result<(), CliError> {
+    if detected.is_empty() {
+        writeln!(output, "No runnable commands detected.")?;
+        return Ok(());
+    }
+    for row in detected {
+        writeln!(
+            output,
+            "{}: {} (source_file={}, already_configured={})",
+            row.name, row.command_preview, row.source_file, row.already_configured
+        )?;
+        if !row.already_configured {
+            writeln!(output, "  add: {}", row.suggested_command)?;
+        }
+    }
+    if detected.iter().any(|row| !row.already_configured) {
+        writeln!(
+            output,
+            "next: grant required secrets explicitly with `locket policy require <name> <KEY>...`"
+        )?;
+        writeln!(
+            output,
+            "tip: use finite, offline check commands that do not install packages \
+             (such as test, typecheck, build, or `pnpm --offline ...`) \
+             with `locket import --verify-policy <name>`"
+        )?;
+    }
+    Ok(())
+}
+
+fn write_key_suggestions_text(
+    output: &mut impl Write,
+    suggestions: &crate::commands::project::detect::KeySuggestions,
+) -> Result<(), CliError> {
+    writeln!(
+        output,
+        "key_suggestions (metadata_only=yes, scanned_files={}):",
+        suggestions.scanned_files
+    )?;
+    for entry in &suggestions.policies {
+        writeln!(output, "  policy {} [scope={}]:", entry.policy, entry.scope)?;
+        if entry.referenced_keys.is_empty() {
+            writeln!(output, "    referenced_keys: (none)")?;
+        } else {
             writeln!(
                 output,
-                "key_suggestions (metadata_only=yes, scanned_files={}):",
-                suggestions.scanned_files
+                "    referenced_keys ({}): {}",
+                entry.referenced_keys.len(),
+                entry.referenced_keys.join(" ")
             )?;
-            if suggestions.referenced_keys.is_empty() {
-                writeln!(output, "  referenced_keys: (none)")?;
-            } else {
-                writeln!(
-                    output,
-                    "  referenced_keys ({}): {}",
-                    suggestions.referenced_keys.len(),
-                    suggestions.referenced_keys.join(" ")
-                )?;
-                for key in &suggestions.referenced_keys {
-                    if let Some(paths) = suggestions.key_locations.get(key) {
-                        writeln!(output, "    {key}: {}", paths.join(", "))?;
-                    }
+            for key in &entry.referenced_keys {
+                if let Some(paths) = entry.key_locations.get(key) {
+                    writeln!(output, "      {key}: {}", paths.join(", "))?;
                 }
             }
-            if !suggestions.unreferenced_keys.is_empty() {
-                writeln!(
-                    output,
-                    "  unreferenced_keys ({}): {}",
-                    suggestions.unreferenced_keys.len(),
-                    suggestions.unreferenced_keys.join(" ")
-                )?;
-            }
-            if !suggestions.code_only_keys.is_empty() {
-                writeln!(
-                    output,
-                    "  code_only_keys ({}): {}",
-                    suggestions.code_only_keys.len(),
-                    suggestions.code_only_keys.join(" ")
-                )?;
-            }
-            for cmd in &suggestions.suggested_require_commands {
-                writeln!(output, "  suggest: {cmd}")?;
-            }
-            if suggestions.scan_truncated {
-                writeln!(
-                    output,
-                    "  note: scan stopped early at size/depth limit; review locket.toml if keys were missed"
-                )?;
-            }
         }
+        if !entry.excluded_sensitive_keys.is_empty() {
+            writeln!(
+                output,
+                "    excluded_sensitive_keys ({}): {} (not auto-suggested for non-runtime policy)",
+                entry.excluded_sensitive_keys.len(),
+                entry.excluded_sensitive_keys.join(" ")
+            )?;
+        }
+        if let Some(cmd) = &entry.suggested_allow_command {
+            writeln!(output, "    suggest: {cmd}")?;
+        }
+    }
+    if !suggestions.unreferenced_keys.is_empty() {
+        writeln!(
+            output,
+            "  unreferenced_keys ({}): {}",
+            suggestions.unreferenced_keys.len(),
+            suggestions.unreferenced_keys.join(" ")
+        )?;
+    }
+    if !suggestions.code_only_keys.is_empty() {
+        writeln!(
+            output,
+            "  code_only_keys ({}): {}",
+            suggestions.code_only_keys.len(),
+            suggestions.code_only_keys.join(" ")
+        )?;
+    }
+    if suggestions.scan_truncated {
+        writeln!(
+            output,
+            "  note: scan stopped early at size/depth limit; review locket.toml if keys were missed"
+        )?;
     }
     Ok(())
 }

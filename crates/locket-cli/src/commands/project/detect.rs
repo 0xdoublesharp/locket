@@ -269,9 +269,9 @@ fn read_manifest(path: &Path, follow_links: bool) -> Result<Option<String>, CliE
     }
 }
 
-const KEY_SCAN_MAX_DEPTH: usize = 6;
-const KEY_SCAN_MAX_DIRS: usize = 256;
-const KEY_SCAN_MAX_FILES: usize = 512;
+const KEY_SCAN_MAX_DEPTH: usize = 8;
+const KEY_SCAN_MAX_DIRS: usize = 1024;
+const KEY_SCAN_MAX_FILES: usize = 2048;
 const KEY_SCAN_MAX_FILE_BYTES: u64 = 128 * 1024;
 const KEY_SCAN_MAX_LOCATIONS_PER_KEY: usize = 3;
 
@@ -328,6 +328,15 @@ const ENV_FILES_FOR_KEY_NAMES: &[&str] = &[
     ".env.example",
 ];
 
+const DEFAULT_COMPOSE_FILES: &[&str] = &[
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.dev.yml",
+    "docker-compose.dev.yaml",
+];
+
 const STANDARD_RUNTIME_ENV_KEYS: &[&str] = &[
     "CI",
     "COLORTERM",
@@ -355,83 +364,484 @@ const STANDARD_RUNTIME_ENV_KEYS: &[&str] = &[
     "VISUAL",
 ];
 
-/// Metadata-only static key suggestions derived from project source files and
-/// known key names (vault metadata + local `.env*` key names). Never reads or
-/// emits secret values.
+/// Input command target for per-policy static key suggestion.
+#[derive(Debug, Clone)]
+pub struct PolicyCommandTarget {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub shell: Option<String>,
+}
+
+/// Scoped key suggestions for a single policy command.
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyKeySuggestion {
+    pub policy: String,
+    pub scope: String,
+    pub referenced_keys: Vec<String>,
+    pub excluded_sensitive_keys: Vec<String>,
+    pub key_locations: std::collections::BTreeMap<String, Vec<String>>,
+    pub suggested_allow_command: Option<String>,
+    pub scanned_files: usize,
+    pub scan_truncated: bool,
+}
+
+/// Metadata-only static key suggestions derived per policy from project source
+/// files and known key names (vault metadata + local `.env*` key names).
+/// Never reads or emits secret values.
 #[derive(Debug, Clone, Serialize)]
 pub struct KeySuggestions {
+    pub policies: Vec<PolicyKeySuggestion>,
     pub referenced_keys: Vec<String>,
     pub unreferenced_keys: Vec<String>,
     pub code_only_keys: Vec<String>,
     pub key_locations: std::collections::BTreeMap<String, Vec<String>>,
     pub scanned_files: usize,
     pub scan_truncated: bool,
-    pub suggested_require_commands: Vec<String>,
+    pub suggested_allow_commands: Vec<String>,
 }
 
-/// Scans project source files and intersects referenced environment variable
-/// names with known project key names (from vault metadata and `.env*` key
-/// names only; values are never inspected).
+enum CommandScanScope {
+    Compose { files: Vec<std::path::PathBuf>, wrapper_script: Option<std::path::PathBuf> },
+    Files(Vec<std::path::PathBuf>),
+    Directory(std::path::PathBuf),
+    ProjectRoot,
+}
+
+/// Scans only the files each policy command actually runs (e.g. Compose files
+/// for `docker compose` / wrapper scripts, targeted package subdirs, or the
+/// project root excluding nested Locket/dotenv projects) and intersects
+/// referenced keys with known project key names (metadata-only).
 pub fn suggest_project_keys(
     root: &Path,
     vault_keys: &std::collections::BTreeSet<String>,
-    detected: &[PolicyDetection],
+    targets: &[PolicyCommandTarget],
 ) -> KeySuggestions {
     let mut known_keys = vault_keys.clone();
     collect_env_file_key_names(root, &mut known_keys);
 
-    let mut found_in_code: std::collections::BTreeMap<String, Vec<String>> =
+    let effective_targets: Vec<PolicyCommandTarget> = if targets.is_empty() {
+        vec![PolicyCommandTarget { name: "<policy>".to_owned(), argv: Vec::new(), shell: None }]
+    } else {
+        targets.to_vec()
+    };
+
+    let mut policy_suggestions = Vec::with_capacity(effective_targets.len());
+    let mut all_referenced = std::collections::BTreeSet::new();
+    let mut all_code_only = std::collections::BTreeSet::new();
+    let mut all_locations: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
-    let mut scanned_files = 0_usize;
-    let mut scan_truncated = false;
-    scan_source_tree_for_env_keys(
-        root,
-        &known_keys,
-        &mut found_in_code,
-        &mut scanned_files,
-        &mut scan_truncated,
-    );
+    let mut total_scanned_files = 0_usize;
+    let mut any_truncated = false;
+    let mut suggested_allow_commands = Vec::new();
 
-    let mut referenced_keys = Vec::new();
-    let mut unreferenced_keys = Vec::new();
-    let mut key_locations = std::collections::BTreeMap::new();
-    for key in &known_keys {
-        if let Some(paths) = found_in_code.get(key) {
-            referenced_keys.push(key.clone());
-            key_locations.insert(key.clone(), paths.clone());
-        } else {
-            unreferenced_keys.push(key.clone());
+    for target in &effective_targets {
+        let (scope, scope_label) = resolve_command_scope(root, target);
+        let mut found = std::collections::BTreeMap::new();
+        let mut scanned = 0_usize;
+        let mut truncated = false;
+        scan_scope_for_env_keys(
+            root,
+            &scope,
+            &known_keys,
+            &mut found,
+            &mut scanned,
+            &mut truncated,
+        );
+        total_scanned_files += scanned;
+        any_truncated |= truncated;
+
+        let caution = is_non_runtime_policy(&target.name);
+        let mut referenced_keys = Vec::new();
+        let mut excluded_sensitive_keys = Vec::new();
+        let mut key_locations = std::collections::BTreeMap::new();
+        for key in &known_keys {
+            if let Some(paths) = found.get(key) {
+                key_locations.insert(key.clone(), paths.clone());
+                merge_locations(&mut all_locations, key, paths);
+                all_referenced.insert(key.clone());
+                if caution && is_sensitive_key_name(key) {
+                    excluded_sensitive_keys.push(key.clone());
+                } else {
+                    referenced_keys.push(key.clone());
+                }
+            }
         }
+        for key in found.keys() {
+            if !known_keys.contains(key) && !STANDARD_RUNTIME_ENV_KEYS.contains(&key.as_str()) {
+                all_code_only.insert(key.clone());
+            }
+        }
+        let suggested_allow_command = (!referenced_keys.is_empty())
+            .then(|| format!("locket policy allow {} {}", target.name, referenced_keys.join(" ")));
+        if let Some(cmd) = &suggested_allow_command {
+            suggested_allow_commands.push(cmd.clone());
+        }
+        policy_suggestions.push(PolicyKeySuggestion {
+            policy: target.name.clone(),
+            scope: scope_label,
+            referenced_keys,
+            excluded_sensitive_keys,
+            key_locations,
+            suggested_allow_command,
+            scanned_files: scanned,
+            scan_truncated: truncated,
+        });
     }
 
-    let code_only_keys: Vec<String> = found_in_code
-        .keys()
-        .filter(|key| {
-            !known_keys.contains(*key) && !STANDARD_RUNTIME_ENV_KEYS.contains(&key.as_str())
-        })
-        .cloned()
-        .collect();
-
-    let mut suggested_require_commands = Vec::new();
-    if !referenced_keys.is_empty() {
-        let joined = referenced_keys.join(" ");
-        if let Some(first) = detected.first() {
-            suggested_require_commands
-                .push(format!("locket policy require {} {joined}", first.name));
-        } else {
-            suggested_require_commands.push(format!("locket policy require <policy> {joined}"));
-        }
-    }
+    let referenced_keys: Vec<String> = all_referenced.iter().cloned().collect();
+    let unreferenced_keys: Vec<String> =
+        known_keys.iter().filter(|k| !all_referenced.contains(*k)).cloned().collect();
+    let code_only_keys: Vec<String> = all_code_only.into_iter().collect();
 
     KeySuggestions {
+        policies: policy_suggestions,
         referenced_keys,
         unreferenced_keys,
         code_only_keys,
-        key_locations,
-        scanned_files,
-        scan_truncated,
-        suggested_require_commands,
+        key_locations: all_locations,
+        scanned_files: total_scanned_files,
+        scan_truncated: any_truncated,
+        suggested_allow_commands,
     }
+}
+
+fn merge_locations(
+    target: &mut std::collections::BTreeMap<String, Vec<String>>,
+    key: &str,
+    paths: &[String],
+) {
+    let entry = target.entry(key.to_owned()).or_default();
+    for path in paths {
+        if entry.len() < KEY_SCAN_MAX_LOCATIONS_PER_KEY && !entry.contains(path) {
+            entry.push(path.clone());
+        }
+    }
+}
+
+fn is_non_runtime_policy(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "test" | "tests" | "lint" | "typecheck" | "type-check" | "build" | "format" | "check"
+    ) || lower.starts_with("test:")
+        || lower.starts_with("lint:")
+        || lower.starts_with("forge-test")
+        || lower.starts_with("cargo-test")
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    key == "PRIVATE_KEY"
+        || key.ends_with("_PRIVATE_KEY")
+        || key == "MNEMONIC"
+        || key.ends_with("_MNEMONIC")
+        || key == "SEED_PHRASE"
+        || key.ends_with("_SEED_PHRASE")
+        || key == "DEPLOYER_KEY"
+        || key == "SIGNER_KEY"
+}
+
+fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandScanScope, String) {
+    let Some(resolved_line) = resolve_underlying_command_line(root, target) else {
+        return (
+            CommandScanScope::ProjectRoot,
+            "project source (excluding nested projects)".into(),
+        );
+    };
+    if let Some(scope) = try_resolve_compose_scope(root, &resolved_line) {
+        return scope;
+    }
+    if let Some(script_path) = extract_local_script_target(root, &resolved_line) {
+        let rel = display_rel(root, &script_path);
+        if let Ok(text) = fs::read_to_string(&script_path)
+            && (text.contains("docker compose") || text.contains("docker-compose"))
+        {
+            let files = find_compose_files_in_text(root, &text);
+            let names = files.iter().map(|p| display_rel(root, p)).collect::<Vec<_>>().join(", ");
+            return (
+                CommandScanScope::Compose { files, wrapper_script: Some(script_path) },
+                format!("compose ({names}) + {rel}"),
+            );
+        }
+        return (CommandScanScope::Files(vec![script_path]), format!("script ({rel})"));
+    }
+    if let Some(dir) = extract_targeted_directory(root, &resolved_line) {
+        let rel = display_rel(root, &dir);
+        return (CommandScanScope::Directory(dir), format!("package ({rel})"));
+    }
+    (CommandScanScope::ProjectRoot, "project source (excluding nested projects)".into())
+}
+
+fn resolve_underlying_command_line(root: &Path, target: &PolicyCommandTarget) -> Option<String> {
+    if let Some(shell) = &target.shell {
+        return Some(shell.clone());
+    }
+    let first = target.argv.first().map(String::as_str)?;
+    if matches!(first, "npm" | "pnpm" | "yarn" | "bun") {
+        let script_name = match target.argv.get(1).map(String::as_str) {
+            Some("run") => target.argv.get(2).map(String::as_str),
+            other => other,
+        };
+        if let Some(script_name) = script_name
+            && let Some(script) = lookup_package_json_script(root, script_name)
+        {
+            return Some(script);
+        }
+    }
+    if first == "make"
+        && let Some(make_target) = target.argv.get(1).map(String::as_str)
+        && let Some(recipe) = lookup_makefile_recipe(root, make_target)
+    {
+        return Some(recipe);
+    }
+    Some(target.argv.join(" "))
+}
+
+fn lookup_package_json_script(root: &Path, script_name: &str) -> Option<String> {
+    let text = fs::read_to_string(root.join("package.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    doc.get("scripts")?.get(script_name)?.as_str().map(str::to_owned)
+}
+
+fn lookup_makefile_recipe(root: &Path, target_name: &str) -> Option<String> {
+    let text = fs::read_to_string(root.join("Makefile")).ok()?;
+    let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut in_target = false;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if let Some(recipe) = line.strip_prefix('\t') {
+            if in_target {
+                lines.push(recipe.trim().to_owned());
+            }
+            continue;
+        }
+        in_target = false;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && !lhs.contains(':')
+        {
+            let key = lhs.trim_end_matches([':', '?', '+']).trim();
+            if !key.is_empty() {
+                vars.insert(key.to_owned(), rhs.trim().to_owned());
+            }
+            continue;
+        }
+        if let Some((lhs, _)) = line.split_once(':')
+            && lhs.split_whitespace().any(|name| name == target_name)
+        {
+            in_target = true;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut joined = lines.join(" && ");
+    for (k, v) in &vars {
+        joined = joined.replace(&format!("$({k})"), v);
+        joined = joined.replace(&format!("${{{k}}}"), v);
+    }
+    Some(joined)
+}
+
+fn try_resolve_compose_scope(root: &Path, cmd_line: &str) -> Option<(CommandScanScope, String)> {
+    if !cmd_line.contains("docker compose") && !cmd_line.contains("docker-compose") {
+        return None;
+    }
+    let mut explicit = Vec::new();
+    let tokens: Vec<&str> = cmd_line.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if matches!(pair[0], "-f" | "--file") {
+            let candidate = root.join(pair[1].trim_matches(['"', '\'']));
+            if candidate.is_file() && !explicit.contains(&candidate) {
+                explicit.push(candidate);
+            }
+        }
+    }
+    let files = if explicit.is_empty() { default_existing_compose_files(root) } else { explicit };
+    if files.is_empty() {
+        return None;
+    }
+    let names = files.iter().map(|p| display_rel(root, p)).collect::<Vec<_>>().join(", ");
+    Some((CommandScanScope::Compose { files, wrapper_script: None }, format!("compose ({names})")))
+}
+
+fn default_existing_compose_files(root: &Path) -> Vec<std::path::PathBuf> {
+    DEFAULT_COMPOSE_FILES.iter().map(|name| root.join(name)).filter(|path| path.is_file()).collect()
+}
+
+fn find_compose_files_in_text(root: &Path, text: &str) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for name in DEFAULT_COMPOSE_FILES {
+        if text.contains(name) {
+            let candidate = root.join(name);
+            if candidate.is_file() && !files.contains(&candidate) {
+                files.push(candidate);
+            }
+        }
+    }
+    if files.is_empty() { default_existing_compose_files(root) } else { files }
+}
+
+fn extract_local_script_target(root: &Path, cmd_line: &str) -> Option<std::path::PathBuf> {
+    if cmd_line.contains("&&") || cmd_line.contains(';') {
+        return None;
+    }
+    for token in cmd_line.split_whitespace() {
+        let cleaned = token.trim_matches(['"', '\'']).trim_start_matches("./");
+        if matches!(cleaned, "bash" | "sh" | "node" | "tsx" | "python" | "python3" | "bun")
+            || cleaned.starts_with('-')
+        {
+            continue;
+        }
+        let candidate = root.join(cleaned);
+        if candidate.is_file()
+            && matches!(
+                candidate.extension().and_then(|e| e.to_str()),
+                Some("sh" | "bash" | "mjs" | "cjs" | "js" | "ts" | "mts" | "py")
+            )
+        {
+            return Some(candidate);
+        }
+        break;
+    }
+    None
+}
+
+fn extract_targeted_directory(root: &Path, cmd_line: &str) -> Option<std::path::PathBuf> {
+    let tokens: Vec<&str> = cmd_line.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if matches!(pair[0], "--dir" | "-C" | "cd") {
+            let candidate = root.join(pair[1].trim_matches(['"', '\'']));
+            if candidate.is_dir() && candidate != root {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn display_rel(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+}
+
+fn scan_scope_for_env_keys(
+    root: &Path,
+    scope: &CommandScanScope,
+    known_keys: &std::collections::BTreeSet<String>,
+    found: &mut std::collections::BTreeMap<String, Vec<String>>,
+    scanned_files: &mut usize,
+    truncated: &mut bool,
+) {
+    match scope {
+        CommandScanScope::Compose { files, wrapper_script } => {
+            for path in files {
+                scan_single_file(root, path, known_keys, found, scanned_files, true);
+            }
+            if let Some(script) = wrapper_script {
+                scan_single_file(root, script, known_keys, found, scanned_files, false);
+            }
+        }
+        CommandScanScope::Files(files) => {
+            for path in files {
+                scan_single_file(root, path, known_keys, found, scanned_files, false);
+            }
+        }
+        CommandScanScope::Directory(dir) => {
+            scan_source_tree_for_env_keys(root, dir, known_keys, found, scanned_files, truncated);
+        }
+        CommandScanScope::ProjectRoot => {
+            scan_source_tree_for_env_keys(root, root, known_keys, found, scanned_files, truncated);
+        }
+    }
+}
+
+fn scan_single_file(
+    root: &Path,
+    path: &Path,
+    known_keys: &std::collections::BTreeSet<String>,
+    found: &mut std::collections::BTreeMap<String, Vec<String>>,
+    scanned_files: &mut usize,
+    is_compose: bool,
+) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    if !meta.is_file() || meta.len() > KEY_SCAN_MAX_FILE_BYTES {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(path) else { return };
+    *scanned_files += 1;
+    let rel = display_rel(root, path);
+    let keys_in_file = if is_compose || is_compose_filename(path) {
+        extract_compose_env_keys(&text)
+    } else {
+        extract_env_references(&text, known_keys, path.extension().and_then(|e| e.to_str()))
+    };
+    for key in keys_in_file {
+        let locations = found.entry(key).or_default();
+        if locations.len() < KEY_SCAN_MAX_LOCATIONS_PER_KEY && !locations.contains(&rel) {
+            locations.push(rel.clone());
+        }
+    }
+}
+
+fn is_compose_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    (name.starts_with("docker-compose") || name.starts_with("compose"))
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+}
+
+/// Extracts host-supplied env keys from Docker Compose YAML:
+/// - `${KEY}` / `${KEY:-default}` / `${KEY:?err}` interpolations anywhere
+/// - Bare pass-through list entries `- KEY` under `environment:` blocks
+///
+/// Hardcoded values (`KEY: literal` or `- KEY=literal` without `${...}`) are ignored.
+fn extract_compose_env_keys(text: &str) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut env_indent: Option<usize> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+
+        // 1. Capture `${KEY}` interpolations on any line.
+        let mut rest = line;
+        while let Some(idx) = rest.find("${") {
+            let after = &rest[idx + 2..];
+            let end = after.bytes().take_while(|&b| is_env_ident_byte(b)).count();
+            let candidate = &after[..end];
+            let next = after.as_bytes().get(end).copied();
+            if is_valid_env_ident(candidate)
+                && matches!(next, Some(b'}' | b':' | b'-' | b'?' | b'+'))
+            {
+                found.insert(candidate.to_owned());
+            }
+            rest = after;
+        }
+
+        // 2. Track `environment:` block for bare `- KEY` pass-through entries.
+        if let Some(block_indent) = env_indent {
+            if indent <= block_indent {
+                env_indent = None;
+            } else if let Some(item) = trimmed.strip_prefix("- ") {
+                let candidate = item.trim().trim_matches(['"', '\'']);
+                if !candidate.contains('=') && is_valid_env_ident(candidate) {
+                    found.insert(candidate.to_owned());
+                }
+            }
+        }
+        if trimmed == "environment:" {
+            env_indent = Some(indent);
+        }
+    }
+    found
 }
 
 fn collect_env_file_key_names(root: &Path, into: &mut std::collections::BTreeSet<String>) {
@@ -459,12 +869,13 @@ fn collect_env_file_key_names(root: &Path, into: &mut std::collections::BTreeSet
 
 fn scan_source_tree_for_env_keys(
     root: &Path,
+    start_dir: &Path,
     known_keys: &std::collections::BTreeSet<String>,
     found: &mut std::collections::BTreeMap<String, Vec<String>>,
     scanned_files: &mut usize,
     truncated: &mut bool,
 ) {
-    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    let mut stack = vec![(start_dir.to_path_buf(), 0_usize)];
     let mut visited_dirs = 0_usize;
 
     while let Some((dir, depth)) = stack.pop() {
@@ -478,6 +889,12 @@ fn scan_source_tree_for_env_keys(
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
             if meta.is_dir() {
                 if file_name.starts_with('.') || KEY_SCAN_SKIP_DIRS.contains(&file_name) {
+                    continue;
+                }
+                // Never bleed into nested projects that manage their own vault or `.env`.
+                if path != start_dir
+                    && (path.join(LOCKET_TOML).is_file() || path.join(".env").is_file())
+                {
                     continue;
                 }
                 if depth + 1 >= KEY_SCAN_MAX_DEPTH || visited_dirs >= KEY_SCAN_MAX_DIRS {
@@ -494,29 +911,14 @@ fn scan_source_tree_for_env_keys(
                     continue;
                 }
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if !KEY_SCAN_EXTENSIONS.contains(&ext) {
-                    continue;
-                }
-                if meta.len() > KEY_SCAN_MAX_FILE_BYTES {
+                if !KEY_SCAN_EXTENSIONS.contains(&ext) || meta.len() > KEY_SCAN_MAX_FILE_BYTES {
                     continue;
                 }
                 if *scanned_files >= KEY_SCAN_MAX_FILES {
                     *truncated = true;
                     return;
                 }
-                let Ok(text) = fs::read_to_string(&path) else { continue };
-                *scanned_files += 1;
-                let rel = path
-                    .strip_prefix(root)
-                    .map_or_else(|_| path.display().to_string(), |p| p.display().to_string());
-                let keys_in_file = extract_env_references(&text, known_keys);
-                for key in keys_in_file {
-                    let locations = found.entry(key).or_default();
-                    if locations.len() < KEY_SCAN_MAX_LOCATIONS_PER_KEY && !locations.contains(&rel)
-                    {
-                        locations.push(rel.clone());
-                    }
-                }
+                scan_single_file(root, &path, known_keys, found, scanned_files, false);
             }
         }
     }
@@ -558,11 +960,10 @@ fn extract_quoted_arg(after_open: &str) -> Option<&str> {
 fn extract_env_references(
     text: &str,
     known_keys: &std::collections::BTreeSet<String>,
+    ext: Option<&str>,
 ) -> std::collections::BTreeSet<String> {
     let mut found = std::collections::BTreeSet::new();
 
-    // 1. Direct property / bracket access: process.env.KEY, process.env?.KEY,
-    //    process.env['KEY'], import.meta.env.KEY, Bun.env.KEY, os.environ['KEY']
     for prefix in ["process.env", "import.meta.env", "Bun.env", "os.environ"] {
         let mut rest = text;
         while let Some(idx) = rest.find(prefix) {
@@ -586,7 +987,6 @@ fn extract_env_references(
         }
     }
 
-    // 2. Call-style readers across TS/Deno/Python/Rust/Go/Foundry/Prisma.
     for call_prefix in [
         "Deno.env.get(",
         "os.getenv(",
@@ -618,16 +1018,16 @@ fn extract_env_references(
         }
     }
 
-    extract_env_destructuring_and_interpolation(text, known_keys, &mut found);
+    extract_env_destructuring_and_interpolation(text, known_keys, ext, &mut found);
     found
 }
 
 fn extract_env_destructuring_and_interpolation(
     text: &str,
     known_keys: &std::collections::BTreeSet<String>,
+    ext: Option<&str>,
     found: &mut std::collections::BTreeSet<String>,
 ) {
-    // 3. Destructuring: `const { FOO, BAR: bar } = process.env` / `import.meta.env` / `Bun.env`
     for rhs in ["= process.env", "= import.meta.env", "= Bun.env"] {
         let mut search_from = 0_usize;
         while let Some(rel) = text[search_from..].find(rhs) {
@@ -648,7 +1048,6 @@ fn extract_env_destructuring_and_interpolation(
         }
     }
 
-    // 4. Shell / YAML / compose `${KEY}` interpolation and `$KEY` for known keys.
     let mut rest = text;
     while let Some(idx) = rest.find("${") {
         let after = &rest[idx + 2..];
@@ -661,9 +1060,19 @@ fn extract_env_destructuring_and_interpolation(
         rest = after;
     }
 
-    // 5. Fallback for known project keys: check explicit `$KEY` in shell/compose
-    //    or quoted `"KEY"` / `'KEY'` in files that read env dynamically (e.g. helper wrappers
-    //    like `requireEnv("DATABASE_URL")`).
+    // Python Pydantic `BaseSettings` fields (e.g. `resend_api_key: str`).
+    if ext == Some("py") && text.contains("BaseSettings") && !known_keys.is_empty() {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some((lhs, _)) = trimmed.split_once(':') {
+                let upper = lhs.trim().to_ascii_uppercase();
+                if known_keys.contains(&upper) {
+                    found.insert(upper);
+                }
+            }
+        }
+    }
+
     if !known_keys.is_empty()
         && (text.contains("env") || text.contains("ENV") || text.contains('$'))
     {

@@ -2888,7 +2888,7 @@ fn policy_detect_suggest_keys_intersects_source_and_vault_without_values()
     assert!(text.contains("referenced_keys (2): DATABASE_URL STRIPE_KEY"), "{text}");
     assert!(text.contains("unreferenced_keys (1): UNUSED_LEGACY_VAR"), "{text}");
     assert!(text.contains("code_only_keys (1): MISSING_FROM_ENV"), "{text}");
-    assert!(text.contains("locket policy require dev DATABASE_URL STRIPE_KEY"), "{text}");
+    assert!(text.contains("locket policy allow dev DATABASE_URL STRIPE_KEY"), "{text}");
     assert!(!text.contains("super-secret-db-pass"), "{text}");
     assert!(!text.contains("sk_live_secret_123"), "{text}");
     assert!(!text.contains("unused-secret-val"), "{text}");
@@ -2913,6 +2913,115 @@ fn policy_detect_suggest_keys_intersects_source_and_vault_without_values()
         parsed["key_suggestions"]["code_only_keys"],
         serde_json::json!(["MISSING_FROM_ENV"])
     );
+    assert_eq!(
+        parsed["key_suggestions"]["suggested_allow_commands"],
+        serde_json::json!(["locket policy allow dev DATABASE_URL STRIPE_KEY"])
+    );
     assert!(!json_text.contains("super-secret-db-pass"), "{json_text}");
+    Ok(())
+}
+
+#[test]
+fn policy_detect_suggest_keys_scopes_compose_excludes_hardcoded_nested_and_sensitive()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let context = test_context(&directory);
+    fs::write(
+        root.join("Makefile"),
+        "COMPOSE = docker compose -f docker-compose.yml\ndev:\n\t$(COMPOSE) up\ntest:\n\tpytest\n",
+    )?;
+    fs::write(
+        root.join(".env"),
+        "JWT_SECRET=s1\nRESEND_API_KEY=s2\nDATABASE_URL=s3\nPRIVATE_KEY=s4\nNESTED_API_SECRET=s5\n",
+    )?;
+    fs::write(
+        root.join("docker-compose.yml"),
+        "services:\n  api:\n    environment:\n      - RESEND_API_KEY\n      - DATABASE_URL=postgres://hardcoded/db\n      - JWT_SECRET=${JWT_SECRET}\n",
+    )?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("src/app.py"),
+        "import os\nx = os.getenv('PRIVATE_KEY')\ny = os.getenv('JWT_SECRET')\n",
+    )?;
+    // Nested Locket subproject must NOT bleed into root policy suggestions.
+    fs::create_dir_all(root.join("apps/api/src"))?;
+    fs::write(root.join("apps/api/locket.toml"), "schema_version = 1\n")?;
+    fs::write(
+        root.join("apps/api/src/index.ts"),
+        "export const k = process.env.NESTED_API_SECRET;\n",
+    )?;
+
+    let mut json_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "detect", "--suggest-keys", "--json"])?,
+        &context,
+        &mut json_out,
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&String::from_utf8(json_out)?)?;
+    let policies = parsed["key_suggestions"]["policies"].as_array().ok_or("policies array")?;
+    let dev = policies.iter().find(|p| p["policy"] == "dev").ok_or("dev policy")?;
+    // Compose scope gets JWT_SECRET + bare pass-through RESEND_API_KEY, NOT hardcoded DATABASE_URL or NESTED_API_SECRET!
+    assert_eq!(dev["referenced_keys"], serde_json::json!(["JWT_SECRET", "RESEND_API_KEY"]));
+    assert_eq!(
+        dev["suggested_allow_command"],
+        serde_json::json!("locket policy allow dev JWT_SECRET RESEND_API_KEY")
+    );
+    let test_pol = policies.iter().find(|p| p["policy"] == "test").ok_or("test policy")?;
+    // Non-runtime `test` policy excludes PRIVATE_KEY into excluded_sensitive_keys and ignores nested apps/api.
+    assert_eq!(test_pol["referenced_keys"], serde_json::json!(["JWT_SECRET", "RESEND_API_KEY"]));
+    assert_eq!(test_pol["excluded_sensitive_keys"], serde_json::json!(["PRIVATE_KEY"]));
+    assert_eq!(parsed["key_suggestions"]["scan_truncated"], serde_json::json!(false));
+    Ok(())
+}
+
+#[test]
+fn import_into_keyless_orphan_profile_reports_repair_before_keychain_unlock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let mock_store = Arc::new(locket_platform::MockMasterKeyStore::default());
+    let key_store: Arc<dyn MasterKeyStore + Send + Sync> = mock_store.clone();
+    let ctx = test_context_with_key_store(&directory, key_store);
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "rhypurr", "--profile", "dev"])?,
+        &ctx,
+        &mut Vec::new(),
+    )?;
+    let resolved = crate::require_project(&ctx)?;
+    let store = crate::open_store(&ctx)?;
+    store.insert_profile_if_absent(
+        "lk_prof_orphan_staging",
+        resolved.config.project_id.as_str(),
+        "staging",
+        false,
+        1,
+    )?;
+    drop(store);
+
+    // Simulate locked Keychain where reading the master key would fail.
+    mock_store
+        .set_load_failure(Some(locket_platform::MockMasterKeyStoreFailure::MasterKeyNotFound))?;
+    fs::write(root.join(".env.staging"), "API_KEY=staging-val\n")?;
+
+    let mut out = Vec::new();
+    let code = run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "import",
+            ".env.staging",
+            "--profile",
+            "staging",
+            "--keep",
+            "--json",
+        ])?,
+        &ctx,
+        &mut out,
+    )?;
+    assert_ne!(code, 0);
+    let text = String::from_utf8(out)?;
+    assert!(text.contains("missing its vault keys"), "{text}");
+    assert!(text.contains("locket profile create staging --project rhypurr"), "{text}");
     Ok(())
 }
