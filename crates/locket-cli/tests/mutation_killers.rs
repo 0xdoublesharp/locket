@@ -500,6 +500,8 @@ argv = ["/bin/echo", "unrelated-command"]
     -> Result<(), Box<dyn std::error::Error>> {
         let project = tempfile::tempdir()?;
         let root = project.path();
+        // `run` may auto-start a daemon under this home; stop it on any exit.
+        let _stop_daemon = StopAgent(root);
         let store = initialize_project_store(root)?;
         let work_dir = root.join("apps");
         fs::create_dir(&work_dir)?;
@@ -1520,11 +1522,37 @@ env_mode = "strict"
         Ok(cleanup)
     }
 
+    /// Stops a daemon started under `root`. The daemon runs in its own
+    /// process group, so if `agent stop` fails it would outlive the test and
+    /// its deleted temp dir; kill the PID it recorded instead.
     struct StopAgent<'a>(&'a Path);
 
     impl Drop for StopAgent<'_> {
         fn drop(&mut self) {
-            let _ignored = command(self.0).args(["agent", "stop"]).output();
+            let stopped = command(self.0)
+                .args(["agent", "stop"])
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if !stopped {
+                kill_recorded_daemon(self.0);
+            }
+        }
+    }
+
+    /// Sends SIGKILL to the PID in the daemon's pid file under `root`. With
+    /// `HOME` and `XDG_RUNTIME_DIR` set to `.`, the agent directory is
+    /// `Library/Application Support/locket-dev` on macOS and `locket-dev` on
+    /// Linux.
+    fn kill_recorded_daemon(root: &Path) {
+        for pid_file in [
+            root.join("Library/Application Support/locket-dev/agent.pid"),
+            root.join("locket-dev/agent.pid"),
+        ] {
+            let Ok(raw) = fs::read_to_string(&pid_file) else { continue };
+            let Ok(pid) = raw.trim().parse::<u32>() else { continue };
+            if pid != std::process::id() {
+                let _ignored = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+            }
         }
     }
 

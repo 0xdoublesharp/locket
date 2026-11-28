@@ -1890,3 +1890,21 @@ async fn dotenv_promotion_requires_a_registered_vault_and_its_exact_confirmation
     ));
     Ok(())
 }
+
+/// Re-runs the desktop action tests with `HOME` and the XDG directories in an
+/// empty sandbox and fails if any fixture created Locket state there, which
+/// would mean it writes the host's real dev-instance app data.
+#[test]
+#[cfg(unix)]
+fn desktop_action_fixtures_leave_host_locket_state_untouched() -> Result<(), Box<dyn Error>> {
+    if locket_platform::test_isolation::in_host_sandbox() {
+        return Ok(());
+    }
+    let sandbox = tempfile::tempdir()?;
+    locket_platform::test_isolation::run_tests_in_host_sandbox(
+        sandbox.path(),
+        "desktop_action_fixtures_leave_host_locket_state_untouched",
+        &["desktop_actions::action_tests::"],
+    )?;
+    Ok(())
+}

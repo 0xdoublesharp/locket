@@ -368,3 +368,22 @@ fn run_internal_agent_serve_listens_and_cleans_up_on_sigterm()
     assert!(!pid_path.exists(), "pid file should be removed on shutdown");
     Ok(())
 }
+
+/// Re-runs the CLI tests that host in-process agents with `HOME` and the XDG
+/// directories in an empty sandbox and fails if any created Locket state
+/// there, which would mean they write the host's real dev-instance app data.
+#[cfg(unix)]
+#[test]
+fn in_process_agent_tests_leave_host_locket_state_untouched()
+-> Result<(), Box<dyn std::error::Error>> {
+    if locket_platform::test_isolation::in_host_sandbox() {
+        return Ok(());
+    }
+    let sandbox = tempdir()?;
+    locket_platform::test_isolation::run_tests_in_host_sandbox(
+        sandbox.path(),
+        "in_process_agent_tests_leave_host_locket_state_untouched",
+        &["tests::agent_lifecycle::", "tests::cross_project::", "tests::shared_links::"],
+    )?;
+    Ok(())
+}

@@ -250,7 +250,20 @@ mod unix_tests {
 
         impl Drop for StopAgent<'_> {
             fn drop(&mut self) {
-                let _ = command(Path::new("."), self.0).args(["agent", "stop"]).output();
+                let stopped = command(Path::new("."), self.0)
+                    .args(["agent", "stop"])
+                    .output()
+                    .is_ok_and(|output| output.status.success());
+                // The daemon runs in its own process group; if `agent stop`
+                // fails it would outlive the test and its deleted temp dir.
+                let pid_file = self.0.join("Library/Application Support/locket-dev/agent.pid");
+                if !stopped
+                    && let Ok(raw) = fs::read_to_string(pid_file)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                    && pid != std::process::id()
+                {
+                    let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+                }
             }
         }
 

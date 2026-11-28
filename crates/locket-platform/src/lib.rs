@@ -10,6 +10,8 @@ mod instance;
 mod ipc;
 mod session;
 mod storage;
+#[doc(hidden)]
+pub mod test_isolation;
 mod verification;
 
 pub(crate) use hardening::{core_dumps, memory_lock};

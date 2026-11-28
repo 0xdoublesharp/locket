@@ -513,4 +513,21 @@ mod unix {
         std::fs::set_permissions(dir.path(), perms).expect("chmod tempdir");
         dir
     }
+
+    /// Re-runs every test in this binary with `HOME` and the XDG directories
+    /// in an empty sandbox and fails if any live-agent fixture created Locket
+    /// state there, which would mean it writes the host's real app data.
+    #[test]
+    fn live_agent_fixtures_leave_host_locket_state_untouched() {
+        if locket_platform::test_isolation::in_host_sandbox() {
+            return;
+        }
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let result = locket_platform::test_isolation::run_tests_in_host_sandbox(
+            sandbox.path(),
+            "live_agent_fixtures_leave_host_locket_state_untouched",
+            &[],
+        );
+        assert!(result.is_ok(), "{}", result.err().unwrap_or_default());
+    }
 }
