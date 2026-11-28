@@ -72,8 +72,8 @@ declarations and placeholders, and treats TLC and Lean warnings as failures.
 | [McpAndDesktopBoundary](tla/McpAndDesktopBoundary.tla) | 55,561 | 5,033 | Trusted-root and checked-handle (`O_NOFOLLOW`) reads against concurrent symlink TOCTOU, zero-plaintext MCP/IPC metadata boundary, transactional dangerous-profile overwrite confirmation, and privacy-mode name hiding. | [MCP server](../crates/locket-cli/src/commands/mcp.rs), [dotenv discovery](../crates/locket-cli/src/commands/secrets/env_files.rs), and [dotenv import](../crates/locket-cli/src/commands/secrets/import.rs). |
 | [MasterKeyWrapping](tla/MasterKeyWrapping.tla) | 336,097 | 148,677 | Two processes share `root:local-v1`, legacy `master:<project>` items, and `master-keys.v1.json` across new-vault store, lazy migration, `keychain migrate`, delete, prune, and first-time root creation. Checks key recoverability, no root re-mint over wrapped entries, prune safety, no lost wrapped entries, and cross-process lock exclusion. | [Wrapped master-key store](../crates/locket-platform/src/storage/master_key.rs). |
 | [PolicyLifecycleAndExecution](tla/PolicyLifecycleAndExecution.tla) | 32,309 | 2,488 | Command policy authoring (`argv` vs `shell`), opt-in `allow_extra_args`, `policy remove`/`revoke`, non-interactive approval isolation, full-argv secret ACL gating at execution, and atomic `profile create` preventing keyless orphan profiles. | [Command policy](../crates/locket-core/src/policy/command.rs), [policy CLI](../crates/locket-cli/src/commands/policy.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [profile CLI](../crates/locket-cli/src/commands/trust/profile.rs). |
-| [RunSupervision](tla/RunSupervision.tla) | 195,113 | 128,717 | `locket run` signal supervision: Ctrl-C to the foreground group or to Locket only, forwarded SIGINT/SIGTERM without a TTY, children that exit, die by a signal, exit 0 on SIGINT, or ignore it, the `--verify-for` SIGINT-then-SIGKILL deadline, the asynchronous listener and the handler-time interrupt flag, pre-spawn cancellation and post-spawn SIGINT, session-insert failure, the stale-signal window, and the `RUN_POLICY` row and its uptime scoring. Two negative canaries must fail. | [Signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [run audit](../crates/locket-cli/src/main.rs). |
-| [FleetBatch](tla/FleetBatch.tla) | 13,941,760 | 1,637,632 | `locket migrate --fleet` chaining `unlock --all`, `policy setup --fleet`, `fleet verify`, and `archive --fleet` over two projects with a dev and a prod file each: human-confirmed approval, non-TTY runs that write nothing, per-profile readiness, value-matched archiving with per-project `--without-verify`, declines that stop the chain, copy-then-row-then-unlink archives paired with `ENV_ARCHIVE` rows and rolled back by a FAILED row when the source changes or the unlink fails, and setup, verify and archive batches that survive item failures. | [Fleet verbs](../crates/locket-cli/src/commands/fleet/), [dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs), and [fleet status](../crates/locket-cli/src/commands/project/status.rs). |
+| [RunSupervision](tla/RunSupervision.tla) | 200,633 | 132,181 | `locket run` signal supervision: Ctrl-C to the foreground group or to Locket only, forwarded SIGINT/SIGTERM without a TTY, children that exit, die by a signal, exit 0 on SIGINT, or ignore it, the `--verify-for` SIGINT-then-SIGKILL deadline, the asynchronous listener and the handler-time interrupt flag, pre-spawn cancellation and post-spawn SIGINT, session-insert failure, the stale-signal window, and the `RUN_POLICY` row and its uptime scoring, with a posted interrupt the listener never timed capped just under the threshold. Two negative canaries must fail. | [Signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [run audit](../crates/locket-cli/src/main.rs). |
+| [FleetBatch](tla/FleetBatch.tla) | 186,005,920 | 2,574,617 | `locket migrate --fleet` chaining `unlock --all`, `policy setup --fleet`, `fleet verify`, and `archive --fleet` over two projects with a dev and a prod file each: human-confirmed approval, non-TTY runs that write nothing, per-profile readiness, value-matched archiving with per-project `--without-verify`, declines that stop the chain, two-phase archives (an `ENV_ARCHIVE` PENDING row, then copy and unlink, then SUCCESS, or a FAILED rolled-back row when the copy fails, the source changes or the unlink fails, and a PENDING row alone when Locket stops or the SUCCESS append fails), and setup, verify and archive batches that survive item failures. | [Fleet verbs](../crates/locket-cli/src/commands/fleet/), [dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs), and [fleet status](../crates/locket-cli/src/commands/project/status.rs). |
 
 The [agent configuration](tla/AgentUnlockGrantLifecycle.cfg) covers two projects,
 two profiles, two representative actions, two clients, and two single-use
@@ -179,7 +179,9 @@ after the threshold. The clock does not advance while a signal awaits the
 listener, an exited child awaits reaping, or a deadline is due. Within one
 instant, every order of signal posting, listener dispatch, child reaction, and
 reaping is explored. The handler-time flag (`signal_hook::flag`) is set as a
-signal is posted; the listener records the interrupt later. The audit write is
+signal is posted; the listener records the interrupt later. When only the flag
+is set at reaping, the interrupt is timed at the child's exit but no later
+than one tick under the threshold, as `classify_reaped_child` does. The audit write is
 an ordered step that succeeds. `scripts/formal-check.sh` also runs two
 negative canaries that must fail: [without signal catching](tla/RunSupervisionNoCatch.cfg)
 the row is lost (`ExactlyOneRow`), and [without the handler-time flag](tla/RunSupervisionGracefulRace.cfg)
@@ -195,21 +197,24 @@ dev file, which runs locally, and a prod file, which is ready only by key
 presence (D2). It explores every combination of TTY, `--without-verify`
 projects, value matches, key presence, command detection, and existing
 approvals. Setup saves, verification runs, imports, and `ENV_ARCHIVE` appends
-can each fail. The model follows WP7 and D1–D7 and the verbs as fixed on
+(PENDING or SUCCESS) can each fail, and Locket can stop right after the
+PENDING row. The model follows WP7 and D1–D7 and the verbs as fixed on
 `t3/fix-run-audit-races`. `keychain migrate` and `unlock --all` are one step
 that succeeds or is declined. Here, writes are policy files, approvals,
 env-file moves, and `ENV_ARCHIVE` rows. `RUN_POLICY` rows from `fleet verify`
-are not writes, because verification runs unattended. A source change or
-unlink failure after the append is excluded here and checked by the
-[archive row configuration](tla/FleetBatchArchiveRow.cfg) (62,324,320
-generated and 2,574,617 distinct states, every FleetBatch invariant), where the
-archive appends a compensating `ENV_ARCHIVE` FAILED row with
-`rolled_back: true`.
-`ArchiveAtomicWithRow` requires that a moved file has its SUCCESS row and no
-rollback, and that every SUCCESS row without a move is followed by a
-rolled-back row. A failure of the rollback append itself is not modelled
-(`ArchiveRollbackCanFail = FALSE`): the SUCCESS row then stands without a move,
-and the CLI reports that in its error.
+are not writes, because verification runs unattended. A failed copy, source
+change or unlink failure after the PENDING row is excluded here and checked by
+the [archive row configuration](tla/FleetBatchArchiveRow.cfg) (809,358,592
+generated and 3,968,576 distinct states, every FleetBatch invariant),
+where the archive ends with an `ENV_ARCHIVE` FAILED row with
+`rolled_back: true`. `ArchiveAtomicWithRow` requires that a file is moved
+exactly when its operation has a SUCCESS row, so a SUCCESS row never stands
+while the source remains, and that a PENDING row without a terminal row leaves
+the file in place. A failure of the rollback append itself is not modelled
+(`ArchiveRollbackCanFail = FALSE`): the operation then stays PENDING, which
+reads as no archive, and the CLI reports that in its error. A failed restore
+after a failed SUCCESS append is not modelled either; the CLI reports where
+the file is.
 
 ## Lean proofs
 
@@ -289,11 +294,11 @@ for the same rollback guarantee.
   pending request and one live grant, so it does not model a batch. A
   faithful extension would make `pending` a set of requests whose `Finish`
   consumes one `verified` choice and applies `ConfirmProfile`, the unlock
-  check, and `AuditRollback` to every member at once. The `ENV_ARCHIVE`
-  rollback row now uses the grant that wrote the archive row: after that
-  row, the agent holds the grant for one rollback row of the same archive,
-  rebuilt from the fields it recorded. `FleetBatchArchiveRow` abstracts away
-  grants, so it is unchanged.
+  check, and `AuditRollback` to every member at once. An archive's
+  `ENV_ARCHIVE` terminal row (SUCCESS or rollback) uses the grant that wrote
+  its PENDING row: after that row, the agent holds the grant for one terminal
+  row of the same archive, rebuilt from the fields and operation id it
+  recorded. `FleetBatchArchiveRow` abstracts away grants.
   [Batch handler](../crates/locket-agent/src/handlers/grant_batch.rs),
   [rollback hold](../crates/locket-agent/src/state/grant.rs), and
   [CLI grant pool](../crates/locket-cli/src/runtime/grant_pool.rs)
@@ -431,7 +436,10 @@ for the same rollback guarantee.
   deleted, the source stays, and a compensating `ENV_ARCHIVE` FAILED row with
   `rolled_back: true` follows the SUCCESS row, so the pair reads as no archive
   (`FleetBatchArchiveRow.cfg`). Only a failure of that second append leaves a
-  SUCCESS row without a move. `policy setup --fleet` used to stop at the
+  SUCCESS row without a move. On `fix/run-audit-integrity` the rows became
+  two-phase: a PENDING row before anything moves, SUCCESS only after the
+  unlink, so a crash or failed append can no longer leave a SUCCESS row while
+  the source remains. `policy setup --fleet` used to stop at the
   first failed save. It now tries every confirmed project, reports per-project
   outcomes, and exits 1 if any project failed, which stops `migrate --fleet`.
   [Dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs)

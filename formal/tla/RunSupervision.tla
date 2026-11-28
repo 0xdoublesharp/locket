@@ -288,13 +288,16 @@ KillFires ==
 \* wait_for_runtime_child returns; execute_runtime_child reads the handler-time
 \* flag and interrupted_at, calls finish(), and classifies the end of the run.
 \* A listener record later than exited_at is dropped; the handler-time flag then
-\* stands in, at exited_at. Reading both here is equivalent to the Rust order.
+\* stands in, at exited_at but never later than one tick under the uptime
+\* threshold (UNRECORDED_INTERRUPT_MARGIN), so such a run is never verified by
+\* uptime. Reading both here is equivalent to the Rust order.
 Reap ==
     /\ pc = "running"
     /\ child.state = "exited"
     /\ LET intrAtEff == IF watch.interrupted /\ watch.intrAt <= child.exitAt
                         THEN watch.intrAt
-                        ELSE IF posted THEN child.exitAt ELSE None
+                        ELSE IF posted THEN Min(child.exitAt, child.spawnAt + ReadyAfter - 1)
+                        ELSE None
            intrSeen == /\ intrAtEff # None
                        /\ (~verifyFor \/ intrAtEff < DeadlineAt)
            limitReached == verifyFor /\ killAt # None /\ child.exitAt >= DeadlineAt

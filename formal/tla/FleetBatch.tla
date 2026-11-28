@@ -5,7 +5,8 @@
 \* D1-D7; crates/locket-cli/src/commands/fleet/{migrate,setup,verify,archive}.rs
 \* and the archive path in commands/secrets/import.rs, as fixed on
 \* t3/fix-run-audit-races at a61a4129, plus the compensating ENV_ARCHIVE
-\* rollback row merged for 0.3.21).
+\* rollback row merged for 0.3.21 and the two-phase PENDING/terminal rows of
+\* fix/run-audit-integrity).
 \* `keychain migrate` and `unlock --all` are one abstract step that succeeds or
 \* is declined. Each standalone verb behaves as its step in the chain.
 \*
@@ -22,9 +23,10 @@ CONSTANTS
     SetupCanFail,     \* save_and_approve_policies can fail for a project
     VerifyCanFail,    \* a verification run can fail, error, or time out
     ArchiveCanFail,   \* import_and_archive_if_matching can return an error
-    ArchiveRowCanFail,    \* the ENV_ARCHIVE append can fail
-    ArchiveUnlinkCanFail,    \* after the append, the source can change or fail to unlink
-    ArchiveRollbackCanFail   \* the compensating FAILED rolled_back append can fail
+    ArchiveRowCanFail,    \* an ENV_ARCHIVE append (PENDING or SUCCESS) can fail
+    ArchiveUnlinkCanFail,    \* the copy can fail, or the source can change or fail to unlink
+    ArchiveRollbackCanFail,  \* the terminal FAILED rolled_back append can fail
+    ArchiveCanStop           \* Locket can stop right after the PENDING row
 
 Profiles == {"dev", "prod"}
 Files == Projects \X Profiles
@@ -55,14 +57,16 @@ VARIABLES
     verifyPlan, verifyLeft, verifyOutcome, runs,
     readyBy,
     archivePlan, archiveLeft, archiveConfirmed, archiveOutcome,
-    onDisk, envArchiveRows,
-    rolledBackRows  \* files whose SUCCESS row is followed by a FAILED rolled_back row
+    onDisk,
+    envArchiveRows,  \* files with an ENV_ARCHIVE PENDING row
+    rolledBackRows,  \* files whose PENDING row is followed by a FAILED rolled_back row
+    successRows      \* files whose PENDING row is followed by a SUCCESS row
 
 vars == <<tty, withoutVerify, valuesMatch, keysPresent, detectable, hasPolicy, approved,
           approved0, hasPolicy0, humanConfirmed, phase, stopReason, stoppedAt, started,
           setupPlan, setupLeft, setupFailed, verifyPlan, verifyLeft, verifyOutcome, runs, readyBy,
           archivePlan, archiveLeft, archiveConfirmed, archiveOutcome, onDisk, envArchiveRows,
-          rolledBackRows>>
+          rolledBackRows, successRows>>
 
 inputs == <<tty, withoutVerify, valuesMatch, keysPresent, detectable, approved0, hasPolicy0>>
 
@@ -97,6 +101,7 @@ Init ==
     /\ onDisk = Files
     /\ envArchiveRows = {}
     /\ rolledBackRows = {}
+    /\ successRows = {}
 
 Stop(reason, step) ==
     /\ phase' = "stopped"
@@ -114,7 +119,7 @@ Unlock(ok) ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, setupPlan, setupLeft, setupFailed,
                    verifyPlan, verifyLeft, verifyOutcome, runs, readyBy, archivePlan,
                    archiveLeft, archiveConfirmed, archiveOutcome, onDisk, envArchiveRows,
-                   rolledBackRows>>
+                   rolledBackRows, successRows>>
 
 \* ---- policy setup --fleet ----
 \* plan_policy_setup: needs_policy projects with env files on disk and a detected command.
@@ -128,7 +133,7 @@ SetupStart ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, stopReason, stoppedAt,
                    setupLeft, setupFailed, verifyPlan, verifyLeft, verifyOutcome, runs, readyBy,
                    archivePlan, archiveLeft, archiveConfirmed, archiveOutcome, onDisk,
-                   envArchiveRows, rolledBackRows>>
+                   envArchiveRows, rolledBackRows, successRows>>
 
 \* Review: a non-TTY run writes nothing. Otherwise the human may skip projects
 \* and then types the approval phrase (three tries) or declines.
@@ -139,7 +144,7 @@ SetupNonTty ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, started, setupPlan,
                    setupLeft, setupFailed, verifyPlan, verifyLeft, verifyOutcome, runs, readyBy,
                    archivePlan, archiveLeft, archiveConfirmed, archiveOutcome, onDisk,
-                   envArchiveRows, rolledBackRows>>
+                   envArchiveRows, rolledBackRows, successRows>>
 
 SetupReview(skipped, confirmed) ==
     /\ phase = "setup_review"
@@ -155,7 +160,7 @@ SetupReview(skipped, confirmed) ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, started, setupPlan, setupFailed, verifyPlan,
                    verifyLeft,
                    verifyOutcome, runs, readyBy, archivePlan, archiveLeft, archiveConfirmed,
-                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows>>
+                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows, successRows>>
 
 \* save_and_approve_policies per confirmed project. A failure is recorded and
 \* the remaining projects are still tried; once every confirmed project has been
@@ -174,7 +179,7 @@ SetupApply(p, ok) ==
             /\ UNCHANGED <<stopReason, stoppedAt>>
     /\ UNCHANGED <<inputs, humanConfirmed, started, setupPlan, verifyPlan, verifyLeft,
                    verifyOutcome, runs, readyBy, archivePlan, archiveLeft, archiveConfirmed,
-                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows>>
+                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows, successRows>>
 
 \* ---- fleet verify ----
 \* plan_fleet_verify: one run per staged project and runnable profile whose
@@ -195,7 +200,7 @@ VerifyStart ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, stopReason, stoppedAt,
                    setupPlan, setupLeft, setupFailed, verifyOutcome, runs, readyBy, archivePlan,
                    archiveLeft, archiveConfirmed, archiveOutcome, onDisk, envArchiveRows,
-                   rolledBackRows>>
+                   rolledBackRows, successRows>>
 
 \* verify_one under the run's own profile. A passed run writes RUN_POLICY
 \* SUCCESS for <<project, profile>>; status --fleet counts it per profile_id
@@ -220,7 +225,7 @@ VerifyRun(p, result) ==
             /\ UNCHANGED <<stopReason, stoppedAt>>
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, started, setupPlan,
                    setupLeft, setupFailed, verifyPlan, archivePlan, archiveLeft, archiveConfirmed,
-                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows>>
+                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows, successRows>>
 
 VerifyEmpty ==
     /\ phase = "verify_run"
@@ -230,7 +235,7 @@ VerifyEmpty ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, stopReason, stoppedAt, started,
                    setupPlan, setupLeft, setupFailed, verifyPlan, verifyLeft, verifyOutcome, runs, readyBy,
                    archivePlan, archiveLeft, archiveConfirmed, archiveOutcome, onDisk,
-                   envArchiveRows, rolledBackRows>>
+                   envArchiveRows, rolledBackRows, successRows>>
 
 \* ---- archive --fleet ----
 \* plan_fleet_archive: a file is a target when it is ready, or when its own
@@ -245,7 +250,7 @@ ArchiveStart ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, stopReason, stoppedAt,
                    setupPlan, setupLeft, setupFailed, verifyPlan, verifyLeft, verifyOutcome, runs, readyBy,
                    archiveLeft, archiveConfirmed, archiveOutcome, onDisk, envArchiveRows,
-                   rolledBackRows>>
+                   rolledBackRows, successRows>>
 
 ArchiveNonTty ==
     /\ phase = "archive_review"
@@ -254,7 +259,7 @@ ArchiveNonTty ==
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, started, setupPlan, setupLeft, setupFailed,
                    verifyPlan, verifyLeft, verifyOutcome, runs, readyBy, archivePlan,
                    archiveLeft, archiveConfirmed, archiveOutcome, onDisk, envArchiveRows,
-                   rolledBackRows>>
+                   rolledBackRows, successRows>>
 
 ArchiveReview(confirmed) ==
     /\ phase = "archive_review"
@@ -268,41 +273,51 @@ ArchiveReview(confirmed) ==
             /\ UNCHANGED <<archiveConfirmed, archiveLeft>>
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, started, setupPlan, setupLeft, setupFailed,
                    verifyPlan, verifyLeft, verifyOutcome, runs, readyBy, archivePlan,
-                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows>>
+                   archiveOutcome, onDisk, envArchiveRows, rolledBackRows, successRows>>
 
 \* archive_one -> import_and_archive_if_matching (--archive-if-matching): a value
 \* mismatch is skipped and reported, never forced, even with --without-verify.
-\* finalize_archive_action acquires the row writer, copies the source into the
-\* archive, appends ENV_ARCHIVE, re-checks the source and unlinks it. A failed
-\* append deletes the copy. A changed source or failed unlink after the append
-\* also deletes the copy and leaves the source, and appends a compensating
-\* ENV_ARCHIVE FAILED row with rolled_back: true after the SUCCESS row.
-ArchiveOne(f, importOk, rowOk, unlinkOk, rollbackOk) ==
+\* finalize_archive_action acquires the row writer and appends an ENV_ARCHIVE
+\* PENDING row before anything moves; a failed append moves nothing. It then
+\* copies the source into the archive, re-checks the source and unlinks it,
+\* and only then appends the SUCCESS row. A failed copy, a changed source or a
+\* failed unlink deletes the copy, leaves the source, and ends the operation
+\* with a FAILED rolled_back row. A failed SUCCESS append puts the source back
+\* (the restore is assumed to succeed) and leaves the operation PENDING.
+\* Locket can also stop right after the PENDING row (stopped).
+ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk) ==
     /\ phase = "archive_apply"
     /\ f \in archiveLeft
     /\ importOk \/ ArchiveCanFail
     /\ rowOk \/ ArchiveRowCanFail
+    /\ ~stopped \/ ArchiveCanStop
     /\ unlinkOk \/ ArchiveUnlinkCanFail
     /\ rollbackOk \/ ArchiveRollbackCanFail
+    /\ successOk \/ ArchiveRowCanFail
     /\ archiveLeft' = archiveLeft \ {f}
     /\ CASE ~importOk ->
               /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "failed"]
-              /\ UNCHANGED <<onDisk, envArchiveRows, rolledBackRows>>
+              /\ UNCHANGED <<onDisk, envArchiveRows, rolledBackRows, successRows>>
          [] ~valuesMatch[f] ->
               /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "skipped"]
-              /\ UNCHANGED <<onDisk, envArchiveRows, rolledBackRows>>
+              /\ UNCHANGED <<onDisk, envArchiveRows, rolledBackRows, successRows>>
          [] ~rowOk ->
               /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "failed"]
-              /\ UNCHANGED <<onDisk, envArchiveRows, rolledBackRows>>
+              /\ UNCHANGED <<onDisk, envArchiveRows, rolledBackRows, successRows>>
+         [] stopped \/ ~successOk ->
+              /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "failed"]
+              /\ envArchiveRows' = envArchiveRows \cup {f}
+              /\ UNCHANGED <<onDisk, rolledBackRows, successRows>>
          [] ~unlinkOk ->
               /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "failed"]
               /\ envArchiveRows' = envArchiveRows \cup {f}
               /\ rolledBackRows' = IF rollbackOk THEN rolledBackRows \cup {f} ELSE rolledBackRows
-              /\ UNCHANGED onDisk
+              /\ UNCHANGED <<onDisk, successRows>>
          [] OTHER ->
               /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "archived"]
               /\ onDisk' = onDisk \ {f}
               /\ envArchiveRows' = envArchiveRows \cup {f}
+              /\ successRows' = successRows \cup {f}
               /\ UNCHANGED rolledBackRows
     /\ phase' = IF archiveLeft = {f} THEN "done" ELSE "archive_apply"
     /\ UNCHANGED <<inputs, hasPolicy, approved, humanConfirmed, stopReason, stoppedAt, started,
@@ -319,8 +334,8 @@ Next ==
     \/ \E p \in Projects, result \in RunOutcomes \ {"none"} : VerifyRun(p, result)
     \/ ArchiveStart \/ ArchiveNonTty
     \/ \E confirmed \in BOOLEAN : ArchiveReview(confirmed)
-    \/ \E f \in Files, importOk, rowOk, unlinkOk, rollbackOk \in BOOLEAN :
-          ArchiveOne(f, importOk, rowOk, unlinkOk, rollbackOk)
+    \/ \E f \in Files, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk \in BOOLEAN :
+          ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk)
 
 Spec == Init /\ [][Next]_vars
 
@@ -349,6 +364,8 @@ TypeInvariant ==
     /\ onDisk \subseteq Files
     /\ envArchiveRows \subseteq Files
     /\ rolledBackRows \subseteq envArchiveRows
+    /\ successRows \subseteq envArchiveRows
+    /\ rolledBackRows \cap successRows = {}
 
 \* Policies become approved only after an interactive human confirmation.
 ApprovalRequiresHumanConfirmation ==
@@ -398,13 +415,15 @@ DeclineStopsChain ==
         /\ (stopReason = "declined" /\ stoppedAt = "archive") =>
               /\ onDisk = Files /\ envArchiveRows = {}
 
-\* Per-file archive is atomic with its ENV_ARCHIVE rows: a moved file has its
-\* SUCCESS row and no rollback, and every SUCCESS row without a move is
-\* followed by a FAILED rolled_back row, so the pair reads as no archive.
+\* Per-file archive is atomic with its ENV_ARCHIVE rows: a file is moved
+\* exactly when its operation has a SUCCESS row, so a SUCCESS row never stands
+\* while the source remains. A PENDING row without a terminal row (Locket
+\* stopped, or the SUCCESS append failed) leaves the file in place and reads
+\* as no archive.
 ArchiveAtomicWithRow ==
     \A f \in Files :
-        /\ (f \notin onDisk) => (f \in envArchiveRows /\ f \notin rolledBackRows)
-        /\ (f \in envArchiveRows /\ f \in onDisk) => f \in rolledBackRows
+        /\ (f \notin onDisk) <=> (f \in successRows)
+        /\ (f \in envArchiveRows \ (successRows \cup rolledBackRows)) => f \in onDisk
 
 \* The batch survives partial failures: setup tries every confirmed project
 \* before it stops, verify stops early only on a Ctrl-C, and a completed verify
