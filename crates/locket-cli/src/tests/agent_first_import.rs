@@ -438,15 +438,21 @@ fn linked_fixture() -> Result<LinkedFixture, Box<dyn std::error::Error>> {
     run(&local, &["link", "ALIAS", "TOKEN"])?;
     fs::write(project.path().join(".env"), format!("ALIAS={LINKED_VALUE}\n"))?;
     let store = crate::open_store(&local)?;
-    let shared_project_id = crate::commands::discovery::global_vault_project(&store)?
-        .ok_or("missing Global Vault")?
-        .id;
+    let shared_project_id =
+        crate::commands::discovery::global_vault_project(&store)?.ok_or("missing Global Vault")?.id;
     drop(store);
     let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
     fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
     let agent_context =
         RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..context(&project) };
-    Ok(LinkedFixture { project, _agent_dir: agent_dir, keys, local, agent_context, shared_project_id })
+    Ok(LinkedFixture {
+        project,
+        _agent_dir: agent_dir,
+        keys,
+        local,
+        agent_context,
+        shared_project_id,
+    })
 }
 
 fn unlock_in_agent(

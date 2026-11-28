@@ -3666,7 +3666,10 @@ mod run_scoring_tests {
     fn ready_after_is_the_default_threshold_or_the_verify_for_duration() {
         assert_eq!(ChildLimit::ready_after(None), Some(DEFAULT_READY_AFTER));
         assert_eq!(DEFAULT_READY_AFTER, Duration::from_secs(15));
-        assert_eq!(ChildLimit::ready_after(Some(ChildLimit::VerifyFor(VERIFY_FOR))), Some(VERIFY_FOR));
+        assert_eq!(
+            ChildLimit::ready_after(Some(ChildLimit::VerifyFor(VERIFY_FOR))),
+            Some(VERIFY_FOR)
+        );
         assert_eq!(
             ChildLimit::ready_after(Some(ChildLimit::VerifyFor(Duration::from_secs(1)))),
             Some(Duration::from_secs(1))
@@ -3711,13 +3714,9 @@ mod run_scoring_tests {
                     for interrupt_exit in [false, true] {
                         let expected = if interrupted {
                             EndedBy::Interrupt
-                        } else if limit_reached
-                            && matches!(limit, Some(ChildLimit::Timeout(_)))
-                        {
+                        } else if limit_reached && matches!(limit, Some(ChildLimit::Timeout(_))) {
                             EndedBy::Timeout
-                        } else if limit_reached
-                            && matches!(limit, Some(ChildLimit::VerifyFor(_)))
-                        {
+                        } else if limit_reached && matches!(limit, Some(ChildLimit::VerifyFor(_))) {
                             EndedBy::Deadline
                         } else if interrupt_exit {
                             EndedBy::Interrupt
@@ -3808,7 +3807,11 @@ mod run_scoring_tests {
                                     assert_eq!(verified, exited_zero, "{context}");
                                 }
                                 EndedBy::Interrupt | EndedBy::Deadline => {
-                                    assert_eq!(verified, ready_after.is_some() && reached, "{context}");
+                                    assert_eq!(
+                                        verified,
+                                        ready_after.is_some() && reached,
+                                        "{context}"
+                                    );
                                 }
                                 EndedBy::Timeout => {
                                     assert!(limit_reached && !interrupted, "{context}");

@@ -402,7 +402,8 @@ mod listener {
                     let id = register(Arc::clone(&state));
                     dispatch(ChildSignal::Interrupt);
                     dispatch(ChildSignal::Terminate);
-                    let pending = state.slot.lock().unwrap_or_else(PoisonError::into_inner).pending.clone();
+                    let pending =
+                        state.slot.lock().unwrap_or_else(PoisonError::into_inner).pending.clone();
                     if !state.interrupted.load(Ordering::SeqCst)
                         || pending != [ChildSignal::Terminate]
                     {
@@ -527,10 +528,7 @@ mod listener {
 
         #[test]
         fn the_real_listener_drops_late_signals_and_exits_on_unsupervised_ones() -> TestResult {
-            assert_eq!(
-                run_fixture("listener_drops_a_signal_right_after_a_run")?,
-                (Some(0), true)
-            );
+            assert_eq!(run_fixture("listener_drops_a_signal_right_after_a_run")?, (Some(0), true));
             assert_eq!(
                 run_fixture("listener_exits_on_a_signal_without_a_run")?,
                 (Some(143), false)

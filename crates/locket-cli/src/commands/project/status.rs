@@ -1713,8 +1713,7 @@ mod tests {
 
     #[test]
     fn a_verified_run_takes_precedence_over_a_names_match() {
-        for case in all_cases().into_iter().filter(|case| case.names_match() && case.verified > 0)
-        {
+        for case in all_cases().into_iter().filter(|case| case.names_match() && case.verified > 0) {
             assert_eq!(classify(case).1, Some("verified_run"), "{case:?}");
         }
     }

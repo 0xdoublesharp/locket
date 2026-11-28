@@ -618,8 +618,11 @@ mod unix {
             // No child: SIGINT arrived before Locket spawned one.
             assert!(!outcome.exited_before_signal, "{outcome:#?}");
             assert!(!outcome.ready, "{outcome:#?}");
-            return match (outcome.exit.signal(), outcome.exit.code(), outcome.fixture_exit.as_deref())
-            {
+            return match (
+                outcome.exit.signal(),
+                outcome.exit.code(),
+                outcome.fixture_exit.as_deref(),
+            ) {
                 (Some(2), _, _) => "killed_before_supervision",
                 (_, Some(130), _) => "exited_130_before_watch",
                 (_, Some(0), Some("130")) => "cancelled_before_spawn",
