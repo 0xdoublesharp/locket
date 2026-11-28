@@ -378,7 +378,6 @@ require_agent = true
             let output = child.output()?;
             let stdout = String::from_utf8(output.stdout)?;
             let stderr = String::from_utf8(output.stderr)?;
-            // The fixture has no OS keychain entry for the CLI's post-run audit.
             // The runtime session records the actual child status independently.
             let child_status: i32 = session_store.connection().query_row(
                 "SELECT exit_status FROM runtime_sessions ORDER BY started_at DESC LIMIT 1",
@@ -1349,14 +1348,16 @@ env_mode = "strict"
                 Ok(json!({"value": "stored-fixture-value", "version": 1, "profile_id": PROFILE}))
             }
             AgentMethod::RequestGrant => fixture_grant_response(&request.payload),
-            // Keep the audit key local: `locket run` falls back to loading it.
-            AgentMethod::ReserveRunAudit | AgentMethod::RecordRunPolicy => {
-                return Ok(ResponseEnvelope::Error(ErrorEnvelope::new(
-                    request.id.clone(),
-                    "AgentUnavailable",
-                    "fixture does not reserve run audits",
-                    false,
-                )));
+            // The fixture has no OS keychain entry for a local audit key, and
+            // `locket run` refuses to spawn a child whose RUN_POLICY row it
+            // could not write, so the fixture reserves and records the row.
+            AgentMethod::ReserveRunAudit => Ok(json!({
+                "reservation_id": "fixture-run-audit",
+                "expires_at_unix_nanos": "4000000000000000000",
+            })),
+            AgentMethod::RecordRunPolicy => {
+                fs::write(".fixture-run-policy-record", serde_json::to_vec(&request.payload)?)?;
+                Ok(json!({ "recorded": true }))
             }
             AgentMethod::RevokeGrant => {
                 let id =
