@@ -162,9 +162,12 @@ pub fn doctor_command(
     prune_legacy_keychain: bool,
     prune_dry_run: bool,
 ) -> Result<u8, CliError> {
-    if prune_legacy_keychain && !prune_dry_run {
-        crate::commands::agent::require_no_outdated_agent(context, "prune legacy Keychain items")?;
-    }
+    // No agent may start while legacy Keychain items are deleted.
+    let _startup = (prune_legacy_keychain && !prune_dry_run)
+        .then(|| {
+            crate::commands::agent::exclude_agent_startup(context, "prune legacy Keychain items")
+        })
+        .transpose()?;
     let report = collect_diagnostics(
         context,
         prune_runtime_session_secret_names,

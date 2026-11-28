@@ -653,10 +653,15 @@ fn denied_run_policy_grant_never_spawns_the_child() -> Result<(), Box<dyn std::e
         false,
     );
     let frame = locket_agent::encode_frame(&denial, locket_agent::DEFAULT_MAX_MESSAGE_SIZE)?;
-    // The run first asks whether the vault is unlocked; this agent says locked.
+    // The run first asks the agent's version and whether the vault is
+    // unlocked; this agent matches the CLI and says locked.
     let status = locket_agent::SuccessEnvelope::new(
         "status",
-        json!({"project_id": crate::require_project(&context)?.config.project_id.as_str(), "lock_state": "locked"}),
+        json!({
+            "agent_version": env!("CARGO_PKG_VERSION"),
+            "project_id": crate::require_project(&context)?.config.project_id.as_str(),
+            "lock_state": "locked",
+        }),
     );
     let status = locket_agent::encode_frame(&status, locket_agent::DEFAULT_MAX_MESSAGE_SIZE)?;
     let invocation = Cli::try_parse_from(["locket", "run", "canary"])?;

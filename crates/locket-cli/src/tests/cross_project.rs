@@ -471,7 +471,7 @@ fn assert_locked_shared_execution_is_refused(
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let listener = tokio::net::UnixListener::from_std(listener)?;
-            let state = locket_agent::AgentSocketState::locked("test");
+            let state = locket_agent::AgentSocketState::locked(env!("CARGO_PKG_VERSION"));
             state.command_policies.lock().await.push(policy);
             state.unlock_cache.lock().await.insert(
                 project_id,

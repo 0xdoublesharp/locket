@@ -28,7 +28,7 @@ impl ScriptedReader {
         })
     }
 
-    fn prompts(&self) -> Vec<String> {
+    pub(super) fn prompts(&self) -> Vec<String> {
         self.prompts.lock().map(|prompts| prompts.clone()).unwrap_or_default()
     }
 }
@@ -59,7 +59,7 @@ const MAKEFILE: &str = "dev:\n\t@sleep 60\n\ntest:\n\t@sh ./check.sh\n";
 const CHECK_SCRIPT: &str = "test -n \"$API_KEY\"\n";
 
 impl Fleet {
-    fn new() -> TestResult<Self> {
+    pub(super) fn new() -> TestResult<Self> {
         let workspace = tempdir()?;
         let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
             Arc::new(MultiProjectTestKeyStore::default());

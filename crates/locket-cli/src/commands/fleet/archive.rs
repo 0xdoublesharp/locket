@@ -237,6 +237,9 @@ pub fn archive_fleet(
     if plan.targets.is_empty() {
         return Ok(None);
     }
+    // Every file goes through the agent; refuse an agent of another version
+    // before the user types the confirmation, not file by file after it.
+    crate::commands::agent::require_no_outdated_agent(context, "run archive --fleet")?;
     if !interactive(context) {
         writeln!(output, "archiving needs an interactive terminal; nothing was moved")?;
         return Err(tty_required_error("archive --fleet requires interactive confirmation"));

@@ -10,7 +10,7 @@ use locket_platform::{
 };
 use serde_json::json;
 
-use crate::commands::agent::require_no_outdated_agent;
+use crate::commands::agent::exclude_agent_startup;
 use crate::commands::vault::lock::write_keychain_report;
 use crate::runtime::error::typed_cli_error;
 use crate::{CliError, RuntimeContext, open_store};
@@ -34,7 +34,8 @@ pub fn migrate_command(
             "this key store has no legacy per-project Keychain items to migrate",
         ));
     };
-    require_no_outdated_agent(context, "migrate legacy Keychain items")?;
+    // No agent may start while the Keychain items are rewritten.
+    let _startup = exclude_agent_startup(context, "migrate legacy Keychain items")?;
     let store = open_store(context)?;
     let projects = store.list_projects()?;
     let project_ids: Vec<String> = projects.iter().map(|project| project.id.clone()).collect();

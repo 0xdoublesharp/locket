@@ -647,3 +647,42 @@ fn import_archive_and_profile_create_refuse_an_older_agent_without_routing_throu
     assert!(store.get_profile_by_name(project_id.as_str(), "staging")?.is_none());
     Ok(())
 }
+
+#[test]
+fn protected_writes_refuse_an_agent_endpoint_that_does_not_answer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::agent_fixture::{RESTART_HINT, SilentAgent};
+
+    let fixture = fixture()?;
+    let source = fixture.project.path().join(".env.production");
+    let project_id = crate::require_project(&fixture.local)?.config.project_id;
+    let _agent = SilentAgent::start(&fixture.agent_context)?;
+    fixture.keys.start_refusing();
+
+    let commands: [&[&str]; 3] = [
+        &["import", ".env.production", "--profile", "prod"],
+        &[
+            "import",
+            ".env.production",
+            "--profile",
+            "prod",
+            "--archive",
+            "backups",
+            "--archive-if-matching",
+        ],
+        &["profile", "create", "staging"],
+    ];
+    for args in commands {
+        let error = run(&fixture.agent_context, args).err().ok_or("silent agent was ignored")?;
+        let message = error.to_string();
+        assert!(message.contains(RESTART_HINT), "{args:?}: {message}");
+    }
+    // Refused before any local fallback: no keychain read and no write.
+    assert_eq!(fixture.keys.loads(), 0);
+    assert_eq!(profile_secret_names(&fixture.local, "prod")?, Vec::<String>::new());
+    assert_eq!(fs::read_to_string(&source)?, PRODUCTION_ENV);
+    assert!(!fixture.project.path().join("backups").exists());
+    let store = crate::open_store(&fixture.local)?;
+    assert!(store.get_profile_by_name(project_id.as_str(), "staging")?.is_none());
+    Ok(())
+}

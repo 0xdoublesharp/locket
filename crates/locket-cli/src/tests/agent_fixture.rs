@@ -330,6 +330,43 @@ fn answer_one(
     stream.flush()
 }
 
+/// An endpoint at the agent socket path that accepts connections and closes
+/// them without answering, like a wedged or half-started agent.
+pub(super) struct SilentAgent {
+    socket: std::path::PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SilentAgent {
+    pub(super) fn start(context: &RuntimeContext) -> Result<Self, Box<dyn std::error::Error>> {
+        let socket = crate::agent_socket_path(context);
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        });
+        Ok(Self { socket, stop, handle: Some(handle) })
+    }
+}
+
+impl Drop for SilentAgent {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ignored = handle.join();
+        }
+        let _ignored = fs::remove_file(&self.socket);
+    }
+}
+
 /// An agent version that can never equal the CLI's.
 pub(super) const OLD_AGENT_VERSION: &str = "0.0.0-older-agent";
 

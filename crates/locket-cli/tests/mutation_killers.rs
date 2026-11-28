@@ -1382,7 +1382,12 @@ env_mode = "strict"
             ("shared-wrong-project", Some(SHARED_PROJECT)) => (PROJECT, "unlocked"),
             (_, project) => (project.unwrap_or(PROJECT), "unlocked"),
         };
-        json!({"project_id": project, "lock_state": lock_state})
+        // The fixture stands in for an agent of this CLI's own version.
+        json!({
+            "agent_version": env!("CARGO_PKG_VERSION"),
+            "project_id": project,
+            "lock_state": lock_state,
+        })
     }
 
     fn fixture_grant_response(payload: &Value) -> Result<Value, Box<dyn std::error::Error>> {

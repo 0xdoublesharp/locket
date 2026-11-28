@@ -802,8 +802,31 @@ pub fn probe_agent_vault(context: &RuntimeContext, project_id: &str) -> AgentVau
 /// [`probe_agent_vault`] for commands that would route writes through the
 /// agent: refuses while an agent from another Locket version answers, since
 /// an older agent lacks this CLI's write rules (for example the link-aware
-/// import skip) and would apply its own.
+/// import skip) and would apply its own. An endpoint that exists but does
+/// not answer is refused too, rather than taken for an absent agent: the
+/// write must not fall back to the local path beside an agent it cannot
+/// identify.
 pub fn probe_current_agent_vault(
+    context: &RuntimeContext,
+    project_id: &str,
+    action: &str,
+) -> Result<AgentVaultState, CliError> {
+    let (state, version) = probe_agent_vault_and_version(context, project_id);
+    match state {
+        AgentVaultState::Unlocked | AgentVaultState::Locked => {
+            require_agent_version(version.as_deref(), action)?;
+        }
+        AgentVaultState::Unavailable => return Err(unidentified_agent_error(action, None)),
+        AgentVaultState::Absent => {}
+    }
+    Ok(state)
+}
+
+/// [`probe_agent_vault`] that refuses `action` when the agent answers with a
+/// version other than this CLI's. An absent or unanswering agent passes:
+/// the caller has its own fallback for those and must not be blocked by a
+/// hung endpoint.
+pub fn probe_matching_agent_vault(
     context: &RuntimeContext,
     project_id: &str,
     action: &str,
@@ -813,6 +836,17 @@ pub fn probe_current_agent_vault(
         require_agent_version(version.as_deref(), action)?;
     }
     Ok(state)
+}
+
+/// The refusal for an agent endpoint that exists but did not identify itself.
+fn unidentified_agent_error(action: &str, error: Option<&io::Error>) -> CliError {
+    let detail = error.map_or_else(String::new, |error| format!(" ({error})"));
+    typed_cli_error(
+        locket_core::LocketError::AgentUnavailable,
+        format!(
+            "cannot {action}: the running agent did not report its version{detail}; restart the agent first: locket agent restart"
+        ),
+    )
 }
 
 /// The vault state and, when the agent answered, the version it reported.
@@ -863,13 +897,40 @@ pub fn require_no_outdated_agent(context: &RuntimeContext, action: &str) -> Resu
             require_agent_version(snapshot.get("agent_version").and_then(Value::as_str), action)
         }
         Err(error) if agent_is_absent(&error) => Ok(()),
-        Err(error) => Err(typed_cli_error(
-            locket_core::LocketError::AgentUnavailable,
-            format!(
-                "cannot {action}: the running agent did not report its version ({error}); restart the agent first: locket agent restart"
-            ),
-        )),
+        Err(error) => Err(unidentified_agent_error(action, Some(&error))),
     }
+}
+
+/// Holds the agent endpoint lease while a command rewrites Keychain items,
+/// so no agent can start mid-write. Every agent since 0.3.20 takes this
+/// lease for its lifetime before it binds the socket; an older agent does
+/// not, which is why [`exclude_agent_startup`] also asks the running agent
+/// for its version.
+#[must_use = "dropping the exclusion lets an agent start"]
+pub struct AgentStartupExclusion {
+    #[cfg(unix)]
+    _lease: Option<fs::File>,
+}
+
+/// [`require_no_outdated_agent`] that also keeps any agent from starting
+/// until the returned exclusion drops. When an agent is already running it
+/// holds the lease itself; the version check then decides.
+pub fn exclude_agent_startup(
+    context: &RuntimeContext,
+    action: &str,
+) -> Result<AgentStartupExclusion, CliError> {
+    // Take the lease before the status check, so no agent can start between them.
+    #[cfg(unix)]
+    let lease = if cfg!(test) && context.agent_data_dir.is_none() {
+        None
+    } else {
+        try_acquire_endpoint_lease(&crate::agent_socket_path(context)).ok().flatten()
+    };
+    require_no_outdated_agent(context, action)?;
+    Ok(AgentStartupExclusion {
+        #[cfg(unix)]
+        _lease: lease,
+    })
 }
 
 /// Refuses `action` unless `agent_version` is this CLI's version. A missing
@@ -1868,6 +1929,23 @@ mod tests {
             master_key_cache: crate::runtime::context::MasterKeyCache::new(),
             preissued_grants: crate::runtime::grant_pool::PreissuedGrants::default(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_rewrites_hold_off_agent_startup() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new().prefix("x").rand_bytes(4).tempdir()?;
+        let context = RuntimeContext {
+            agent_data_dir: Some(directory.path().into()),
+            ..temp_context(&directory)
+        };
+        let socket = crate::agent_socket_path(&context);
+        let exclusion = exclude_agent_startup(&context, "migrate legacy Keychain items")?;
+        // `internal-agent-serve` takes this lease before it binds the socket.
+        assert!(try_acquire_endpoint_lease(&socket)?.is_none(), "an agent could start mid-write");
+        drop(exclusion);
+        assert!(try_acquire_endpoint_lease(&socket)?.is_some());
+        Ok(())
     }
 
     #[test]

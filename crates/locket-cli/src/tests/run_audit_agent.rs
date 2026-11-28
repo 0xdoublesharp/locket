@@ -111,6 +111,47 @@ fn a_transient_agent_append_failure_is_retried_without_keychain_reads() -> TestR
 }
 
 #[test]
+fn run_refuses_an_agent_of_another_version_before_anything_else() -> TestResult {
+    use super::agent_fixture::{OLD_AGENT_VERSION, RESTART_HINT, ScriptedAgent};
+
+    let fixture = fixture()?;
+    let marker = fixture.project.path().join("spawned");
+    let script = format!("touch '{}'", marker.display());
+    run(&fixture.context, &["policy", "add", "dev", "--", "/bin/sh", "-c", &script])?;
+    let project_id = crate::require_project(&fixture.context)?.config.project_id.to_string();
+    for lock_state in ["unlocked", "locked"] {
+        let agent = ScriptedAgent::status_then(
+            &fixture.context,
+            json!({
+                "agent_version": OLD_AGENT_VERSION,
+                "lock_state": lock_state,
+                "project_id": project_id,
+            }),
+            locket_agent::ResponseEnvelope::Error(locket_agent::ErrorEnvelope::new(
+                "x",
+                "ProtocolError",
+                "unknown agent method",
+                false,
+            )),
+        )?;
+        let reader = super::fleet_batch::ScriptedReader::new(&[], true);
+        let context =
+            RuntimeContext { confirmation_reader: reader.clone(), ..fixture.context.clone() };
+        fixture.keys.start_refusing();
+        let error = run(&context, &["run", "dev"]).err().ok_or("older agent was accepted")?;
+        let message = error.to_string();
+        assert!(message.contains(RESTART_HINT), "{lock_state}: {message}");
+        assert!(message.contains(OLD_AGENT_VERSION), "{lock_state}: {message}");
+        assert!(agent.only_status_requests(), "{lock_state}: {:?}", agent.methods());
+        assert_eq!(reader.prompts(), Vec::<String>::new(), "{lock_state}");
+        assert_eq!(fixture.keys.loads(), 0, "{lock_state}: no per-run keychain fallback");
+        assert!(!marker.exists(), "{lock_state}: the child was spawned");
+    }
+    assert_eq!(run_policy_rows(&fixture.context)?, Vec::new());
+    Ok(())
+}
+
+#[test]
 fn run_that_outlives_the_agent_unlock_still_writes_its_audit_row() -> TestResult {
     let fixture = fixture()?;
     let started = fixture.project.path().join("started");

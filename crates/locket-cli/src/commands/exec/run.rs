@@ -689,6 +689,19 @@ fn run_policy_status(
 ) -> Result<PolicyRun, CliError> {
     let mut store = open_store(context)?;
     ensure_trusted_project_root(&store, resolved)?;
+    // A plain run makes its one agent probe before any prompt: an agent from
+    // another version would refuse the audit reservation and send every run
+    // to the keychain, so it gets the restart hint instead. Verification runs
+    // keep their probe after the unlock check; their callers gate the agent.
+    let agent_probe = if mode.verification {
+        AgentProbe::Probe
+    } else {
+        AgentProbe::Known(crate::commands::agent::probe_matching_agent_vault(
+            context,
+            resolved.config.project_id.as_str(),
+            "run a policy",
+        )?)
+    };
     let approved = if mode.verification {
         load_command_policy_or_audit_denial(context, &mut store, resolved, &run_args.policy)?
     } else {
@@ -740,7 +753,7 @@ fn run_policy_status(
                 &approved,
                 PrepareOptions {
                     protect_output: redaction.is_some(),
-                    probe_agent: true,
+                    agent_probe,
                     agent_values: mode.verification,
                 },
             )
@@ -1331,14 +1344,48 @@ pub fn required_variable_availability(
     Ok(result)
 }
 
+/// Whether a policy execution asks the agent if it holds the vault unlocked,
+/// so the audit row can be reserved in the agent.
+#[derive(Clone, Copy, Default)]
+enum AgentProbe {
+    /// Do not ask.
+    #[default]
+    Skip,
+    /// Ask once while preparing.
+    Probe,
+    /// The run already asked, for the resolved project, before any prompt.
+    Known(crate::commands::agent::AgentVaultState),
+}
+
+impl AgentProbe {
+    /// Whether the agent holds `profile`'s vault unlocked.
+    fn unlocked(
+        self,
+        context: &RuntimeContext,
+        resolved: &ResolvedProject,
+        profile: &ProfileRecord,
+    ) -> bool {
+        use crate::commands::agent::{AgentVaultState, probe_agent_vault};
+        match self {
+            Self::Skip => false,
+            Self::Probe => {
+                probe_agent_vault(context, &profile.project_id) == AgentVaultState::Unlocked
+            }
+            Self::Known(state) => {
+                state == AgentVaultState::Unlocked
+                    && profile.project_id == resolved.config.project_id.as_str()
+            }
+        }
+    }
+}
+
 /// How a policy execution is prepared.
 #[derive(Clone, Copy, Default)]
 struct PrepareOptions {
     /// Child output is redacted.
     protect_output: bool,
-    /// Ask the agent once whether it holds this vault unlocked, so the audit
-    /// row can be reserved in the agent.
-    probe_agent: bool,
+    /// How the agent's hold on the vault is learned.
+    agent_probe: AgentProbe,
     /// Verification runs (`fleet verify`, `import --verify-policy`) also take
     /// values from an unlocked agent, so they read no OS keychain item.
     agent_values: bool,
@@ -1360,9 +1407,7 @@ fn prepare_policy_execution(
     let selections = policy_secret_selections(store, resolved, profile, policy)?;
     check_policy_secret_availability(store, &selections)?;
     ensure_agent_running_for_execution(context)?;
-    let agent_unlocked = options.probe_agent
-        && crate::commands::agent::probe_agent_vault(context, &profile.project_id)
-            == crate::commands::agent::AgentVaultState::Unlocked;
+    let agent_unlocked = options.agent_probe.unlocked(context, resolved, profile);
     // `@shared` links keep local value delivery, which checks the Global
     // Vault first. The audit row is still reserved through the agent.
     let agent_delivers_values = agent_unlocked

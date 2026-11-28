@@ -229,6 +229,43 @@ fn an_archiving_import_that_adds_the_first_policy_secret_verifies_once() -> Test
 }
 
 #[test]
+fn archive_fleet_refuses_an_agent_of_another_version_before_the_confirmation() -> TestResult {
+    use super::agent_fixture::{OLD_AGENT_VERSION, RESTART_HINT, ScriptedAgent};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    let agent_dir = tempfile::Builder::new().prefix("g").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let fleet = Fleet {
+        base: RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..fleet.base },
+        workspace: fleet.workspace,
+    };
+    let agent = ScriptedAgent::status_then(
+        &fleet.base,
+        serde_json::json!({"agent_version": OLD_AGENT_VERSION, "lock_state": "locked"}),
+        locket_agent::ResponseEnvelope::Error(locket_agent::ErrorEnvelope::new(
+            "x",
+            "ProtocolError",
+            "unknown agent method",
+            false,
+        )),
+    )?;
+
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let root = archive_root_arg(&fleet)?;
+    let args = ["archive", "--fleet", "--archive-root", &root, "--without-verify", "alpha"];
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &args)?;
+    let error = result.err().ok_or("older agent was accepted")?;
+    assert!(error.contains(RESTART_HINT), "{error}\n{out}");
+    assert!(error.contains(OLD_AGENT_VERSION), "{error}");
+    assert_eq!(reader.prompts(), Vec::<String>::new(), "asked before refusing: {out}");
+    assert!(agent.only_status_requests(), "{:?}", agent.methods());
+    assert!(alpha.cwd.join(".env").exists(), "{out}");
+    Ok(())
+}
+
+#[test]
 fn a_malformed_file_asks_for_no_grant() -> TestResult {
     let enforced = Enforced::new()?;
     let alpha = enforced.fleet.project("alpha")?;

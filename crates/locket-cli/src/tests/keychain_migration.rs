@@ -526,6 +526,28 @@ mod older_agent {
     }
 
     #[test]
+    fn keychain_writes_refuse_an_agent_endpoint_that_does_not_answer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = Legacy::new()?;
+        let agent = super::super::agent_fixture::SilentAgent::start(&legacy.context)?;
+        for args in [
+            &["keychain", "migrate"][..],
+            &["migrate", "--fleet"][..],
+            &["doctor", "--prune-legacy-keychain"][..],
+        ] {
+            let (result, output) = run_capturing(&fresh(&legacy.context), args)?;
+            let error = result.err().ok_or("silent agent was ignored")?;
+            assert!(error.contains(RESTART_HINT), "{args:?}: {error}");
+            assert!(!output.contains("== step 1/5"), "{output}");
+        }
+        drop(agent);
+        assert!(!legacy.wrapped_file().exists());
+        assert_eq!(legacy.item_counts()?, (0, 3));
+        assert_eq!(legacy.keychain.root.loads() + legacy.keychain.legacy.loads(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn keychain_migrate_proceeds_with_no_agent_or_a_matching_agent()
     -> Result<(), Box<dyn std::error::Error>> {
         // No agent: the socket path does not exist.

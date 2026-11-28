@@ -25,10 +25,11 @@ struct IdeTestAgent {
 impl IdeTestAgent {
     fn start(context: &RuntimeContext) -> Result<Self, Box<dyn std::error::Error>> {
         let socket_path = crate::agent_socket_path(context);
-        let config = locket_agent::AgentSocketConfig::new(socket_path, "test-agent".to_owned());
+        let config =
+            locket_agent::AgentSocketConfig::new(socket_path, env!("CARGO_PKG_VERSION").to_owned());
         let passphrase_store = Arc::new(context.passphrase_store.clone());
         let state = locket_agent::AgentSocketState::with_stores(
-            "test-agent",
+            env!("CARGO_PKG_VERSION"),
             locket_agent::current_process_uid(),
             context.key_store.clone(),
             passphrase_store,
