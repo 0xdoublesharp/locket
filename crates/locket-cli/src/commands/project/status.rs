@@ -695,19 +695,16 @@ fn count_missing_env_keys(
     if !meta.is_file() || meta.len() > 256 * 1024 {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut missing = 0_usize;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
-        let Some((raw_key, _)) = line.split_once('=') else { continue };
-        let key = raw_key.trim();
-        if locket_core::SecretName::new(key).is_ok() && !vault_keys.contains(key) {
-            missing += 1;
-        }
+    let text = zeroize::Zeroizing::new(std::fs::read_to_string(path).ok()?);
+    // The import parser decides which names a file holds. Literal mode keeps
+    // names whose values use expansion syntax.
+    let mut document = locket_core::dotenv::parse_dotenv(
+        &text,
+        locket_core::dotenv::DotenvOptions { literal: true },
+    );
+    let missing = document.entries.iter().filter(|entry| !vault_keys.contains(&entry.key)).count();
+    for entry in &mut document.entries {
+        zeroize::Zeroize::zeroize(&mut entry.value);
     }
     Some(missing)
 }
@@ -1462,10 +1459,26 @@ mod formal_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        FleetEnvFile, NON_RUNNABLE_PROFILE_NAMES, ReadyBy, file_ready_by, glob_segment_matches,
-        parse_fleet_ignore_path, profile_runnable_locally,
+        FleetEnvFile, NON_RUNNABLE_PROFILE_NAMES, ReadyBy, count_missing_env_keys, file_ready_by,
+        glob_segment_matches, parse_fleet_ignore_path, profile_runnable_locally,
     };
     use std::path::Path;
+
+    #[test]
+    fn missing_key_count_reads_names_like_the_dotenv_parser()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(".env");
+        let keys = ["KEY", "SPACED"].map(str::to_owned).into_iter().collect();
+        // `export` followed by any whitespace, as `parse_dotenv` accepts it.
+        std::fs::write(&path, "export\tKEY=val\nexport   SPACED=x\n")?;
+        assert_eq!(count_missing_env_keys(&path, &keys), Some(0));
+        assert_eq!(count_missing_env_keys(&path, &std::collections::BTreeSet::new()), Some(2));
+        // Expansion syntax still names a key, and a multi-line quoted value is one key.
+        std::fs::write(&path, "KEY=1\nREF=$HOME\nPEM=\"a\nNOT_A_KEY=b\"\n")?;
+        assert_eq!(count_missing_env_keys(&path, &keys), Some(2));
+        Ok(())
+    }
 
     #[test]
     fn ignore_path_expands_home_and_matches_one_segment_per_star()
