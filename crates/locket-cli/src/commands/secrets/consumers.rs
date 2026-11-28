@@ -48,6 +48,12 @@ const CONSUMER_SKIP_DIRS: &[&str] = &[
     "images",
     "fonts",
     "generated",
+    "android",
+    "ios",
+    "out",
+    "cache",
+    "artifacts",
+    "broadcast",
 ];
 
 fn is_skipped_consumer_dir(name: &str) -> bool {
@@ -60,6 +66,11 @@ fn is_test_script_file(name: &str) -> bool {
 }
 
 const TOOL_CONFIG_FILES: &[&str] = &[
+    "hardhat.config.ts",
+    "hardhat.config.mts",
+    "hardhat.config.js",
+    "hardhat.config.mjs",
+    "hardhat.config.cjs",
     "prisma.config.ts",
     "prisma.config.mts",
     "prisma.config.js",
@@ -78,6 +89,16 @@ const TOOL_CONFIG_FILES: &[&str] = &[
     "vitest.config.mts",
     "vitest.config.js",
     "vitest.config.mjs",
+    "jest.config.ts",
+    "jest.config.js",
+    "jest.config.mjs",
+    "jest.config.cjs",
+    "tsup.config.ts",
+    "tsup.config.js",
+    "tsup.config.mjs",
+    "esbuild.config.ts",
+    "esbuild.config.js",
+    "esbuild.config.mjs",
     "next.config.ts",
     "next.config.mjs",
     "next.config.js",
@@ -310,8 +331,9 @@ impl ConsumerScan<'_> {
                 self.warnings.push(format!("{path} recipe may recreate {source_name}"));
             }
         }
-        self.package_scripts(directory, dir, &source_name, matches_source);
-        self.tool_config_dotenv_loaders(directory, dir, &source_name, matches_source);
+        let found_concrete =
+            self.tool_config_dotenv_loaders(directory, dir, &source_name, matches_source);
+        self.package_scripts(directory, dir, &source_name, matches_source, found_concrete);
         let mut root_budget = MAX_SCRIPTS;
         self.standalone_dir_scripts(directory, dir, &names, &source_name, &mut root_budget);
         if source.parent() == Some(dir) && source.file_name().is_some_and(is_dotenv_file) {
@@ -369,6 +391,10 @@ impl ConsumerScan<'_> {
             }
             *dirs_budget -= 1;
             let Ok(child_dir) = directory.child_directory(&entry) else { continue };
+            // Skip nested Locket projects: they own their own vault and warnings.
+            if child_dir.is_regular(crate::LOCKET_TOML) {
+                continue;
+            }
             self.inspect_subdirectory(&child_dir, &child_path, name, &source_name, files_budget);
             self.scan_subdirectories(
                 &child_dir,
@@ -424,12 +450,20 @@ impl ConsumerScan<'_> {
                 }
             }
         }
+        let found_concrete = if *files_budget > 0 {
+            self.tool_config_dotenv_loaders(child_dir, child_path, source_name, matches_source)
+        } else {
+            false
+        };
         if *files_budget > 0 && child_dir.is_regular("package.json") {
             *files_budget -= 1;
-            self.package_scripts(child_dir, child_path, source_name, matches_source);
-        }
-        if *files_budget > 0 {
-            self.tool_config_dotenv_loaders(child_dir, child_path, source_name, matches_source);
+            self.package_scripts(
+                child_dir,
+                child_path,
+                source_name,
+                matches_source,
+                found_concrete,
+            );
         }
         if *files_budget > 0 && matches!(name, "scripts" | "script" | "tools") {
             self.script_dir_dotenv_loaders(
@@ -634,8 +668,9 @@ impl ConsumerScan<'_> {
         dir: &Path,
         source_name: &str,
         matches_source: impl Fn(&str) -> bool,
-    ) {
+    ) -> bool {
         let implicit_dotenv = self.source.file_name() == Some(OsStr::new(".env"));
+        let mut found = false;
         for file in TOOL_CONFIG_FILES {
             if !directory.is_regular(file) {
                 continue;
@@ -646,8 +681,10 @@ impl ConsumerScan<'_> {
                 self.warnings.push(format!(
                     "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
                 ));
+                found = true;
             }
         }
+        found
     }
 
     fn cargo_dotenv_dependencies(
@@ -681,6 +718,7 @@ impl ConsumerScan<'_> {
         dir: &Path,
         source_name: &str,
         matches_source: impl Fn(&str) -> bool,
+        has_concrete_dotenv_loader: bool,
     ) {
         let Some(text) = read_config(directory, "package.json", MAX_CONFIG_BYTES) else { return };
         let Ok(manifest) = serde_json::from_str::<Value>(&text) else { return };
@@ -703,11 +741,13 @@ impl ConsumerScan<'_> {
                         .is_some_and(|table| table.contains_key(dep))
                 })
             };
-            for dep in ["dotenv", "dotenvx", "@dotenvx/dotenvx"] {
-                if has_dep(dep) {
-                    self.warnings.push(format!(
-                        "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket exec` once archived"
-                    ));
+            if !has_concrete_dotenv_loader {
+                for dep in ["dotenv", "dotenvx", "@dotenvx/dotenvx"] {
+                    if has_dep(dep) {
+                        self.warnings.push(format!(
+                            "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket exec` once archived"
+                        ));
+                    }
                 }
             }
             if is_mode_env {
@@ -1831,6 +1871,7 @@ mod monorepo_consumer_tests {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().canonicalize()?;
         fs::create_dir_all(root.join("apps/bot"))?;
+        fs::create_dir_all(root.join("apps/worker"))?;
         fs::create_dir_all(root.join("apps/web"))?;
         fs::write(root.join(".env"), "BOT_TOKEN=fixture\n")?;
         fs::write(
@@ -1841,6 +1882,10 @@ mod monorepo_consumer_tests {
             root.join("apps/bot/prisma.config.ts"),
             r#"import { config as loadDotenv } from "dotenv"; loadDotenv({ path: path.resolve(__dirname, "../../.env") });"#,
         )?;
+        fs::write(
+            root.join("apps/worker/package.json"),
+            r#"{"dependencies":{"dotenv":"^16.0.0"}}"#,
+        )?;
         // Subdirectory with its own .env should not trigger the root soft-loader advisory.
         fs::write(root.join("apps/web/.env"), "WEB_KEY=fixture\n")?;
         fs::write(root.join("apps/web/package.json"), r#"{"dependencies":{"dotenv":"^16.0.0"}}"#)?;
@@ -1848,8 +1893,8 @@ mod monorepo_consumer_tests {
         let names = BTreeSet::from(["BOT_TOKEN".to_owned()]);
         let warnings = detect_archive_consumers(&root.join(".env"), Some(&root), &names);
         assert!(
-            warnings.iter().any(|w| w.contains("apps/bot/package.json") && w.contains("dotenv")),
-            "expected apps/bot dotenv warning, got: {warnings:?}"
+            warnings.iter().any(|w| w.contains("apps/worker/package.json") && w.contains("dotenv")),
+            "expected apps/worker dotenv fallback warning, got: {warnings:?}"
         );
         assert!(
             warnings.iter().any(|w| w.contains("apps/bot/package.json") && w.contains("start")),
@@ -2404,6 +2449,38 @@ mod tests {
         let filtered = filter_ignored_archive_warnings(Some(root), raw);
         assert!(!filtered.iter().any(|w| w.contains("compose.yaml")), "{filtered:?}");
         assert_eq!(filtered.len(), 1, "{filtered:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn consumer_scan_skips_nested_locket_projects_and_prefers_concrete_hardhat_loader()
+    -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "RPC_URL=http://localhost:8545\n")?;
+        fs::write(root.join("package.json"), r#"{"dependencies":{"dotenv":"^16.0.0"}}"#)?;
+        fs::write(root.join("hardhat.config.ts"), "import 'dotenv/config';\nexport default {};\n")?;
+
+        // Nested Locket project with its own locket.toml must be skipped by root scan.
+        let nested = root.join("apps/api");
+        fs::create_dir_all(&nested)?;
+        fs::write(nested.join("locket.toml"), "schema_version = 1\n")?;
+        fs::write(nested.join("package.json"), r#"{"dependencies":{"dotenv":"^16.0.0"}}"#)?;
+
+        let warnings = detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
+        assert!(
+            warnings.iter().any(|w| w.starts_with("hardhat.config.ts loads .env;")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.starts_with("package.json depends on dotenv")),
+            "concrete hardhat.config.ts loader should suppress generic package.json warning: {warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.starts_with("apps/api/")),
+            "nested Locket project should be skipped: {warnings:?}"
+        );
         Ok(())
     }
 }
