@@ -45,7 +45,8 @@ use crate::commands::discovery::{
     error_json, require_metadata_store, trusted_project_configs, write_json_result,
 };
 use crate::commands::exec::run::{
-    ChildLimit, VerificationPolicyError, require_linked_secret_access, run_verification_policy,
+    ChildLimit, VerificationPolicyError, require_linked_secret_access, require_vault_unlocked,
+    run_verification_policy,
 };
 use crate::commands::policy::require_approved_policy_source;
 use crate::runtime::RuntimeContext;
@@ -410,9 +411,9 @@ fn import_cli(
 ///
 /// Shared-vault deduplication (`--link-shared`, `--promote-duplicates`) stays
 /// on the local path: it needs a second vault and its own consent grants.
-/// Profiles with `@shared` links also stay local: the agent import treats a
-/// link-only name as new and cannot verify linked values, while the local
-/// path skips it and checks the Global Vault unlock (failing closed).
+/// Profiles with `@shared` links go through the agent too: it skips linked
+/// names and verifies their values with the Global Vault key it holds,
+/// failing closed like the local path when `@shared` is locked.
 #[allow(clippy::too_many_arguments)]
 fn import_agent_first(
     context: &RuntimeContext,
@@ -425,22 +426,20 @@ fn import_agent_first(
     selection: &ImportSelectionArgs,
     output: &mut impl Write,
 ) -> Result<ImportReport, CliError> {
-    let agent_eligible = !options.link_shared
-        && !options.promote_duplicates
-        && store
-            .list_active_secret_links_by_profile(&target.project.id, &target.profile.id)?
-            .is_empty();
+    let agent_eligible = !options.link_shared && !options.promote_duplicates;
     let agent_vault = probe_agent_vault(context, &target.project.id);
     // A file with syntax errors takes the local path, which reports per-line
     // diagnostics and fails before any key is loaded.
     if agent_eligible
         && agent_vault == AgentVaultState::Unlocked
         && !env_file_has_syntax_errors(&file, options.literal)?
-        && let Some(report) = try_import_via_unlocked_agent(
-            context, store, target, root, path, options, selection, output,
-        )?
     {
-        return Ok(report);
+        require_linked_verification_unlock(context, store, target, &file, options)?;
+        if let Some(report) = try_import_via_unlocked_agent(
+            context, store, target, root, path, options, selection, output,
+        )? {
+            return Ok(report);
+        }
     }
     let local =
         run_import(context, store, target, file, options, Some(agent_vault), |warnings, errors| {
@@ -470,6 +469,73 @@ fn env_file_has_syntax_errors(file: &fs::File, literal: bool) -> Result<bool, Cl
     let parsed = read_env_file(handle.try_clone()?, literal);
     handle.rewind()?;
     Ok(!parsed?.errors.is_empty())
+}
+
+/// Checks the Global Vault unlock before an agent import that must verify a
+/// linked value for `--archive-if-matching`.
+///
+/// The local path makes the same status check, so both routes fail closed with
+/// the same message and without a keychain read. The agent enforces it again
+/// under its own lock.
+fn require_linked_verification_unlock(
+    context: &RuntimeContext,
+    store: &Store,
+    target: &WriteTarget,
+    file: &fs::File,
+    options: &EnvImportOptions,
+) -> Result<(), CliError> {
+    if options.overwrite || !matches!(options.archive, Some(ArchivePolicy::VerifySkipped)) {
+        return Ok(());
+    }
+    let links =
+        store.list_active_secret_links_by_profile(&target.project.id, &target.profile.id)?;
+    if links.is_empty() {
+        return Ok(());
+    }
+    let only = import_filter(&options.only)?;
+    let exclude = import_filter(&options.exclude)?;
+    let names = env_file_names(file, options.literal)?;
+    // Filtered imports block the archive before any value is verified.
+    if names.iter().any(|name| (!only.is_empty() && !only.contains(name)) || exclude.contains(name))
+    {
+        return Ok(());
+    }
+    for link in links.iter().filter(|link| names.contains(&link.link.local_name)) {
+        let name = SecretName::new(link.link.local_name.as_str())
+            .map_err(|_| invalid_secret_name_error("invalid linked secret name"))?;
+        let secret = resolve_active_secret_in_profile(store, &target.profile, &name)?;
+        if secret.project_id != target.project.id {
+            return require_vault_unlocked(
+                context,
+                &secret.project_id,
+                "the Global Vault",
+                "accessing shared secrets",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Parses the open file's names in place and rewinds it.
+fn env_file_names(file: &fs::File, literal: bool) -> Result<BTreeSet<String>, CliError> {
+    let mut handle = file.try_clone()?;
+    handle.rewind()?;
+    let parsed = read_env_file(handle.try_clone()?, literal);
+    handle.rewind()?;
+    Ok(parsed?.entries.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Reports the agent's fail-closed linked-value refusal with the local path's text.
+fn shared_link_unlock_error(error: CliError) -> CliError {
+    if error.locket_kind() == Some(LocketError::UnlockRequired)
+        && error.to_string().ends_with(locket_agent::SHARED_LINK_UNLOCK_REQUIRED_MESSAGE)
+    {
+        return typed_cli_error(
+            LocketError::UnlockRequired,
+            locket_agent::SHARED_LINK_UNLOCK_REQUIRED_MESSAGE,
+        );
+    }
+    error
 }
 
 fn agent_project_root(project_id: &str, root: Option<&Path>) -> Option<PathBuf> {
@@ -568,7 +634,8 @@ fn try_import_via_unlocked_agent(
         locket_agent::AgentMethod::ImportDotenv,
         &request,
         "import dotenv through unlocked agent",
-    )?;
+    )
+    .map_err(shared_link_unlock_error)?;
     let warnings: Vec<Diagnostic> = response
         .diagnostics
         .into_iter()
