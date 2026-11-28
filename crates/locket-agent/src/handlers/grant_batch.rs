@@ -14,14 +14,12 @@ use serde_json::Value;
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
 use crate::grant::{IssuedGrant, MAX_GRANT_BATCH, RequestGrantBatchResponse};
 
-/// Grant actions one batch approval may cover: the bulk import, archive and
-/// verification-run grants that fleet commands and archiving imports request.
-const BATCHABLE_ACTIONS: [crate::GrantAction; 4] = [
-    crate::GrantAction::ImportDotenv,
-    crate::GrantAction::ResolveReference,
-    crate::GrantAction::RunPolicy,
-    crate::GrantAction::PrepareExec,
-];
+/// Grant actions one batch approval may cover: exactly the ones the CLI
+/// batches, the per-file import and archive grants and the verification
+/// run's reference grant. `RunPolicy` never needs a verification of its own
+/// and `PrepareExec` is an umbrella grant, so neither shares an approval.
+const BATCHABLE_ACTIONS: [crate::GrantAction; 2] =
+    [crate::GrantAction::ImportDotenv, crate::GrantAction::ResolveReference];
 use crate::method::AgentMethod;
 use crate::peer_cred::PeerIdentity;
 use crate::server::{
@@ -81,22 +79,17 @@ async fn issue_batch(
     // Authorize every item before verifying anyone; any refusal refuses all.
     let mut authorized: Vec<AuthorizedGrant> = Vec::with_capacity(total);
     let mut held_stores = BTreeSet::new();
-    let mut names = BTreeMap::new();
+    let mut names = BatchNames::default();
     for (index, item) in items.iter().enumerate() {
-        // One prompt may only cover the bulk import, archive and verification
-        // grants that fleet commands use; value-revealing actions keep their
-        // own per-grant prompt.
-        let batchable = item
-            .get("action")
-            .cloned()
-            .and_then(|action| serde_json::from_value::<crate::GrantAction>(action).ok())
-            .is_some_and(|action| BATCHABLE_ACTIONS.contains(&action));
-        if !batchable {
+        // One prompt may only cover the per-file import, archive and
+        // verification grants that fleet commands use; value-revealing
+        // actions and project-wide bundle scopes keep their own prompt.
+        if !batchable(item) {
             return Err(error_response(
                 envelope,
                 "AccessDenied",
                 &format!(
-                    "grant {} of {total} cannot be batched; only import, run-policy and reference grants share one approval",
+                    "grant {} of {total} cannot be batched; only per-profile import and reference grants share one approval",
                     index + 1
                 ),
             ));
@@ -109,14 +102,12 @@ async fn issue_batch(
         let project_id = grant.payload.project_id.clone();
         let required = grant.requires_verification();
         if let Some(check) = grant.secret.as_mut() {
-            if let Some(store) = check.store()
-                && !names.contains_key(&project_id)
-                && let Ok(Some(project)) = store.get_project(&project_id)
-            {
-                names.insert(project_id.clone(), project.name);
+            if let Some(store) = check.store() {
+                names.record(store, &project_id, &grant.payload.profile_id);
             }
             // One store handle per project audits every verified grant in it.
-            if !(required && held_stores.insert(project_id)) {
+            // Only an item that holds a handle can keep it for the project.
+            if !(required && check.store().is_some() && held_stores.insert(project_id)) {
                 check.release_store();
             }
         }
@@ -201,6 +192,47 @@ async fn issue_batch(
     Ok(RequestGrantBatchResponse { grants: issued.iter().map(IssuedGrant::from).collect() })
 }
 
+/// Whether `item` may share a batch approval: an allowed action, scoped to
+/// one profile. A project-wide bundle scope covers every profile of a
+/// project (`ImportBundle` consumes it), so it keeps its own prompt.
+fn batchable(item: &Value) -> bool {
+    let action = item
+        .get("action")
+        .cloned()
+        .and_then(|action| serde_json::from_value::<crate::GrantAction>(action).ok());
+    let bundle_scope = item.get("profile_id").and_then(Value::as_str)
+        == Some(crate::backup::BUNDLE_PROJECT_GRANT_SCOPE);
+    action.is_some_and(|action| BATCHABLE_ACTIONS.contains(&action)) && !bundle_scope
+}
+
+/// Project and dangerous-profile names the agent read from its own store,
+/// for the batch prompt.
+#[derive(Default)]
+pub struct BatchNames {
+    /// Project name by project id.
+    pub projects: BTreeMap<String, String>,
+    /// Profile name by `(project id, profile id)`, for dangerous profiles only.
+    pub dangerous_profiles: BTreeMap<(String, String), String>,
+}
+
+impl BatchNames {
+    fn record(&mut self, store: &locket_store::Store, project_id: &str, profile_id: &str) {
+        if !self.projects.contains_key(project_id)
+            && let Ok(Some(project)) = store.get_project(project_id)
+        {
+            self.projects.insert(project_id.to_owned(), project.name);
+        }
+        let key = (project_id.to_owned(), profile_id.to_owned());
+        if !self.dangerous_profiles.contains_key(&key)
+            && let Ok(profiles) = store.list_profiles(project_id)
+            && let Some(profile) =
+                profiles.into_iter().find(|profile| profile.id == profile_id && profile.dangerous)
+        {
+            self.dangerous_profiles.insert(key, profile.name);
+        }
+    }
+}
+
 /// Names the refused item, so the caller can say which project to fix.
 fn item_error(
     envelope: &RequestEnvelope,
@@ -221,17 +253,27 @@ fn item_error(
 }
 
 /// Verification prompt built only from the typed grant fields and the
-/// agent's own project names, never from client text.
-pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BTreeMap<String, String>) -> String {
+/// agent's own project and profile names, never from client text. Like a
+/// single grant's prompt names its profile, this names every dangerous
+/// profile the batch touches.
+pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BatchNames) -> String {
     let total = authorized.len();
     let mut actions: BTreeMap<String, usize> = BTreeMap::new();
     let mut projects: Vec<&str> = Vec::new();
+    let mut dangerous: Vec<String> = Vec::new();
     for grant in authorized {
         *actions.entry(format!("{:?}", grant.payload.action)).or_default() += 1;
         let project = grant.payload.project_id.as_str();
-        let label = names.get(project).map_or(project, String::as_str);
+        let label = names.projects.get(project).map_or(project, String::as_str);
         if !projects.contains(&label) {
             projects.push(label);
+        }
+        let key = (project.to_owned(), grant.payload.profile_id.clone());
+        if let Some(profile) = names.dangerous_profiles.get(&key) {
+            let profile = format!("{label}/{profile}");
+            if !dangerous.contains(&profile) {
+                dangerous.push(profile);
+            }
         }
     }
     let actions = actions
@@ -246,7 +288,14 @@ pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BTreeMap<String, Str
         count => format!("{count} projects ({shown}, and {} more)", count - 3),
     };
     let noun = if total == 1 { "grant" } else { "grants" };
-    format!("Approve {total} Locket {noun} ({actions}) for {projects}")
+    let shown = dangerous.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let dangerous = match dangerous.len() {
+        0 => String::new(),
+        1 => format!(", including dangerous profile {shown}"),
+        2..=3 => format!(", including dangerous profiles {shown}"),
+        count => format!(", including dangerous profiles {shown}, and {} more", count - 3),
+    };
+    format!("Approve {total} Locket {noun} ({actions}) for {projects}{dangerous}")
 }
 
 #[cfg(test)]

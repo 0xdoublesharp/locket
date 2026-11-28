@@ -56,6 +56,7 @@ impl LocalUserVerifier for CountingVerifier {
 struct Fixture {
     state: crate::AgentSocketState,
     store: Store,
+    path: std::path::PathBuf,
     verifier: Arc<CountingVerifier>,
     _directory: tempfile::TempDir,
 }
@@ -63,6 +64,12 @@ struct Fixture {
 impl Fixture {
     /// Three unlocked vaults on an agent that requires daemon verification.
     async fn new(verifier: MemoryLocalUserVerifier) -> Self {
+        Self::build(verifier, true).await
+    }
+
+    /// [`Fixture::new`]; without `audited`, the agent knows no store path, so
+    /// only items naming their own `store_path` open a store.
+    async fn build(verifier: MemoryLocalUserVerifier, audited: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("store.db");
         let mut store = Store::open(&path).unwrap();
@@ -84,24 +91,42 @@ impl Fixture {
             keys,
             Arc::new(PassphraseFallbackMasterKeyStore::new(directory.path().join("fallback"))),
         )
-        .with_canonical_store_path(path.clone())
         .with_user_verifier(verifier.clone());
-        let projects: Vec<Value> = ["one", "two", "three"]
-            .into_iter()
-            .map(|id| {
-                json!({
-                    "project_id": id, "ttl_seconds": 600,
-                    "audit": {"store_path": path, "profile_id": format!("{id}-profile")},
+        let state = if audited { state.with_canonical_store_path(path.clone()) } else { state };
+        if audited {
+            let projects: Vec<Value> = ["one", "two", "three"]
+                .into_iter()
+                .map(|id| {
+                    json!({
+                        "project_id": id, "ttl_seconds": 600,
+                        "audit": {"store_path": path, "profile_id": format!("{id}-profile")},
+                    })
                 })
-            })
-            .collect();
-        let unlock =
-            RequestEnvelope::new("unlock", AgentMethod::UnlockBatch, json!({"projects": projects}));
-        let response = crate::dispatch(&unlock, &state).await;
-        assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+                .collect();
+            let unlock = RequestEnvelope::new(
+                "unlock",
+                AgentMethod::UnlockBatch,
+                json!({"projects": projects}),
+            );
+            let response = crate::dispatch(&unlock, &state).await;
+            assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+        } else {
+            // Cached keys with no audit context: the agent knows no store.
+            for (id, byte) in [("one", 7), ("two", 8), ("three", 9)] {
+                state.unlock_cache.lock().await.insert(
+                    id.to_owned(),
+                    crate::UnlockEntry::new(
+                        vec![byte; 32],
+                        current_unix_nanos(),
+                        std::time::Duration::from_secs(600),
+                        crate::UnlockMethod::Passphrase,
+                    ),
+                );
+            }
+        }
         // Unlocking above did not verify; from here on every grant would.
         let state = state.with_daemon_user_verification(true);
-        Self { state, store, verifier, _directory: directory }
+        Self { state, store, path, verifier, _directory: directory }
     }
 
     fn verifications(&self) -> Vec<LocalUserVerificationRequest> {
@@ -336,7 +361,10 @@ fn the_prompt_summarizes_long_project_lists() {
         secret: None,
     };
     let grants: Vec<_> = ["a", "b", "c", "d", "e"].into_iter().map(make).collect();
-    let names = BTreeMap::from([("a".to_owned(), "Alpha".to_owned())]);
+    let names = super::BatchNames {
+        projects: BTreeMap::from([("a".to_owned(), "Alpha".to_owned())]),
+        dangerous_profiles: BTreeMap::new(),
+    };
     assert_eq!(
         super::batch_reason(&grants, &names),
         "Approve 5 Locket grants (5 ImportDotenv) for 5 projects (Alpha, b, c, and 2 more)"
@@ -373,15 +401,58 @@ async fn an_audit_failure_revokes_every_grant_in_the_batch() {
 }
 
 #[tokio::test]
-async fn value_revealing_actions_cannot_share_a_batch_approval() {
+async fn only_per_profile_import_and_reference_grants_share_a_batch_approval() {
     let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
-    for action in ["Reveal", "Copy", "Export", "SetSecret", "DeleteSecret"] {
+    let mut bundle = item("two", "ImportDotenv");
+    bundle["profile_id"] = json!(crate::backup::BUNDLE_PROJECT_GRANT_SCOPE);
+    let mut cases: Vec<(String, Value)> =
+        ["Reveal", "Copy", "Export", "SetSecret", "DeleteSecret", "PrepareExec", "RunPolicy"]
+            .into_iter()
+            .map(|action| (action.to_owned(), item("two", action)))
+            .collect();
+    cases.push(("project-wide ImportDotenv".to_owned(), bundle));
+    for (label, refused) in cases {
         let (code, message) =
-            error_of(fixture.batch(vec![item("one", "ImportDotenv"), item("two", action)]).await);
-        assert_eq!(code, "AccessDenied", "{action}: {message}");
-        assert!(message.contains("grant 2 of 2 cannot be batched"), "{action}: {message}");
+            error_of(fixture.batch(vec![item("one", "ImportDotenv"), refused]).await);
+        assert_eq!(code, "AccessDenied", "{label}: {message}");
+        assert!(message.contains("grant 2 of 2 cannot be batched"), "{label}: {message}");
     }
     assert_eq!(fixture.verifications(), Vec::<LocalUserVerificationRequest>::new());
     assert!(fixture.state.grants.lock().await.is_empty());
     assert_eq!(fixture.grant_rows().len(), 0);
+}
+
+#[tokio::test]
+async fn the_prompt_names_every_dangerous_profile_in_the_batch() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    let mut dangerous = item("one", "ImportDotenv");
+    dangerous["profile_id"] = json!("one-prod");
+    dangerous["confirm_dangerous"] = json!(true);
+    let response =
+        fixture.batch(vec![dangerous.clone(), dangerous, item("two", "ImportDotenv")]).await;
+    assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+    assert_eq!(
+        fixture.verifications(),
+        [LocalUserVerificationRequest::new(
+            "request_grant_batch",
+            "Approve 3 Locket grants (3 ImportDotenv) for 2 projects (Alpha, Beta), including dangerous profile Alpha/prod",
+        )],
+    );
+}
+
+#[tokio::test]
+async fn a_storeless_item_does_not_drop_the_audit_of_a_later_item() {
+    let fixture = Fixture::build(MemoryLocalUserVerifier::allowing(), false).await;
+    let path = fixture.path.clone();
+    // The first item names no store, so the agent opens none for it; the
+    // later items of the same project do, and one of them must keep its
+    // handle rather than the first item claiming the project.
+    let mut stored = item("one", "ImportDotenv");
+    stored["store_path"] = json!(path);
+    let response = fixture.batch(vec![item("one", "ImportDotenv"), stored.clone(), stored]).await;
+    assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+    assert_eq!(fixture.verifications().len(), 1);
+    let rows = fixture.grant_rows();
+    // The handle a later item holds audits every grant of its project.
+    assert_eq!(rows.len(), 3, "every item is audited: {rows:?}");
 }
