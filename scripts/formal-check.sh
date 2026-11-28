@@ -126,6 +126,10 @@ check_model MasterKeyWrapping
 # Without the cross-process lock, a stale whole-file write drops another
 # process's wrapped entry and leaves a new vault without a usable key.
 check_violation MasterKeyWrapping MasterKeyWrappingUnlocked KeyRecoverable
+check_model RunSupervision
+check_model FleetBatch
+check_violation RunSupervision RunSupervisionNoCatch ExactlyOneRow
+check_violation RunSupervision RunSupervisionGracefulRace EarlyInterruptNeverVerified
 
 # Build the exact sources in the temporary directory to keep Lake's artifacts out of the checkout.
 lean_project="$work/formal/lean"
@@ -136,4 +140,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all thirteen TLC models, the unlocked wrapped-key canary, and all thirteen Lean modules.\n'
+printf 'Formal checks passed for all fifteen TLC models, three negative canaries, and all thirteen Lean modules.\n'

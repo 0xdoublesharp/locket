@@ -16,16 +16,17 @@ installed and uses only the bundled standard library.
 
 `./scripts/formal-trace-check.sh` runs live Rust tests in
 [tla_trace_conformance.rs](../crates/locket-agent/tests/tla_trace_conformance.rs)
-to emit concrete transition traces and replays observations against all twelve
+to emit concrete transition traces and replays observations against all thirteen
 trace models. The runner builds the CLI offline for the Unix process-level tests and
 uses Python 3 to locate the built executable.
 The negative canary removes the audit row from a real secret mutation and
 requires TLC to reject the first transition.
 
-`./scripts/formal-check.sh` also runs one negative model canary.
+`./scripts/formal-check.sh` also runs three negative model canaries.
 [MasterKeyWrappingUnlocked](tla/MasterKeyWrappingUnlocked.cfg) removes the
 cross-process lock, and the check fails unless TLC reports a `KeyRecoverable`
-violation.
+violation. The two run-supervision canaries are described with their
+configuration below.
 
 | Trace model | Observed behavior |
 | --- | --- |
@@ -41,6 +42,7 @@ violation.
 | AgentDaemonLifecycle | A competing worker fails while the primary PID and socket remain live. The primary removes its endpoint on shutdown. |
 | McpAndDesktopBoundary | MCP env-file inspection returns a key name from a regular file and refuses an out-of-root symlink. |
 | MasterKeyWrapping | The real `WrappedMasterKeyStore` over mock Keychain items creates the first root with a new vault, lazily migrates a legacy vault, prunes legacy items only after their wrapped copies unwrap, and deletes a vault. |
+| RunSupervision | A SIGINT to the whole process group and one to Locket alone each end a supervised `locket run` with exactly one `RUN_POLICY FAILED ended_by=interrupt` row. |
 
 `./scripts/kani-check.sh` runs bounded checks of crypto framing, single-bit
 tag corruption on a fixed fixture, name and URI parsing, and ACL matching.
@@ -70,6 +72,8 @@ declarations and placeholders, and treats TLC and Lean warnings as failures.
 | [McpAndDesktopBoundary](tla/McpAndDesktopBoundary.tla) | 55,561 | 5,033 | Trusted-root and checked-handle (`O_NOFOLLOW`) reads against concurrent symlink TOCTOU, zero-plaintext MCP/IPC metadata boundary, transactional dangerous-profile overwrite confirmation, and privacy-mode name hiding. | [MCP server](../crates/locket-cli/src/commands/mcp.rs), [dotenv discovery](../crates/locket-cli/src/commands/secrets/env_files.rs), and [dotenv import](../crates/locket-cli/src/commands/secrets/import.rs). |
 | [MasterKeyWrapping](tla/MasterKeyWrapping.tla) | 336,097 | 148,677 | Two processes share `root:local-v1`, legacy `master:<project>` items, and `master-keys.v1.json` across new-vault store, lazy migration, `keychain migrate`, delete, prune, and first-time root creation. Checks key recoverability, no root re-mint over wrapped entries, prune safety, no lost wrapped entries, and cross-process lock exclusion. | [Wrapped master-key store](../crates/locket-platform/src/storage/master_key.rs). |
 | [PolicyLifecycleAndExecution](tla/PolicyLifecycleAndExecution.tla) | 32,309 | 2,488 | Command policy authoring (`argv` vs `shell`), opt-in `allow_extra_args`, `policy remove`/`revoke`, non-interactive approval isolation, full-argv secret ACL gating at execution, and atomic `profile create` preventing keyless orphan profiles. | [Command policy](../crates/locket-core/src/policy/command.rs), [policy CLI](../crates/locket-cli/src/commands/policy.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [profile CLI](../crates/locket-cli/src/commands/trust/profile.rs). |
+| [RunSupervision](tla/RunSupervision.tla) | 195,113 | 128,717 | `locket run` signal supervision: Ctrl-C to the foreground group or to Locket only, forwarded SIGINT/SIGTERM without a TTY, children that exit, die by a signal, exit 0 on SIGINT, or ignore it, the `--verify-for` SIGINT-then-SIGKILL deadline, the asynchronous listener and the handler-time interrupt flag, pre-spawn cancellation and post-spawn SIGINT, session-insert failure, the stale-signal window, and the `RUN_POLICY` row and its uptime scoring. Two negative canaries must fail. | [Signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [run audit](../crates/locket-cli/src/main.rs). |
+| [FleetBatch](tla/FleetBatch.tla) | 13,941,760 | 1,637,632 | `locket migrate --fleet` chaining `unlock --all`, `policy setup --fleet`, `fleet verify`, and `archive --fleet` over two projects with a dev and a prod file each: human-confirmed approval, non-TTY runs that write nothing, per-profile readiness, value-matched archiving with per-project `--without-verify`, declines that stop the chain, copy-then-row-then-unlink archives paired with `ENV_ARCHIVE` rows, and setup, verify and archive batches that survive item failures. | [Fleet verbs](../crates/locket-cli/src/commands/fleet/), [dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs), and [fleet status](../crates/locket-cli/src/commands/project/status.rs). |
 
 The [agent configuration](tla/AgentUnlockGrantLifecycle.cfg) covers two projects,
 two profiles, two representative actions, two clients, and two single-use
@@ -165,6 +169,40 @@ still absent and the file has no entries; otherwise the operation fails.
 Key bytes and AEAD are abstract: an entry records the root that wrapped it,
 and it unwraps exactly under that root. Read-only loads of wrapped entries,
 dry-run prune, and Keychain dialogs and failures are not modeled.
+
+The [run supervision configuration](tla/RunSupervision.cfg) explores a TTY and a
+non-TTY stdin, plain and `--verify-for` runs, three child signal behaviours,
+up to two user signals, session-insert failure, and a four-tick clock. The
+thresholds and deadline are two ticks, the kill grace and stale-signal window
+are one tick, and every run spawns at tick 0, so exits fall before, at, and
+after the threshold. The clock does not advance while a signal awaits the
+listener, an exited child awaits reaping, or a deadline is due. Within one
+instant, every order of signal posting, listener dispatch, child reaction, and
+reaping is explored. The handler-time flag (`signal_hook::flag`) is set as a
+signal is posted; the listener records the interrupt later. The audit write is
+an ordered step that succeeds. `scripts/formal-check.sh` also runs two
+negative canaries that must fail: [without signal catching](tla/RunSupervisionNoCatch.cfg)
+the row is lost (`ExactlyOneRow`), and [without the handler-time flag](tla/RunSupervisionGracefulRace.cfg)
+a graceful child interrupted early is verified (`EarlyInterruptNeverVerified`).
+[RunSupervisionTrace](tla/traces/RunSupervisionTrace.tla) replays the
+interrupt rows that
+[run_supervision.rs](../crates/locket-cli/src/tests/run_supervision.rs)
+records. `scripts/formal-trace-check.sh` runs that `locket-cli` test separately
+from the agent harness.
+
+The [fleet configuration](tla/FleetBatch.cfg) has two projects. Each has a
+dev file, which runs locally, and a prod file, which is ready only by key
+presence (D2). It explores every combination of TTY, `--without-verify`
+projects, value matches, key presence, command detection, and existing
+approvals. Setup saves, verification runs, imports, and `ENV_ARCHIVE` appends
+can each fail. The model follows WP7 and D1–D7 and the verbs as fixed on
+`t3/fix-run-audit-races`. `keychain migrate` and `unlock --all` are one step
+that succeeds or is declined. Here, writes are policy files, approvals,
+env-file moves, and `ENV_ARCHIVE` rows. `RUN_POLICY` rows from `fleet verify`
+are not writes, because verification runs unattended. A source change or
+unlink failure after the append is excluded here and kept in the
+[archive row configuration](tla/FleetBatchArchiveRow.cfg), which is expected
+to fail and is not run by the script.
 
 ## Lean proofs
 
@@ -310,3 +348,32 @@ for the same rollback guarantee.
   retained head and compares its checkpoint against the local prefix.
   [Receipt verification](../crates/locket-core/src/formats/audit_witness.rs)
   and [receipt persistence](../crates/locket-store/src/auditing/witness.rs)
+- **`locket run` rows and interrupts (fixed).** The models found four
+  divergences, fixed on `t3/fix-run-audit-races`. (1) A failed
+  `insert_runtime_session` after the spawn skipped `RUN_POLICY`; the child is
+  now reaped and a FAILED row with `failure_reason` is written before the error
+  is reported. (2) An unregistered project or an unloadable audit key wrote no
+  row; `RunAuditWriter::acquire` now refuses the run before the spawn. (3) A
+  child whose SIGINT handler exits 0 could be reaped before the listener
+  recorded the interrupt and be verified; the signal handler now sets a flag,
+  and scoring uses it at `exited_at`. (4) On a terminal, a Ctrl-C landing
+  between the pre-spawn check and the spawn never reached the child; the check
+  reads the handler flag, and `attach` sends SIGINT to a child spawned after a
+  missed Ctrl-C. A residual label quirk remains: the session-insert failure
+  path records `ended_by=exit` even for a child a Ctrl-C killed. The row is
+  FAILED with `failure_reason`, and `InterruptDeathNeverScoredAsExit` excludes
+  such rows.
+  [Run executor](../crates/locket-cli/src/commands/exec/run.rs),
+  [signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs),
+  and [run audit](../crates/locket-cli/src/commands/exec/run_audit.rs)
+- **Archive rows and fleet setup (fixed, one gap).** The env file used to be
+  moved before a best-effort `ENV_ARCHIVE` append, so a moved file could lack
+  its row. `finalize_archive_action` now copies the source, appends the row,
+  re-checks the source, and only then unlinks it. A failed append deletes the
+  copy. If the source changed or the unlink fails after the append, the copy is
+  deleted and the source stays, but the row remains, so the row has no move
+  (`FleetBatchArchiveRow.cfg`). `policy setup --fleet` used to stop at the
+  first failed save. It now tries every confirmed project, reports per-project
+  outcomes, and exits 1 if any project failed, which stops `migrate --fleet`.
+  [Dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs)
+  and [fleet setup](../crates/locket-cli/src/commands/fleet/setup.rs)
