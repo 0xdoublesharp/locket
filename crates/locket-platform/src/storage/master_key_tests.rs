@@ -635,3 +635,58 @@ fn a_batch_cached_root_replaced_mid_migration_is_revalidated() -> TestResult {
         ],
     )
 }
+
+#[test]
+fn keychain_report_scopes_restore_and_merge_into_the_outer_scope() -> TestResult {
+    use crate::{KeychainAccessReport, with_keychain_access_report};
+
+    let dir = tempfile::tempdir()?;
+    let store = WrappedMasterKeyStore::new(
+        wrapped_file(dir.path()),
+        MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])]),
+        MapStore::with(&[("lk_proj_a", [1; KEY_LEN]), ("lk_proj_b", [2; KEY_LEN])]),
+    );
+    let (outcome, outer_counts) = with_keychain_access_report(|| {
+        // Outer-only call before and after the inner scope.
+        store.load_master_key("lk_proj_a").map(|_| ())?;
+        let inner = with_keychain_access_report(|| store.load_master_key("lk_proj_b").map(|_| ()));
+        store.load_master_key("lk_proj_a").map(|_| ())?;
+        Ok::<_, PlatformError>(inner)
+    });
+    let (inner, inner_counts) = outcome?;
+    inner?;
+    let one_lazy_migration =
+        KeychainAccessReport { root_reads: 1, root_creates: 0, legacy_reads: 1, migrated: 1 };
+    assert_eq!(inner_counts, one_lazy_migration);
+    // a: lazy migration into the empty file (legacy, then the root before and
+    // again under the lock), b: the inner scope, a again: root only.
+    assert_eq!(
+        outer_counts,
+        KeychainAccessReport { root_reads: 4, root_creates: 0, legacy_reads: 2, migrated: 2 }
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_root_writes_and_legacy_writes_are_not_root_creates() -> TestResult {
+    use crate::storage::keychain_access::{CountingKeychainStore, KeychainItem};
+    use crate::{MockMasterKeyStore, MockMasterKeyStoreFailure, with_keychain_access_report};
+
+    let refusing = MockMasterKeyStore::default();
+    refusing.set_store_failure(Some(MockMasterKeyStoreFailure::KeyringInteractionRequired))?;
+    let dir = tempfile::tempdir()?;
+    let store = WrappedMasterKeyStore::new(wrapped_file(dir.path()), refusing, MapStore::default());
+    let (result, counts) =
+        with_keychain_access_report(|| store.store_master_key("lk_proj_a", &[1; KEY_LEN]));
+    assert!(matches!(result, Err(PlatformError::KeyringInteractionRequired)));
+    assert_eq!(counts.root_creates, 0);
+    assert!(!wrapped_file(dir.path()).exists());
+
+    let legacy = CountingKeychainStore::new(MapStore::default(), KeychainItem::Legacy);
+    let (result, counts) =
+        with_keychain_access_report(|| legacy.store_master_key("lk_proj_a", &[1; KEY_LEN]));
+    result?;
+    assert_eq!(counts.root_creates, 0);
+    assert!(legacy.inner().contains("lk_proj_a"));
+    Ok(())
+}
