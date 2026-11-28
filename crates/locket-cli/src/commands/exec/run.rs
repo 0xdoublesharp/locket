@@ -291,6 +291,8 @@ struct PreparedPolicyExecution {
     external_env_names: Vec<String>,
     protection_inputs: Option<ProtectionInputs>,
     prepared: locket_exec::PreparedExecution,
+    /// The agent holds this vault unlocked and supplied the values.
+    agent_unlocked: bool,
 }
 
 struct ApprovedRunPolicy {
@@ -692,10 +694,6 @@ fn run_policy_status(
     } else {
         Ok(())
     };
-    // Probe once: an unlocked agent supplies the values and the audit row.
-    let agent_unlocked = vault_access.is_ok()
-        && crate::commands::agent::probe_agent_vault(context, &profile.project_id)
-            == crate::commands::agent::AgentVaultState::Unlocked;
     let mut prepared_policy = vault_access
         .and_then(|()| {
             prepare_policy_execution(
@@ -705,7 +703,7 @@ fn run_policy_status(
                 resolved,
                 &profile,
                 &approved,
-                PrepareOptions { protect_output: redaction.is_some(), agent_unlocked },
+                PrepareOptions { protect_output: redaction.is_some(), probe_agent: true },
             )
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
@@ -718,7 +716,7 @@ fn run_policy_status(
         resolved,
         &profile,
         &policy.name,
-        agent_unlocked,
+        prepared_policy.agent_unlocked,
     );
     let supervision = ChildSupervision { limit: mode.limit, signals: None };
     // Catch Ctrl-C only once the child is about to start, so prompts above
@@ -1273,8 +1271,9 @@ pub fn required_variable_availability(
 struct PrepareOptions {
     /// Child output is redacted.
     protect_output: bool,
-    /// The agent reported this vault unlocked; values come from the agent.
-    agent_unlocked: bool,
+    /// Ask the agent once whether it holds this vault unlocked; if so, values
+    /// (and the audit row) come from the agent.
+    probe_agent: bool,
 }
 
 fn prepare_policy_execution(
@@ -1293,6 +1292,11 @@ fn prepare_policy_execution(
     let selections = policy_secret_selections(store, resolved, profile, policy)?;
     check_policy_secret_availability(store, &selections)?;
     ensure_agent_running_for_execution(context)?;
+    // `@shared` links keep the local path, which checks the Global Vault first.
+    let agent_unlocked = options.probe_agent
+        && !selections.iter().any(|selection| selection.shared)
+        && crate::commands::agent::probe_agent_vault(context, &profile.project_id)
+            == crate::commands::agent::AgentVaultState::Unlocked;
     let parent_env = std::env::vars()
         .map(|(name, value)| (name, locket_exec::env_value(value)))
         .collect::<locket_exec::EnvMap>();
@@ -1304,7 +1308,7 @@ fn prepare_policy_execution(
         approved,
         &selections,
         &parent_env,
-        options.agent_unlocked,
+        agent_unlocked,
     )?;
     write_configuration_warnings(document, policy, output)?;
 
@@ -1376,6 +1380,7 @@ fn prepare_policy_execution(
         external_env_names,
         protection_inputs,
         prepared,
+        agent_unlocked,
     })
 }
 
