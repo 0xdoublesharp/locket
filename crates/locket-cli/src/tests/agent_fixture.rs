@@ -12,6 +12,7 @@ pub(super) struct RefusingKeyStore {
     keys: super::policy_profile_project::MultiProjectTestKeyStore,
     refuse: AtomicBool,
     loads: AtomicUsize,
+    loaded_projects: std::sync::Mutex<Vec<String>>,
 }
 
 impl RefusingKeyStore {
@@ -22,6 +23,16 @@ impl RefusingKeyStore {
 
     pub(super) fn loads(&self) -> usize {
         self.loads.load(Ordering::SeqCst)
+    }
+
+    /// Master-key reads for one project since the store was created.
+    pub(super) fn loads_for(&self, project_id: &str) -> usize {
+        self.loaded_projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|loaded| *loaded == project_id)
+            .count()
     }
 }
 
@@ -39,6 +50,10 @@ impl MasterKeyStore for RefusingKeyStore {
         project_id: &str,
     ) -> Result<zeroize::Zeroizing<locket_crypto::KeyBytes>, PlatformError> {
         self.loads.fetch_add(1, Ordering::SeqCst);
+        self.loaded_projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(project_id.to_owned());
         if self.refuse.load(Ordering::SeqCst) {
             return Err(PlatformError::KeyringInteractionRequired);
         }
@@ -152,6 +167,12 @@ impl FixtureAgent {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let far_future = i128::from(i64::MAX);
         Ok(runtime.block_on(self.state.expire_unlocks(far_future))?)
+    }
+
+    /// Live `RUN_POLICY` audit reservations the agent holds.
+    pub(super) fn live_run_audits(&self) -> Result<usize, Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        Ok(runtime.block_on(async { self.state.run_audits.lock().await.len() }))
     }
 
     /// Whether the agent still holds `project_id` unlocked.

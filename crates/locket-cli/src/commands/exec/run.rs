@@ -300,7 +300,8 @@ struct PreparedPolicyExecution {
     external_env_names: Vec<String>,
     protection_inputs: Option<ProtectionInputs>,
     prepared: locket_exec::PreparedExecution,
-    /// The agent reported this vault unlocked.
+    /// The agent reported this vault unlocked, so the run reserves its audit
+    /// row there, whatever delivers its values.
     agent_unlocked: bool,
 }
 
@@ -1355,11 +1356,14 @@ fn prepare_policy_execution(
     let selections = policy_secret_selections(store, resolved, profile, policy)?;
     check_policy_secret_availability(store, &selections)?;
     ensure_agent_running_for_execution(context)?;
-    // `@shared` links keep the local path, which checks the Global Vault first.
     let agent_unlocked = options.probe_agent
-        && !selections.iter().any(|selection| selection.shared)
         && crate::commands::agent::probe_agent_vault(context, &profile.project_id)
             == crate::commands::agent::AgentVaultState::Unlocked;
+    // `@shared` links keep local value delivery, which checks the Global
+    // Vault first. The audit row is still reserved through the agent.
+    let agent_delivers_values = agent_unlocked
+        && options.agent_values
+        && !selections.iter().any(|selection| selection.shared);
     let parent_env = std::env::vars()
         .map(|(name, value)| (name, locket_exec::env_value(value)))
         .collect::<locket_exec::EnvMap>();
@@ -1371,7 +1375,7 @@ fn prepare_policy_execution(
         approved,
         &selections,
         &parent_env,
-        agent_unlocked && options.agent_values,
+        agent_delivers_values,
     )?;
     write_configuration_warnings(document, policy, output)?;
 

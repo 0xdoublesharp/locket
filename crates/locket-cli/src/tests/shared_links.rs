@@ -563,8 +563,9 @@ fn linked_cli_value_access_checks_the_live_agent_even_with_both_keys_available()
                     locket_agent::UnlockMethod::OsKeychain,
                 ),
             );
-            for request in 0..9 {
-                if request == 6 {
+            // `run check` probes the agent once before its Global Vault check.
+            for request in 0..10 {
+                if request == 7 {
                     let mut cache = state.unlock_cache.lock().await;
                     cache.evict(&consumer);
                     cache.insert(

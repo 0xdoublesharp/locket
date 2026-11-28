@@ -290,3 +290,70 @@ fn the_local_writer_appends_one_row_per_run_id() -> TestResult {
     assert_eq!(run_policy_rows(&fixture.context)?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn a_shared_secret_policy_still_reserves_its_audit_row_in_the_agent() -> TestResult {
+    let fixture = fixture()?;
+    let started = fixture.project.path().join("started");
+    let release = fixture.project.path().join("release");
+    let writer = RuntimeContext {
+        secret_value_reader: Arc::new(StaticSecretValueReader::new("shared-run-fixture-value")),
+        ..fixture.context.clone()
+    };
+    run(&writer, &["shared", "init"])?;
+    run(&writer, &["set", "GLOBAL_TOKEN", "--project", "@shared"])?;
+    let script = format!(
+        "test \"$GLOBAL_TOKEN\" = shared-run-fixture-value || exit 3; touch '{}'; i=0; \
+         while [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done",
+        started.display(),
+        release.display()
+    );
+    let argv = toml::Value::try_from(vec!["/bin/sh", "-c", &script])?;
+    let toml_path = fixture.project.path().join("locket.toml");
+    let source = fs::read_to_string(&toml_path)?;
+    fs::write(
+        &toml_path,
+        format!("{source}\n[commands.check]\nargv={argv}\nshared_secrets=['GLOBAL_TOKEN']\n"),
+    )?;
+    let project_id = crate::require_project(&fixture.context)?.config.project_id.to_string();
+    let shared_id = {
+        let store = crate::open_store(&fixture.context)?;
+        crate::commands::secrets::links::shared_vault_target(&store)?.0.id
+    };
+
+    let agent = FixtureAgent::start(&fixture.context)?;
+    FixtureAgent::unlock(&fixture.context)?;
+    FixtureAgent::unlock_vault(&fixture.context, &shared_id)?;
+    // The agent accepts policy snapshots only while the vault is unlocked.
+    super::approve_test_policy(&fixture.context, "check")?;
+    // A fresh process: no master key cached from the setup above.
+    let context = RuntimeContext {
+        master_key_cache: crate::runtime::context::MasterKeyCache::new(),
+        ..fixture.context.clone()
+    };
+    let before = fixture.keys.loads_for(&project_id);
+    let child = std::thread::spawn(move || run(&context, &["run", "check"]));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !started.exists() && std::time::Instant::now() < deadline && !child.is_finished() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let reserved = agent.live_run_audits();
+    fs::write(&release, "")?;
+    let result = child.join().map_err(|_| "run thread panicked")?;
+    let project_loads = fixture.keys.loads_for(&project_id) - before;
+    agent.stop()?;
+    let (code, output) = result?;
+    assert_eq!(code, 0, "{output}");
+    assert!(started.exists(), "policy child never started");
+    // A local writer never reserves, so a live reservation mid-run shows the
+    // audit key stayed in the agent.
+    assert_eq!(reserved?, 1, "the run's audit row must be reserved in the agent");
+    // The one read left is `@shared` value delivery proving access to the
+    // consuming vault (`require_consumer_vault_access`), not the audit key.
+    assert!(project_loads <= 1, "{project_loads} keychain reads for the project");
+    let rows = run_policy_rows(&fixture.context)?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "SUCCESS");
+    assert!(!rows[0].1.to_string().contains("shared-run-fixture-value"));
+    Ok(())
+}
