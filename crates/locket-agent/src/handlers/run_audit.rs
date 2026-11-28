@@ -417,10 +417,12 @@ pub async fn handle_reserve_run_audit(
             failure("UnlockRequired", "unlock the selected project before retrying")
         })?;
         let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
+        // Hold the unlock cache until the reservation is inserted: `Lock`
+        // evicts the cache before it clears reservations, so a lock cannot
+        // slip between the two and leave a reserved key behind.
         let (store, identity) = state
             .open_store(&typed.store_path, entry.store_identity.as_ref(), true)
             .map_err(|_| failure("AccessDenied", "could not verify run audit store"))?;
-        drop(cache);
         let scope = MutationScope {
             store_path: typed.store_path.clone(),
             project_root: typed.project_root.clone(),
@@ -449,7 +451,10 @@ pub async fn handle_reserve_run_audit(
             audit_key,
             expires_at,
         };
-        if !state.run_audits.lock().await.insert(reservation_id.clone(), reservation, now) {
+        let inserted =
+            state.run_audits.lock().await.insert(reservation_id.clone(), reservation, now);
+        drop(cache);
+        if !inserted {
             return Err(failure("ResourceExhausted", "too many pending run audit reservations"));
         }
         Ok(ReserveRunAuditResponse {
@@ -475,21 +480,18 @@ pub async fn handle_record_run_policy(
             return Err(failure("AccessDenied", "binding does not match the connecting process"));
         }
         let missing = || failure("GrantRequired", "a matching run audit reservation is required");
+        // Validate before consuming, so a malformed request cannot burn the
+        // reservation of the run that owns it.
         let reservation = {
             let mut reservations = state.run_audits.lock().await;
-            let matches = reservations
+            let entry = reservations
                 .entries
                 .get(&typed.reservation_id)
-                .is_some_and(|entry| entry.binding == typed.binding);
-            if !matches {
-                return Err(missing());
-            }
+                .filter(|entry| entry.binding == typed.binding && entry.expires_at > now)
+                .ok_or_else(missing)?;
+            typed.audit.validate(&entry.policy_name)?;
             reservations.take(&typed.reservation_id).ok_or_else(missing)?
         };
-        if reservation.expires_at <= now {
-            return Err(missing());
-        }
-        typed.audit.validate(&reservation.policy_name)?;
         let (mut store, _) = state
             .open_store(&reservation.store_path, Some(&reservation.store_identity), false)
             .map_err(|_| failure("AccessDenied", "could not verify run audit store"))?;

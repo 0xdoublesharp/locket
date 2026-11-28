@@ -306,6 +306,17 @@ pub fn policy_setup_fleet(
         ));
     }
 
+    // Refuse before approving anything if any locket.toml changed during the review.
+    for project in &staged {
+        let path = project.resolved.root.join(LOCKET_TOML);
+        if *read_locket_toml(&path)? != *project.document {
+            writeln!(output, "nothing was written")?;
+            return Err(crate::metadata_invalid_error(format!(
+                "command configuration changed during review in {}; retry policy setup --fleet",
+                path.display()
+            )));
+        }
+    }
     locket_platform::with_cached_root_kek(|| -> Result<(), CliError> {
         for project in &mut staged {
             let new = new_policies(project.proposal);

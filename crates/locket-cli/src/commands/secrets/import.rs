@@ -170,6 +170,8 @@ pub struct ArchiveImportOutcome {
     pub archived_to: Option<String>,
     pub archive_blocked_reason: Option<String>,
     pub mismatched_names: Vec<String>,
+    /// Keys that were not in the profile yet and were imported first.
+    pub imported: usize,
     pub archive_error: Option<String>,
 }
 
@@ -204,6 +206,7 @@ pub fn import_and_archive_if_matching(
         archived_to: report.archived_to,
         archive_blocked_reason: report.archive_blocked_reason,
         mismatched_names: report.mismatched_names.into_iter().collect(),
+        imported: report.imported,
         archive_error: archive_error.map(|error| error.to_string()),
     })
 }

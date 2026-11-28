@@ -498,3 +498,53 @@ fn mcp_fleet_tools_return_plans_and_write_nothing() -> TestResult {
     assert_eq!(fleet.state("alpha")?, "needs_policy");
     Ok(())
 }
+
+#[test]
+fn an_interrupted_run_aborts_the_rest_of_the_verify_batch() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    // Exit 130 is how a child reports Ctrl-C; Locket scores it as an interrupt.
+    cli(&alpha, &["policy", "add", "test", "--", "/bin/sh", "-c", "exit 130"])?;
+    ready_project(&fleet, "beta")?;
+
+    let (result, out) = cli_result(&fleet.base, &["fleet", "verify", "--json"])?;
+    assert_eq!(result, Ok(130), "{out}");
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(verify["aborted"], true, "{verify}");
+    assert_eq!(verify["results"].as_array().map(Vec::len), Some(1), "{verify}");
+    assert_eq!(verify["results"][0]["project"], "alpha");
+    assert_eq!(verify["results"][0]["status"], "interrupted");
+    assert_eq!(verify["not_started"][0]["project"], "beta", "{verify}");
+    let runs = audit_rows(&fleet.base, "RUN_POLICY")?;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, "FAILED");
+    assert_eq!(runs[0].1["ended_by"], "interrupt");
+    assert_eq!(fleet.state("beta")?, "staged");
+    Ok(())
+}
+
+#[test]
+fn archive_without_a_terminal_or_confirmation_moves_nothing() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let archive_root = fleet.root().join("archive");
+    let args = [
+        "archive",
+        "--fleet",
+        "--archive-root",
+        archive_root.to_str().ok_or("path")?,
+        "--without-verify",
+        "alpha",
+    ];
+    for reader in [ScriptedReader::new(&[], false), ScriptedReader::new(&["no", "nope", "n"], true)]
+    {
+        let (result, out) = cli_result(&fleet.with_reader(&reader), &args)?;
+        assert!(result.is_err(), "{out}");
+        assert!(out.contains("alpha/.env [dev]"), "{out}");
+        assert!(out.contains("nothing was moved"), "{out}");
+        assert!(alpha.cwd.join(".env").exists());
+        assert!(!archive_root.exists());
+        assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    }
+    Ok(())
+}

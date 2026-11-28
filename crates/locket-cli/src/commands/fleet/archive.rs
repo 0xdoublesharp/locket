@@ -78,6 +78,8 @@ pub struct ArchiveResult {
     pub archived_to: Option<String>,
     pub reason: Option<String>,
     pub mismatched_names: Vec<String>,
+    /// Keys imported into the profile before the archive (new names).
+    pub imported: usize,
 }
 
 /// How `archive --fleet` ended.
@@ -232,6 +234,12 @@ pub fn archive_fleet(
             .map(|target| {
                 let result = archive_one(context, target, &mut created);
                 let line = match (&result.archived_to, &result.reason) {
+                    (Some(path), _) if result.imported > 0 => {
+                        format!(
+                            "archived -> {path} (imported {} new first)",
+                            plural(result.imported, "key", "keys")
+                        )
+                    }
                     (Some(path), _) => format!("archived -> {path}"),
                     (None, Some(reason)) => format!("{}: {reason}", result.status),
                     (None, None) => result.status.to_owned(),
@@ -263,6 +271,7 @@ fn archive_one(
         archived_to,
         reason,
         mismatched_names,
+        imported: 0,
     };
     let destination = Path::new(&target.destination);
     if created.insert(target.destination.clone())
@@ -297,9 +306,10 @@ fn archive_one(
         &destination,
         target.archive_without_verify,
     ) {
-        Ok(outcome) if outcome.delete_env == "archived" => {
-            result("archived", outcome.archived_to, None, Vec::new())
-        }
+        Ok(outcome) if outcome.delete_env == "archived" => ArchiveResult {
+            imported: outcome.imported,
+            ..result("archived", outcome.archived_to, None, Vec::new())
+        },
         Ok(outcome) if !outcome.mismatched_names.is_empty() => result(
             "skipped",
             None,

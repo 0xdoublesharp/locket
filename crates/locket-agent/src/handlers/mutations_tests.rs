@@ -2299,3 +2299,108 @@ async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
     Ok(())
 }
+
+fn run_audit_fields(policy: &str) -> RunPolicyAudit {
+    RunPolicyAudit {
+        status: RunPolicyAuditStatus::Success,
+        policy: policy.into(),
+        command_type: RunCommandType::Argv,
+        env_mode: "strict".into(),
+        override_behavior: "locket".into(),
+        override_explicit: false,
+        secret_names: vec!["TOKEN".into()],
+        secrets: Vec::new(),
+        allowed_secret_names: Vec::new(),
+        required_secret_names: vec!["TOKEN".into()],
+        external_env_sources: Vec::new(),
+        external_env_names: Vec::new(),
+        confirmation_source: None,
+        user_verification: RunUserVerificationAudit {
+            required: false,
+            satisfied: false,
+            method: None,
+        },
+        child_exit: Some(0),
+        insecure_argv: false,
+        run_end: Some(RunEndAuditFields {
+            ended_by: RunEndedBy::Exit,
+            uptime_ms: 1_200,
+            ready_after_ms: None,
+        }),
+        grant: None,
+    }
+}
+
+#[tokio::test]
+async fn run_audit_reservation_survives_idle_expiry_and_is_single_use_and_process_bound()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let process = locket_platform::current_process_binding()?;
+    let binding = GrantBinding::new(process.pid, process.process_start_time);
+    let peer = Some(crate::peer_cred::PeerIdentity::new(
+        crate::peer_cred::current_process_uid(),
+        Some(process.pid),
+        1,
+    ));
+    let reserve = ReserveRunAuditRequest {
+        store_path: fixture.scope.store_path.clone(),
+        project_root: fixture.scope.project_root.clone(),
+        project_id: PROJECT.into(),
+        profile_id: PROFILE.into(),
+        policy_name: "dev".into(),
+        binding: binding.clone(),
+    };
+    let reserve_call = |state: &crate::AgentSocketState| {
+        let envelope = envelope(AgentMethod::ReserveRunAudit, &reserve);
+        let state = state.clone();
+        async move { handle_reserve_run_audit(&envelope, &state, peer, NOW).await }
+    };
+    let record_call = |state: &crate::AgentSocketState, request: &RecordRunPolicyRequest| {
+        let envelope = envelope(AgentMethod::RecordRunPolicy, request);
+        let state = state.clone();
+        async move { handle_record_run_policy(&envelope, &state, peer, NOW + 1).await }
+    };
+
+    // A locked vault cannot reserve.
+    let locked = crate::AgentSocketState::locked("test");
+    assert_eq!(code(reserve_call(&locked).await), "UnlockRequired");
+
+    let state = crate::AgentSocketState::locked("test");
+    unlock_fixture(&state, PROJECT, &MASTER).await;
+    let reserved = success(reserve_call(&state).await);
+    let reservation_id = reserved["reservation_id"].as_str().ok_or("reservation id")?.to_owned();
+
+    // The unlock expires while the run is still going; the reservation stays.
+    assert_eq!(state.expire_unlocks(i128::from(i64::MAX)).await?, 1);
+    let mut request = RecordRunPolicyRequest {
+        reservation_id: reservation_id.clone(),
+        binding: GrantBinding::new(process.pid, "forged-start"),
+        audit: run_audit_fields("dev"),
+    };
+    assert_eq!(code(record_call(&state, &request).await), "AccessDenied");
+    request.binding = binding.clone();
+    request.audit.policy = "other".into();
+    assert_eq!(code(record_call(&state, &request).await), "AccessDenied");
+    request.audit.policy = "dev".into();
+    assert_eq!(success(record_call(&state, &request).await)["recorded"], true);
+    assert_eq!(code(record_call(&state, &request).await), "GrantRequired", "single use");
+
+    let store = fixture.store();
+    let (profile_id, status, metadata): (String, String, String) = store.connection().query_row(
+        "SELECT profile_id, status, metadata_json FROM audit_log WHERE action = 'RUN_POLICY'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!((profile_id.as_str(), status.as_str()), (PROFILE, "SUCCESS"));
+    assert_eq!(serde_json::from_str::<Value>(&metadata)?, run_audit_fields("dev").metadata_json());
+
+    // An explicit lock discards a pending reservation.
+    unlock_fixture(&state, PROJECT, &MASTER).await;
+    let reserved = success(reserve_call(&state).await);
+    request.reservation_id = reserved["reservation_id"].as_str().ok_or("id")?.to_owned();
+    let lock = envelope(AgentMethod::Lock, &json!({"project_id": PROJECT}));
+    let _ = crate::server::dispatch(&lock, &state).await;
+    assert!(state.run_audits.lock().await.is_empty());
+    assert_eq!(code(record_call(&state, &request).await), "GrantRequired");
+    Ok(())
+}
