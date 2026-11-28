@@ -35,6 +35,8 @@ pub enum AgentMethod {
     RevokeClient,
     /// Request a live TTL grant.
     RequestGrant,
+    /// Request several live TTL grants approved by one user verification.
+    RequestGrantBatch,
     /// Revoke a live TTL grant.
     RevokeGrant,
     /// Lazily record an expired grant.
@@ -142,6 +144,7 @@ impl AgentMethod {
             Self::RegisterClient => "RegisterClient",
             Self::RevokeClient => "RevokeClient",
             Self::RequestGrant => "RequestGrant",
+            Self::RequestGrantBatch => "RequestGrantBatch",
             Self::RevokeGrant => "RevokeGrant",
             Self::ExpireGrant => "ExpireGrant",
             Self::ResolveReference => "ResolveReference",
@@ -208,6 +211,7 @@ impl FromStr for AgentMethod {
             "RegisterClient" => Ok(Self::RegisterClient),
             "RevokeClient" => Ok(Self::RevokeClient),
             "RequestGrant" => Ok(Self::RequestGrant),
+            "RequestGrantBatch" => Ok(Self::RequestGrantBatch),
             "RevokeGrant" => Ok(Self::RevokeGrant),
             "ExpireGrant" => Ok(Self::ExpireGrant),
             "ResolveReference" => Ok(Self::ResolveReference),
@@ -270,7 +274,7 @@ mod tests {
 
     #[test]
     fn desktop_crud_methods_round_trip() {
-        for name in ["CreateProfile", "DeleteSecret", "CopySecretToShared"] {
+        for name in ["CreateProfile", "DeleteSecret", "CopySecretToShared", "RequestGrantBatch"] {
             assert_eq!(name.parse::<AgentMethod>().map(AgentMethod::as_str), Ok(name));
         }
     }

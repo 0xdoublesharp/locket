@@ -340,7 +340,7 @@ fn is_root_system_symlink(path: &Path, metadata: &std::fs::Metadata) -> bool {
     })
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct UserVerificationAudit {
     required: bool,
     satisfied: bool,
@@ -418,7 +418,7 @@ pub struct AgentSocketState {
     pub shutdown: Arc<Notify>,
     /// Serializes native session transitions with key/grant creation. Each
     /// block reason remains active until its matching OS resume notification.
-    session_gate: Arc<Mutex<BTreeSet<&'static str>>>,
+    pub(crate) session_gate: Arc<Mutex<BTreeSet<&'static str>>>,
     /// Serialize configuration, disconnect, sync, and reconciliation per project.
     /// Disconnect waits for the active sync worker before clearing the backend.
     pub(crate) team_sync_locks: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
@@ -1521,6 +1521,9 @@ pub async fn dispatch_with_peer(
             handle_request_grant(envelope, state, peer, envelope.payload.get("auth").is_some())
                 .await
         }
+        Ok(AgentMethod::RequestGrantBatch) => {
+            crate::grant_batch::handle_request_grant_batch(envelope, state, peer).await
+        }
         Ok(AgentMethod::RevokeGrant) => handle_revoke_grant(envelope, state).await,
         Ok(AgentMethod::ExpireGrant) => handle_expire_grant(envelope, state).await,
         Ok(AgentMethod::Reveal) => {
@@ -2594,7 +2597,6 @@ async fn list_audit(
     Ok(crate::audit::list_audit(&store, payload, audit_key.as_ref().map(AsRef::as_ref))?)
 }
 
-#[allow(clippy::too_many_lines)]
 async fn handle_request_grant(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
@@ -2605,97 +2607,35 @@ async fn handle_request_grant(
     if !session.is_empty() {
         return error_response(envelope, "UnlockRequired", "OS session is locked or suspended");
     }
-    let mut payload: crate::grant::RequestGrantPayload =
-        match serde_json::from_value(envelope.payload.clone()) {
-            Ok(payload) => payload,
-            Err(_) => {
-                return error_response(envelope, "ProtocolError", "invalid RequestGrant payload");
-            }
-        };
-    if !crate::grant::valid_grant_ttl(payload.ttl_seconds) {
-        return error_response(
-            envelope,
-            "MetadataInvalid",
-            "grant TTL must be between 1 and 3600 seconds",
-        );
-    }
-    let Some(peer) = peer.filter(|peer| peer.matches_binding(&payload.binding)) else {
-        return error_response(
-            envelope,
-            "AccessDenied",
-            "grant binding does not match the connecting process",
-        );
-    };
-    if let (Some(policy_name), Some(scope)) =
-        (payload.policy_name.as_deref(), payload.binding.execution.as_ref())
-        && policy_name != scope.policy_name
-    {
-        return error_response(
-            envelope,
-            "AccessDenied",
-            "grant policy name does not match execution scope",
-        );
-    }
-    let verification_actions = secret_grant_verification_actions(payload.action);
-    if verification_actions.is_some()
-        && state
-            .unlock_cache
-            .lock()
-            .await
-            .lookup(&payload.project_id, current_unix_nanos())
-            .is_none()
-    {
-        return unlock_required_for_grant(envelope);
-    }
-    if state.enforce_daemon_user_verification && payload.action == crate::GrantAction::RunPolicy {
-        payload.ttl_seconds = match authorize_run_policy_grant(envelope, state, &payload).await {
-            Ok(ttl) => ttl,
+    let authorized =
+        match authorize_grant_request(envelope, state, peer, authenticated_automation).await {
+            Ok(authorized) => authorized,
             Err(response) => return response,
         };
-    } else if let Some(policy_name) = payload.policy_name.clone() {
-        let policy_ttl_seconds = {
-            let policies = state.command_policies.lock().await;
-            policies
-                .iter()
-                .find(|policy| {
-                    policy.project_id == payload.project_id && policy.name == policy_name
-                })
-                .map(|policy| policy.ttl_seconds)
-        };
-        let Some(policy_ttl_seconds) = policy_ttl_seconds else {
-            return error_response(envelope, "PolicyNotFound", "command policy not found");
-        };
-        if !crate::grant::valid_grant_ttl(policy_ttl_seconds) {
-            return error_response(
-                envelope,
-                "MetadataInvalid",
-                "policy grant TTL must be between 1 and 3600 seconds",
-            );
-        }
-        payload.ttl_seconds = policy_ttl_seconds;
-    }
-    if payload.action.is_desktop_crud() {
-        payload.ttl_seconds = payload.ttl_seconds.min(crate::grant::DESKTOP_CRUD_GRANT_TTL_SECS);
-    }
-    let grant_audit = if let Some(actions) = verification_actions {
-        match authorize_secret_grant(
-            envelope,
-            state,
-            &payload,
-            actions,
-            authenticated_automation,
-            current_unix_nanos(),
-        )
-        .await
-        {
-            Ok(audit) => audit,
+    let verification = if authorized.requires_verification() {
+        let reason = format!(
+            "Approve {:?} for Locket project {} and profile {}",
+            authorized.payload.action, authorized.payload.project_id, authorized.payload.profile_id
+        );
+        match state.verify_local_user(envelope, "request_grant", reason).await {
+            Ok(verification) => Some(verification),
             Err(response) => return response,
         }
     } else {
         None
     };
-    let cache =
-        if verification_actions.is_some() { Some(state.unlock_cache.lock().await) } else { None };
+    let AuthorizedGrant { payload, peer, secret } = authorized;
+    let grant_audit = match secret {
+        Some(check) => {
+            match finish_secret_grant(envelope, state, &payload, check, verification).await {
+                Ok(audit) => audit,
+                Err(response) => return response,
+            }
+        }
+        None => None,
+    };
+    let secret_grant = secret_grant_verification_actions(payload.action).is_some();
+    let cache = if secret_grant { Some(state.unlock_cache.lock().await) } else { None };
     let now = current_unix_nanos();
     if cache.as_ref().is_some_and(|cache| cache.lookup(&payload.project_id, now).is_none()) {
         return unlock_required_for_grant(envelope);
@@ -2735,6 +2675,115 @@ async fn handle_request_grant(
         "binding": record.binding,
     });
     ResponseEnvelope::Success(SuccessEnvelope::new(envelope.id.clone(), response_payload))
+}
+
+/// A `RequestGrant` payload that passed every check but user verification.
+pub(crate) struct AuthorizedGrant {
+    /// Payload with the TTL the agent will grant.
+    pub(crate) payload: crate::grant::RequestGrantPayload,
+    /// Connecting process the grant is bound to.
+    pub(crate) peer: PeerIdentity,
+    /// Vault checks for secret-bearing actions.
+    pub(crate) secret: Option<SecretGrantCheck>,
+}
+
+impl AuthorizedGrant {
+    /// Whether issuing this grant needs a fresh local user verification.
+    pub(crate) fn requires_verification(&self) -> bool {
+        self.secret.as_ref().is_some_and(|check| check.required)
+    }
+}
+
+/// Authorizes one `RequestGrant` payload, taken from `envelope`, up to but
+/// not including user verification. The caller holds the session gate.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn authorize_grant_request(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    peer: Option<PeerIdentity>,
+    authenticated_automation: bool,
+) -> Result<AuthorizedGrant, ResponseEnvelope> {
+    let mut payload: crate::grant::RequestGrantPayload =
+        serde_json::from_value(envelope.payload.clone()).map_err(|_| {
+            error_response(envelope, "ProtocolError", "invalid RequestGrant payload")
+        })?;
+    if !crate::grant::valid_grant_ttl(payload.ttl_seconds) {
+        return Err(error_response(
+            envelope,
+            "MetadataInvalid",
+            "grant TTL must be between 1 and 3600 seconds",
+        ));
+    }
+    let Some(peer) = peer.filter(|peer| peer.matches_binding(&payload.binding)) else {
+        return Err(error_response(
+            envelope,
+            "AccessDenied",
+            "grant binding does not match the connecting process",
+        ));
+    };
+    if let (Some(policy_name), Some(scope)) =
+        (payload.policy_name.as_deref(), payload.binding.execution.as_ref())
+        && policy_name != scope.policy_name
+    {
+        return Err(error_response(
+            envelope,
+            "AccessDenied",
+            "grant policy name does not match execution scope",
+        ));
+    }
+    let verification_actions = secret_grant_verification_actions(payload.action);
+    if verification_actions.is_some()
+        && state
+            .unlock_cache
+            .lock()
+            .await
+            .lookup(&payload.project_id, current_unix_nanos())
+            .is_none()
+    {
+        return Err(unlock_required_for_grant(envelope));
+    }
+    if state.enforce_daemon_user_verification && payload.action == crate::GrantAction::RunPolicy {
+        payload.ttl_seconds = authorize_run_policy_grant(envelope, state, &payload).await?;
+    } else if let Some(policy_name) = payload.policy_name.clone() {
+        let policy_ttl_seconds = {
+            let policies = state.command_policies.lock().await;
+            policies
+                .iter()
+                .find(|policy| {
+                    policy.project_id == payload.project_id && policy.name == policy_name
+                })
+                .map(|policy| policy.ttl_seconds)
+        };
+        let Some(policy_ttl_seconds) = policy_ttl_seconds else {
+            return Err(error_response(envelope, "PolicyNotFound", "command policy not found"));
+        };
+        if !crate::grant::valid_grant_ttl(policy_ttl_seconds) {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "policy grant TTL must be between 1 and 3600 seconds",
+            ));
+        }
+        payload.ttl_seconds = policy_ttl_seconds;
+    }
+    if payload.action.is_desktop_crud() {
+        payload.ttl_seconds = payload.ttl_seconds.min(crate::grant::DESKTOP_CRUD_GRANT_TTL_SECS);
+    }
+    let secret = match verification_actions {
+        Some(actions) => Some(
+            check_secret_grant(
+                envelope,
+                state,
+                &payload,
+                actions,
+                authenticated_automation,
+                current_unix_nanos(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    Ok(AuthorizedGrant { payload, peer, secret })
 }
 
 async fn authorize_run_policy_grant(
@@ -2832,7 +2881,27 @@ const fn secret_grant_verification_actions(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+/// Vault state captured while authorizing a secret-bearing grant, before
+/// any user verification.
+pub(crate) struct SecretGrantCheck {
+    store: Option<Store>,
+    master: Option<Zeroizing<KeyBytes>>,
+    /// Whether this grant needs a fresh local user verification.
+    pub(crate) required: bool,
+}
+
+impl SecretGrantCheck {
+    /// Opened grant store, when the request named one.
+    pub(crate) const fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+
+    /// Releases the store handle once another item of the same project holds one.
+    pub(crate) fn release_store(&mut self) {
+        self.store = None;
+    }
+}
+
 pub async fn authorize_secret_grant(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
@@ -2841,6 +2910,36 @@ pub async fn authorize_secret_grant(
     authenticated_automation: bool,
     now_unix_nanos: i128,
 ) -> Result<Option<GrantVerificationAudit>, ResponseEnvelope> {
+    let check = check_secret_grant(
+        envelope,
+        state,
+        payload,
+        verification_actions,
+        authenticated_automation,
+        now_unix_nanos,
+    )
+    .await?;
+    if !check.required {
+        return Ok(None);
+    }
+    let reason = format!(
+        "Approve {:?} for Locket project {} and profile {}",
+        payload.action, payload.project_id, payload.profile_id
+    );
+    let verification = state.verify_local_user(envelope, "request_grant", reason).await?;
+    finish_secret_grant(envelope, state, payload, check, Some(verification)).await
+}
+
+/// Checks the unlock, profile, dangerous-profile confirmation, and
+/// verification policy of a secret-bearing grant, without verifying the user.
+pub(crate) async fn check_secret_grant(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    payload: &crate::grant::RequestGrantPayload,
+    verification_actions: &[&str],
+    authenticated_automation: bool,
+    now_unix_nanos: i128,
+) -> Result<SecretGrantCheck, ResponseEnvelope> {
     use crate::GrantAction;
 
     let locked = || unlock_required_for_grant(envelope);
@@ -2859,7 +2958,7 @@ pub async fn authorize_secret_grant(
             .transpose()
             .map_err(|_| error_response(envelope, "AccessDenied", "could not verify grant store"))?
             .map(|(store, _)| store);
-        let master = master_key_array(entry.key_bytes());
+        let master = master_key_array(entry.key_bytes()).ok();
         drop(cache);
         (store, master)
     };
@@ -2889,10 +2988,9 @@ pub async fn authorize_secret_grant(
         }
     }
 
-    if authenticated_automation {
-        return Ok(None);
-    }
-    let required = if verification_actions.is_empty() {
+    let required = if authenticated_automation {
+        false
+    } else if verification_actions.is_empty() {
         state.enforce_daemon_user_verification
     } else {
         state
@@ -2901,21 +2999,28 @@ pub async fn authorize_secret_grant(
                 error_response(envelope, "AccessDenied", "could not read grant verification policy")
             })?
     };
-    if !required {
+    Ok(SecretGrantCheck { store, master, required })
+}
+
+/// Completes a checked secret-bearing grant after the user verification it
+/// required: re-checks the unlock and loads the key for its audit row.
+pub(crate) async fn finish_secret_grant(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    payload: &crate::grant::RequestGrantPayload,
+    check: SecretGrantCheck,
+    verification: Option<UserVerificationAudit>,
+) -> Result<Option<GrantVerificationAudit>, ResponseEnvelope> {
+    let Some(verification) = verification.filter(|_| check.required) else {
         return Ok(None);
-    }
-    let reason = format!(
-        "Approve {:?} for Locket project {} and profile {}",
-        payload.action, payload.project_id, payload.profile_id
-    );
-    let verification = state.verify_local_user(envelope, "request_grant", reason).await?;
+    };
     if state.unlock_cache.lock().await.lookup(&payload.project_id, current_unix_nanos()).is_none() {
-        return Err(locked());
+        return Err(unlock_required_for_grant(envelope));
     }
-    let Some(store) = store else { return Ok(None) };
+    let Some(store) = check.store else { return Ok(None) };
     let missing_key =
         || error_response(envelope, "AuditIntegrityFailed", "grant audit key unavailable");
-    let master = master.map_err(|_| missing_key())?;
+    let master = check.master.ok_or_else(missing_key)?;
     let key = unwrap_audit_key_with_master(&store, &payload.project_id, &master)
         .map_err(|_| missing_key())?;
     Ok(Some(GrantVerificationAudit { store, key, verification }))
@@ -2926,11 +3031,25 @@ pub fn append_grant_verification_audit(
     record: &crate::grant::GrantRecord,
     now: i128,
 ) -> Result<(), StoreError> {
-    let metadata = serde_json::json!({
-        "schema_version": 1,
+    append_grant_audit_row(audit, record, now, None)
+}
+
+/// Appends the `AGENT_GRANT` row for one verified grant. `batch_size` marks a
+/// grant issued by `RequestGrantBatch` under one shared verification.
+pub(crate) fn append_grant_audit_row(
+    audit: &mut GrantVerificationAudit,
+    record: &crate::grant::GrantRecord,
+    now: i128,
+    batch_size: Option<usize>,
+) -> Result<(), StoreError> {
+    let command =
+        if batch_size.is_some() { "agent RequestGrantBatch" } else { "agent RequestGrant" };
+    // Schema 2 carries `batch_size`, as batched `UNLOCK` rows do.
+    let mut metadata = serde_json::json!({
+        "schema_version": if batch_size.is_some() { 2 } else { 1 },
         "action": "AGENT_GRANT",
         "status": "SUCCESS",
-        "command": "agent RequestGrant",
+        "command": command,
         "client_kind": "agent",
         "grant_actions": [record.action],
         "process_id": record.binding.pid,
@@ -2939,6 +3058,9 @@ pub fn append_grant_verification_audit(
         "ttl_seconds": record.ttl_seconds,
         "user_verification": audit.verification,
     });
+    if let Some(batch_size) = batch_size {
+        metadata["batch_size"] = serde_json::json!(batch_size);
+    }
     let profile_id = (record.profile_id != crate::backup::BUNDLE_PROJECT_GRANT_SCOPE)
         .then_some(record.profile_id.as_str());
     audit.store.append_audit(
@@ -2949,7 +3071,7 @@ pub fn append_grant_verification_audit(
             action: "AGENT_GRANT",
             status: "SUCCESS",
             secret_name: None,
-            command: Some("agent RequestGrant"),
+            command: Some(command),
             metadata_json: &metadata,
             timestamp: i64::try_from(now).unwrap_or(i64::MAX),
         },

@@ -13,8 +13,8 @@ mod transport;
 
 pub(crate) use auditing::{audit, audit_deny, audit_verify, degraded_audit};
 pub(crate) use handlers::{
-    auth, backup, clients, config, device_members, discovery, mutations, policies, prepare_exec,
-    profile, resolve, reveal, scan, secrets, set_secret, shared_links, versions,
+    auth, backup, clients, config, device_members, discovery, grant_batch, mutations, policies,
+    prepare_exec, profile, resolve, reveal, scan, secrets, set_secret, shared_links, versions,
 };
 pub(crate) use protocol::{envelope, error, framing, method};
 pub(crate) use state::{
@@ -53,8 +53,9 @@ pub use envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnve
 pub use error::ProtocolError;
 pub use framing::{decode_request_frame, decode_response_frame, encode_frame};
 pub use grant::{
-    ExecutionScope, GrantAction, GrantBinding, GrantIdPayload, GrantRecord, GrantRecordFields,
-    GrantTable, GrantValidation, RequestGrantPayload,
+    ArchiveRowFields, ExecutionScope, GrantAction, GrantBinding, GrantIdPayload, GrantRecord,
+    GrantRecordFields, GrantTable, GrantValidation, IssuedGrant, MAX_GRANT_BATCH,
+    RequestGrantBatchPayload, RequestGrantBatchResponse, RequestGrantPayload,
 };
 pub use ide_env_session::{
     DEFAULT_IDE_ENV_SESSION_TTL_SECONDS, IdeEnvSessionEntry, IdeEnvSessionRegistry,

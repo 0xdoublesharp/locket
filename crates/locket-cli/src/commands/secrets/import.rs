@@ -1029,12 +1029,13 @@ struct EnvArchiveRecord<'a> {
 /// source is touched.
 ///
 /// When the agent holds the vault unlocked, the agent builds and appends each
-/// row under its own single-use import grant, so the OS keychain is never
-/// read. Two grants are taken up front: one for the archive row and a spare
-/// for a rollback row, revoked by [`Self::release`] if unused. Otherwise the
-/// audit key is loaded locally. Failing to acquire either refuses the archive.
+/// row under one import grant taken up front, so the OS keychain is never
+/// read. After the archive row the agent holds that grant for at most one
+/// rollback row of the same archive; [`Self::release`] revokes whatever is
+/// left. Otherwise the audit key is loaded locally. Failing to acquire either
+/// refuses the archive.
 enum EnvArchiveAudit {
-    Agent { project_root: PathBuf, grants: Vec<(String, locket_agent::GrantBinding)> },
+    Agent { project_root: PathBuf, grant: Option<(String, locket_agent::GrantBinding)> },
     Local(Zeroizing<KeyBytes>),
 }
 
@@ -1051,21 +1052,10 @@ impl EnvArchiveAudit {
             let project_root = agent_project_root(&target.project.id, root).ok_or_else(|| {
                 metadata_invalid_error("archive audit requires a trusted project root")
             })?;
-            let mut grants = Vec::new();
-            for _ in 0..2 {
-                // Recording an audit row is not a dangerous write, so no profile confirmation applies.
-                let grant = request_import_grant(context, target, true).and_then(|grant| {
-                    grant.ok_or_else(|| metadata_invalid_error("agent returned no import grant"))
-                });
-                match grant {
-                    Ok(grant) => grants.push(grant),
-                    Err(error) => {
-                        Self::Agent { project_root, grants }.release(context);
-                        return Err(error);
-                    }
-                }
-            }
-            return Ok(Self::Agent { project_root, grants });
+            // Recording an audit row is not a dangerous write, so no profile confirmation applies.
+            let grant = request_import_grant(context, target, true)?
+                .ok_or_else(|| metadata_invalid_error("agent returned no import grant"))?;
+            return Ok(Self::Agent { project_root, grant: Some(grant) });
         }
         Ok(Self::Local(load_project_key(context, store, &target.project.id, KeyPurpose::Audit)?))
     }
@@ -1079,11 +1069,14 @@ impl EnvArchiveAudit {
         outcome: locket_agent::EnvArchiveOutcome,
     ) -> Result<(), CliError> {
         match self {
-            Self::Agent { project_root, grants } => {
-                if grants.is_empty() {
+            Self::Agent { project_root, grant } => {
+                let Some((grant_id, binding)) = grant.clone() else {
                     return Err(metadata_invalid_error("no import grant left for the archive row"));
+                };
+                // The rollback row spends the grant; the archive row leaves it held.
+                if outcome != locket_agent::EnvArchiveOutcome::Archived {
+                    *grant = None;
                 }
-                let (grant_id, binding) = grants.remove(0);
                 let request = locket_agent::RecordEnvArchiveRequest {
                     scope: locket_agent::MutationScope {
                         store_path: context.store_path.clone(),
@@ -1133,12 +1126,12 @@ impl EnvArchiveAudit {
         Ok(())
     }
 
-    /// Revokes any agent grant the archive did not use.
+    /// Revokes the agent grant if the archive left it live or held.
     fn release(&mut self, context: &RuntimeContext) {
-        if let Self::Agent { grants, .. } = self {
-            for (grant_id, _) in grants.drain(..) {
-                crate::commands::exec::run::revoke_agent_grant(context, &grant_id);
-            }
+        if let Self::Agent { grant, .. } = self
+            && let Some((grant_id, _)) = grant.take()
+        {
+            crate::commands::exec::run::revoke_agent_grant(context, &grant_id);
         }
     }
 }

@@ -614,10 +614,20 @@ pub async fn handle_record_env_archive(
     now: i128,
 ) -> ResponseEnvelope {
     let result = async {
-        let typed: RecordEnvArchiveRequest =
+        let mut typed: RecordEnvArchiveRequest =
             serde_json::from_value(request.payload.clone()).map_err(|_| metadata())?;
-        let (cache_guard, master) =
-            authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?;
+        // The grant that writes an archive row is then held for at most one
+        // rollback row of that archive, rebuilt from the fields it recorded.
+        let (cache_guard, master) = if typed.outcome == EnvArchiveOutcome::Archived {
+            authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?
+        } else {
+            let (cache_guard, master, row) =
+                authorize_archive_rollback(&typed.scope, state, now).await?;
+            typed.source_file = row.source_file;
+            typed.verified_policy = row.verified_policy;
+            typed.archive_without_verify = row.archive_without_verify;
+            (cache_guard, master)
+        };
         let pin = cache_guard
             .lookup(&typed.scope.project_id, now)
             .and_then(|entry| entry.store_identity.as_ref());
@@ -632,12 +642,60 @@ pub async fn handle_record_env_archive(
         )?;
         drop(cache_guard);
         if let Some(grant) = typed.scope.grant_id.as_deref() {
-            state.grants.lock().await.revoke(grant);
+            let mut grants = state.grants.lock().await;
+            let held = typed.outcome == EnvArchiveOutcome::Archived
+                && grants.hold_for_archive_rollback(
+                    grant,
+                    crate::grant::ArchiveRowFields {
+                        source_file: typed.source_file.clone(),
+                        verified_policy: typed.verified_policy.clone(),
+                        archive_without_verify: typed.archive_without_verify,
+                    },
+                );
+            if !held {
+                grants.revoke(grant);
+            }
         }
         Ok(recorded)
     }
     .await;
     response(request, result)
+}
+
+/// Consumes the grant held for an archive's rollback row and returns the
+/// fields of the archive row it rolls back.
+async fn authorize_archive_rollback(
+    scope: &MutationScope,
+    state: &crate::AgentSocketState,
+    now: i128,
+) -> Result<
+    (
+        tokio::sync::OwnedMutexGuard<crate::UnlockCache>,
+        Zeroizing<KeyBytes>,
+        crate::grant::ArchiveRowFields,
+    ),
+    MutationError,
+> {
+    let required = || failure("GrantRequired", "a rollback row needs the grant of its archive row");
+    let grant = scope.grant_id.as_deref().ok_or_else(required)?;
+    let cache = state.unlock_cache.clone().lock_owned().await;
+    let row = state
+        .grants
+        .lock()
+        .await
+        .take_archive_rollback(
+            grant,
+            &scope.project_id,
+            &scope.profile_id,
+            now,
+            scope.binding.as_ref(),
+        )
+        .map_err(|_| required())?;
+    let entry = cache
+        .lookup(&scope.project_id, now)
+        .ok_or_else(|| failure("UnlockRequired", "unlock the selected project before retrying"))?;
+    let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
+    Ok((cache, master, row))
 }
 
 fn archive_source_file_name(value: &str) -> Result<&str, MutationError> {

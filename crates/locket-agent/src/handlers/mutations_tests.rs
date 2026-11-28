@@ -2242,7 +2242,7 @@ async fn explicit_profile_import_verify_skipped_and_orphan_profile_repair_work_i
 }
 
 #[tokio::test]
-async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
+async fn record_env_archive_builds_the_audit_row_itself_and_holds_the_grant_for_one_rollback()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
     let mut request = RecordEnvArchiveRequest {
@@ -2298,12 +2298,24 @@ async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
         })
     );
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
-    // A rollback is a typed outcome on a fresh grant, recorded as FAILED.
-    let state = fixture.state(GrantAction::ImportDotenv).await;
+    // A fresh grant cannot roll back an archive it did not record.
     request.outcome = EnvArchiveOutcome::RolledBackUnlinkFailed;
+    let fresh = fixture.state(GrantAction::ImportDotenv).await;
+    assert_eq!(code(call(&fresh, &request).await), "GrantRequired");
+    // The archive row's grant records one FAILED rollback row, rebuilt from
+    // the fields it recorded rather than the ones the client resends.
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    request.outcome = EnvArchiveOutcome::Archived;
+    let ResponseEnvelope::Success(_) = call(&state, &request).await else {
+        panic!("second archive record failed")
+    };
+    request.outcome = EnvArchiveOutcome::RolledBackUnlinkFailed;
+    request.source_file = ".env.spoofed".into();
+    request.archive_without_verify = true;
     let ResponseEnvelope::Success(_) = call(&state, &request).await else {
         panic!("rollback record failed")
     };
+    assert_eq!(code(call(&state, &request).await), "GrantRequired", "one rollback per archive");
     let (status, metadata): (String, String) = store.connection().query_row(
         "SELECT status, metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'
          ORDER BY sequence DESC LIMIT 1",
@@ -2316,6 +2328,7 @@ async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
     assert_eq!(metadata["rolled_back"], true);
     assert_eq!(metadata["failure_reason"], "unlink_failed");
     assert_eq!(metadata["source_file"], ".env.production");
+    assert_eq!(metadata["archive_without_verify"], false);
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
     Ok(())
 }

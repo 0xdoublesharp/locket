@@ -265,12 +265,30 @@ struct LiveGrant {
     record: GrantRecord,
     // A PrepareExec handoff permits the issuing parent to revoke the child's grant.
     delegated_by: Option<GrantBinding>,
+    // Set once the grant has recorded an `ENV_ARCHIVE` row: from then on it
+    // authorizes only the one rollback row for that same archive.
+    archive_rollback: Option<ArchiveRowFields>,
+}
+
+/// Typed fields of one `ENV_ARCHIVE` row, kept on the grant that wrote it so
+/// a rollback row repeats them instead of trusting the client to resend them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveRowFields {
+    /// Bare file name of the archived dotenv source.
+    pub source_file: String,
+    /// Verification policy that passed before the archive, if any.
+    pub verified_policy: Option<String>,
+    /// Whether the archive ran without a verification policy.
+    pub archive_without_verify: bool,
 }
 
 impl GrantTable {
     /// Insert or replace a live grant.
     pub fn insert(&mut self, grant: GrantRecord) {
-        self.grants.insert(grant.grant_id.clone(), LiveGrant { record: grant, delegated_by: None });
+        self.grants.insert(
+            grant.grant_id.clone(),
+            LiveGrant { record: grant, delegated_by: None, archive_rollback: None },
+        );
     }
 
     /// Remove a live grant.
@@ -358,13 +376,16 @@ impl GrantTable {
         now_unix_nanos: i128,
         current_binding: Option<&GrantBinding>,
     ) -> GrantValidation {
-        let Some(grant) = self.get(grant_id) else {
+        let Some(live) = self.grants.get(grant_id) else {
             return GrantValidation::Unknown;
         };
+        let grant = &live.record;
         if now_unix_nanos >= grant.expires_at_unix_nanos {
             return GrantValidation::Expired;
         }
-        if grant.project_id != project_id
+        // A grant held for an archive rollback authorizes nothing else.
+        if live.archive_rollback.is_some()
+            || grant.project_id != project_id
             || grant.profile_id != profile_id
             || !actions.contains(&grant.action)
         {
@@ -471,9 +492,56 @@ impl GrantTable {
         let mut record = Self::allocate(payload, issued_at_unix_nanos, expires_at_unix_nanos)?;
         record.observed_peer_pid = peer.pid;
         record.observed_connection_id = Some(peer.connection_id);
-        self.grants
-            .insert(record.grant_id.clone(), LiveGrant { record: record.clone(), delegated_by });
+        self.grants.insert(
+            record.grant_id.clone(),
+            LiveGrant { record: record.clone(), delegated_by, archive_rollback: None },
+        );
         Ok(record)
+    }
+
+    /// Narrows a live `ImportDotenv` grant that just recorded an `ENV_ARCHIVE`
+    /// row so it authorizes only one rollback row for the same archive.
+    ///
+    /// Returns `false` when the grant is gone.
+    pub fn hold_for_archive_rollback(&mut self, grant_id: &str, fields: ArchiveRowFields) -> bool {
+        self.grants.get_mut(grant_id).is_some_and(|live| {
+            live.archive_rollback = Some(fields);
+            true
+        })
+    }
+
+    /// Consumes a grant held by [`Self::hold_for_archive_rollback`] and
+    /// returns the archive row it may roll back.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation failure when the grant is unknown, expired,
+    /// scoped elsewhere, bound to another process, or not held for a rollback.
+    pub fn take_archive_rollback(
+        &mut self,
+        grant_id: &str,
+        project_id: &str,
+        profile_id: &str,
+        now_unix_nanos: i128,
+        current_binding: Option<&GrantBinding>,
+    ) -> Result<ArchiveRowFields, GrantValidation> {
+        let live = self.grants.get(grant_id).ok_or(GrantValidation::Unknown)?;
+        let grant = &live.record;
+        if now_unix_nanos >= grant.expires_at_unix_nanos {
+            return Err(GrantValidation::Expired);
+        }
+        if live.archive_rollback.is_none()
+            || grant.project_id != project_id
+            || grant.profile_id != profile_id
+            || grant.action != GrantAction::ImportDotenv
+            || current_binding != Some(&grant.binding)
+        {
+            return Err(GrantValidation::ProcessMismatch);
+        }
+        self.grants
+            .remove(grant_id)
+            .and_then(|live| live.archive_rollback)
+            .ok_or(GrantValidation::Unknown)
     }
 
     fn allocate(
@@ -519,6 +587,59 @@ pub struct RequestGrantPayload {
     pub ttl_seconds: u64,
     /// Caller's process binding.
     pub binding: GrantBinding,
+}
+
+/// Most grants one `RequestGrantBatch` may issue.
+pub const MAX_GRANT_BATCH: usize = 256;
+
+/// Wire payload for `RequestGrantBatch`: every item is a `RequestGrant`
+/// payload, authorized as one would be, approved by one user verification,
+/// and issued all together or not at all.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RequestGrantBatchPayload {
+    /// Grants to issue, in order.
+    pub grants: Vec<RequestGrantPayload>,
+}
+
+/// One issued grant, as `RequestGrant` returns it and as each item of a
+/// `RequestGrantBatch` response appears.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IssuedGrant {
+    /// Opaque grant id.
+    pub grant_id: String,
+    /// Expiry in Unix nanoseconds, as a decimal string.
+    pub expires_at_unix_nanos: String,
+    /// Project the grant is scoped to.
+    pub project_id: String,
+    /// Profile the grant is scoped to.
+    pub profile_id: String,
+    /// Authorized action.
+    pub action: GrantAction,
+    /// Granted lifetime in seconds.
+    pub ttl_seconds: u64,
+    /// Process identity required to use the grant.
+    pub binding: GrantBinding,
+}
+
+impl From<&GrantRecord> for IssuedGrant {
+    fn from(record: &GrantRecord) -> Self {
+        Self {
+            grant_id: record.grant_id.clone(),
+            expires_at_unix_nanos: record.expires_at_unix_nanos.to_string(),
+            project_id: record.project_id.clone(),
+            profile_id: record.profile_id.clone(),
+            action: record.action,
+            ttl_seconds: record.ttl_seconds,
+            binding: record.binding.clone(),
+        }
+    }
+}
+
+/// `RequestGrantBatch` response: the issued grants in request order.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RequestGrantBatchResponse {
+    /// One issued grant per requested item.
+    pub grants: Vec<IssuedGrant>,
 }
 
 /// Wire payload for `RevokeGrant`/`ExpireGrant`.

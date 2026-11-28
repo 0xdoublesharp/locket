@@ -1,0 +1,360 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use locket_crypto::KeyBytes;
+use locket_platform::{
+    LocalUserVerification, LocalUserVerificationRequest, LocalUserVerifier, MasterKeyStore,
+    MemoryLocalUserVerifier, PassphraseFallbackMasterKeyStore, PlatformError,
+};
+use locket_store::Store;
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::envelope::{RequestEnvelope, ResponseEnvelope};
+use crate::grant::{GrantAction, GrantValidation, MAX_GRANT_BATCH};
+use crate::method::AgentMethod;
+use crate::server::current_unix_nanos;
+use crate::tests::{insert_wrapped_audit_key, test_peer, test_process_binding};
+
+#[derive(Default)]
+struct ProjectKeys(Mutex<BTreeMap<String, Zeroizing<KeyBytes>>>);
+
+impl MasterKeyStore for ProjectKeys {
+    fn store_master_key(&self, id: &str, key: &KeyBytes) -> Result<(), PlatformError> {
+        self.0.lock().unwrap().insert(id.to_owned(), Zeroizing::new(*key));
+        Ok(())
+    }
+
+    fn load_master_key(&self, id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        self.0.lock().unwrap().get(id).cloned().ok_or(PlatformError::MasterKeyNotFound)
+    }
+
+    fn delete_master_key(&self, id: &str) -> Result<(), PlatformError> {
+        self.0.lock().unwrap().remove(id);
+        Ok(())
+    }
+}
+
+/// Counts every verification the agent asks for.
+struct CountingVerifier {
+    verifier: MemoryLocalUserVerifier,
+    requests: Mutex<Vec<LocalUserVerificationRequest>>,
+}
+
+impl LocalUserVerifier for CountingVerifier {
+    fn verify_user(
+        &self,
+        request: &LocalUserVerificationRequest,
+    ) -> Result<LocalUserVerification, PlatformError> {
+        self.requests.lock().unwrap().push(request.clone());
+        self.verifier.verify_user(request)
+    }
+}
+
+struct Fixture {
+    state: crate::AgentSocketState,
+    store: Store,
+    verifier: Arc<CountingVerifier>,
+    _directory: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// Three unlocked vaults on an agent that requires daemon verification.
+    async fn new(verifier: MemoryLocalUserVerifier) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let mut store = Store::open(&path).unwrap();
+        store.initialize_schema().unwrap();
+        let keys = Arc::new(ProjectKeys::default());
+        for (id, name, byte) in [("one", "Alpha", 7), ("two", "Beta", 8), ("three", "Gamma", 9)] {
+            store.insert_project_if_absent(id, name, 1).unwrap();
+            store
+                .insert_profile_if_absent(&format!("{id}-profile"), id, "default", false, 1)
+                .unwrap();
+            keys.store_master_key(id, &[byte; 32]).unwrap();
+            insert_wrapped_audit_key(&store, id, &[byte; 32], &[byte + 10; 32]).unwrap();
+        }
+        store.insert_profile_if_absent("one-prod", "one", "prod", true, 1).unwrap();
+        let verifier = Arc::new(CountingVerifier { verifier, requests: Mutex::default() });
+        let state = crate::AgentSocketState::with_stores(
+            "grant batch test",
+            crate::current_process_uid(),
+            keys,
+            Arc::new(PassphraseFallbackMasterKeyStore::new(directory.path().join("fallback"))),
+        )
+        .with_canonical_store_path(path.clone())
+        .with_user_verifier(verifier.clone());
+        let projects: Vec<Value> = ["one", "two", "three"]
+            .into_iter()
+            .map(|id| {
+                json!({
+                    "project_id": id, "ttl_seconds": 600,
+                    "audit": {"store_path": path, "profile_id": format!("{id}-profile")},
+                })
+            })
+            .collect();
+        let unlock =
+            RequestEnvelope::new("unlock", AgentMethod::UnlockBatch, json!({"projects": projects}));
+        let response = crate::dispatch(&unlock, &state).await;
+        assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+        // Unlocking above did not verify; from here on every grant would.
+        let state = state.with_daemon_user_verification(true);
+        Self { state, store, verifier, _directory: directory }
+    }
+
+    fn verifications(&self) -> Vec<LocalUserVerificationRequest> {
+        self.verifier.requests.lock().unwrap().clone()
+    }
+
+    async fn batch(&self, grants: Vec<Value>) -> ResponseEnvelope {
+        let request = RequestEnvelope::new(
+            "batch",
+            AgentMethod::RequestGrantBatch,
+            json!({"grants": grants}),
+        );
+        crate::dispatch_with_peer(&request, &self.state, Some(test_peer(&self.state))).await
+    }
+
+    fn grant_rows(&self) -> Vec<Value> {
+        let mut statement = self
+            .store
+            .connection()
+            .prepare("SELECT metadata_json FROM audit_log WHERE action = 'AGENT_GRANT'")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|json| serde_json::from_str(&json.unwrap()).unwrap())
+            .collect()
+    }
+}
+
+fn item(project: &str, action: &str) -> Value {
+    json!({
+        "project_id": project,
+        "profile_id": format!("{project}-profile"),
+        "action": action,
+        "confirm_dangerous": false,
+        "ttl_seconds": 600,
+        "binding": test_process_binding(),
+    })
+}
+
+fn error_of(response: ResponseEnvelope) -> (String, String) {
+    let ResponseEnvelope::Error(error) = response else {
+        panic!("expected an error, received {response:?}");
+    };
+    (error.error, error.message)
+}
+
+#[tokio::test]
+async fn a_batch_across_projects_verifies_once_and_issues_scoped_grants() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    let items = vec![
+        item("one", "ImportDotenv"),
+        item("one", "ImportDotenv"),
+        item("two", "ImportDotenv"),
+        item("two", "ImportDotenv"),
+        item("three", "ResolveReference"),
+    ];
+    let response = fixture.batch(items).await;
+    let ResponseEnvelope::Success(success) = response else {
+        panic!("batch refused: {response:?}");
+    };
+    assert_eq!(
+        fixture.verifications(),
+        [LocalUserVerificationRequest::new(
+            "request_grant_batch",
+            "Approve 5 Locket grants (4 ImportDotenv, 1 ResolveReference) for 3 projects (Alpha, Beta, Gamma)",
+        )],
+    );
+    let issued = success.payload["grants"].as_array().unwrap();
+    assert_eq!(issued.len(), 5);
+    let binding = test_process_binding();
+    let grants = fixture.state.grants.lock().await;
+    let now = current_unix_nanos();
+    let expected = [
+        ("one", GrantAction::ImportDotenv),
+        ("one", GrantAction::ImportDotenv),
+        ("two", GrantAction::ImportDotenv),
+        ("two", GrantAction::ImportDotenv),
+        ("three", GrantAction::ResolveReference),
+    ];
+    let mut ids = std::collections::BTreeSet::new();
+    for (grant, (project, action)) in issued.iter().zip(expected) {
+        let id = grant["grant_id"].as_str().unwrap();
+        assert!(ids.insert(id.to_owned()), "grant ids must be distinct");
+        let profile = format!("{project}-profile");
+        assert_eq!(
+            grants.validate(id, project, &profile, action, now, Some(&binding)),
+            GrantValidation::Valid
+        );
+        // Each grant keeps its own scope: no other project, profile, or action.
+        assert_ne!(
+            grants.validate(id, "two-x", &profile, action, now, Some(&binding)),
+            GrantValidation::Valid
+        );
+        assert_ne!(
+            grants.validate(id, project, &profile, GrantAction::Export, now, Some(&binding)),
+            GrantValidation::Valid
+        );
+    }
+    drop(grants);
+    let rows = fixture.grant_rows();
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    let verified_at = &rows[0]["user_verification"]["verified_at_unix_nanos"];
+    for row in &rows {
+        assert_eq!(row["batch_size"], 5);
+        assert_eq!(row["command"], "agent RequestGrantBatch");
+        assert_eq!(row["user_verification"]["satisfied"], true);
+        assert_eq!(&row["user_verification"]["verified_at_unix_nanos"], verified_at);
+    }
+}
+
+#[tokio::test]
+async fn a_declined_verification_issues_nothing() {
+    for verifier in [MemoryLocalUserVerifier::denying(), MemoryLocalUserVerifier::cancelled()] {
+        let fixture = Fixture::new(verifier).await;
+        let (code, _) = error_of(
+            fixture.batch(vec![item("one", "ImportDotenv"), item("two", "ImportDotenv")]).await,
+        );
+        assert_eq!(code, "UserVerificationFailed");
+        assert_eq!(fixture.verifications().len(), 1);
+        assert!(fixture.state.grants.lock().await.is_empty());
+        assert!(fixture.grant_rows().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn one_unauthorized_item_refuses_the_batch_before_verifying() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    let lock = RequestEnvelope::new("lock", AgentMethod::Lock, json!({"project_id": "two"}));
+    assert!(matches!(crate::dispatch(&lock, &fixture.state).await, ResponseEnvelope::Success(_)));
+    let mut dangerous = item("one", "ImportDotenv");
+    dangerous["profile_id"] = json!("one-prod");
+    let mut foreign = item("one", "ImportDotenv");
+    foreign["binding"]["pid"] = json!(u32::MAX);
+    let cases = [
+        (
+            vec![item("one", "ImportDotenv"), item("two", "ImportDotenv")],
+            "UnlockRequired",
+            "grant 2 of 2",
+        ),
+        (vec![dangerous, item("three", "ImportDotenv")], "ConfirmationFailed", "grant 1 of 2"),
+        (vec![item("three", "ImportDotenv"), foreign], "AccessDenied", "grant 2 of 2"),
+    ];
+    for (items, expected, position) in cases {
+        let (code, message) = error_of(fixture.batch(items).await);
+        assert_eq!(code, expected, "{message}");
+        assert!(message.starts_with(position), "{message}");
+    }
+    assert!(fixture.verifications().is_empty(), "no item may prompt when one is refused");
+    assert!(fixture.state.grants.lock().await.is_empty());
+    assert!(fixture.grant_rows().is_empty());
+}
+
+#[tokio::test]
+async fn empty_oversized_and_automation_batches_are_refused() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    assert_eq!(error_of(fixture.batch(Vec::new()).await).0, "MetadataInvalid");
+    let oversized = vec![item("one", "ImportDotenv"); MAX_GRANT_BATCH + 1];
+    assert_eq!(error_of(fixture.batch(oversized).await).0, "MetadataInvalid");
+    let request = RequestEnvelope::new(
+        "batch",
+        AgentMethod::RequestGrantBatch,
+        json!({"grants": [item("one", "ImportDotenv")], "auth": {}}),
+    );
+    let response =
+        crate::dispatch_with_peer(&request, &fixture.state, Some(test_peer(&fixture.state))).await;
+    assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
+    assert!(fixture.verifications().is_empty());
+    assert!(fixture.state.grants.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn batch_grants_stay_bound_to_the_requesting_process() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    let ResponseEnvelope::Success(success) = fixture.batch(vec![item("one", "ImportDotenv")]).await
+    else {
+        panic!("batch refused");
+    };
+    let grant_id = success.payload["grants"][0]["grant_id"].as_str().unwrap().to_owned();
+    // Another process presenting the id is refused at dispatch.
+    let other = crate::PeerIdentity::new(fixture.state.daemon_uid, Some(u32::MAX - 1), 9);
+    let revoke =
+        RequestEnvelope::new("revoke", AgentMethod::RevokeGrant, json!({"grant_id": grant_id}));
+    let (code, message) =
+        error_of(crate::dispatch_with_peer(&revoke, &fixture.state, Some(other)).await);
+    assert_eq!(code, "GrantRequired", "{message}");
+    // A different start time for the same PID does not match the binding.
+    let mut recycled = test_process_binding();
+    recycled.process_start_time.push('9');
+    let grants = fixture.state.grants.lock().await;
+    assert_eq!(
+        grants.validate(
+            &grant_id,
+            "one",
+            "one-profile",
+            GrantAction::ImportDotenv,
+            current_unix_nanos(),
+            Some(&recycled),
+        ),
+        GrantValidation::ProcessMismatch
+    );
+    drop(grants);
+    let response =
+        crate::dispatch_with_peer(&revoke, &fixture.state, Some(test_peer(&fixture.state))).await;
+    assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+    assert!(fixture.state.grants.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unverified_agent_issues_a_batch_without_prompting() {
+    let mut fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    fixture.state = fixture.state.clone().with_daemon_user_verification(false);
+    let response = fixture.batch(vec![item("one", "ResolveReference")]).await;
+    assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+    assert!(fixture.verifications().is_empty());
+    assert!(fixture.grant_rows().is_empty());
+}
+
+#[test]
+fn the_prompt_summarizes_long_project_lists() {
+    let make = |project: &str| crate::server::AuthorizedGrant {
+        payload: serde_json::from_value(item(project, "ImportDotenv")).unwrap(),
+        peer: crate::PeerIdentity::new(0, Some(1), 1),
+        secret: None,
+    };
+    let grants: Vec<_> = ["a", "b", "c", "d", "e"].into_iter().map(make).collect();
+    let names = BTreeMap::from([("a".to_owned(), "Alpha".to_owned())]);
+    assert_eq!(
+        super::batch_reason(&grants, &names),
+        "Approve 5 Locket grants (5 ImportDotenv) for 5 projects (Alpha, b, c, and 2 more)"
+    );
+    assert_eq!(
+        super::batch_reason(&grants[..1], &names),
+        "Approve 1 Locket grant (1 ImportDotenv) for project Alpha"
+    );
+}
+
+#[tokio::test]
+async fn an_audit_failure_revokes_every_grant_in_the_batch() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    fixture
+        .store
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_beta_grant BEFORE INSERT ON audit_log
+             WHEN NEW.action = 'AGENT_GRANT' AND NEW.project_id = 'two'
+             BEGIN SELECT RAISE(ABORT, 'fixture grant audit failure'); END;",
+        )
+        .unwrap();
+    let (code, _) = error_of(
+        fixture.batch(vec![item("one", "ImportDotenv"), item("two", "ImportDotenv")]).await,
+    );
+    assert_eq!(code, "AuditIntegrityFailed");
+    assert_eq!(fixture.verifications().len(), 1);
+    assert!(fixture.state.grants.lock().await.is_empty(), "no grant may survive a failed batch");
+}

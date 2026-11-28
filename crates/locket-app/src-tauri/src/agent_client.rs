@@ -426,7 +426,7 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
             | AgentMethod::TeamSyncReconcile
     );
     let timeout = match method {
-        AgentMethod::RequestGrant => GRANT_APPROVAL_TIMEOUT,
+        AgentMethod::RequestGrant | AgentMethod::RequestGrantBatch => GRANT_APPROVAL_TIMEOUT,
         AgentMethod::TeamSyncConfigure
         | AgentMethod::TeamSyncNow
         | AgentMethod::TeamSyncTestRemote => REMOTE_SYNC_TIMEOUT,
