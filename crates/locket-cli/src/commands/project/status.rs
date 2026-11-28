@@ -1448,6 +1448,10 @@ pub fn fleet_status_text(
 }
 
 #[cfg(test)]
+#[path = "status_formal_tests.rs"]
+mod formal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{glob_segment_matches, parse_fleet_ignore_path, profile_runnable_locally};
     use std::path::Path;
