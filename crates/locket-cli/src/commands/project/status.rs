@@ -699,7 +699,7 @@ fn is_live_env_filename(name: &str) -> bool {
 }
 
 /// Counts dotenv key names missing from `vault_keys`, or `None` when the file
-/// cannot be inspected.
+/// cannot be inspected or has a syntax error the import would refuse.
 fn count_missing_env_keys(
     path: &Path,
     vault_keys: &std::collections::BTreeSet<String>,
@@ -719,7 +719,7 @@ fn count_missing_env_keys(
     for entry in &mut document.entries {
         zeroize::Zeroize::zeroize(&mut entry.value);
     }
-    Some(missing)
+    document.errors.is_empty().then_some(missing)
 }
 
 #[cfg(unix)]
@@ -1490,6 +1490,19 @@ mod tests {
         // Expansion syntax still names a key, and a multi-line quoted value is one key.
         std::fs::write(&path, "KEY=1\nREF=$HOME\nPEM=\"a\nNOT_A_KEY=b\"\n")?;
         assert_eq!(count_missing_env_keys(&path, &keys), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_dotenv_file_is_unreadable_not_ready() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(".env");
+        let keys = ["KEY"].map(str::to_owned).into_iter().collect();
+        // The import refuses a file with a syntax error, so it is never ready.
+        std::fs::write(&path, "KEY=1\nthis line is not an assignment\n")?;
+        assert_eq!(count_missing_env_keys(&path, &keys), None);
+        std::fs::write(&path, "KEY=\"unterminated\n")?;
+        assert_eq!(count_missing_env_keys(&path, &keys), None);
         Ok(())
     }
 
