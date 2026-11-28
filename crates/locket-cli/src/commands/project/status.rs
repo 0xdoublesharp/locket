@@ -289,3 +289,298 @@ const fn status_next_action(
         "run locket setup"
     }
 }
+
+struct FleetProjectRow {
+    name: String,
+    project_id: String,
+    root: Option<String>,
+    state: &'static str,
+    active_secrets: usize,
+    policies_total: usize,
+    pending_policies: Vec<String>,
+    broken_profiles: Vec<String>,
+    env_files_on_disk: Vec<String>,
+}
+
+struct FleetSummary {
+    rows: Vec<FleetProjectRow>,
+    archived: usize,
+    ready_to_archive: usize,
+    pending_approval: usize,
+    broken_profiles: usize,
+    needs_policy: usize,
+    missing_root: usize,
+}
+
+fn collect_fleet_summary(context: &RuntimeContext) -> Result<FleetSummary, CliError> {
+    let Some(store) = read_metadata_store(context)? else {
+        return Ok(FleetSummary {
+            rows: Vec::new(),
+            archived: 0,
+            ready_to_archive: 0,
+            pending_approval: 0,
+            broken_profiles: 0,
+            needs_policy: 0,
+            missing_root: 0,
+        });
+    };
+    let mut projects = store.list_projects()?;
+    projects.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
+
+    let mut summary = FleetSummary {
+        rows: Vec::new(),
+        archived: 0,
+        ready_to_archive: 0,
+        pending_approval: 0,
+        broken_profiles: 0,
+        needs_policy: 0,
+        missing_root: 0,
+    };
+
+    for project in projects {
+        if project.id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
+            continue;
+        }
+        let row = inspect_fleet_project(&store, &project)?;
+        match row.state {
+            "archived" => summary.archived += 1,
+            "ready_to_archive" => summary.ready_to_archive += 1,
+            "pending_approval" => summary.pending_approval += 1,
+            "broken_profiles" => summary.broken_profiles += 1,
+            "needs_policy" => summary.needs_policy += 1,
+            _ => summary.missing_root += 1,
+        }
+        summary.rows.push(row);
+    }
+    Ok(summary)
+}
+
+fn inspect_fleet_project(
+    store: &locket_store::Store,
+    project: &locket_store::ProjectRecord,
+) -> Result<FleetProjectRow, CliError> {
+    let profiles = store.list_profiles(&project.id)?;
+    let mut active_secrets = 0_usize;
+    let mut broken_profiles = Vec::new();
+    for profile in &profiles {
+        active_secrets += active_secrets_by_name(store, &project.id, &profile.id)?.len();
+        let has_secret_key = store
+            .get_key_by_scope(
+                &project.id,
+                Some(&profile.id),
+                locket_crypto::KeyPurpose::ProfileSecret.as_str(),
+            )?
+            .is_some();
+        let has_fp_key = store
+            .get_key_by_scope(
+                &project.id,
+                Some(&profile.id),
+                locket_crypto::KeyPurpose::ProfileFingerprint.as_str(),
+            )?
+            .is_some();
+        if !has_secret_key || !has_fp_key {
+            broken_profiles.push(profile.name.clone());
+        }
+    }
+
+    let resolved = crate::commands::discovery::trusted_project_config(store, &project.id)?;
+    let Some(resolved) = resolved else {
+        let state = if broken_profiles.is_empty() { "missing_root" } else { "broken_profiles" };
+        return Ok(FleetProjectRow {
+            name: project.name.clone(),
+            project_id: project.id.clone(),
+            root: None,
+            state,
+            active_secrets,
+            policies_total: 0,
+            pending_policies: Vec::new(),
+            broken_profiles,
+            env_files_on_disk: Vec::new(),
+        });
+    };
+
+    let env_files_on_disk = list_live_env_files_in_dir(&resolved.root);
+    let toml_path = resolved.root.join(LOCKET_TOML);
+    let mut policies_total = 0_usize;
+    let mut pending_policies = Vec::new();
+    if let Ok(raw) = crate::commands::policy::read_locket_toml(&toml_path)
+        && let Ok(parsed) = locket_core::PolicyDocument::from_toml_value(&raw)
+    {
+        policies_total = parsed.commands.len();
+        for name in parsed.commands.keys() {
+            let approved = locket_core::policy::policy_source_digest(&raw, name)
+                .ok()
+                .and_then(|digest| {
+                    store.get_command_policy_index(&project.id, name).ok().flatten().map(|idx| {
+                        crate::commands::policy::policy_index_matches_source(
+                            &idx, &resolved, &raw, name, &digest,
+                        )
+                        .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !approved {
+                pending_policies.push(name.clone());
+            }
+        }
+    }
+
+    let state = if !broken_profiles.is_empty() {
+        "broken_profiles"
+    } else if !pending_policies.is_empty() {
+        "pending_approval"
+    } else if policies_total == 0 {
+        "needs_policy"
+    } else if env_files_on_disk.is_empty() {
+        "archived"
+    } else {
+        "ready_to_archive"
+    };
+
+    Ok(FleetProjectRow {
+        name: project.name.clone(),
+        project_id: project.id.clone(),
+        root: Some(resolved.root.display().to_string()),
+        state,
+        active_secrets,
+        policies_total,
+        pending_policies,
+        broken_profiles,
+        env_files_on_disk,
+    })
+}
+
+fn list_live_env_files_in_dir(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(meta) = entry.file_type() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if name == ".env" {
+            found.push(name);
+        } else if let Some(suffix) = name.strip_prefix(".env.") {
+            let lower = suffix.to_ascii_lowercase();
+            if !lower.is_empty()
+                && !matches!(lower.as_str(), "example" | "sample" | "template" | "schema" | "dist")
+                && !lower.starts_with("locket-backup")
+                && !lower.ends_with(".example")
+                && !lower.ends_with(".sample")
+            {
+                found.push(name);
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+fn build_fleet_next_commands(summary: &FleetSummary) -> (Vec<String>, Option<String>) {
+    let mut repairs = Vec::new();
+    let mut refresh_projects = Vec::new();
+    for row in &summary.rows {
+        let selector = crate::support::handoff::shell_quote(&row.name);
+        for profile in &row.broken_profiles {
+            repairs.push(format!("locket profile create {profile} --project {selector}"));
+        }
+        if !row.pending_policies.is_empty() {
+            refresh_projects.push(format!("--project {selector}"));
+        }
+    }
+    let refresh_cmd = (!refresh_projects.is_empty())
+        .then(|| format!("locket policy refresh --all {}", refresh_projects.join(" ")));
+    (repairs, refresh_cmd)
+}
+
+pub fn fleet_status_json(context: &RuntimeContext) -> Result<Value, CliError> {
+    let summary = collect_fleet_summary(context)?;
+    let (repairs, refresh_cmd) = build_fleet_next_commands(&summary);
+    let projects: Vec<Value> = summary
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "name": row.name,
+                "project_id": row.project_id,
+                "root": row.root,
+                "state": row.state,
+                "active_secrets": row.active_secrets,
+                "policies_total": row.policies_total,
+                "pending_policies": row.pending_policies,
+                "broken_profiles": row.broken_profiles,
+                "env_files_on_disk": row.env_files_on_disk,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "metadata_only": true,
+        "summary": {
+            "total": summary.rows.len(),
+            "archived": summary.archived,
+            "ready_to_archive": summary.ready_to_archive,
+            "pending_approval": summary.pending_approval,
+            "broken_profiles": summary.broken_profiles,
+            "needs_policy": summary.needs_policy,
+            "missing_root": summary.missing_root,
+        },
+        "projects": projects,
+        "next_commands": {
+            "repair_profiles": repairs,
+            "refresh_policies": refresh_cmd,
+        },
+    }))
+}
+
+pub fn fleet_status_text(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    let summary = collect_fleet_summary(context)?;
+    writeln!(
+        output,
+        "fleet: {} projects — {} archived, {} ready to archive, {} waiting on approval, {} broken profiles, {} need policy{}",
+        summary.rows.len(),
+        summary.archived,
+        summary.ready_to_archive,
+        summary.pending_approval,
+        summary.broken_profiles,
+        summary.needs_policy,
+        if summary.missing_root > 0 {
+            format!(", {} missing root", summary.missing_root)
+        } else {
+            String::new()
+        }
+    )?;
+    for row in &summary.rows {
+        let detail = match row.state {
+            "broken_profiles" => format!("missing keys on: {}", row.broken_profiles.join(", ")),
+            "pending_approval" => format!("pending policies: {}", row.pending_policies.join(", ")),
+            "ready_to_archive" => format!("env files: {}", row.env_files_on_disk.join(", ")),
+            "needs_policy" => {
+                if row.env_files_on_disk.is_empty() {
+                    "no policies configured (no .env on disk)".to_owned()
+                } else {
+                    format!("no policies configured ({})", row.env_files_on_disk.join(", "))
+                }
+            }
+            "archived" => format!("{} policies approved, 0 .env on disk", row.policies_total),
+            _ => "no trusted root on disk".to_owned(),
+        };
+        writeln!(
+            output,
+            "  [{:16}] {} ({} secrets) — {detail}",
+            row.state, row.name, row.active_secrets
+        )?;
+    }
+    let (repairs, refresh_cmd) = build_fleet_next_commands(&summary);
+    for cmd in repairs {
+        writeln!(output, "next_repair: {cmd}")?;
+    }
+    if let Some(cmd) = refresh_cmd {
+        writeln!(output, "next_refresh: {cmd}")?;
+    }
+    writeln!(output, "metadata_only: yes")?;
+    Ok(())
+}

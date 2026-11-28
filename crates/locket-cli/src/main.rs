@@ -432,8 +432,11 @@ pub(crate) struct InternalClipboardClearArgs {
 #[derive(Debug, Default, Args)]
 struct StatusArgs {
     /// Scan project files for plaintext secrets.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "fleet")]
     scan: bool,
+    /// Summarize migration and approval readiness across all registered projects (metadata-only).
+    #[arg(long, conflicts_with = "scan")]
+    fleet: bool,
     /// Print metadata as JSON.
     #[arg(long)]
     json: bool,
@@ -1954,13 +1957,22 @@ fn run_with_context(
 
     match command {
         Command::Status(args) => {
-            if args.json {
+            if args.fleet {
+                if args.json {
+                    return commands::discovery::write_json_result(
+                        output,
+                        project::status::fleet_status_json(context),
+                    );
+                }
+                project::status::fleet_status_text(context, output)?;
+            } else if args.json {
                 return commands::discovery::write_json_result(
                     output,
                     project::status::status_json(context, args.scan),
                 );
+            } else {
+                project::status::status_with_scan(context, output, args.scan)?;
             }
-            project::status::status_with_scan(context, output, args.scan)?;
         }
         Command::New(args) => new_command(context, output, &args)?,
         Command::Bootstrap => project::bootstrap::bootstrap_command(context, output)?,

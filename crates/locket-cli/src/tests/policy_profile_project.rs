@@ -3025,3 +3025,166 @@ fn import_into_keyless_orphan_profile_reports_repair_before_keychain_unlock()
     assert!(text.contains("locket profile create staging --project rhypurr"), "{text}");
     Ok(())
 }
+
+#[test]
+fn policy_detect_suggest_keys_handles_cli_env_file_unsourced_wrapper_dynamic_prefix_and_no_example_bloat()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let context = test_context(&directory);
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"dev":"node --env-file-if-exists=.env scripts/dev.mjs","start":"./scripts/up.sh","build":"node src/index.js"}}"#,
+    )?;
+    fs::write(
+        root.join(".env"),
+        "JWT_SECRET=v1\nDB_URL=v2\nETH_NODE_URI_MAINNET=v3\nETH_NODE_URI_AVAX=v4\n",
+    )?;
+    // .env.example has extra key not in .env/vault -> must NOT bloat suggestions!
+    fs::write(root.join(".env.example"), "EXAMPLE_ONLY_KEY=\n")?;
+    fs::create_dir_all(root.join("scripts"))?;
+    fs::write(root.join("scripts/dev.mjs"), "console.log('starts child processes');\n")?;
+    fs::write(
+        root.join("scripts/up.sh"),
+        "#!/bin/sh\nDB=\"${DB_URL:-postgres://local}\"\ndocker compose -f docker-compose.yml up\n",
+    )?;
+    fs::write(
+        root.join("docker-compose.yml"),
+        "services:\n  app:\n    environment:\n      JWT_SECRET: ${JWT_SECRET}\n",
+    )?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("src/index.js"),
+        "const uri = process.env['ETH_NODE_URI_' + net.toUpperCase()];\n",
+    )?;
+
+    let mut json_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "detect", "--suggest-keys", "--json"])?,
+        &context,
+        &mut json_out,
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&String::from_utf8(json_out)?)?;
+    let policies = parsed["key_suggestions"]["policies"].as_array().ok_or("policies")?;
+
+    // 1. CLI `--env-file-if-exists=.env` delivers all 4 keys from `.env` (and excludes EXAMPLE_ONLY_KEY).
+    let dev = policies.iter().find(|p| p["policy"] == "dev").ok_or("dev")?;
+    assert_eq!(
+        dev["referenced_keys"],
+        serde_json::json!(["DB_URL", "ETH_NODE_URI_AVAX", "ETH_NODE_URI_MAINNET", "JWT_SECRET"])
+    );
+
+    // 2. Compose + un-sourced wrapper script suggests ONLY Compose's JWT_SECRET, putting DB_URL in could_also_read_keys.
+    let start = policies.iter().find(|p| p["policy"] == "start").ok_or("start")?;
+    assert_eq!(start["referenced_keys"], serde_json::json!(["JWT_SECRET"]));
+    assert_eq!(start["could_also_read_keys"], serde_json::json!(["DB_URL"]));
+
+    // 3. Dynamic prefix `process.env['ETH_NODE_URI_' + ...]` matches both ETH_NODE_URI_* keys.
+    let build = policies.iter().find(|p| p["policy"] == "build").ok_or("build")?;
+    assert_eq!(
+        build["referenced_keys"],
+        serde_json::json!(["ETH_NODE_URI_AVAX", "ETH_NODE_URI_MAINNET"])
+    );
+    Ok(())
+}
+
+#[test]
+fn status_fleet_and_import_ignore_warnings_preserve_policy_approval()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempdir()?;
+    let alpha_dir = workspace.path().join("alpha");
+    let beta_dir = workspace.path().join("beta");
+    let gamma_dir = workspace.path().join("gamma");
+    let delta_dir = workspace.path().join("delta");
+    for d in [&alpha_dir, &beta_dir, &gamma_dir, &delta_dir] {
+        fs::create_dir_all(d)?;
+    }
+
+    let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
+        Arc::new(MultiProjectTestKeyStore::default());
+    let base_ctx = test_context_with_key_store(&workspace, key_store);
+
+    for (dir, name) in
+        [(&alpha_dir, "alpha"), (&beta_dir, "beta"), (&gamma_dir, "gamma"), (&delta_dir, "delta")]
+    {
+        let ctx = RuntimeContext { cwd: dir.clone(), ..base_ctx.clone() };
+        run_with_context(
+            Cli::try_parse_from(["locket", "init", "--name", name, "--profile", "dev"])?,
+            &ctx,
+            &mut Vec::new(),
+        )?;
+    }
+
+    // alpha: approved policy + no .env -> archived. Also verify adding [import] ignore_warnings keeps it approved!
+    let alpha_ctx = RuntimeContext { cwd: alpha_dir.clone(), ..base_ctx.clone() };
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "dev", "--", "/usr/bin/true"])?,
+        &alpha_ctx,
+        &mut Vec::new(),
+    )?;
+    let alpha_toml = alpha_dir.join("locket.toml");
+    let existing_alpha = fs::read_to_string(&alpha_toml)?;
+    fs::write(
+        &alpha_toml,
+        format!("{existing_alpha}\n[import]\nignore_warnings = [\"compose.yaml\"]\n"),
+    )?;
+
+    // beta: approved policy + .env on disk -> ready_to_archive.
+    let beta_ctx = RuntimeContext { cwd: beta_dir.clone(), ..base_ctx.clone() };
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "dev", "--", "/usr/bin/true"])?,
+        &beta_ctx,
+        &mut Vec::new(),
+    )?;
+    fs::write(beta_dir.join(".env"), "KEY=val\n")?;
+
+    // gamma: unapproved policy in locket.toml -> pending_approval.
+    let gamma_toml = gamma_dir.join("locket.toml");
+    let existing_gamma = fs::read_to_string(&gamma_toml)?;
+    fs::write(
+        &gamma_toml,
+        format!(
+            "{existing_gamma}\n[commands.dev]\nargv = [\"/usr/bin/true\"]\noverride = \"locket\"\n"
+        ),
+    )?;
+
+    // delta: keyless orphan prod profile -> broken_profiles.
+    let delta_ctx = RuntimeContext { cwd: delta_dir, ..base_ctx.clone() };
+    let delta_proj = crate::require_project(&delta_ctx)?;
+    let store = crate::open_store(&base_ctx)?;
+    store.insert_profile_if_absent(
+        "lk_prof_orphan_delta",
+        delta_proj.config.project_id.as_str(),
+        "prod",
+        false,
+        1,
+    )?;
+    drop(store);
+
+    let mut text_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "status", "--fleet"])?,
+        &base_ctx,
+        &mut text_out,
+    )?;
+    let text = String::from_utf8(text_out)?;
+    assert!(
+        text.contains("fleet: 4 projects — 1 archived, 1 ready to archive, 1 waiting on approval, 1 broken profiles, 0 need policy"),
+        "{text}"
+    );
+    assert!(text.contains("next_repair: locket profile create prod --project delta"), "{text}");
+    assert!(text.contains("next_refresh: locket policy refresh --all --project gamma"), "{text}");
+
+    let mut json_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "status", "--fleet", "--json"])?,
+        &base_ctx,
+        &mut json_out,
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&String::from_utf8(json_out)?)?;
+    assert_eq!(parsed["summary"]["archived"], serde_json::json!(1));
+    assert_eq!(parsed["summary"]["ready_to_archive"], serde_json::json!(1));
+    assert_eq!(parsed["summary"]["pending_approval"], serde_json::json!(1));
+    assert_eq!(parsed["summary"]["broken_profiles"], serde_json::json!(1));
+    Ok(())
+}
