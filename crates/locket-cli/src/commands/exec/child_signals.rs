@@ -251,6 +251,8 @@ mod listener {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     /// Set by the signal handler itself when `SIGINT` or `SIGTERM` is posted.
     static POSTED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    /// Whether the handler-time flag was registered next to the listener.
+    static POSTED_REGISTERED: AtomicBool = AtomicBool::new(false);
 
     fn posted() -> &'static Arc<AtomicBool> {
         POSTED.get_or_init(|| Arc::new(AtomicBool::new(false)))
@@ -258,7 +260,7 @@ mod listener {
 
     /// Whether the handler has seen `SIGINT` or `SIGTERM` since the last clear.
     pub(super) fn interrupt_posted() -> bool {
-        RUNNING.get().copied().unwrap_or(false) && posted().load(Ordering::SeqCst)
+        POSTED_REGISTERED.load(Ordering::SeqCst) && posted().load(Ordering::SeqCst)
     }
 
     pub(super) fn clear_posted_interrupt() {
@@ -292,13 +294,6 @@ mod listener {
     }
 
     fn start() -> bool {
-        use signal_hook::consts::{SIGINT, SIGTERM};
-        // Registered next to the listener's own handlers; both only record.
-        for signal in [SIGINT, SIGTERM] {
-            if signal_hook::flag::register(signal, Arc::clone(posted())).is_err() {
-                return false;
-            }
-        }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let spawned =
             std::thread::Builder::new().name("locket-run-signals".to_owned()).spawn(move || {
@@ -309,7 +304,24 @@ mod listener {
                 };
                 runtime.block_on(listen(ready_tx));
             });
-        spawned.is_ok() && ready_rx.recv().unwrap_or(false)
+        let ready = spawned.is_ok() && ready_rx.recv().unwrap_or(false);
+        if ready {
+            register_posted_flag();
+        }
+        ready
+    }
+
+    /// Adds the handler-time flag once the listener's handlers are in place,
+    /// so a failed listener never leaves signals that only set a flag. If the
+    /// flag cannot be registered, supervision still works through the
+    /// listener alone.
+    fn register_posted_flag() {
+        use signal_hook::consts::{SIGINT, SIGTERM};
+        // Register both before looking at the results.
+        let registered = [SIGINT, SIGTERM]
+            .map(|signal| signal_hook::flag::register(signal, Arc::clone(posted())).is_ok());
+        let registered = registered.contains(&true);
+        POSTED_REGISTERED.store(registered, Ordering::SeqCst);
     }
 
     async fn listen(ready: std::sync::mpsc::Sender<bool>) {
@@ -375,6 +387,7 @@ pub mod test_seams {
     /// Treats stdin as a terminal, so Locket does not forward Ctrl-C.
     pub const ASSUME_TERMINAL: &str = "LOCKET_TEST_ASSUME_TERMINAL";
 
+    #[cfg(unix)]
     fn millis(name: &str) -> Option<Duration> {
         std::env::var(name).ok()?.parse().ok().map(Duration::from_millis)
     }
@@ -386,10 +399,16 @@ pub mod test_seams {
         }
     }
 
+    /// Waits, bounded, until the signal handler has seen the parent's
+    /// SIGINT, so the interrupt always lands between the check and the spawn.
     pub fn pause_before_spawn() {
         if let Some(marker) = std::env::var_os(PRE_SPAWN_MARKER) {
             let _ignored = std::fs::write(marker, b"");
-            std::thread::sleep(Duration::from_millis(750));
+            let start = std::time::Instant::now();
+            while !super::listener::interrupt_posted() && start.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 

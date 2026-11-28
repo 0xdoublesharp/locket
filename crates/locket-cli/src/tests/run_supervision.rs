@@ -392,12 +392,20 @@ mod unix {
     #[test]
     fn ctrl_c_between_the_pre_spawn_check_and_the_spawn_reaches_the_child()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::commands::exec::child_signals::test_seams::{ASSUME_TERMINAL, PRE_SPAWN_MARKER};
+        use crate::commands::exec::child_signals::test_seams::{
+            ASSUME_TERMINAL, DISPATCH_DELAY_MS, PRE_SPAWN_MARKER,
+        };
         // On a terminal Locket does not forward Ctrl-C. This one lands after
         // the pre-spawn check, before the child exists, so only Locket sees it.
         let result = run_signal_fixture_with(&FixtureOptions {
             script: Some("exec /bin/sleep 30"),
-            env: &[(PRE_SPAWN_MARKER, "@root@/armed"), (ASSUME_TERMINAL, "1")],
+            // The listener lags, so only the handler-time flag knows of the
+            // interrupt when the child is attached.
+            env: &[
+                (PRE_SPAWN_MARKER, "@root@/armed"),
+                (ASSUME_TERMINAL, "1"),
+                (DISPATCH_DELAY_MS, "600"),
+            ],
             signal_when: Some("armed"),
             ..Default::default()
         })?;

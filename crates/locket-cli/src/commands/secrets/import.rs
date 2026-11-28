@@ -854,7 +854,19 @@ fn finalize_archive_action(
             "the ENV_ARCHIVE audit row could not be written, so the file was not moved: {error}"
         ))));
     }
-    if let Err(error) = fs::remove_file(path) {
+    // The append may have taken an agent round trip: re-check the source so
+    // an edit made meanwhile is never deleted with only the old copy kept.
+    let removed = fs::symlink_metadata(path)
+        .map_err(CliError::from)
+        .and_then(|current| Ok(same_archive_source(&original, &current)?))
+        .and_then(|same| {
+            if same {
+                Ok(fs::remove_file(path)?)
+            } else {
+                Err(metadata_invalid_error("dotenv source changed during import"))
+            }
+        });
+    if let Err(error) = removed {
         let _ignored = fs::remove_file(&staged);
         return Err(archive_failure(metadata_invalid_error(format!(
             "the ENV_ARCHIVE audit row was written but {} could not be removed and is still in place: {error}",

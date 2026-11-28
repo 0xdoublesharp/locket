@@ -892,7 +892,7 @@ fn run_does_not_leave_runtime_sessions_after_spawn_or_registration_failure()
         vec!["locket", "init", "--name", "app", "--no-device", "--no-passkey"],
         vec!["locket", "set", "RUNTIME_TOKEN"],
         vec!["locket", "policy", "add", "missing-program", "--", "locket-missing-runtime-fixture"],
-        vec!["locket", "policy", "add", "register-fails", "--", "/bin/sh", "-c", "sleep 30"],
+        vec!["locket", "policy", "add", "register-fails", "--", test_shell(), "-c", "sleep 30"],
         vec!["locket", "policy", "require", "missing-program", "RUNTIME_TOKEN"],
         vec!["locket", "policy", "require", "register-fails", "RUNTIME_TOKEN"],
     ] {
@@ -949,6 +949,7 @@ fn run_does_not_leave_runtime_sessions_after_spawn_or_registration_failure()
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn run_is_refused_before_spawn_when_its_project_row_is_missing()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -992,6 +993,7 @@ fn run_is_refused_before_spawn_when_its_project_row_is_missing()
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn run_is_refused_before_spawn_when_its_audit_key_will_not_load()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -286,7 +286,7 @@ fn a_failed_project_save_reports_it_and_approves_the_rest() -> TestResult {
     assert!(fs::read_to_string(beta.cwd.join("locket.toml"))?.contains("[commands.test]"));
     assert_eq!(fleet.state("beta")?, "staged");
     // alpha's locket.toml was written, but its policies were never approved.
-    assert_ne!(fleet.state("alpha")?, "staged", "{}", alpha.cwd.display());
+    assert_eq!(fleet.state("alpha")?, "pending_approval", "{}", alpha.cwd.display());
     Ok(())
 }
 
