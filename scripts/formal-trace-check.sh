@@ -53,6 +53,14 @@ for line in sys.stdin:
 
 LOCKET_TLA_CLI="$cli" LOCKET_TLA_TRACE_DIR="$work/traces" LOCKET_TLA_TMPDIR="$check_tmp" \
     cargo "${cargo_args[@]}"
+# The run supervision trace comes from the CLI's own signal fixture, which
+# runs `locket run` in-process with an in-memory key store.
+run_supervision_args=(test -p locket-cli --bin locket --offline --locked)
+if [[ -n "${COMPUTE_JOBS:-}" ]]; then
+    run_supervision_args+=(-j "$COMPUTE_JOBS")
+fi
+LOCKET_TLA_TRACE_DIR="$work/traces" cargo "${run_supervision_args[@]}" -- --exact \
+    tests::run_supervision::unix::sigint_to_locket_run_still_writes_an_interrupt_audit_row
 
 run_tlc() (
     local dir=$1 model=$2
@@ -109,6 +117,7 @@ check_model TeamSyncAndAuditWitness
 check_model EgressProxyAndRedaction
 check_model AgentDaemonLifecycle
 check_model McpAndDesktopBoundary
+check_model RunSupervision
 
 # Keep the actual first create's after-state and strip only its audit event.
 # TLC must report deadlock at the initial observation. Parse failures, failed

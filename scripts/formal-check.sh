@@ -120,6 +120,7 @@ check_model PolicyLifecycleAndExecution
 check_model RunSupervision
 check_model FleetBatch
 check_violation RunSupervision RunSupervisionNoCatch ExactlyOneRow
+check_violation RunSupervision RunSupervisionGracefulRace EarlyInterruptNeverVerified
 
 # Build the exact sources in the temporary directory to keep Lake's artifacts out of the checkout.
 lean_project="$work/formal/lean"
@@ -130,4 +131,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all fourteen TLC models, one negative canary, and all thirteen Lean modules.\n'
+printf 'Formal checks passed for all fourteen TLC models, two negative canaries, and all thirteen Lean modules.\n'
