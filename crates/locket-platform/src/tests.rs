@@ -1285,8 +1285,8 @@ fn keychain_migrate_wraps_39_legacy_keys_with_one_root_create_and_is_idempotent(
     assert_eq!(counts.root_creates, 1);
     assert_eq!(counts.legacy_reads, 39);
     assert_eq!(counts.migrated, 39);
-    // The single root lookup that found no item, before the create.
-    assert_eq!(counts.root_reads, 1);
+    // The root lookup before the create found no item, so it raised no dialog.
+    assert_eq!(counts.root_reads, 0);
     assert_eq!(store.wrapped_project_ids()?.len(), 39);
 
     let (second, counts) = with_keychain_access_report(|| store.migrate_legacy_keys(&ids));
@@ -1325,7 +1325,8 @@ fn keychain_migrate_reports_missing_and_failed_items_without_writing_them()
     assert_eq!(report.outcomes.len(), 3, "duplicates are migrated once");
     assert_eq!(report.count(LegacyKeyMigrationStatus::Migrated), 2);
     assert_eq!(report.outcomes[2].status, LegacyKeyMigrationStatus::MissingLegacy);
-    assert_eq!(counts.legacy_reads, 3);
+    // The passphrase-only vault's lookup found no item and is not a read.
+    assert_eq!(counts.legacy_reads, 2);
 
     // A refused legacy item is reported as failed and nothing is written for it.
     let refusing = MockMasterKeyStore::default();

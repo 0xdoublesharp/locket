@@ -6386,4 +6386,154 @@ mod unlock_batch_tests {
         );
         Ok(())
     }
+
+    fn wrapped_state(
+        directory: &tempfile::TempDir,
+        legacy: ProjectKeys,
+    ) -> crate::AgentSocketState {
+        let wrapped = locket_platform::WrappedMasterKeyStore::new(
+            directory.path().join("master-keys.v1.json"),
+            ProjectKeys::default(),
+            legacy,
+        );
+        crate::AgentSocketState::with_stores(
+            "keychain test",
+            crate::current_process_uid(),
+            Arc::new(wrapped),
+            Arc::new(PassphraseFallbackMasterKeyStore::new(directory.path().join("fallback"))),
+        )
+        .with_canonical_store_path(directory.path().join("store.db"))
+    }
+
+    fn seed_vault(
+        state: &crate::AgentSocketState,
+        store: &Store,
+        id: &str,
+        byte: u8,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        store.insert_project_if_absent(id, id, 1)?;
+        store.insert_profile_if_absent(&format!("{id}-profile"), id, "default", false, 1)?;
+        state.seed_master_key(id, &[byte; 32])?;
+        insert_wrapped_audit_key(store, id, &[byte; 32], &[byte.wrapping_add(10); 32])?;
+        Ok(())
+    }
+
+    fn vault_item(path: &std::path::Path, id: &str) -> Value {
+        json!({
+            "project_id": id, "ttl_seconds": 60,
+            "audit": {"store_path": path, "profile_id": format!("{id}-profile")}
+        })
+    }
+
+    #[tokio::test]
+    async fn unlock_all_resolves_ten_vaults_under_one_root_read_and_skips_keyless_vaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("store.db");
+        let mut store = Store::open(&path)?;
+        store.initialize_schema()?;
+        let state = wrapped_state(&directory, ProjectKeys::default());
+        let mut items = Vec::new();
+        for index in 0..10_u8 {
+            let id = format!("vault-{index}");
+            seed_vault(&state, &store, &id, index + 1)?;
+            items.push(vault_item(&path, &id));
+        }
+        store.insert_project_if_absent("keyless", "keyless", 1)?;
+        store.insert_profile_if_absent("keyless-profile", "keyless", "default", false, 1)?;
+        items.push(vault_item(&path, "keyless"));
+
+        // Explicit lists keep the eight-vault cap.
+        let capped = crate::dispatch(
+            &RequestEnvelope::new(
+                "unlock",
+                AgentMethod::UnlockBatch,
+                json!({ "projects": items[..9].to_vec() }),
+            ),
+            &state,
+        )
+        .await;
+        assert_error(capped, "MetadataInvalid");
+
+        let response = crate::dispatch(
+            &RequestEnvelope::new(
+                "unlock",
+                AgentMethod::UnlockBatch,
+                json!({ "projects": items, "all": true }),
+            ),
+            &state,
+        )
+        .await;
+        let ResponseEnvelope::Success(success) = response else {
+            return Err(format!("unlock --all failed: {response:?}").into());
+        };
+        assert_eq!(success.payload["batch_size"], 10);
+        assert_eq!(success.payload["skipped"][0]["project_id"], "keyless");
+        assert_eq!(
+            success.payload["keychain"],
+            json!({"root_reads": 1, "root_creates": 0, "legacy_reads": 0, "migrated": 0})
+        );
+        let unlocked: u32 = store.connection().query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'UNLOCK'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(unlocked, 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unlock_reports_agent_keychain_reads_including_lazy_legacy_migration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("store.db");
+        let mut store = Store::open(&path)?;
+        store.initialize_schema()?;
+        let legacy = ProjectKeys::default();
+        legacy.store_master_key("legacy", &[5; 32])?;
+        let state = wrapped_state(&directory, legacy);
+        store.insert_project_if_absent("legacy", "legacy", 1)?;
+        store.insert_profile_if_absent("legacy-profile", "legacy", "default", false, 1)?;
+        insert_wrapped_audit_key(&store, "legacy", &[5; 32], &[15; 32])?;
+
+        let unlock = |request: &'static str| {
+            RequestEnvelope::new(request, AgentMethod::Unlock, vault_item(&path, "legacy"))
+        };
+        let ResponseEnvelope::Success(first) = crate::dispatch(&unlock("first"), &state).await
+        else {
+            return Err("legacy unlock failed".into());
+        };
+        // Legacy read, then the root create that wraps the migrated copy.
+        assert_eq!(
+            first.payload["keychain"],
+            json!({"root_reads": 0, "root_creates": 1, "legacy_reads": 1, "migrated": 1})
+        );
+        let ResponseEnvelope::Success(second) = crate::dispatch(&unlock("second"), &state).await
+        else {
+            return Err("wrapped unlock failed".into());
+        };
+        assert_eq!(
+            second.payload["keychain"],
+            json!({"root_reads": 1, "root_creates": 0, "legacy_reads": 0, "migrated": 0})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unlock_all_rejects_passphrases() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
+        let mut item = fixture.item("one", 30);
+        item["passphrase"] = json!("secret");
+        let response = crate::dispatch(
+            &RequestEnvelope::new(
+                "unlock",
+                AgentMethod::UnlockBatch,
+                json!({ "projects": [item], "all": true }),
+            ),
+            &fixture.state,
+        )
+        .await;
+        assert_error(response, "MetadataInvalid");
+        Ok(())
+    }
 }

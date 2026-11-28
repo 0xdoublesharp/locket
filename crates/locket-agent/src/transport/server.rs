@@ -18,7 +18,7 @@ use locket_crypto::KeyBytes;
 #[cfg(not(test))]
 use locket_platform::KeyringMasterKeyStore;
 use locket_platform::{
-    LocalUserVerificationMethod, LocalUserVerificationRequest, LocalUserVerifier, MasterKeyStore,
+    KeychainAccessReport, LocalUserVerificationMethod, LocalUserVerificationRequest, LocalUserVerifier, MasterKeyStore,
     PassphraseFallbackMasterKeyStore, PlatformError,
 };
 use locket_store::{Store, StoreError};
@@ -70,7 +70,9 @@ fn default_passphrase_fallback_dir() -> PathBuf {
 /// `seed_master_key` writes never touch the host keychain.
 #[cfg(not(test))]
 fn default_master_key_store() -> Arc<dyn MasterKeyStore + Send + Sync> {
-    Arc::new(KeyringMasterKeyStore)
+    Arc::new(KeyringMasterKeyStore::default_location().unwrap_or_else(|| {
+        KeyringMasterKeyStore::in_data_dir(&std::env::temp_dir().join("locket-agent"))
+    }))
 }
 
 #[cfg(test)]
@@ -538,6 +540,17 @@ impl AgentSocketState {
             #[cfg(unix)]
             peer_credential_validator: Arc::new(crate::peer_cred::validate_peer_stream),
         }
+    }
+
+    /// Replaces the master-key store. `locket agent serve` passes an OS
+    /// Keychain store whose wrapped keys live beside the canonical `store.db`.
+    #[must_use]
+    pub fn with_master_key_store(
+        mut self,
+        master_key_store: Arc<dyn MasterKeyStore + Send + Sync>,
+    ) -> Self {
+        self.master_key_store = master_key_store;
+        self
     }
 
     /// Restricts requests to the configured store. If it does not exist yet, pin
@@ -1287,6 +1300,11 @@ struct UnlockBatchPayload {
     projects: Vec<UnlockPayload>,
     #[serde(default)]
     verify_user: bool,
+    /// Set by `locket unlock --all`: accepts up to `MAX_UNLOCK_ALL_PROJECTS`
+    /// vaults under one root wrapping-key read, and skips vaults that have no
+    /// OS Keychain key instead of failing the batch.
+    #[serde(default)]
+    all: bool,
 }
 
 fn deserialize_unlock_passphrase<'de, D>(
@@ -1617,6 +1635,7 @@ const AGENT_UNLOCK_CLIENT_KIND: &str = "agent";
 const AGENT_UNLOCK_COMMAND: &str = "unlock";
 const MAX_UNLOCK_TTL_SECONDS: u64 = 86_400;
 const MAX_UNLOCK_BATCH_PROJECTS: usize = 8;
+const MAX_UNLOCK_ALL_PROJECTS: usize = 256;
 
 fn validate_unlock_ttl(envelope: &RequestEnvelope, seconds: u64) -> Result<(), ResponseEnvelope> {
     if !(1..=MAX_UNLOCK_TTL_SECONDS).contains(&seconds) {
@@ -1670,7 +1689,7 @@ async fn handle_unlock(
     {
         return ResponseEnvelope::Success(SuccessEnvelope::new(
             envelope.id.clone(),
-            serde_json::Value::Null,
+            unlock_response(KeychainAccessReport::default()),
         ));
     }
 
@@ -1700,12 +1719,15 @@ async fn handle_unlock(
     };
     let now = current_unix_nanos();
 
-    let key = match resolve_master_key(
-        envelope,
-        state,
-        payload.passphrase.as_ref().map(|passphrase| passphrase.as_str()),
-        &payload.project_id,
-    ) {
+    let (resolved, keychain) = locket_platform::with_keychain_access_report(|| {
+        resolve_master_key(
+            envelope,
+            state,
+            payload.passphrase.as_ref().map(|passphrase| passphrase.as_str()),
+            &payload.project_id,
+        )
+    });
+    let key = match resolved {
         Ok(resolved) => resolved,
         Err(error) => return error,
     };
@@ -1731,7 +1753,12 @@ async fn handle_unlock(
     state.unlock_cache.lock().await.insert(payload.project_id, entry);
     drop(session);
     state.publish_status_snapshot(now).await;
-    ResponseEnvelope::Success(SuccessEnvelope::new(envelope.id.clone(), serde_json::Value::Null))
+    ResponseEnvelope::Success(SuccessEnvelope::new(envelope.id.clone(), unlock_response(keychain)))
+}
+
+/// `Unlock` success payload: the Keychain calls this agent made for the request.
+fn unlock_response(keychain: KeychainAccessReport) -> serde_json::Value {
+    serde_json::json!({ "keychain": keychain })
 }
 
 struct PreparedBatchUnlock {
@@ -1742,6 +1769,8 @@ struct PreparedBatchUnlock {
 
 struct PreparedUnlockBatch {
     projects: Vec<PreparedBatchUnlock>,
+    skipped: Vec<serde_json::Value>,
+    keychain: KeychainAccessReport,
     store: Store,
     identity: StoreFileIdentity,
     verification_reason: Option<String>,
@@ -1759,7 +1788,18 @@ async fn handle_unlock_batch(
             "OS session is locked or suspended",
         ));
     }
-    let batch = prepare_unlock_batch(envelope, state).await?;
+    let mut batch = prepare_unlock_batch(envelope, state).await?;
+    let skipped = std::mem::take(&mut batch.skipped);
+    let keychain = batch.keychain;
+    if batch.projects.is_empty() {
+        drop(session);
+        return Ok(serde_json::json!({
+            "batch_size": 0,
+            "unlocked": [],
+            "skipped": skipped,
+            "keychain": keychain,
+        }));
+    }
     let verification = if let Some(reason) = batch.verification_reason.as_deref() {
         state.verify_local_user(envelope, "unlock_batch", reason).await.map_err(|_| {
             error_response(
@@ -1781,7 +1821,12 @@ async fn handle_unlock_batch(
     drop(cache);
     drop(session);
     state.publish_status_snapshot(now).await;
-    Ok(serde_json::json!({ "batch_size": unlocked.len(), "unlocked": unlocked }))
+    Ok(serde_json::json!({
+        "batch_size": unlocked.len(),
+        "unlocked": unlocked,
+        "skipped": skipped,
+        "keychain": keychain,
+    }))
 }
 
 async fn prepare_unlock_batch(
@@ -1791,11 +1836,16 @@ async fn prepare_unlock_batch(
     let request: UnlockBatchPayload = serde::Deserialize::deserialize(&envelope.payload)
         .map_err(|_| error_response(envelope, "ProtocolError", "invalid UnlockBatch payload"))?;
     let batch_size = request.projects.len();
-    if !(1..=MAX_UNLOCK_BATCH_PROJECTS).contains(&batch_size) {
+    let limit = if request.all { MAX_UNLOCK_ALL_PROJECTS } else { MAX_UNLOCK_BATCH_PROJECTS };
+    if !(1..=limit).contains(&batch_size) {
         return Err(error_response(
             envelope,
             "MetadataInvalid",
-            "unlock batch requires 1 to 8 vaults",
+            if request.all {
+                "unlock --all accepts 1 to 256 vaults"
+            } else {
+                "unlock batch requires 1 to 8 vaults"
+            },
         ));
     }
     let mut project_ids = BTreeSet::new();
@@ -1808,19 +1858,22 @@ async fn prepare_unlock_batch(
             ));
         }
         validate_unlock_ttl(envelope, project.ttl_seconds)?;
+        if request.all && project.passphrase.is_some() {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "unlock --all does not accept passphrases",
+            ));
+        }
     }
 
     let now = current_unix_nanos();
-    let mut verification_required = request.verify_user;
-    let mut labels = Vec::with_capacity(batch_size);
     let mut pending_items = Vec::with_capacity(batch_size);
     let mut batch_store = None;
     for mut payload in request.projects {
         let opened = batch_unlock_store(envelope, state, &payload, now).await?;
         let (label, required) =
             batch_unlock_project(envelope, state, &opened, &payload.project_id)?;
-        verification_required |= required || payload.verify_user;
-        labels.push(label);
         let passphrase = payload.passphrase.take();
         if let Some((_, identity)) = &batch_store {
             if identity != &opened.identity {
@@ -1833,21 +1886,52 @@ async fn prepare_unlock_batch(
         } else {
             batch_store = Some((opened.store, opened.identity));
         }
-        pending_items.push((payload, opened.context, passphrase));
+        let required = required || payload.verify_user;
+        pending_items.push((payload, opened.context, passphrase, label, required));
     }
-    let prepared = locket_platform::with_cached_root_kek(|| {
-        let mut resolved = Vec::with_capacity(pending_items.len());
-        for (payload, context, passphrase) in pending_items {
-            let key = resolve_master_key(
-                envelope,
-                state,
-                passphrase.as_ref().map(|value| value.as_str()),
-                &payload.project_id,
-            )?;
-            resolved.push(PreparedBatchUnlock { payload, context, key });
-        }
-        Ok(resolved)
-    })?;
+    // Every key resolves inside one root wrapping-key scope: one `root:local-v1`
+    // read for the whole request, however many vaults it names.
+    let (prepared, keychain) = locket_platform::with_keychain_access_report(|| {
+        locket_platform::with_cached_root_kek(|| {
+            let mut resolved = Vec::with_capacity(pending_items.len());
+            let mut skipped = Vec::new();
+            let mut labels = Vec::with_capacity(pending_items.len());
+            let mut verification_required = request.verify_user;
+            for (payload, context, passphrase, label, required) in pending_items {
+                let key = if request.all {
+                    match state.master_key_store.load_master_key(&payload.project_id) {
+                        Ok(bytes) => ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain },
+                        Err(PlatformError::MasterKeyNotFound) => {
+                            skipped.push(serde_json::json!({
+                                "project_id": payload.project_id,
+                                "reason": "no master key in the OS keychain; unlock it on its own with its passphrase",
+                            }));
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(error_response(
+                                envelope,
+                                classify_platform_error(&error),
+                                "master key store unavailable",
+                            ));
+                        }
+                    }
+                } else {
+                    resolve_master_key(
+                        envelope,
+                        state,
+                        passphrase.as_ref().map(|value| value.as_str()),
+                        &payload.project_id,
+                    )?
+                };
+                verification_required |= required;
+                labels.push(label);
+                resolved.push(PreparedBatchUnlock { payload, context, key });
+            }
+            Ok((resolved, skipped, labels, verification_required))
+        })
+    });
+    let (projects, skipped, labels, verification_required) = prepared?;
     let Some((store, identity)) = batch_store else {
         return Err(error_response(
             envelope,
@@ -1857,7 +1941,9 @@ async fn prepare_unlock_batch(
     };
 
     Ok(PreparedUnlockBatch {
-        projects: prepared,
+        projects,
+        skipped,
+        keychain,
         store,
         identity,
         verification_reason: verification_required.then(|| batch_unlock_reason(&labels)),

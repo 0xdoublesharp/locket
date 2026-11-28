@@ -17,10 +17,10 @@ use crate::storage::master_key::MasterKeyStore;
 
 /// Keychain calls observed while a [`with_keychain_access_report`] scope ran.
 ///
-/// A read counts every load attempt that reached the Keychain, including
-/// lookups that found no item, because each attempt can raise a dialog.
-/// Root wrapping keys served from a [`crate::with_cached_root_kek`] cache are
-/// not reads.
+/// A read counts every load that reached an existing item, including loads the
+/// user or OS refused, because each of them can raise a dialog. Lookups that
+/// find no item raise no dialog and are not counted. Root wrapping keys served
+/// from a [`crate::with_cached_root_kek`] cache are not reads.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct KeychainAccessReport {
     /// Reads of the single `root:local-v1` wrapping-key item.
@@ -138,11 +138,14 @@ impl<S: MasterKeyStore> MasterKeyStore for CountingKeychainStore<S> {
     }
 
     fn load_master_key(&self, account: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
-        record_keychain_access(|report| match self.item {
-            KeychainItem::Root => report.root_reads += 1,
-            KeychainItem::Legacy => report.legacy_reads += 1,
-        });
-        self.inner.load_master_key(account)
+        let result = self.inner.load_master_key(account);
+        if !matches!(result, Err(PlatformError::MasterKeyNotFound)) {
+            record_keychain_access(|report| match self.item {
+                KeychainItem::Root => report.root_reads += 1,
+                KeychainItem::Legacy => report.legacy_reads += 1,
+            });
+        }
+        result
     }
 
     fn delete_master_key(&self, account: &str) -> Result<(), PlatformError> {
