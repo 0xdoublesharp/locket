@@ -103,9 +103,19 @@ pub fn request_grant_batch(
     Ok(Some(batch))
 }
 
-/// `request` as one batch item: the batch's lifetime, capped at its own.
+/// `request` as one batch item with the batch's lifetime.
+///
+/// A reference grant stays capped at its own request's lifetime, which comes
+/// from the policy TTL. Import grants carry only a 60-second default, so they
+/// take the batch lifetime: a long fleet archive keeps its single approval,
+/// and each grant is still revoked as soon as its item finishes.
 fn batch_item(request: RequestGrantPayload, ttl_seconds: u64) -> RequestGrantPayload {
-    RequestGrantPayload { ttl_seconds: ttl_seconds.min(request.ttl_seconds), ..request }
+    let ttl_seconds = if request.action == locket_agent::GrantAction::ResolveReference {
+        ttl_seconds.min(request.ttl_seconds)
+    } else {
+        ttl_seconds
+    };
+    RequestGrantPayload { ttl_seconds, ..request }
 }
 
 /// An agent that predates `RequestGrantBatch` answers with an unknown-method
@@ -149,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batched_grant_never_outlives_its_single_request() {
+    fn a_batched_reference_grant_never_outlives_its_policy_ttl() {
         let request = |ttl_seconds| locket_agent::RequestGrantPayload {
             project_id: "one".to_owned(),
             profile_id: "one-profile".to_owned(),
@@ -165,5 +175,11 @@ mod tests {
         assert_eq!(batch_item(request(300), batch).ttl_seconds, 300);
         // A shorter batch still bounds a longer single request.
         assert_eq!(batch_item(request(3_600), 120).ttl_seconds, 120);
+        // An import grant takes the whole batch lifetime, not its 60-second default.
+        let import = locket_agent::RequestGrantPayload {
+            action: locket_agent::GrantAction::ImportDotenv,
+            ..request(60)
+        };
+        assert_eq!(batch_item(import, batch).ttl_seconds, batch);
     }
 }
