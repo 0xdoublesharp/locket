@@ -1723,6 +1723,13 @@ fn import_archive_if_matching_checks_the_machine_local_winner()
         assert!(fs::read(&source)?.as_slice().eq(contents.as_bytes()), "source changed");
         assert!(!project.path().join("backups").exists());
     }
+    // The machine-local value runtime serves archives.
+    fs::write(&source, format!("TOKEN={}\n", canaries[1]))?;
+    let (code, report) = run_env_json(&context, &args, &canaries)?;
+    assert_eq!(code, 0);
+    assert_eq!(report["verified_matching_names"], serde_json::json!(["TOKEN"]));
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert!(!source.exists());
     Ok(())
 }
 

@@ -572,7 +572,7 @@ fn a_container_run_that_fails_before_the_spawn_is_not_left_running() -> TestResu
     let base = test_context_with_key_store(&workspace, keys.clone());
     let fleet = Fleet { workspace, base };
     let alpha = fleet.project("alpha")?;
-    cli(&alpha, &["policy", "add", "up", "--", "docker", "compose", "up"])?;
+    cli(&alpha, &["policy", "add", "up", "--", "sh", "-c", "echo docker compose up"])?;
     cli(&alpha, &["policy", "allow", "up", "API_KEY"])?;
     // A run that does start a child is still listed.
     let beta = fleet.project("beta")?;

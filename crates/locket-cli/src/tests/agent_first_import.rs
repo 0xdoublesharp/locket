@@ -215,6 +215,62 @@ fn agent_routed_archive_if_matching_keeps_a_mismatched_file()
 }
 
 #[test]
+fn agent_routed_archive_if_matching_compares_the_effective_value_under_source_precedence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture()?;
+    // TOKEN: machine-local only. PAIR: machine-local LIVE shadows user-local OLD.
+    for (name, source, value) in [
+        ("TOKEN", crate::SecretSourceArg::MachineLocal, "precedence-token-live"),
+        ("PAIR", crate::SecretSourceArg::MachineLocal, "precedence-pair-live"),
+        ("PAIR", crate::SecretSourceArg::UserLocal, "precedence-pair-old"),
+    ] {
+        crate::set_secret_value(
+            &fixture.local,
+            &test_secret_write_args_for_source(name, source),
+            value,
+            "manual",
+            1000,
+        )?;
+    }
+    let source = fixture.project.path().join(".env");
+    let backups = fixture.project.path().join("backups");
+    let args = ["import", ".env", "--archive", "backups", "--archive-if-matching", "--json"];
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    FixtureAgent::unlock(&fixture.agent_context)?;
+    fixture.keys.start_refusing();
+
+    let stale = "TOKEN=precedence-token-stale\nPAIR=precedence-pair-old\n";
+    fs::write(&source, stale)?;
+    let kept = run(&fixture.agent_context, &args);
+    fs::write(&source, "TOKEN=precedence-token-live\nPAIR=precedence-pair-live\n")?;
+    let archived = if kept.is_ok() { Some(run(&fixture.agent_context, &args)) } else { None };
+    let loads = fixture.keys.loads();
+    agent.stop()?;
+
+    let (code, output) = kept?;
+    assert_eq!(code, 0, "{output}");
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["imported"], 0, "{report}");
+    assert_eq!(report["mismatched_names"], serde_json::json!(["PAIR", "TOKEN"]), "{report}");
+    assert_eq!(report["delete_env"], "kept", "{report}");
+    let (code, output) = archived.ok_or("second import did not run")??;
+    assert_eq!(code, 0, "{output}");
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["verified_matching_names"], serde_json::json!(["PAIR", "TOKEN"]));
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert_eq!(loads, 0, "agent-routed archive must not read the keychain");
+    assert!(!source.exists());
+    assert_eq!(archived_files(&backups)?, 1);
+    let store = crate::open_store(&fixture.local)?;
+    let project_id = crate::require_project(&fixture.local)?.config.project_id;
+    let dev = store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("dev")?;
+    assert!(
+        store.get_active_secret(project_id.as_str(), &dev.id, "TOKEN", "user-local")?.is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn agent_locked_vault_falls_back_to_the_keychain_with_a_typed_unlock_error()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = fixture()?;
