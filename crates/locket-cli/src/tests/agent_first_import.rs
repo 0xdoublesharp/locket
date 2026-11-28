@@ -520,3 +520,58 @@ fn local_import_skips_linked_names_like_the_agent() -> Result<(), Box<dyn std::e
     assert_eq!(api_token_state(&fixture)?, (false, true), "linked name must not be shadowed");
     Ok(())
 }
+
+#[test]
+fn import_archive_and_profile_create_refuse_an_older_agent_without_routing_through_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::agent_fixture::{OLD_AGENT_VERSION, RESTART_HINT, ScriptedAgent};
+
+    let fixture = fixture()?;
+    let source = fixture.project.path().join(".env.production");
+    let project_id = crate::require_project(&fixture.local)?.config.project_id;
+    // The older agent holds the vault unlocked and would accept the import.
+    let agent = ScriptedAgent::status_then(
+        &fixture.agent_context,
+        serde_json::json!({
+            "agent_version": OLD_AGENT_VERSION,
+            "lock_state": "unlocked",
+            "project_id": project_id.as_str(),
+        }),
+        locket_agent::ResponseEnvelope::Success(locket_agent::SuccessEnvelope::new(
+            "routed",
+            serde_json::json!({}),
+        )),
+    )?;
+    fixture.keys.start_refusing();
+
+    let commands: [&[&str]; 3] = [
+        &["import", ".env.production", "--profile", "prod"],
+        &[
+            "import",
+            ".env.production",
+            "--profile",
+            "prod",
+            "--archive",
+            "backups",
+            "--archive-if-matching",
+        ],
+        &["profile", "create", "staging"],
+    ];
+    for args in commands {
+        let error = run(&fixture.agent_context, args).err().ok_or("older agent was accepted")?;
+        let message = error.to_string();
+        assert!(message.contains(RESTART_HINT), "{args:?}: {message}");
+        assert!(message.contains(OLD_AGENT_VERSION), "{args:?}: {message}");
+    }
+
+    // Refused before any write: no agent write request, no local keychain
+    // fallback, no secrets, no archive, no profile.
+    assert!(agent.only_status_requests(), "{:?}", agent.methods());
+    assert_eq!(fixture.keys.loads(), 0);
+    assert_eq!(profile_secret_names(&fixture.local, "prod")?, Vec::<String>::new());
+    assert_eq!(fs::read_to_string(&source)?, PRODUCTION_ENV);
+    assert!(!fixture.project.path().join("backups").exists());
+    let store = crate::open_store(&fixture.local)?;
+    assert!(store.get_profile_by_name(project_id.as_str(), "staging")?.is_none());
+    Ok(())
+}

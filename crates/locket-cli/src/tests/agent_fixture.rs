@@ -61,10 +61,10 @@ impl FixtureAgent {
     pub(super) fn start(context: &RuntimeContext) -> Result<Self, Box<dyn std::error::Error>> {
         let config = locket_agent::AgentSocketConfig::new(
             crate::agent_socket_path(context),
-            "test-agent".to_owned(),
+            env!("CARGO_PKG_VERSION").to_owned(),
         );
         let state = locket_agent::AgentSocketState::with_stores(
-            "test-agent",
+            env!("CARGO_PKG_VERSION"),
             locket_agent::current_process_uid(),
             context.key_store.clone(),
             Arc::new(context.passphrase_store.clone()),
@@ -163,3 +163,126 @@ fn current_nanos() -> i128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX))
 }
+
+/// Answers one request per connection with a canned response, like an agent
+/// from another Locket version, and records the method names it received.
+pub(super) struct ScriptedAgent {
+    socket: std::path::PathBuf,
+    stop: Arc<AtomicBool>,
+    methods: Arc<std::sync::Mutex<Vec<String>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Builds the response a [`ScriptedAgent`] sends for one request kind and
+/// payload.
+pub(super) type AgentScript =
+    dyn Fn(&str, &serde_json::Value) -> locket_agent::ResponseEnvelope + Send + Sync;
+
+impl ScriptedAgent {
+    /// Starts listening on the context's agent socket before returning.
+    pub(super) fn start(
+        context: &RuntimeContext,
+        script: Box<AgentScript>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let socket = crate::agent_socket_path(context);
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (thread_stop, thread_methods) = (stop.clone(), methods.clone());
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ignored = answer_one(stream, script.as_ref(), &thread_methods);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        });
+        Ok(Self { socket, stop, methods, handle: Some(handle) })
+    }
+
+    /// Answers `Status` with `status`, and every other request with `other`.
+    pub(super) fn status_then(
+        context: &RuntimeContext,
+        status: serde_json::Value,
+        other: locket_agent::ResponseEnvelope,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start(
+            context,
+            Box::new(move |kind, _payload| {
+                if kind == locket_agent::AgentMethod::Status.as_str() {
+                    locket_agent::ResponseEnvelope::Success(locket_agent::SuccessEnvelope::new(
+                        "status",
+                        status.clone(),
+                    ))
+                } else {
+                    other.clone()
+                }
+            }),
+        )
+    }
+
+    /// Method names received so far, in order.
+    pub(super) fn methods(&self) -> Vec<String> {
+        self.methods.lock().map(|methods| methods.clone()).unwrap_or_default()
+    }
+
+    /// Whether every request so far was a `Status` probe.
+    pub(super) fn only_status_requests(&self) -> bool {
+        self.methods().iter().all(|method| method == locket_agent::AgentMethod::Status.as_str())
+    }
+}
+
+impl Drop for ScriptedAgent {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ignored = handle.join();
+        }
+        let _ignored = fs::remove_file(&self.socket);
+    }
+}
+
+fn answer_one(
+    mut stream: std::os::unix::net::UnixStream,
+    script: &AgentScript,
+    methods: &std::sync::Mutex<Vec<String>>,
+) -> std::io::Result<()> {
+    use locket_agent::{DEFAULT_MAX_MESSAGE_SIZE, decode_request_frame, encode_frame};
+    use std::io::{Read as _, Write as _};
+
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let request = loop {
+        if let Ok((request, _)) = decode_request_frame(&buffer, DEFAULT_MAX_MESSAGE_SIZE) {
+            break request;
+        }
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    if let Ok(mut methods) = methods.lock() {
+        methods.push(request.kind.clone());
+    }
+    let mut response = script(&request.kind, &request.payload);
+    match &mut response {
+        locket_agent::ResponseEnvelope::Success(success) => success.id.clone_from(&request.id),
+        locket_agent::ResponseEnvelope::Error(error) => error.id.clone_from(&request.id),
+    }
+    let frame = encode_frame(&response, DEFAULT_MAX_MESSAGE_SIZE)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    stream.write_all(&frame)?;
+    stream.flush()
+}
+
+/// An agent version that can never equal the CLI's.
+pub(super) const OLD_AGENT_VERSION: &str = "0.0.0-older-agent";
+
+/// The restart hint every command gives when it refuses an older agent.
+pub(super) const RESTART_HINT: &str = "restart the agent first: locket agent restart";

@@ -40,7 +40,7 @@ use super::set::{
     NewSecret, Rotation, SecretWriteKeys, WriteTarget, confirm_write, create_value, rotate_value,
     select_target,
 };
-use crate::commands::agent::{AgentVaultState, probe_agent_vault};
+use crate::commands::agent::{AgentVaultState, probe_current_agent_vault};
 use crate::commands::discovery::{
     error_json, require_metadata_store, trusted_project_configs, write_json_result,
 };
@@ -454,6 +454,9 @@ fn import_cli(
     Ok((report, archive_error))
 }
 
+/// What a refused import names in the agent restart hint.
+const IMPORT_ACTION: &str = "import an env file";
+
 /// Imports through the running agent when it already holds the target vault
 /// unlocked, and only otherwise loads keys from the OS keychain.
 ///
@@ -475,7 +478,9 @@ fn import_agent_first(
     output: &mut impl Write,
 ) -> Result<ImportReport, CliError> {
     let agent_eligible = !options.link_shared && !options.promote_duplicates;
-    let agent_vault = probe_agent_vault(context, &target.project.id);
+    // An agent from another version would apply its own import rules (an
+    // older one lacks the link-aware skip and shadows linked names).
+    let agent_vault = probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?;
     // A file with syntax errors takes the local path, which reports per-line
     // diagnostics and fails before any key is loaded.
     if agent_eligible
@@ -498,7 +503,8 @@ fn import_agent_first(
             if error.is_keychain_interaction_required()
                 && agent_eligible
                 && agent_vault != AgentVaultState::Unlocked
-                && probe_agent_vault(context, &target.project.id) == AgentVaultState::Unlocked =>
+                && probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?
+                    == AgentVaultState::Unlocked =>
         {
             // The vault was unlocked in the agent after the first probe.
             try_import_via_unlocked_agent(
@@ -1028,7 +1034,9 @@ impl EnvArchiveAudit {
         target: &WriteTarget,
         root: Option<&Path>,
     ) -> Result<Self, CliError> {
-        if probe_agent_vault(context, &target.project.id) == AgentVaultState::Unlocked {
+        if probe_current_agent_vault(context, &target.project.id, "archive an env file")?
+            == AgentVaultState::Unlocked
+        {
             let project_root = agent_project_root(&target.project.id, root).ok_or_else(|| {
                 metadata_invalid_error("archive audit requires a trusted project root")
             })?;
@@ -1782,9 +1790,14 @@ impl<'a> ImportPlanner<'a> {
                         let unlock_verified = if let Some(verified) = consumer_unlock_verified {
                             verified
                         } else {
-                            let state = agent_vault.unwrap_or_else(|| {
-                                probe_agent_vault(context, &consumer.project_id)
-                            });
+                            let state = match agent_vault {
+                                Some(state) => state,
+                                None => probe_current_agent_vault(
+                                    context,
+                                    &consumer.project_id,
+                                    IMPORT_ACTION,
+                                )?,
+                            };
                             let verified = verify_import_vault_unlock(state)?;
                             consumer_unlock_verified = Some(verified);
                             verified

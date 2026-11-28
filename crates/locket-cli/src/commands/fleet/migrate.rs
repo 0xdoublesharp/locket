@@ -11,6 +11,7 @@ use super::archive::{ArchiveArgs, archive_fleet};
 use super::setup::{PolicySetupArgs, policy_setup_fleet};
 use super::verify::{FleetVerifyArgs, fleet_verify};
 use crate::UnlockArgs;
+use crate::commands::agent::require_no_outdated_agent;
 use crate::commands::vault::{keychain, lock};
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::CliError;
@@ -49,6 +50,8 @@ pub fn migrate_command(
     output: &mut impl Write,
     args: &MigrateArgs,
 ) -> Result<u8, CliError> {
+    // Every step writes vault state; an older agent would race those writes.
+    require_no_outdated_agent(context, "run migrate --fleet")?;
     for (index, name) in STEPS.iter().enumerate() {
         writeln!(output, "== step {}/{}: locket {name}", index + 1, STEPS.len())?;
         output.flush()?;

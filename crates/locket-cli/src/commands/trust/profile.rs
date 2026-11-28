@@ -136,7 +136,9 @@ fn create_profile(
 
     // Agent first: when the running agent already holds this vault unlocked,
     // create (or repair) the profile there and never read the OS keychain.
-    let agent_vault = crate::commands::agent::probe_agent_vault(context, project_id);
+    // An agent from another version would create the profile by its own rules.
+    let agent_vault =
+        crate::commands::agent::probe_current_agent_vault(context, project_id, "create a profile")?;
     if agent_vault == AgentVaultState::Unlocked
         && let Some(created) = try_create_profile_via_unlocked_agent(
             context,
@@ -160,8 +162,11 @@ fn create_profile(
         Err(error)
             if error.is_keychain_interaction_required()
                 && agent_vault != AgentVaultState::Unlocked
-                && crate::commands::agent::probe_agent_vault(context, project_id)
-                    == AgentVaultState::Unlocked =>
+                && crate::commands::agent::probe_current_agent_vault(
+                    context,
+                    project_id,
+                    "create a profile",
+                )? == AgentVaultState::Unlocked =>
         {
             // The vault was unlocked in the agent after the first probe.
             let created = try_create_profile_via_unlocked_agent(

@@ -423,3 +423,222 @@ mod fixture_agent {
         Ok(())
     }
 }
+
+/// Commands that rewrite wrapped keys or Keychain items refuse while an agent
+/// from another version runs, and unlock explains an older agent's answers.
+#[cfg(unix)]
+mod older_agent {
+    use super::*;
+
+    use super::super::agent_fixture::{OLD_AGENT_VERSION, RESTART_HINT, ScriptedAgent};
+    use locket_agent::{ErrorEnvelope, ResponseEnvelope, SuccessEnvelope};
+
+    /// A store with three legacy-only vaults whose context talks to an agent
+    /// directory that starts out empty (no agent running).
+    struct Legacy {
+        directory: tempfile::TempDir,
+        _agent_dir: tempfile::TempDir,
+        keychain: Keychain,
+        context: RuntimeContext,
+    }
+
+    impl Legacy {
+        fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let directory = tempdir()?;
+            let (keychain, context) = Keychain::context(&directory);
+            seed_legacy_vaults(&context, &keychain, 3)?;
+            let agent_dir = short_agent_dir()?;
+            let context =
+                RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..context };
+            Ok(Self { directory, _agent_dir: agent_dir, keychain, context })
+        }
+
+        fn wrapped_file(&self) -> std::path::PathBuf {
+            self.directory.path().join(locket_platform::WRAPPED_MASTER_KEYS_FILE)
+        }
+
+        fn item_counts(&self) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+            let count = |keychain: &CountingKeychain| {
+                keychain.items.lock().map(|items| items.len()).map_err(|_| "poisoned keychain")
+            };
+            Ok((count(&self.keychain.root)?, count(&self.keychain.legacy)?))
+        }
+    }
+
+    /// Short socket path: macOS limits Unix socket paths to about 104 bytes.
+    fn short_agent_dir() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+        Ok(tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?)
+    }
+
+    fn status(version: Option<&str>) -> serde_json::Value {
+        let mut status = serde_json::json!({ "lock_state": "locked" });
+        if let Some(version) = version {
+            status["agent_version"] = version.into();
+        }
+        status
+    }
+
+    fn refusing_writes() -> ResponseEnvelope {
+        ResponseEnvelope::Error(ErrorEnvelope::new("x", "AccessDenied", "scripted agent", false))
+    }
+
+    /// Runs one command and keeps its output even when it fails.
+    fn run_capturing(
+        context: &RuntimeContext,
+        args: &[&str],
+    ) -> Result<(Result<u8, String>, String), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?;
+        let mut output = Vec::new();
+        let result = run_with_context(cli, context, &mut output).map_err(|error| error.to_string());
+        Ok((result, String::from_utf8(output)?))
+    }
+
+    #[test]
+    fn keychain_migrate_refuses_an_older_or_unversioned_agent_and_writes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for version in [Some(OLD_AGENT_VERSION), None] {
+            let legacy = Legacy::new()?;
+            let agent =
+                ScriptedAgent::status_then(&legacy.context, status(version), refusing_writes())?;
+            for args in [&["keychain", "migrate"][..], &["migrate", "--fleet"][..]] {
+                let (result, output) = run_capturing(&fresh(&legacy.context), args)?;
+                let error = result.err().ok_or("older agent was accepted")?;
+                assert!(error.contains(RESTART_HINT), "{args:?}: {error}");
+                assert!(error.contains(version.unwrap_or("an unknown version")), "{error}");
+                assert!(!output.contains("== step 1/5"), "{output}");
+            }
+            assert!(agent.only_status_requests(), "{:?}", agent.methods());
+            assert!(!legacy.wrapped_file().exists());
+            assert_eq!(legacy.item_counts()?, (0, 3));
+            assert_eq!(legacy.keychain.root.loads() + legacy.keychain.legacy.loads(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keychain_migrate_proceeds_with_no_agent_or_a_matching_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // No agent: the socket path does not exist.
+        let legacy = Legacy::new()?;
+        let (code, text) = run(&fresh(&legacy.context), &["keychain", "migrate"])?;
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("summary: migrated=3 "), "{text}");
+        assert_eq!(legacy.item_counts()?, (1, 3));
+
+        let legacy = Legacy::new()?;
+        let _agent = ScriptedAgent::status_then(
+            &legacy.context,
+            status(Some(env!("CARGO_PKG_VERSION"))),
+            refusing_writes(),
+        )?;
+        let (code, text) = run(&fresh(&legacy.context), &["keychain", "migrate"])?;
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("summary: migrated=3 "), "{text}");
+
+        // `migrate --fleet` starts its first step; the scripted agent then
+        // refuses the unlock, which stops the session at step 2.
+        let legacy = Legacy::new()?;
+        let _agent = ScriptedAgent::status_then(
+            &legacy.context,
+            status(Some(env!("CARGO_PKG_VERSION"))),
+            refusing_writes(),
+        )?;
+        let (_, output) = run_capturing(&fresh(&legacy.context), &["migrate", "--fleet"])?;
+        assert!(output.contains("== step 1/5: locket keychain migrate\n"), "{output}");
+        assert!(output.contains("summary: migrated=3 "), "{output}");
+        assert!(legacy.wrapped_file().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_refuses_an_older_agent_but_its_dry_run_and_a_matching_agent_proceed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = Legacy::new()?;
+        run(&fresh(&legacy.context), &["keychain", "migrate"])?;
+        assert_eq!(legacy.item_counts()?, (1, 3));
+
+        let older = ScriptedAgent::status_then(
+            &legacy.context,
+            status(Some(OLD_AGENT_VERSION)),
+            refusing_writes(),
+        )?;
+        let (result, _) =
+            run_capturing(&fresh(&legacy.context), &["doctor", "--prune-legacy-keychain"])?;
+        let error = result.err().ok_or("older agent was accepted")?;
+        assert!(error.contains(RESTART_HINT), "{error}");
+        assert_eq!(legacy.item_counts()?, (1, 3));
+        // A dry run deletes nothing, so it still reports.
+        let (_, text) =
+            run(&fresh(&legacy.context), &["doctor", "--prune-legacy-keychain", "--dry-run"])?;
+        assert!(text.contains("master_key_wrapping: dry_run=yes verified=3"), "{text}");
+        assert_eq!(legacy.item_counts()?, (1, 3));
+        drop(older);
+
+        let _current = ScriptedAgent::status_then(
+            &legacy.context,
+            status(Some(env!("CARGO_PKG_VERSION"))),
+            refusing_writes(),
+        )?;
+        run(&fresh(&legacy.context), &["doctor", "--prune-legacy-keychain"])?;
+        assert_eq!(legacy.item_counts()?, (1, 0));
+        Ok(())
+    }
+
+    /// Two initialized vaults (`v0`, `v1`) and an agent directory.
+    fn vaults()
+    -> Result<(tempfile::TempDir, tempfile::TempDir, RuntimeContext), Box<dyn std::error::Error>>
+    {
+        let directory = tempdir()?;
+        let (_keychain, context) = Keychain::context(&directory);
+        init_project_in(&context, "v0")?;
+        init_project_in(&context, "v1")?;
+        let agent_dir = short_agent_dir()?;
+        let context = RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..context };
+        Ok((directory, agent_dir, fresh(&context)))
+    }
+
+    #[test]
+    fn unlock_all_against_an_older_agent_says_to_restart_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _agent_dir, context) = vaults()?;
+        // A 0.3.20 agent ignores `all` and applies the explicit batch limit.
+        let _agent = ScriptedAgent::status_then(
+            &context,
+            status(Some(OLD_AGENT_VERSION)),
+            ResponseEnvelope::Error(ErrorEnvelope::new(
+                "x",
+                "MetadataInvalid",
+                "unlock batch requires 1 to 8 vaults",
+                false,
+            )),
+        )?;
+        let (result, _) = run_capturing(&context, &["unlock", "--all"])?;
+        let error = result.err().ok_or("unlock --all succeeded")?;
+        assert!(error.contains(RESTART_HINT), "{error}");
+        assert!(!error.contains("1 to 8 vaults"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn unlock_reports_agent_counts_unknown_when_the_agent_omits_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, _agent_dir, context) = vaults()?;
+        let _agent = ScriptedAgent::status_then(
+            &context,
+            status(Some(OLD_AGENT_VERSION)),
+            ResponseEnvelope::Success(SuccessEnvelope::new("x", serde_json::json!({}))),
+        )?;
+        let unknown = "cli=0 agent=unknown (restart the agent to see Keychain counts)\n";
+        for args in [
+            &["unlock", "--project", "v0"][..],
+            &["unlock", "--project", "v0", "--project", "v1"][..],
+            &["unlock", "--all"][..],
+        ] {
+            let (code, text) = run(&fresh(&context), args)?;
+            assert_eq!(code, 0, "{args:?}: {text}");
+            assert!(text.ends_with(unknown), "{args:?}: {text}");
+            assert!(!text.contains("agent=0"), "{args:?}: {text}");
+        }
+        Ok(())
+    }
+}

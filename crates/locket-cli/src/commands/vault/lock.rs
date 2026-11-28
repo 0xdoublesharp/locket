@@ -150,37 +150,53 @@ pub fn unlock_command(
     // Count this process's Keychain calls separately from the agent's, so the
     // report says which process touched the Keychain.
     let (agent, cli) = with_keychain_access_report(|| unlock_vaults(context, output, args));
-    write_keychain_report(output, &cli, &agent?)
+    write_keychain_report(output, &cli, agent?.as_ref())
 }
 
 /// Writes `keychain: reads=N (root=R legacy=L) migrated=M cli=C agent=A`, where
-/// `cli` and `agent` are the Keychain reads each process made.
+/// `cli` and `agent` are the Keychain reads each process made. `agent` is
+/// `None` when an agent answered without counts; the totals then cover only
+/// this process.
 pub fn write_keychain_report(
     output: &mut impl Write,
     cli: &KeychainAccessReport,
-    agent: &KeychainAccessReport,
+    agent: Option<&KeychainAccessReport>,
 ) -> Result<(), CliError> {
-    let total = cli.combined(agent);
+    let total = agent.map_or(*cli, |agent| cli.combined(agent));
+    let agent = agent.map_or_else(
+        || "unknown (restart the agent to see Keychain counts)".to_owned(),
+        |agent| agent.reads().to_string(),
+    );
     writeln!(
         output,
-        "keychain: reads={} (root={} legacy={}) migrated={} cli={} agent={}",
+        "keychain: reads={} (root={} legacy={}) migrated={} cli={} agent={agent}",
         total.reads(),
         total.root_reads,
         total.legacy_reads,
         total.migrated,
         cli.reads(),
-        agent.reads(),
     )?;
     Ok(())
 }
 
+/// Adds one agent response's Keychain counts; a response without counts
+/// makes the total unknown.
+fn merge_agent_report(
+    total: Option<KeychainAccessReport>,
+    next: Option<KeychainAccessReport>,
+) -> Option<KeychainAccessReport> {
+    let (mut total, next) = (total?, next?);
+    total.merge(&next);
+    Some(total)
+}
+
 /// Unlocks the selected vaults and returns the Keychain calls the agent
-/// reported for them.
+/// reported for them, or `None` when an agent did not report them.
 fn unlock_vaults(
     context: &RuntimeContext,
     output: &mut impl Write,
     args: &UnlockArgs,
-) -> Result<KeychainAccessReport, CliError> {
+) -> Result<Option<KeychainAccessReport>, CliError> {
     let mut store = open_store(context)?;
     if args.all {
         return unlock_all(context, output, &store, args);
@@ -195,7 +211,7 @@ fn unlock_vaults(
     }
     if agent_is_available(context)? {
         let ttl = unlock_ttl(context, args.ttl)?;
-        let mut agent = KeychainAccessReport::default();
+        let mut agent = Some(KeychainAccessReport::default());
         #[cfg(any(unix, windows))]
         let batch = if targets.len() > 1 {
             unlock_agent_batch(context, &targets, ttl, args.verify_user, false)?
@@ -210,7 +226,10 @@ fn unlock_vaults(
         }
         run_vault_batch(output, &targets, UNLOCK_COMMAND, "unlocked", |output, profile| {
             if !unlocked_as_batch {
-                agent.merge(&unlock_agent(context, profile, ttl, args.verify_user)?);
+                agent = merge_agent_report(
+                    agent.take(),
+                    unlock_agent(context, profile, ttl, args.verify_user)?,
+                );
             }
             writeln!(output, "project_id: {}", profile.project_id)?;
             writeln!(output, "active_profile: {} ({})", profile.name, profile.id)?;
@@ -235,7 +254,7 @@ fn unlock_vaults(
         "unlocked (metadata only)",
         |output, profile| unlock_direct(context, output, &mut store, profile, args.verify_user),
     )?;
-    Ok(KeychainAccessReport::default())
+    Ok(Some(KeychainAccessReport::default()))
 }
 
 /// `locket unlock --all`: every vault in the store, in one agent request so
@@ -245,7 +264,7 @@ fn unlock_all(
     output: &mut impl Write,
     store: &Store,
     args: &UnlockArgs,
-) -> Result<KeychainAccessReport, CliError> {
+) -> Result<Option<KeychainAccessReport>, CliError> {
     let mut targets = Vec::new();
     let mut unresolved = Vec::new();
     for project in store.list_projects()? {
@@ -544,7 +563,7 @@ fn unlock_agent(
     profile: &ProfileRecord,
     ttl: u64,
     verify_user: bool,
-) -> Result<KeychainAccessReport, CliError> {
+) -> Result<Option<KeychainAccessReport>, CliError> {
     let invoke = |passphrase: Option<&str>| {
         let payload = UnlockRequest::new(context, profile, ttl, verify_user, passphrase);
         let response: serde_json::Value =
@@ -563,17 +582,15 @@ fn unlock_agent(
     }
 }
 
-/// Keychain calls the agent reported in an `Unlock` or `UnlockBatch` response.
-fn agent_keychain_report(response: &serde_json::Value) -> KeychainAccessReport {
-    response
-        .get("keychain")
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
-        .unwrap_or_default()
+/// Keychain calls the agent reported in an `Unlock` or `UnlockBatch`
+/// response; `None` from an agent too old to report them.
+fn agent_keychain_report(response: &serde_json::Value) -> Option<KeychainAccessReport> {
+    response.get("keychain").and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
 /// Result of one `UnlockBatch` request.
 struct AgentBatchUnlock {
-    keychain: KeychainAccessReport,
+    keychain: Option<KeychainAccessReport>,
     /// `(project_id, reason)` for vaults `--all` skipped.
     skipped: Vec<(String, String)>,
 }
@@ -660,6 +677,17 @@ fn unlock_agent_batch(
         && error.message == "unlock batch requires an interactive passphrase"
     {
         return Ok(None);
+    }
+    // An agent older than `--all` ignores the flag and applies the explicit
+    // batch limit; a current agent words its `--all` limit differently.
+    if all
+        && error.error == "MetadataInvalid"
+        && error.message == "unlock batch requires 1 to 8 vaults"
+    {
+        return Err(typed_cli_error(
+            LocketError::AgentUnavailable,
+            "the running agent is older than this CLI and does not support unlock --all; restart the agent first: locket agent restart",
+        ));
     }
     let kind = LocketError::from_code_name(&error.error).unwrap_or(LocketError::AgentUnavailable);
     Err(typed_cli_error(kind, format!("{}: {}", error.error, error.message)))

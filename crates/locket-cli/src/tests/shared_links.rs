@@ -553,7 +553,7 @@ fn linked_cli_value_access_checks_the_live_agent_even_with_both_keys_available()
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let listener = tokio::net::UnixListener::from_std(listener)?;
-            let state = locket_agent::AgentSocketState::locked("test");
+            let state = locket_agent::AgentSocketState::locked(env!("CARGO_PKG_VERSION"));
             state.unlock_cache.lock().await.insert(
                 consumer.clone(),
                 locket_agent::UnlockEntry::new(
@@ -914,7 +914,7 @@ fn agent_unlocks_each_vault_and_exec_delivers_the_local_alias()
     let listener = UnixListener::bind(&endpoint)?;
     listener.set_nonblocking(true)?;
     let state = locket_agent::AgentSocketState::with_stores(
-        "test",
+        env!("CARGO_PKG_VERSION"),
         locket_agent::current_process_uid(),
         Arc::clone(&context.key_store),
         Arc::new(context.passphrase_store.clone()),

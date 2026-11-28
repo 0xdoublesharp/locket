@@ -320,6 +320,11 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             return Err(PlatformError::RootWrappingKeyMissing);
         }
         let fresh = generate_key().map_err(|_| PlatformError::InvalidMasterKey)?;
+        // This write is an upsert, not add-only: keyring-core 1.1's
+        // `set_secret` is the only write, and the macOS store implements it
+        // with `set_generic_password`, which overwrites an existing item.
+        // The lock above serializes current writers; the CLI refuses to
+        // migrate while an older agent, which ignores the lock, is running.
         self.root_store.store_master_key(ROOT_KEK_ACCOUNT, &fresh)?;
         SCOPED_ROOT_KEK.with(|slot| {
             let mut guard = slot.borrow_mut();

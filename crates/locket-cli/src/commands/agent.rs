@@ -796,31 +796,96 @@ pub enum AgentVaultState {
 ///
 /// Reads metadata only; never touches the OS keychain.
 pub fn probe_agent_vault(context: &RuntimeContext, project_id: &str) -> AgentVaultState {
+    probe_agent_vault_and_version(context, project_id).0
+}
+
+/// [`probe_agent_vault`] for commands that would route writes through the
+/// agent: refuses while an agent from another Locket version answers, since
+/// an older agent lacks this CLI's write rules (for example the link-aware
+/// import skip) and would apply its own.
+pub fn probe_current_agent_vault(
+    context: &RuntimeContext,
+    project_id: &str,
+    action: &str,
+) -> Result<AgentVaultState, CliError> {
+    let (state, version) = probe_agent_vault_and_version(context, project_id);
+    if matches!(state, AgentVaultState::Unlocked | AgentVaultState::Locked) {
+        require_agent_version(version.as_deref(), action)?;
+    }
+    Ok(state)
+}
+
+/// The vault state and, when the agent answered, the version it reported.
+fn probe_agent_vault_and_version(
+    context: &RuntimeContext,
+    project_id: &str,
+) -> (AgentVaultState, Option<String>) {
     // Unit tests without an explicit agent directory never probe a socket.
     #[cfg(test)]
     if context.agent_data_dir.is_none() {
-        return AgentVaultState::Absent;
+        return (AgentVaultState::Absent, None);
     }
     match request_project_status_snapshot(&crate::agent_socket_path(context), project_id) {
-        Ok(snapshot)
-            if snapshot["project_id"].as_str() == Some(project_id)
-                && snapshot["lock_state"].as_str() == Some("unlocked") =>
-        {
-            AgentVaultState::Unlocked
+        Ok(snapshot) => {
+            let version = snapshot["agent_version"].as_str().map(str::to_owned);
+            let unlocked = snapshot["project_id"].as_str() == Some(project_id)
+                && snapshot["lock_state"].as_str() == Some("unlocked");
+            let state = if unlocked { AgentVaultState::Unlocked } else { AgentVaultState::Locked };
+            (state, version)
         }
-        Ok(_) => AgentVaultState::Locked,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::Unsupported
-            ) =>
-        {
-            AgentVaultState::Absent
-        }
-        Err(_) => AgentVaultState::Unavailable,
+        Err(error) if agent_is_absent(&error) => (AgentVaultState::Absent, None),
+        Err(_) => (AgentVaultState::Unavailable, None),
     }
+}
+
+/// Errors a status request returns when no agent is listening.
+fn agent_is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::Unsupported
+    )
+}
+
+/// Refuses `action` unless no agent is running or the running agent reports
+/// this CLI's version.
+///
+/// Commands that rewrite `master-keys.v1.json` or OS Keychain items call this
+/// first: an agent from another version may not honor the lock that
+/// serializes those writes, so it could overwrite them mid-migration.
+pub fn require_no_outdated_agent(context: &RuntimeContext, action: &str) -> Result<(), CliError> {
+    // Unit tests without an explicit agent directory never probe a socket.
+    #[cfg(test)]
+    if context.agent_data_dir.is_none() {
+        return Ok(());
+    }
+    match request_status_snapshot(&crate::agent_socket_path(context)) {
+        Ok(snapshot) => {
+            require_agent_version(snapshot.get("agent_version").and_then(Value::as_str), action)
+        }
+        Err(error) if agent_is_absent(&error) => Ok(()),
+        Err(error) => Err(typed_cli_error(
+            locket_core::LocketError::AgentUnavailable,
+            format!(
+                "cannot {action}: the running agent did not report its version ({error}); restart the agent first: locket agent restart"
+            ),
+        )),
+    }
+}
+
+/// Refuses `action` unless `agent_version` is this CLI's version. A missing
+/// version means an agent too old to report one.
+fn require_agent_version(agent_version: Option<&str>, action: &str) -> Result<(), CliError> {
+    let cli_version = env!("CARGO_PKG_VERSION");
+    if agent_version == Some(cli_version) {
+        return Ok(());
+    }
+    let running = agent_version.unwrap_or("an unknown version");
+    Err(typed_cli_error(
+        locket_core::LocketError::AgentUnavailable,
+        format!(
+            "cannot {action}: the running agent ({running}) differs from this CLI ({cli_version}); restart the agent first: locket agent restart"
+        ),
+    ))
 }
 
 pub fn request_project_status_snapshot(
