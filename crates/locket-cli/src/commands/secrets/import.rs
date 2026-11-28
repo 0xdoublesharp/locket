@@ -956,9 +956,10 @@ impl ArchiveVerification<'_> {
 /// `--verify-for` verifies a long-running policy by uptime; otherwise the
 /// policy must finish within `--verify-timeout`.
 fn verification_limit(selection: &ImportSelectionArgs) -> ChildLimit {
-    selection
-        .verify_for
-        .map_or(ChildLimit::Timeout(Duration::from_secs(selection.verify_timeout)), ChildLimit::VerifyFor)
+    selection.verify_for.map_or_else(
+        || ChildLimit::Timeout(Duration::from_secs(selection.verify_timeout)),
+        ChildLimit::VerifyFor,
+    )
 }
 
 fn write_import_diagnostics(

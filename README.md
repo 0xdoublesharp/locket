@@ -172,7 +172,7 @@ locket emit-example
 locket set <KEY> [--source user-local|machine-local|team-managed]
 locket env keys .env
 locket env scan [--remaining]
-locket import .env [--overwrite] [--literal] [--keep | --archive <DIR> [--archive-if-matching] [--verify-policy <POLICY> [--verify-timeout <seconds>]]]
+locket import .env [--overwrite] [--literal] [--keep | --archive <DIR> [--archive-if-matching] [--verify-policy <POLICY> [--verify-timeout <seconds> | --verify-for <duration>]]]
 locket list [--all]
 locket get <KEY>
 locket get <KEY> --reveal
@@ -185,7 +185,7 @@ locket use staging
 
 Secret names use portable environment-variable syntax, such as `DATABASE_URL` or `STRIPE_SECRET_KEY`. For `locket set`, supply values through stdin to keep them out of shell history and process listings. Locket rejects secret values passed as arguments.
 
-Use `locket env scan --remaining` for a migration work queue. It lists `staged_project_roots` and `uninitialized_project_roots` alongside the migrated, staged, and uninitialized project counts. With `--archive`, pass `--verify-policy <POLICY> [--verify-timeout <seconds>]` to run an approved check with vault values before archiving. Choose a command that exits, such as a test or build. The timeout defaults to 60 seconds and can be set as high as 600. Locket keeps `.env` in place if the check fails or times out.
+Use `locket env scan --remaining` for a migration work queue. It lists `staged_project_roots` and `uninitialized_project_roots` alongside the migrated, staged, and uninitialized project counts. With `--archive`, pass `--verify-policy <POLICY> [--verify-timeout <seconds>]` to run an approved check with vault values before archiving. Choose a command that exits, such as a test or build. The timeout defaults to 60 seconds and can be set as high as 600. Locket keeps `.env` in place if the check fails or times out. For a dev server, use `--verify-for 20s` instead: the check passes if the server is still running after 20 seconds, and Locket then stops it. `locket run dev --verify-for 20s` applies the same check outside an import.
 
 ### Share One Value Across Projects
 

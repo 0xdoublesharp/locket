@@ -131,7 +131,7 @@ impl RuntimeExecutionOutcome {
 
 /// How a supervised child run ended, recorded as `ended_by` in `RUN_POLICY`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EndedBy {
+pub enum EndedBy {
     /// The child exited on its own.
     Exit,
     /// Locket received `SIGINT` or `SIGTERM`, or the child exited with 130 or 143.
@@ -143,7 +143,7 @@ pub(crate) enum EndedBy {
 }
 
 impl EndedBy {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Exit => "exit",
             Self::Interrupt => "interrupt",
@@ -155,7 +155,7 @@ impl EndedBy {
 
 /// How long an interactive run must stay up before an interrupt counts as a
 /// verified run (D1 uptime rule).
-pub(crate) const DEFAULT_READY_AFTER: Duration = Duration::from_secs(15);
+pub const DEFAULT_READY_AFTER: Duration = Duration::from_secs(15);
 
 /// Grace period between the `--verify-for` interrupt and `SIGKILL`.
 const VERIFY_FOR_KILL_GRACE: Duration = Duration::from_secs(5);
@@ -164,7 +164,7 @@ const VERIFY_FOR_KILL_GRACE: Duration = Duration::from_secs(5);
 /// interrupted or stopped at its deadline passes only after staying up for
 /// `ready_after`, whatever its exit status, so a server that exits cleanly on
 /// an early Ctrl-C still fails. Timeouts never pass.
-pub(crate) fn run_verified(
+pub fn run_verified(
     ended_by: EndedBy,
     exit_success: bool,
     uptime: Duration,
@@ -182,7 +182,7 @@ pub(crate) fn run_verified(
 /// Classifies how a child ended. `limit_reached` means Locket's deadline
 /// fired while the child was still running; `interrupted` means Locket
 /// received `SIGINT` or `SIGTERM` before the child ended.
-pub(crate) fn classify_child_end(
+pub const fn classify_child_end(
     limit: Option<ChildLimit>,
     limit_reached: bool,
     interrupted: bool,
@@ -198,7 +198,7 @@ pub(crate) fn classify_child_end(
 
 /// Deadline applied to a runtime child.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ChildLimit {
+pub enum ChildLimit {
     /// Finite check: kill the process group at the deadline; the run fails.
     Timeout(Duration),
     /// Service check: interrupt the child at the deadline, `SIGKILL` it after
@@ -233,7 +233,7 @@ struct RunMode {
 }
 
 /// Process supervision for one runtime child.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct ChildSupervision<'a> {
     limit: Option<ChildLimit>,
     signals: Option<&'a ChildSignalWatch>,
@@ -522,8 +522,10 @@ pub fn run_command_with_diagnostics(
     run_args: &RunArgs,
 ) -> Result<(), CliError> {
     let resolved = require_project(context)?;
-    let mode = RunMode { verification: false, limit: run_args.verify_for.map(ChildLimit::VerifyFor) };
-    let run = run_policy_status(context, output, diagnostics, &resolved, run_args, io::stdout(), mode)?;
+    let mode =
+        RunMode { verification: false, limit: run_args.verify_for.map(ChildLimit::VerifyFor) };
+    let run =
+        run_policy_status(context, output, diagnostics, &resolved, run_args, io::stdout(), mode)?;
     if run.ended_by != EndedBy::Exit {
         write_run_verdict(diagnostics, &run)?;
     }
@@ -612,6 +614,7 @@ pub(in crate::commands) fn run_verification_policy(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_policy_status(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -2503,6 +2506,7 @@ pub(super) fn execute_exec_child(
     Ok(status?)
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_runtime_child(
     context: &RuntimeContext,
     request: &RuntimeExecutionRequest<'_>,

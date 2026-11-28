@@ -767,7 +767,9 @@ pub struct ExecArgs {
                         With a supported runner and target, such as `locket run npm dev`,\n\
                         Locket expands the runner command and applies any matching path scope.\n\
                         Secret ACLs in [secrets.<NAME>] can further limit delivery by command identity,\n\
-                        structured argv pattern, and project-relative path.")]
+                        structured argv pattern, and project-relative path.\n\n\
+                        Ctrl-C reaches the child; Locket waits for it and audits how it ended.\n\
+                        An interrupted run counts as verified after 15s of uptime.")]
 #[allow(clippy::struct_excessive_bools)]
 pub struct RunArgs {
     /// Permit lk:// substitution into process arguments visible to ps and /proc.
@@ -790,6 +792,7 @@ pub struct RunArgs {
     pub allow_uncontained_egress: bool,
     /// Verify a long-running command such as a dev server: interrupt it after this long
     /// (for example 20s or 2m; 1s to 600s) and record a verified run if it stayed up.
+    /// Put it before a runner name, as in `locket run --verify-for 20s npm dev`.
     #[arg(long, value_name = "DURATION", value_parser = parse_verify_for)]
     pub verify_for: Option<Duration>,
     /// Command policy name, or a runner adapter such as npm, pnpm, yarn, bun, cargo, make, just, task, poetry, uv, or python.

@@ -79,6 +79,8 @@ pub fn send_signal(target: SignalTarget, signal: ChildSignal) -> bool {
     }
 }
 
+// Windows never constructs a watch state; the type stays for shared code.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Default)]
 struct Slot {
     target: Option<SignalTarget>,
@@ -86,6 +88,7 @@ struct Slot {
     finished: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct WatchState {
     interrupted: AtomicBool,
     forward_interrupt: bool,
@@ -219,16 +222,15 @@ mod listener {
 
     fn start() -> bool {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("locket-run-signals".to_owned()).spawn(
-            move || {
+        let spawned =
+            std::thread::Builder::new().name("locket-run-signals".to_owned()).spawn(move || {
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_io().build()
                 else {
                     let _ignored = ready_tx.send(false);
                     return;
                 };
                 runtime.block_on(listen(ready_tx));
-            },
-        );
+            });
         spawned.is_ok() && ready_rx.recv().unwrap_or(false)
     }
 

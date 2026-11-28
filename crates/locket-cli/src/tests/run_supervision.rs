@@ -12,8 +12,8 @@ fn run_args(args: &[&str]) -> Result<crate::RunArgs, Box<dyn std::error::Error>>
 }
 
 #[test]
-fn verify_for_parses_before_or_after_the_policy_and_runner() -> Result<(), Box<dyn std::error::Error>>
-{
+fn verify_for_parses_before_or_after_the_policy_and_runner()
+-> Result<(), Box<dyn std::error::Error>> {
     let after = run_args(&["run", "dev", "--verify-for", "20s"])?;
     assert_eq!(after.policy, "dev");
     assert!(after.runner_args.is_empty(), "{:?}", after.runner_args);
@@ -27,6 +27,11 @@ fn verify_for_parses_before_or_after_the_policy_and_runner() -> Result<(), Box<d
     assert_eq!(runner.policy, "npm");
     assert_eq!(runner.runner_args, ["dev"]);
     assert_eq!(runner.verify_for, Some(Duration::from_secs(15)));
+
+    // After a runner target, arguments belong to the runner.
+    let passthrough = run_args(&["run", "npm", "dev", "--verify-for", "20s"])?;
+    assert_eq!(passthrough.runner_args, ["dev", "--verify-for", "20s"]);
+    assert_eq!(passthrough.verify_for, None);
     Ok(())
 }
 
@@ -56,8 +61,10 @@ fn import_verify_for_requires_verify_policy_and_excludes_verify_timeout() {
     );
     assert!(both.is_err());
     assert!(
-        Cli::try_parse_from([&base[..], &["--verify-policy", "dev", "--verify-for", "20s"]].concat())
-            .is_ok()
+        Cli::try_parse_from(
+            [&base[..], &["--verify-policy", "dev", "--verify-for", "20s"]].concat()
+        )
+        .is_ok()
     );
 }
 
@@ -121,7 +128,9 @@ mod unix {
         Ok(())
     }
 
-    fn last_run_policy(root: &Path) -> Result<(String, serde_json::Value), Box<dyn std::error::Error>> {
+    fn last_run_policy(
+        root: &Path,
+    ) -> Result<(String, serde_json::Value), Box<dyn std::error::Error>> {
         let store = locket_store::Store::open(root.join("store.db"))?;
         let (status, metadata): (String, String) = store.connection().query_row(
             "SELECT status, metadata_json FROM audit_log WHERE action = 'RUN_POLICY'
@@ -226,7 +235,7 @@ mod unix {
         };
         init_with_policy(&context, "touch ready; exec /bin/sleep 30")?;
         let result = locket(&context, &["run", "serve"]);
-        let code = result.map_or_else(|error| error.exit_code(), |code| code);
+        let code = result.unwrap_or_else(|error| error.exit_code());
         fs::write(root.join("fixture-exit"), code.to_string())?;
         Ok(())
     }
@@ -244,7 +253,11 @@ mod unix {
             let root = project.path().canonicalize()?;
             let mut fixture = TestCommand::new(std::env::current_exe()?);
             fixture
-                .args(["--exact", "tests::run_supervision::unix::run_signal_fixture", "--nocapture"])
+                .args([
+                    "--exact",
+                    "tests::run_supervision::unix::run_signal_fixture",
+                    "--nocapture",
+                ])
                 .env(SIGNAL_FIXTURE_ROOT, &root)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -282,7 +295,11 @@ mod unix {
             }
             let output = fixture.wait_with_output()?;
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             assert!(stdout.contains("1 passed"), "{stdout}");
             assert_eq!(fs::read_to_string(root.join("fixture-exit"))?, "130");
             let (status, metadata) = last_run_policy(&root)?;

@@ -174,12 +174,17 @@ locket exec --secret DATABASE_URL -- <cmd>
 locket exec --all -- <cmd>
 locket run api
 locket run npm dev
+locket run dev --verify-for 20s
 locket env inspect --policy api
 locket env docker --policy api -- docker run ...
 locket compose run --policy api -- docker compose up
 ```
 
 `locket run <policy>`, `locket env inspect --policy <policy>`, `locket env docker --policy <policy>`, and `locket compose run --policy <policy>` first resolve the project from the current directory, then merge the deepest matching path scope into the named command policy. This lets a monorepo reuse one policy name, such as `dev`, while exposing package-specific env names only inside `apps/api`, `apps/web`, or another configured subtree. Scope keys are relative to the project root and must not be absolute or contain `..`.
+
+While the child runs, `locket run` survives Ctrl-C and `SIGTERM`. The terminal still delivers Ctrl-C to the child. When stdin is not a terminal, Locket forwards `SIGINT` to the child, and it always forwards a `SIGTERM` addressed to Locket itself. Locket then waits for the child and writes the `RUN_POLICY` audit row with metadata-only `ended_by` (`exit`, `interrupt`, `deadline`, or `timeout`), `uptime_ms`, and `ready_after_ms`. A child that exits on its own succeeds only with exit code 0. An interrupted run succeeds once the child has stayed up for 15 seconds, whatever its exit status. Locket treats exit code 130 or 143 as an interrupt as well. The shell still sees the child's exit status, or `128 + signal` when a signal ended the child. Signal handling applies on macOS and Linux. On Windows, the console delivers Ctrl-C to both processes and Locket keeps its default handling.
+
+Use `--verify-for <DURATION>` to verify a long-running command such as a dev server without watching it. The duration takes 1 to 600 seconds, written as `20s`, `2m`, or bare seconds. The child runs in its own process group with stdin detached from the terminal. At the deadline, Locket sends `SIGINT` to the group, waits 5 seconds, then sends `SIGKILL`. A child still running at the deadline records `ended_by = "deadline"` and succeeds, and `locket run` exits 0. A child that exits first is scored by its exit code. With a runner such as `locket run --verify-for 20s npm dev`, put the flag before the runner, because arguments after the target go to the runner. On Windows, Locket terminates the child at the deadline.
 
 `locket run <runner> <target...>` is a convenience path for common project runners. `npm`, `pnpm`, `yarn`, and `bun` insert `run` when omitted, so `locket run npm dev` executes `npm run dev`; `cargo`, `make`, `just`, `task`, and `python` pass the target directly; `poetry` and `uv` insert `run` when omitted. Runner invocations create an ephemeral command policy with a stable identity such as `npm:dev`, `cargo:test`, or `make:deploy`, then apply the same path-scope and secret-ACL rules as a saved policy.
 
@@ -216,7 +221,7 @@ locket deny
 Import and scanning:
 
 ```bash
-locket import .env [--profile <name>] [--source user-local|machine-local|team-managed] [--overwrite] [--keep | --archive <DIR> [--archive-if-matching] [--verify-policy <POLICY> [--verify-timeout <SECONDS>]]]
+locket import .env [--profile <name>] [--source user-local|machine-local|team-managed] [--overwrite] [--keep | --archive <DIR> [--archive-if-matching] [--verify-policy <POLICY> [--verify-timeout <SECONDS> | --verify-for <DURATION>]]]
 locket env scan [path] [--depth <N>] [--remaining] [--json]
 locket scan [path] [--no-gitignore] [--require-known]
 locket scan --staged [--require-known]
@@ -241,6 +246,8 @@ Add `--verify-policy <POLICY>` to run an approved `[commands]` policy from the i
 A dry run reports the requested `verify_policy` and its `verify_policy_status` without launching the command. An approved, valid policy reports `would-run` even when another archive check fails. A missing, unapproved, or invalid policy reports `blocked` and adds an archive blocker. If the policy changed, review `locket.toml` and run `locket policy refresh <POLICY>` before retrying.
 
 Verification waits up to 60 seconds by default. Set `--verify-timeout <SECONDS>` to a whole number from 1 to 600. Locket validates the limit during dry runs as well. Use a finite check policy such as `test`, `typecheck`, or `build`. A successful run reports `passed` and proceeds to archive. A policy error or nonzero exit reports `failed`, and a deadline expiry reports `timed-out`. In either case, Locket keeps the source and committed vault values and exits nonzero with the full import report, including `archive_error`. JSON includes `verify_policy_exit_code` when the policy exits with a nonzero code.
+
+For a long-running policy such as a dev server, pass `--verify-for <DURATION>` instead of `--verify-timeout`. It accepts 1 to 600 seconds, written as `20s`, `2m`, or bare seconds. Verification then uses the `locket run --verify-for` rule: a policy still running at the deadline passes and the source is archived, and one that exits nonzero first reports `failed`.
 
 Archive previews and archive runs look for dotenv consumers in the resolved source directory and up to eight ancestors. For a source inside the project, the scan stops at the enclosing Git worktree root, including in a monorepo with a subpackage `locket.toml`, and also checks Compose files in up to 64 shallow subdirectories (depth at most 2 under the source directory and depth 1 under the worktree root, up to 32 files). Outside Git it stops at the project root. For a source outside the project, it checks only the source directory. Locket reads regular config files up to 256 KiB and skips symlinks.
 
