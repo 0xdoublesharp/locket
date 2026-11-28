@@ -2673,7 +2673,10 @@ fn execute_runtime_child(
         revoke_run_policy_grant(context, run_policy_grant.as_ref());
         kill_runtime_child(&mut child, target);
         let status = child.wait();
-        let exited_at = Instant::now();
+        // Scored like any reaped child: an early Ctrl-C still reads as an
+        // interrupt, even though Locket's SIGKILL ended the child.
+        let (ended_by, ended_at) =
+            classify_reaped_child(supervision, limit, false, &status, Instant::now());
         if let Some(signals) = supervision.signals {
             signals.finish();
         }
@@ -2682,18 +2685,21 @@ fn execute_runtime_child(
             deferred_error: Some(error.into()),
             failure_reason: Some("runtime_session_insert_failed"),
             run_policy_grant: run_policy_grant.map(|grant| grant.metadata),
-            ended_by: EndedBy::Exit,
-            uptime: exited_at.saturating_duration_since(spawned_at),
+            ended_by,
+            uptime: ended_at.saturating_duration_since(spawned_at),
         });
     }
 
     let (redactor, broker) = protection
         .map_or((None, None), |protection| (Some(protection.redactor), protection.broker));
     let waited = wait_for_runtime_child(&mut child, child_stdout, redactor, limit, target);
-    // Read once the child is reaped: the handler-time flag covers an
-    // interrupt the listener has not recorded yet.
-    let interrupt_posted = supervision.signals.is_some_and(ChildSignalWatch::interrupted);
-    let interrupted_at = supervision.signals.and_then(ChildSignalWatch::interrupted_at);
+    let (ended_by, ended_at) = classify_reaped_child(
+        supervision,
+        limit,
+        waited.limit_reached,
+        &waited.status,
+        waited.exited_at,
+    );
     if let Some(signals) = supervision.signals {
         signals.finish();
     }
@@ -2706,26 +2712,6 @@ fn execute_runtime_child(
     });
     revoke_run_policy_grant(context, run_policy_grant.as_ref());
     let exit_code = waited.status.as_ref().ok().and_then(ExitStatus::code);
-    let interrupt_exit = waited.status.as_ref().is_ok_and(|status| is_interrupt_exit(*status));
-    // Only an interrupt that arrived before the child was reaped, and before
-    // any deadline fired, decides the outcome. When the listener recorded it
-    // too late (or not yet), the child's exit is the latest instant it could
-    // have arrived, which is how a graceful child is scored.
-    let interrupted_at = interrupted_at
-        .filter(|at| *at <= waited.exited_at)
-        .or_else(|| interrupt_posted.then_some(waited.exited_at))
-        .filter(|at| limit.is_none_or(|(_, deadline)| *at < deadline));
-    let ended_by = classify_child_end(
-        supervision.limit,
-        waited.limit_reached,
-        interrupted_at.is_some(),
-        interrupt_exit,
-    );
-    // Shutdown time after Ctrl-C does not count toward the uptime rule.
-    let ended_at = match ended_by {
-        EndedBy::Interrupt => interrupted_at.unwrap_or(waited.exited_at),
-        _ => waited.exited_at,
-    };
     let completion = now_unix_nanos().and_then(|ended_at| {
         Ok(request.store.mark_runtime_session_completed(&session.id, ended_at, exit_code, None)?)
     });
@@ -2752,6 +2738,42 @@ fn execute_runtime_child(
         ended_by,
         uptime: ended_at.saturating_duration_since(spawned_at),
     })
+}
+
+/// Classifies how a reaped child ended and the instant its uptime stops.
+/// Call it before [`ChildSignalWatch::finish`].
+///
+/// Only an interrupt that arrived before the child was reaped, and before any
+/// deadline fired, decides the outcome. The handler-time flag covers an
+/// interrupt the listener has not recorded yet; then the child's exit is the
+/// latest instant it could have arrived, which is how a graceful child is
+/// scored. Shutdown time after Ctrl-C does not count toward the uptime rule.
+fn classify_reaped_child(
+    supervision: ChildSupervision<'_>,
+    limit: Option<(ChildLimit, Instant)>,
+    limit_reached: bool,
+    status: &io::Result<ExitStatus>,
+    exited_at: Instant,
+) -> (EndedBy, Instant) {
+    let interrupt_posted = supervision.signals.is_some_and(ChildSignalWatch::interrupted);
+    let interrupted_at = supervision
+        .signals
+        .and_then(ChildSignalWatch::interrupted_at)
+        .filter(|at| *at <= exited_at)
+        .or_else(|| interrupt_posted.then_some(exited_at))
+        .filter(|at| limit.is_none_or(|(_, deadline)| *at < deadline));
+    let interrupt_exit = status.as_ref().is_ok_and(|status| is_interrupt_exit(*status));
+    let ended_by = classify_child_end(
+        supervision.limit,
+        limit_reached,
+        interrupted_at.is_some(),
+        interrupt_exit,
+    );
+    let ended_at = match ended_by {
+        EndedBy::Interrupt => interrupted_at.unwrap_or(exited_at),
+        _ => exited_at,
+    };
+    (ended_by, ended_at)
 }
 
 struct ChildWait {
@@ -3031,7 +3053,7 @@ fn request_run_policy_grant(
         || !response.expires_at_unix_nanos.parse::<i64>().is_ok_and(|expiry| expiry > now)
         || !(1..=3600).contains(&response.ttl_seconds)
     {
-        revoke_run_policy_grant_id(context, &response.grant_id);
+        revoke_agent_grant(context, &response.grant_id);
         return Err(typed_cli_error(
             LocketError::GrantRequired,
             "agent returned an invalid policy grant",
@@ -3048,11 +3070,12 @@ fn request_run_policy_grant(
 
 fn revoke_run_policy_grant(context: &RuntimeContext, grant: Option<&RunPolicyGrant>) {
     if let Some(grant) = grant {
-        revoke_run_policy_grant_id(context, &grant.grant_id);
+        revoke_agent_grant(context, &grant.grant_id);
     }
 }
 
-fn revoke_run_policy_grant_id(context: &RuntimeContext, grant_id: &str) {
+/// Revokes an agent grant by id, best effort.
+pub(in crate::commands) fn revoke_agent_grant(context: &RuntimeContext, grant_id: &str) {
     #[cfg(test)]
     if context.agent_data_dir.is_none() {
         return;
@@ -3061,7 +3084,7 @@ fn revoke_run_policy_grant_id(context: &RuntimeContext, grant_id: &str) {
         context,
         locket_agent::AgentMethod::RevokeGrant,
         &serde_json::json!({"grant_id": grant_id}),
-        "revoke policy launch grant",
+        "revoke agent grant",
     );
 }
 

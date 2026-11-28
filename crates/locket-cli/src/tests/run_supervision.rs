@@ -220,6 +220,7 @@ mod unix {
     const SIGNAL_FIXTURE_ROOT: &str = "LOCKET_RUN_SIGNAL_FIXTURE_ROOT";
     const SIGNAL_FIXTURE_VERIFY_FOR: &str = "LOCKET_RUN_SIGNAL_FIXTURE_VERIFY_FOR";
     const SIGNAL_FIXTURE_SCRIPT: &str = "LOCKET_RUN_SIGNAL_FIXTURE_SCRIPT";
+    const SIGNAL_FIXTURE_FAIL_SESSION: &str = "LOCKET_RUN_SIGNAL_FIXTURE_FAIL_SESSION";
 
     /// Runs `locket run serve` in a child test process with supervision
     /// enabled, as the real binary does. The parent test signals it.
@@ -242,6 +243,12 @@ mod unix {
         // cooperative-exit) and go on to run sleep.
         let result = if let Ok(script) = std::env::var(SIGNAL_FIXTURE_SCRIPT) {
             init_with_policy(&context, &script)?;
+            if std::env::var_os(SIGNAL_FIXTURE_FAIL_SESSION).is_some() {
+                locket_store::Store::open(&context.store_path)?.connection().execute_batch(
+                    "CREATE TRIGGER fixture_fail_session BEFORE INSERT ON runtime_sessions
+                     BEGIN SELECT RAISE(ABORT, 'fixture session failure'); END;",
+                )?;
+            }
             locket(&context, &["run", "serve"])
         } else if let Some(verify_for) = std::env::var_os(SIGNAL_FIXTURE_VERIFY_FOR) {
             // A server that ignores SIGINT keeps running past the deadline.
@@ -385,6 +392,28 @@ mod unix {
         assert_eq!(result.status, "FAILED", "{metadata}");
         assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
         assert_eq!(metadata["child_exit"], 0, "{metadata}");
+        assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 15_000), "{metadata}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_insert_failure_after_a_ctrl_c_is_recorded_as_an_interrupt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::commands::exec::child_signals::test_seams::PRE_SPAWN_MARKER;
+        // The Ctrl-C lands just before the spawn, and then recording the
+        // runtime session fails, so Locket kills and reaps the child. The row
+        // is still FAILED with the reason, but scored as the interrupt.
+        let result = run_signal_fixture_with(&FixtureOptions {
+            script: Some("exec /bin/sleep 30"),
+            env: &[(PRE_SPAWN_MARKER, "@root@/armed"), (SIGNAL_FIXTURE_FAIL_SESSION, "1")],
+            signal_when: Some("armed"),
+            ..Default::default()
+        })?;
+        let metadata = &result.metadata;
+        assert!(result.finished_after < Duration::from_secs(10), "{metadata}");
+        assert_eq!(result.status, "FAILED", "{metadata}");
+        assert_eq!(metadata["failure_reason"], "runtime_session_insert_failed", "{metadata}");
+        assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
         assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 15_000), "{metadata}");
         Ok(())
     }
