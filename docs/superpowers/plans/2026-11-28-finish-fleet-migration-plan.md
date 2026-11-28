@@ -128,3 +128,27 @@ Afterwards: `locket doctor --prune-legacy-keychain --dry-run`, then without `--d
 - Health-check verification (D1 option B).
 - Agent-first routing for commands outside the migration path.
 - Moving or deleting any `.env` that isn't part of an `--archive-if-matching` archive.
+
+## Reliability assessment (2026-11-28, after lanes 1–4 merged)
+
+Measured on `main` at `5c0448b4`, before WP7.
+
+- **Line coverage is not the gap.** `cargo llvm-cov` on `locket-platform`, `locket-agent` and `locket-cli` gives 92.9% overall, and 83–94% on every file this release touches. The run doubled as a full-suite pass on merged `main`. The gaps are specific safety branches:
+  - prune refusing to delete a legacy item whose wrapped copy fails to unwrap;
+  - `migrate_one` verify mismatch;
+  - the stale-signal window and exit emulation in `child_signals.rs`.
+  - `scripts/mutation-smoke.sh` covers none of the new decision code (key wrapping, fleet readiness, run supervision).
+- **Existing formal checks pass.** `scripts/formal-check.sh` passes all 12 TLC models and 13 Lean modules, and `scripts/formal-trace-check.sh` passes all 12 trace replays. None of them models the wrapped-key file.
+- **Release blocker found: cross-process lost update in `master-keys.v1.json`.** Every read-modify-write is guarded only by an in-process mutex, while the CLI and the agent both write the file. A 6-process × 40-write test kept 47–52 of 240 entries over 5 runs. Vaults created since 0.3.18 keep their key only in this file, so a lost entry leaves the vault unopenable until it's recovered with its recovery code.
+  - Related, from code: `load_or_create_root_kek` re-mints `root:local-v1` whenever it's missing, even with wrapped entries present, and macOS `set_generic_password` overwrites an existing item. Prune verifies a snapshot and then deletes legacy items outside any cross-process lock.
+  - Fix lane L5: a cross-process file lock, a root-mint guard, prune under the lock, the regression test, and a `key_wrapping` mutation area.
+- **Verdicts:**
+  - **TLA+, one new model (`MasterKeyWrapping`).** Two writer processes plus the root item, legacy items and prune, with the invariant that every created vault key stays loadable. It fits the existing trace harness. It gates prune/WP8 but not 0.3.21.
+  - **Run supervision: no model.** A randomized signal-timing stress test is better value.
+  - **Lean: no new proofs.** Readiness and run scoring are small finite tables, so exhaustive Rust tests plus mutation testing pin the real code rather than a model of it.
+- **Follow-up lane L6 (after WP7):**
+  - exhaustive table tests for `file_ready_by`, `profile_runnable_locally`, the fleet state order, and run scoring;
+  - tests for the `child_signals.rs` stale window;
+  - a signal-timing stress loop;
+  - `fleet_readiness` and `run_supervision` mutation areas;
+  - the `formal/README.md` note on `unlock --all` exceeding the 8-vault cap.
