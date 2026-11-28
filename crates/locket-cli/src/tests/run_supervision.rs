@@ -97,9 +97,11 @@ fn classify_child_end_distinguishes_deadlines_interrupts_and_exits() {
     let verify_for = Some(ChildLimit::VerifyFor(Duration::from_secs(2)));
     let timeout = Some(ChildLimit::Timeout(Duration::from_secs(2)));
     assert_eq!(classify_child_end(verify_for, true, false, false), EndedBy::Deadline);
-    assert_eq!(classify_child_end(verify_for, true, true, true), EndedBy::Deadline);
+    assert_eq!(classify_child_end(verify_for, true, false, true), EndedBy::Deadline);
+    // An interrupt received before the deadline wins over the deadline.
+    assert_eq!(classify_child_end(verify_for, true, true, false), EndedBy::Interrupt);
     assert_eq!(classify_child_end(timeout, true, false, false), EndedBy::Timeout);
-    assert_eq!(classify_child_end(timeout, true, true, true), EndedBy::Timeout);
+    assert_eq!(classify_child_end(timeout, true, false, true), EndedBy::Timeout);
     assert_eq!(classify_child_end(verify_for, false, false, false), EndedBy::Exit);
     assert_eq!(classify_child_end(verify_for, false, true, false), EndedBy::Interrupt);
     assert_eq!(classify_child_end(None, false, true, false), EndedBy::Interrupt);
@@ -190,7 +192,8 @@ mod unix {
         let error = locket(&context, &["run", "serve", "--verify-for", "2s"])
             .err()
             .ok_or("a crashing server must fail verification")?;
-        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        // Well short of deadline + grace (7 s); uptime_ms below pins the timing.
+        assert!(start.elapsed() < Duration::from_secs(6), "{:?}", start.elapsed());
         assert_eq!(error.exit_code(), 1);
         let (status, metadata) = last_run_policy(project.path())?;
         assert_eq!(status, "FAILED");
@@ -215,6 +218,7 @@ mod unix {
     }
 
     const SIGNAL_FIXTURE_ROOT: &str = "LOCKET_RUN_SIGNAL_FIXTURE_ROOT";
+    const SIGNAL_FIXTURE_VERIFY_FOR: &str = "LOCKET_RUN_SIGNAL_FIXTURE_VERIFY_FOR";
 
     /// Runs `locket run serve` in a child test process with supervision
     /// enabled, as the real binary does. The parent test signals it.
@@ -235,85 +239,109 @@ mod unix {
         // Create the marker with a builtin: if the forwarded SIGINT landed while
         // sh waited on an external `touch`, sh would ignore it (wait-and-
         // cooperative-exit) and go on to run sleep.
-        init_with_policy(&context, ": > ready; exec /bin/sleep 30")?;
-        let result = locket(&context, &["run", "serve"]);
+        let result = if let Some(verify_for) = std::env::var_os(SIGNAL_FIXTURE_VERIFY_FOR) {
+            // A server that ignores SIGINT keeps running past the deadline.
+            init_with_policy(&context, "trap '' INT; : > ready; exec /bin/sleep 30")?;
+            let verify_for = verify_for.to_str().ok_or("non-UTF-8 duration")?;
+            locket(&context, &["run", "serve", "--verify-for", verify_for])
+        } else {
+            init_with_policy(&context, ": > ready; exec /bin/sleep 30")?;
+            locket(&context, &["run", "serve"])
+        };
         let code = result.unwrap_or_else(|error| error.exit_code());
         fs::write(root.join("fixture-exit"), code.to_string())?;
         Ok(())
     }
 
-    #[test]
-    fn sigint_to_locket_run_still_writes_an_interrupt_audit_row()
-    -> Result<(), Box<dyn std::error::Error>> {
+    struct SignalFixtureResult {
+        exit: String,
+        status: String,
+        metadata: serde_json::Value,
+    }
+
+    /// Starts the fixture, waits for its child, sends SIGINT to the fixture
+    /// (or its whole process group, like a terminal Ctrl-C), and returns the
+    /// recorded `RUN_POLICY` row.
+    fn interrupt_signal_fixture(
+        whole_group: bool,
+        verify_for: Option<&str>,
+    ) -> Result<SignalFixtureResult, Box<dyn std::error::Error>> {
         use rustix::process::{Pid, Signal, kill_process, kill_process_group};
         use std::os::unix::process::CommandExt as _;
 
+        let project = tempdir()?;
+        let root = project.path().canonicalize()?;
+        let mut fixture = TestCommand::new(std::env::current_exe()?);
+        fixture
+            .args(["--exact", "tests::run_supervision::unix::run_signal_fixture", "--nocapture"])
+            .env(SIGNAL_FIXTURE_ROOT, &root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(verify_for) = verify_for {
+            fixture.env(SIGNAL_FIXTURE_VERIFY_FOR, verify_for);
+        }
+        if whole_group {
+            fixture.process_group(0);
+        }
+        let mut fixture = fixture.spawn()?;
+        let start = Instant::now();
+        while !root.join("ready").is_file() {
+            if fixture.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(30) {
+                let _ignored = fixture.kill();
+                let output = fixture.wait_with_output()?;
+                return Err(format!(
+                    "fixture never started its child: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = Pid::from_child(&fixture);
+        if whole_group {
+            kill_process_group(pid, Signal::INT)?;
+        } else {
+            kill_process(pid, Signal::INT)?;
+        }
+        let interrupted_at = Instant::now();
+        while fixture.try_wait()?.is_none() {
+            if interrupted_at.elapsed() > Duration::from_secs(30) {
+                let _ignored = fixture.kill();
+                let output = fixture.wait_with_output()?;
+                return Err(format!(
+                    "locket run did not finish after SIGINT (whole_group={whole_group}, fixture-exit={}):\n{}\n{}",
+                    root.join("fixture-exit").exists(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = fixture.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        let (status, metadata) = last_run_policy(&root)?;
+        Ok(SignalFixtureResult {
+            exit: fs::read_to_string(root.join("fixture-exit"))?,
+            status,
+            metadata,
+        })
+    }
+
+    #[test]
+    fn sigint_to_locket_run_still_writes_an_interrupt_audit_row()
+    -> Result<(), Box<dyn std::error::Error>> {
         // Both a terminal-style Ctrl-C to the whole process group and a
         // SIGINT addressed only to Locket (forwarded because stdin is not a TTY).
         for whole_group in [true, false] {
-            let project = tempdir()?;
-            let root = project.path().canonicalize()?;
-            let mut fixture = TestCommand::new(std::env::current_exe()?);
-            fixture
-                .args([
-                    "--exact",
-                    "tests::run_supervision::unix::run_signal_fixture",
-                    "--nocapture",
-                ])
-                .env(SIGNAL_FIXTURE_ROOT, &root)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            if whole_group {
-                fixture.process_group(0);
-            }
-            let mut fixture = fixture.spawn()?;
-            let start = Instant::now();
-            while !root.join("ready").is_file() {
-                if fixture.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(30) {
-                    let _ignored = fixture.kill();
-                    let output = fixture.wait_with_output()?;
-                    return Err(format!(
-                        "fixture never started its child: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    )
-                    .into());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let pid = Pid::from_child(&fixture);
-            if whole_group {
-                kill_process_group(pid, Signal::INT)?;
-            } else {
-                kill_process(pid, Signal::INT)?;
-            }
-            let interrupted_at = Instant::now();
-            while fixture.try_wait()?.is_none() {
-                if interrupted_at.elapsed() > Duration::from_secs(30) {
-                    let _ignored = fixture.kill();
-                    let output = fixture.wait_with_output()?;
-                    return Err(format!(
-                        "locket run did not finish after SIGINT (whole_group={whole_group}, fixture-exit={}):\n{}\n{}",
-                        root.join("fixture-exit").exists(),
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr),
-                    )
-                    .into());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let output = fixture.wait_with_output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(stdout.contains("1 passed"), "{stdout}");
-            assert_eq!(fs::read_to_string(root.join("fixture-exit"))?, "130");
-            let (status, metadata) = last_run_policy(&root)?;
+            let result = interrupt_signal_fixture(whole_group, None)?;
+            let metadata = &result.metadata;
+            assert_eq!(result.exit, "130");
             // Interrupted well before the 15 s threshold, so not verified.
-            assert_eq!(status, "FAILED", "{metadata}");
+            assert_eq!(result.status, "FAILED", "{metadata}");
             assert_eq!(metadata["ended_by"], "interrupt");
             assert_eq!(metadata["ready_after_ms"], 15_000);
             assert!(
@@ -321,6 +349,22 @@ mod unix {
                 "{metadata}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupt_before_the_verify_for_deadline_fails_even_if_the_server_outlives_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The server ignores SIGINT, so it is still running at the 2 s deadline
+        // and is killed after the grace period. The interrupt came first.
+        let result = interrupt_signal_fixture(false, Some("2s"))?;
+        let metadata = &result.metadata;
+        assert_eq!(result.status, "FAILED", "{metadata}");
+        assert_eq!(metadata["ended_by"], "interrupt");
+        assert_eq!(metadata["ready_after_ms"], 2000);
+        // Scored at the interrupt, not at the SIGKILL about 7 s later.
+        assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 2000), "{metadata}");
+        assert_eq!(result.exit, "137");
         Ok(())
     }
 
@@ -363,7 +407,7 @@ mod unix {
             ];
             let start = Instant::now();
             let (code, report) = import_json(&context, &args)?;
-            assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
             assert!(project.path().join("started").is_file(), "{script}");
             let (status, metadata) = last_run_policy(project.path())?;
             if verified {

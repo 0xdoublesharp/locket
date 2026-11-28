@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -35,6 +36,7 @@ pub fn enable() {
 }
 
 /// Signals Locket sends or forwards to a supervised child.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildSignal {
     /// `SIGINT`, the terminal interrupt.
@@ -46,6 +48,7 @@ pub enum ChildSignal {
 }
 
 /// Process or process group that receives signals for a supervised child.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SignalTarget {
     /// Child process ID. Also the process group ID when `group` is set.
@@ -86,6 +89,8 @@ struct Slot {
     target: Option<SignalTarget>,
     pending: Vec<ChildSignal>,
     finished: bool,
+    /// When Locket first received `SIGINT` or `SIGTERM` during the run.
+    interrupted_at: Option<Instant>,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -102,6 +107,7 @@ impl WatchState {
         if slot.finished {
             return;
         }
+        slot.interrupted_at.get_or_insert_with(Instant::now);
         self.interrupted.store(true, Ordering::SeqCst);
         // The terminal never sends SIGTERM to the foreground group, so a
         // SIGTERM addressed to Locket is always forwarded. Otherwise
@@ -185,6 +191,15 @@ impl ChildSignalWatch {
     #[must_use]
     pub fn interrupted(&self) -> bool {
         self.state.as_ref().is_some_and(|state| state.interrupted.load(Ordering::SeqCst))
+    }
+
+    /// When Locket first received `SIGINT` or `SIGTERM` during the run. An
+    /// interrupted run is scored by this instant rather than by how long the
+    /// child took to shut down.
+    #[must_use]
+    pub fn interrupted_at(&self) -> Option<Instant> {
+        let state = self.state.as_ref()?;
+        state.slot.lock().unwrap_or_else(PoisonError::into_inner).interrupted_at
     }
 }
 

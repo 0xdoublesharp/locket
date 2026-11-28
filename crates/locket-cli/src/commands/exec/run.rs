@@ -182,7 +182,8 @@ pub fn run_verified(
 
 /// Classifies how a child ended. `limit_reached` means Locket's deadline
 /// fired while the child was still running; `interrupted` means Locket
-/// received `SIGINT` or `SIGTERM` before the child ended; `interrupt_exit`
+/// received `SIGINT` or `SIGTERM` before the child ended and before any
+/// deadline fired, so it wins over the deadline; `interrupt_exit`
 /// means the child exited with 130 or 143 or was killed by `SIGINT` or
 /// `SIGTERM`. A terminal Ctrl-C can end the child before Locket's own
 /// listener has seen the signal, so the child's status counts as well.
@@ -193,9 +194,10 @@ pub const fn classify_child_end(
     interrupt_exit: bool,
 ) -> EndedBy {
     match limit {
+        _ if interrupted => EndedBy::Interrupt,
         Some(ChildLimit::Timeout(_)) if limit_reached => EndedBy::Timeout,
         Some(ChildLimit::VerifyFor(_)) if limit_reached => EndedBy::Deadline,
-        _ if interrupted || interrupt_exit => EndedBy::Interrupt,
+        _ if interrupt_exit => EndedBy::Interrupt,
         _ => EndedBy::Exit,
     }
 }
@@ -2611,7 +2613,7 @@ fn execute_runtime_child(
     let (redactor, broker) = protection
         .map_or((None, None), |protection| (Some(protection.redactor), protection.broker));
     let waited = wait_for_runtime_child(&mut child, child_stdout, redactor, limit, target);
-    let interrupted = supervision.signals.is_some_and(ChildSignalWatch::interrupted);
+    let interrupted_at = supervision.signals.and_then(ChildSignalWatch::interrupted_at);
     if let Some(signals) = supervision.signals {
         signals.finish();
     }
@@ -2625,8 +2627,21 @@ fn execute_runtime_child(
     revoke_run_policy_grant(context, run_policy_grant.as_ref());
     let exit_code = waited.status.as_ref().ok().and_then(ExitStatus::code);
     let interrupt_exit = waited.status.as_ref().is_ok_and(|status| is_interrupt_exit(*status));
-    let ended_by =
-        classify_child_end(supervision.limit, waited.limit_reached, interrupted, interrupt_exit);
+    // Only an interrupt that arrived while the child ran, and before any
+    // deadline fired, decides the outcome.
+    let interrupted_at = interrupted_at
+        .filter(|at| *at <= waited.exited_at && limit.is_none_or(|(_, deadline)| *at < deadline));
+    let ended_by = classify_child_end(
+        supervision.limit,
+        waited.limit_reached,
+        interrupted_at.is_some(),
+        interrupt_exit,
+    );
+    // Shutdown time after Ctrl-C does not count toward the uptime rule.
+    let ended_at = match ended_by {
+        EndedBy::Interrupt => interrupted_at.unwrap_or(waited.exited_at),
+        _ => waited.exited_at,
+    };
     let completion = now_unix_nanos().and_then(|ended_at| {
         Ok(request.store.mark_runtime_session_completed(&session.id, ended_at, exit_code, None)?)
     });
@@ -2645,7 +2660,7 @@ fn execute_runtime_child(
         deferred_error: completion.err().or_else(|| redaction.err().map(CliError::from)),
         run_policy_grant: run_policy_grant.map(|grant| grant.metadata),
         ended_by,
-        uptime: waited.exited_at.saturating_duration_since(spawned_at),
+        uptime: ended_at.saturating_duration_since(spawned_at),
     })
 }
 
