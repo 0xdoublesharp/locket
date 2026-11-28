@@ -52,6 +52,18 @@ pub struct EffectiveSecret {
     pub linked: bool,
 }
 
+/// Why an import that may not overwrite leaves a name alone even though its
+/// target source has no row for it. See [`Store::import_layer_skip`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportLayerSkip {
+    /// The name resolves through an active `@shared` link; a local row would
+    /// shadow the link.
+    Linked,
+    /// A source that outranks the target holds the name, so the new row
+    /// would be shadowed and never served.
+    Shadowed,
+}
+
 /// Reverse-lookup consumer row describing a project using a `@shared` secret.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SharedSecretUsageRecord {
@@ -462,6 +474,73 @@ impl Store {
             }
             (local, _) => local.map(|secret| EffectiveSecret { secret, linked: false }),
         })
+    }
+
+    /// The secret that `name` resolves to over a row of `source`: the active
+    /// row of another source, or the active `@shared` link, with the highest
+    /// precedence, when it outranks `source`. `None` means a `source` row is
+    /// what runtime serves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when `SQLite` cannot query the rows.
+    pub fn shadowing_secret(
+        &self,
+        project_id: &str,
+        profile_id: &str,
+        name: &str,
+        source: &str,
+    ) -> Result<Option<EffectiveSecret>, StoreError> {
+        let rank = source_precedence(source);
+        let local = self
+            .list_secrets_by_name(project_id, profile_id, name)?
+            .into_iter()
+            .filter(|secret| secret.state == "active" && secret.source != source)
+            .max_by_key(|secret| source_precedence(&secret.source))
+            .filter(|secret| source_precedence(&secret.source) > rank);
+        let link = if source_precedence("shared-link") > rank {
+            self.resolve_active_secret_link(project_id, profile_id, name)?
+        } else {
+            None
+        };
+        Ok(match (local, link) {
+            (Some(local), Some(link))
+                if source_precedence("shared-link") > source_precedence(&local.source) =>
+            {
+                Some(EffectiveSecret { secret: link.target_secret, linked: true })
+            }
+            (None, Some(link)) => Some(EffectiveSecret { secret: link.target_secret, linked: true }),
+            (local, _) => local.map(|secret| EffectiveSecret { secret, linked: false }),
+        })
+    }
+
+    /// Whether an import that may not overwrite must skip `name` when its
+    /// target `source` has no row for it (a name the target source already
+    /// holds is always skipped). It skips a name that resolves through an
+    /// active `@shared` link, and a name a higher-precedence source holds,
+    /// since that write would be shadowed. Otherwise it writes, so an import
+    /// into a higher-precedence source layers over a lower one. Both import
+    /// paths, the CLI's and the agent's, decide with this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when `SQLite` cannot query the rows.
+    pub fn import_layer_skip(
+        &self,
+        project_id: &str,
+        profile_id: &str,
+        name: &str,
+        source: &str,
+    ) -> Result<Option<ImportLayerSkip>, StoreError> {
+        if self
+            .resolve_effective_secret(project_id, profile_id, name)?
+            .is_some_and(|effective| effective.linked)
+        {
+            return Ok(Some(ImportLayerSkip::Linked));
+        }
+        Ok(self
+            .shadowing_secret(project_id, profile_id, name, source)?
+            .map(|_| ImportLayerSkip::Shadowed))
     }
 
     /// Lists all active links in a consuming profile paired with their active target secrets.

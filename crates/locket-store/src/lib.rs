@@ -48,7 +48,7 @@ pub use runtime_session::{
 pub use schema::SCHEMA_VERSION;
 pub use secret::{
     DiscoveredSecretRecord, DuplicateSecretMemberRecord, DuplicateValueGroupRecord,
-    EffectiveSecret, ResolvedSecretLink, SecretBlobRecord, SecretCopyTarget, SecretDiscoveryFilter,
+    EffectiveSecret, ImportLayerSkip, ResolvedSecretLink, SecretBlobRecord, SecretCopyTarget, SecretDiscoveryFilter,
     SecretExpirationNotice, SecretExpiryPolicy, SecretExpiryStatus, SecretFingerprintRecord,
     SecretInitialMetadata, SecretLinkRecord, SecretMetadataRecord, SecretMetadataUpdate,
     SecretMutableMetadata, SecretRecord, SecretTransferAudit, SecretVersionRecord,

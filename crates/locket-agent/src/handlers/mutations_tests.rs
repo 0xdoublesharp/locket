@@ -2841,22 +2841,26 @@ async fn dotenv_import_skips_and_verifies_against_the_effective_value_under_sour
     assert!(shadowed.get("imported_names").is_none());
     assert!(store.get_active_secret(PROJECT, PROFILE, "BAR", "user-local")?.is_none());
 
-    // Only team-managed: a plain import does not create a user-local override.
+    // Only team-managed: a user-local import layers over it, and that row is
+    // what runtime serves and a later import compares with.
     set_link_fixture_value(&state, &scope, "BAZ", "team-managed", "team-baz").await;
-    let plain = fixture.import("BAZ=override-baz\n", false);
+    let mut plain = fixture.import("BAZ=override-baz\n", false);
+    plain.source = Some("user-local".into());
     let team = success(import_with_fresh_grant(&fixture, &state, &plain).await);
-    assert_eq!(team["skipped_names"], json!(["BAZ"]));
-    assert!(team.get("skipped_linked_names").is_none());
-    assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_none());
+    assert_eq!(team["imported_names"], json!(["BAZ"]));
+    assert!(team.get("skipped_names").is_none());
+    assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_some());
     let matching =
-        success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=team-baz\n")).await);
+        success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=override-baz\n")).await);
     assert_eq!(matching["verified_matching_names"], json!(["BAZ"]));
+    let stale = success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=team-baz\n")).await);
+    assert_eq!(stale["mismatched_names"], json!(["BAZ"]));
 
-    // `--overwrite` still writes the import source.
-    let mut overwrite = fixture.import("BAZ=override-baz\n", true);
+    // `--overwrite` rotates the import source.
+    let mut overwrite = fixture.import("BAZ=override-baz-2\n", true);
     overwrite.source = Some("user-local".into());
     let written = success(import_with_fresh_grant(&fixture, &state, &overwrite).await);
-    assert_eq!(written["imported_names"], json!(["BAZ"]));
+    assert_eq!(written["overwritten_names"], json!(["BAZ"]));
     assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_some());
     Ok(())
 }

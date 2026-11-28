@@ -1430,12 +1430,21 @@ fn plan_import_entry<'a>(
             Err(failure("SecretDeleted", "an imported name has a deleted source"))
         }
         Some(_) if !request.overwrite => Ok(ImportEntryAction::Skip),
-        // A name that already has a value from any source, including an
-        // `@shared` link, is skipped: a new row could shadow or override it.
+        // A request that omits its source never writes beside another
+        // source's row (the write would refuse it), so it skips the name.
+        None if !request.overwrite
+            && request.source.is_none()
+            && !store.list_secrets_by_name(project_id, profile_id, name)?.is_empty() =>
+        {
+            Ok(ImportEntryAction::Skip)
+        }
+        // A name an `@shared` link serves, or that a higher-precedence source
+        // holds, is skipped; layering over a lower source writes. The CLI's
+        // local import decides with the same store rule.
         None if !request.overwrite => {
-            match store.resolve_effective_secret(project_id, profile_id, name)? {
-                Some(effective) if effective.linked => Ok(ImportEntryAction::SkipLinked),
-                Some(_) => Ok(ImportEntryAction::Skip),
+            match store.import_layer_skip(project_id, profile_id, name, source_name)? {
+                Some(locket_store::ImportLayerSkip::Linked) => Ok(ImportEntryAction::SkipLinked),
+                Some(locket_store::ImportLayerSkip::Shadowed) => Ok(ImportEntryAction::Skip),
                 None => Ok(ImportEntryAction::Write { rotate: false }),
             }
         }

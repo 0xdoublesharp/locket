@@ -686,3 +686,89 @@ fn protected_writes_refuse_an_agent_endpoint_that_does_not_answer()
     assert!(store.get_profile_by_name(project_id.as_str(), "staging")?.is_none());
     Ok(())
 }
+
+/// Whether `dev` holds an active `name` row for `source`.
+fn dev_has_source_row(
+    fixture: &Fixture,
+    name: &str,
+    source: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let store = crate::open_store(&fixture.local)?;
+    let project_id = crate::require_project(&fixture.local)?.config.project_id;
+    let dev = store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("dev")?;
+    Ok(store.get_active_secret(project_id.as_str(), &dev.id, name, source)?.is_some())
+}
+
+/// Runs `args` and parses its JSON report, checking it exits 0.
+fn run_json(
+    context: &RuntimeContext,
+    args: &[&str],
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let (code, output) = run(context, args)?;
+    assert_eq!(code, 0, "{output}");
+    Ok(serde_json::from_str(&output)?)
+}
+
+/// Runs `flow` with the local context, or with an unlocked fixture agent's
+/// context while the keychain refuses, and checks the agent path read no key.
+fn with_route(
+    fixture: &Fixture,
+    through_agent: bool,
+    flow: impl FnOnce(&RuntimeContext) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !through_agent {
+        return flow(&fixture.local);
+    }
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    FixtureAgent::unlock(&fixture.agent_context)?;
+    fixture.keys.start_refusing();
+    let result = flow(&fixture.agent_context);
+    let loads = fixture.keys.loads();
+    agent.stop()?;
+    result?;
+    assert_eq!(loads, 0, "the agent path must not read the keychain");
+    Ok(())
+}
+
+#[test]
+fn import_layers_into_a_higher_source_and_skips_a_shadowed_or_existing_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    for through_agent in [false, true] {
+        let fixture = fixture()?;
+        for (name, source, value) in [
+            ("LAYERED", crate::SecretSourceArg::UserLocal, "layer-user-local-fixture"),
+            ("SHADOWED", crate::SecretSourceArg::MachineLocal, "layer-machine-local-fixture"),
+        ] {
+            crate::set_secret_value(
+                &fixture.local,
+                &test_secret_write_args_for_source(name, source),
+                value,
+                "manual",
+                1000,
+            )?;
+        }
+        fs::write(fixture.project.path().join(".env.local"), "LAYERED=layer-new-fixture\n")?;
+        fs::write(
+            fixture.project.path().join(".env"),
+            "SHADOWED=layer-shadowed-fixture\nLAYERED=layer-other-fixture\n",
+        )?;
+        with_route(&fixture, through_agent, |context| {
+            // A machine-local import over a user-local value is intended layering.
+            let report = run_json(
+                context,
+                &["import", ".env.local", "--source", "machine-local", "--keep", "--json"],
+            )?;
+            assert_eq!(report["imported_names"], serde_json::json!(["LAYERED"]), "{report}");
+            // A user-local import under a machine-local value would be
+            // shadowed, and a name the target source already holds is kept.
+            let report = run_json(context, &["import", ".env", "--keep", "--json"])?;
+            assert_eq!(report["imported"], 0, "{report}");
+            assert_eq!(report["skipped_names"], serde_json::json!(["LAYERED", "SHADOWED"]));
+            Ok(())
+        })?;
+        assert!(dev_has_source_row(&fixture, "LAYERED", "machine-local")?);
+        assert!(dev_has_source_row(&fixture, "LAYERED", "user-local")?);
+        assert!(!dev_has_source_row(&fixture, "SHADOWED", "user-local")?);
+    }
+    Ok(())
+}

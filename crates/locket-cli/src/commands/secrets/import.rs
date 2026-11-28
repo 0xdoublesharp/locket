@@ -1936,12 +1936,12 @@ impl<'a> ImportPlanner<'a> {
                     ImportAction::Overwrite(Box::new(secret))
                 }
                 (None, Some(_)) => ImportAction::Skip,
-                // A name with a value from any source, including an `@shared`
-                // link, is skipped: a new row could shadow or override it.
+                // A name an `@shared` link serves, or that a higher-precedence
+                // source holds, is skipped; layering over a lower source writes.
                 (None, None)
                     if !self.options.overwrite
                         && store
-                            .resolve_effective_secret(project_id, profile_id, name)?
+                            .import_layer_skip(project_id, profile_id, name, self.source)?
                             .is_some() =>
                 {
                     ImportAction::Skip

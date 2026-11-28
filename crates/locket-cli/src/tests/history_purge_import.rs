@@ -1734,13 +1734,10 @@ fn import_archive_if_matching_checks_the_machine_local_winner()
 }
 
 #[test]
-fn import_skips_names_another_source_already_resolves_and_archives_on_the_effective_value()
+fn import_skips_names_a_higher_source_already_resolves_and_archives_on_the_effective_value()
 -> Result<(), Box<dyn std::error::Error>> {
-    let canaries = ["effective-live-fixture", "effective-stale-fixture", "effective-team-fixture"];
-    for (source, live) in [
-        (crate::SecretSourceArg::MachineLocal, canaries[0]),
-        (crate::SecretSourceArg::TeamManaged, canaries[2]),
-    ] {
+    let canaries = ["effective-live-fixture", "effective-stale-fixture"];
+    for (source, live) in [(crate::SecretSourceArg::MachineLocal, canaries[0])] {
         let project = tempdir()?;
         let context = test_context(&project);
         let env = project.path().join(".env");
@@ -1790,6 +1787,38 @@ fn import_skips_names_another_source_already_resolves_and_archives_on_the_effect
         assert_eq!(report["delete_env"], "archived", "{report}");
         assert!(!env.exists());
     }
+    Ok(())
+}
+
+#[test]
+fn a_user_local_import_layers_over_a_team_managed_value_and_archives()
+-> Result<(), Box<dyn std::error::Error>> {
+    let canaries = ["layer-team-fixture", "layer-user-fixture"];
+    let project = tempdir()?;
+    let context = test_context(&project);
+    let env = project.path().join(".env");
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &canaries)?;
+    crate::set_secret_value(
+        &context,
+        &test_secret_write_args_for_source("TOKEN", crate::SecretSourceArg::TeamManaged),
+        canaries[0],
+        "manual",
+        1000,
+    )?;
+    // user-local outranks team-managed, so the import writes and runtime
+    // serves the imported value: the archive may go ahead.
+    fs::write(&env, format!("TOKEN={}\n", canaries[1]))?;
+    let args = ["import", ".env", "--archive", "backups", "--archive-if-matching", "--json"];
+    let (code, report) = run_env_json(&context, &args, &canaries)?;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["imported_names"], serde_json::json!(["TOKEN"]), "{report}");
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert!(!env.exists());
+    let store = crate::open_store(&context)?;
+    let project_id = store.list_projects()?.first().ok_or("project")?.id.clone();
+    let profile = store.list_profiles(&project_id)?.first().ok_or("profile")?.id.clone();
+    assert!(store.get_active_secret(&project_id, &profile, "TOKEN", "user-local")?.is_some());
+    assert!(store.get_active_secret(&project_id, &profile, "TOKEN", "team-managed")?.is_some());
     Ok(())
 }
 
