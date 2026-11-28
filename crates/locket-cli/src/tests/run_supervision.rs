@@ -263,6 +263,8 @@ mod unix {
         metadata: serde_json::Value,
         /// Time from the SIGINT until the fixture exited.
         finished_after: Duration,
+        /// `RUN_POLICY` rows the run wrote.
+        rows: i64,
     }
 
     /// How the fixture runs and when the parent signals it.
@@ -360,12 +362,70 @@ mod unix {
         assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
         assert!(stdout.contains("1 passed"), "{stdout}");
         let (status, metadata) = last_run_policy(&root)?;
+        let rows = locket_store::Store::open(root.join("store.db"))?.connection().query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY'",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(SignalFixtureResult {
             exit: fs::read_to_string(root.join("fixture-exit"))?,
             status,
             metadata,
             finished_after,
+            rows,
         })
+    }
+
+    /// One `RunSupervisionTrace` replay: init, child up, then the interrupt and
+    /// the recorded `RUN_POLICY` row. Metadata only.
+    fn run_supervision_trace(whole_group: bool, result: &SignalFixtureResult) -> String {
+        let tla_bool = |value: bool| if value { "TRUE" } else { "FALSE" };
+        let observed = |rows: i64, status: &str, ended_by: &str, flags: [bool; 3]| {
+            let [uptime_met, child_alive, exited] = flags.map(tla_bool);
+            format!(
+                "[rows |-> {rows}, status |-> {status:?}, endedBy |-> {ended_by:?}, \
+                 uptimeMet |-> {uptime_met}, childAlive |-> {child_alive}, exited |-> {exited}]"
+            )
+        };
+        let metadata = &result.metadata;
+        let ended_by = metadata["ended_by"].as_str().unwrap_or("none");
+        let uptime_met = metadata["uptime_ms"]
+            .as_u64()
+            .zip(metadata["ready_after_ms"].as_u64())
+            .is_some_and(|(uptime, ready_after)| uptime >= ready_after);
+        let mode = r#"[tty |-> FALSE, verifyFor |-> FALSE, behavior |-> "default"]"#;
+        let rows = [
+            format!(
+                r#"[action |-> "init", input |-> {mode}, state |-> {}]"#,
+                observed(0, "none", "none", [false, false, false])
+            ),
+            format!(
+                r#"[action |-> "spawn", input |-> <<>>, state |-> {}]"#,
+                observed(0, "none", "none", [false, true, false])
+            ),
+            format!(
+                r#"[action |-> "interrupt", input |-> <<{}>>, state |-> {}]"#,
+                tla_bool(whole_group),
+                observed(result.rows, &result.status, ended_by, [uptime_met, false, true])
+            ),
+        ];
+        rows.join(",\n    ")
+    }
+
+    /// Writes `RunSupervisionTraceData.tla` for `scripts/formal-trace-check.sh`
+    /// when `LOCKET_TLA_TRACE_DIR` is set.
+    fn emit_run_supervision_trace(group: &str, locket_only: &str) -> std::io::Result<()> {
+        let Some(dir) = std::env::var_os("LOCKET_TLA_TRACE_DIR").map(PathBuf::from) else {
+            return Ok(());
+        };
+        fs::create_dir_all(&dir)?;
+        let data = format!(
+            "---- MODULE RunSupervisionTraceData ----\nEXTENDS Sequences\n\n\
+             RecordedTrace == <<\n    {group}\n>>\n\
+             RejectedTrace == <<\n    {locket_only}\n>>\n\
+             Trace == RecordedTrace\n====\n"
+        );
+        fs::write(dir.join("RunSupervisionTraceData.tla"), data)
     }
 
     #[test]
@@ -426,9 +486,12 @@ mod unix {
     -> Result<(), Box<dyn std::error::Error>> {
         // Both a terminal-style Ctrl-C to the whole process group and a
         // SIGINT addressed only to Locket (forwarded because stdin is not a TTY).
+        let mut traces = Vec::new();
         for whole_group in [true, false] {
             let result = interrupt_signal_fixture(whole_group, None)?;
+            traces.push(run_supervision_trace(whole_group, &result));
             let metadata = &result.metadata;
+            assert_eq!(result.rows, 1, "{metadata}");
             assert_eq!(result.exit, "130");
             // Interrupted well before the 15 s threshold, so not verified.
             assert_eq!(result.status, "FAILED", "{metadata}");
@@ -439,6 +502,7 @@ mod unix {
                 "{metadata}"
             );
         }
+        emit_run_supervision_trace(&traces[0], &traces[1])?;
         Ok(())
     }
 
