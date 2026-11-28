@@ -4,7 +4,8 @@
 \* (docs/superpowers/plans/2026-11-28-finish-fleet-migration-plan.md, WP7 and
 \* D1-D7; crates/locket-cli/src/commands/fleet/{migrate,setup,verify,archive}.rs
 \* and the archive path in commands/secrets/import.rs, as fixed on
-\* t3/fix-run-audit-races at a61a4129).
+\* t3/fix-run-audit-races at a61a4129, plus the compensating ENV_ARCHIVE
+\* rollback row merged for 0.3.21).
 \* `keychain migrate` and `unlock --all` are one abstract step that succeeds or
 \* is declined. Each standalone verb behaves as its step in the chain.
 \*

@@ -384,6 +384,14 @@ for the same rollback guarantee.
   [Run executor](../crates/locket-cli/src/commands/exec/run.rs),
   [signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs),
   and [run audit](../crates/locket-cli/src/commands/exec/run_audit.rs)
+- **Default profile with a deployed name (fixed).** `profile_runnable_locally`
+  checked the deployed names (`prod`, `production`, `staging`, `stage`) before
+  the default profile, so a project whose default profile was named `prod` had
+  its default-profile files marked ready on key names alone, with no verified
+  run. The default profile is what `locket run` uses, so it is now checked first
+  and is always runnable. `default_profile_ready_only_by_verified_run` holds
+  without a naming hypothesis, and `profileRunnableVector` pins the new order.
+  [Fleet status](../crates/locket-cli/src/commands/project/status.rs)
 - **Archive rows and fleet setup (fixed).** The env file used to be
   moved before a best-effort `ENV_ARCHIVE` append, so a moved file could lack
   its row. `finalize_archive_action` now copies the source, appends the row,
