@@ -892,7 +892,7 @@ fn run_does_not_leave_runtime_sessions_after_spawn_or_registration_failure()
         vec!["locket", "init", "--name", "app", "--no-device", "--no-passkey"],
         vec!["locket", "set", "RUNTIME_TOKEN"],
         vec!["locket", "policy", "add", "missing-program", "--", "locket-missing-runtime-fixture"],
-        vec!["locket", "policy", "add", "register-fails", "--", test_true()],
+        vec!["locket", "policy", "add", "register-fails", "--", "/bin/sh", "-c", "sleep 30"],
         vec!["locket", "policy", "require", "missing-program", "RUNTIME_TOKEN"],
         vec!["locket", "policy", "require", "register-fails", "RUNTIME_TOKEN"],
     ] {
@@ -919,16 +919,101 @@ fn run_does_not_leave_runtime_sessions_after_spawn_or_registration_failure()
         "CREATE TRIGGER fixture_fail_registration BEFORE INSERT ON runtime_sessions
          BEGIN SELECT RAISE(ABORT, 'fixture registration failed'); END;",
     )?;
+    let started = std::time::Instant::now();
     let result = run_with_context(
         Cli::try_parse_from(["locket", "run", "register-fails"])?,
         &context,
         &mut output,
     );
+    // The child was stopped and reaped instead of being waited out.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
     let error = result.err().ok_or("registration failure was ignored")?;
     assert!(error.to_string().contains("fixture registration failed"));
     assert!(!error.to_string().contains("runtime-synthetic-canary"));
     assert!(!String::from_utf8(output)?.contains("runtime-synthetic-canary"));
     assert_eq!(session_count()?, 0);
+    // The spawned child still leaves exactly one row, FAILED with the reason.
+    let mut rows = store.connection().prepare(
+        "SELECT status, metadata_json FROM audit_log WHERE action = 'RUN_POLICY'
+         AND json_extract(metadata_json, '$.policy') = 'register-fails'",
+    )?;
+    let rows = rows
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "FAILED");
+    let metadata: serde_json::Value = serde_json::from_str(&rows[0].1)?;
+    assert_eq!(metadata["failure_reason"], "runtime_session_insert_failed");
+    assert_eq!(metadata["ended_by"], "exit");
+    assert!(!rows[0].1.contains("runtime-synthetic-canary"));
+    Ok(())
+}
+
+#[test]
+fn run_is_refused_before_spawn_when_its_project_row_is_missing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let marker = directory.path().join("spawned");
+    let script = format!("touch '{}'", marker.display());
+    for args in [
+        vec!["locket", "init", "--name", "app", "--no-device", "--no-passkey"],
+        vec!["locket", "policy", "add", "touch", "--", "/bin/sh", "-c", script.as_str()],
+    ] {
+        run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())?;
+    }
+    // Drop only the project row, as a damaged store might; the trusted root
+    // and profile rows stay behind.
+    crate::open_store(&context)?
+        .connection()
+        .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM projects;")?;
+    let result =
+        run_with_context(Cli::try_parse_from(["locket", "run", "touch"])?, &context, &mut Vec::new());
+    assert!(result.is_err(), "a run with no project row to audit was launched");
+    assert!(!marker.exists(), "the child was spawned without a project row to audit");
+    // Earlier project lookups refuse this run too, so check the audit
+    // capability itself: it will not hand out a writer with no row to write.
+    let store = crate::open_store(&context)?;
+    let resolved = crate::require_project(&context)?;
+    let profile = locket_store::ProfileRecord {
+        id: "lk_prof_fixture".to_owned(),
+        project_id: resolved.config.project_id.to_string(),
+        name: "default".to_owned(),
+        dangerous: false,
+        created_at: 0,
+    };
+    let writer = crate::commands::exec::run_audit::RunAuditWriter::acquire(
+        &context, &store, &resolved, &profile, "touch", false,
+    );
+    assert!(writer.is_err(), "an unregistered project got a RUN_POLICY writer");
+    Ok(())
+}
+
+#[test]
+fn run_is_refused_before_spawn_when_its_audit_key_will_not_load()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let keys = Arc::new(super::agent_fixture::RefusingKeyStore::default());
+    let context = test_context_with_key_store(&directory, keys.clone());
+    let marker = directory.path().join("spawned");
+    let script = format!("touch '{}'", marker.display());
+    for args in [
+        vec!["locket", "init", "--name", "app", "--no-device", "--no-passkey"],
+        vec!["locket", "policy", "add", "touch", "--", "/bin/sh", "-c", script.as_str()],
+    ] {
+        run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())?;
+    }
+    keys.start_refusing();
+    let result =
+        run_with_context(Cli::try_parse_from(["locket", "run", "touch"])?, &context, &mut Vec::new());
+    assert!(result.is_err(), "a run that cannot write its audit row was launched");
+    assert!(!marker.exists(), "the child was spawned before the audit key was checked");
+    let rows: i64 = crate::open_store(&context)?.connection().query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, 0);
     Ok(())
 }
 

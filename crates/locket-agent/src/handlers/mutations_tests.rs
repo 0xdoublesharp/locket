@@ -2328,6 +2328,7 @@ fn run_audit_fields(policy: &str) -> RunPolicyAudit {
             ready_after_ms: None,
         }),
         grant: None,
+        failure_reason: None,
     }
 }
 

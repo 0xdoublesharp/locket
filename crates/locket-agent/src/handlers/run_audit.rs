@@ -226,6 +226,10 @@ pub struct RunPolicyAudit {
     pub run_end: Option<RunEndAuditFields>,
     /// Launch grant metadata.
     pub grant: Option<RunGrantAudit>,
+    /// Why Locket's own bookkeeping failed the run, such as
+    /// `runtime_session_insert_failed`. Such a run is always `FAILED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 impl RunPolicyAudit {
@@ -265,6 +269,9 @@ impl RunPolicyAudit {
             metadata["ended_by"] = json!(run_end.ended_by);
             metadata["uptime_ms"] = json!(run_end.uptime_ms);
             metadata["ready_after_ms"] = json!(run_end.ready_after_ms);
+        }
+        if let Some(reason) = &self.failure_reason {
+            metadata["failure_reason"] = json!(reason);
         }
         if let Some(grant) = &self.grant
             && let Some(object) = metadata.as_object_mut()
@@ -315,6 +322,8 @@ impl RunPolicyAudit {
             && secrets_ok
             && grant_ok
             && self.confirmation_source.as_deref().is_none_or(label_ok)
+            && self.failure_reason.as_deref().is_none_or(label_ok)
+            && (self.failure_reason.is_none() || self.status == RunPolicyAuditStatus::Failed)
         {
             Ok(())
         } else {

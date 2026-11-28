@@ -102,9 +102,11 @@ struct RunPolicyGrant {
 pub struct RuntimeExecutionOutcome {
     /// Child exit status, or the error from waiting for it.
     status: io::Result<ExitStatus>,
-    /// Failure after the child ran (session bookkeeping or output redaction).
-    /// Reported only after the run's audit row is written.
+    /// Failure after the child spawned (session bookkeeping or output
+    /// redaction). Reported only after the run's audit row is written.
     deferred_error: Option<CliError>,
+    /// Audit slug for `deferred_error`. A run with one is never verified.
+    failure_reason: Option<&'static str>,
     /// Metadata-only grant fields when a policy run issued a live grant.
     pub run_policy_grant: Option<RunPolicyGrantMetadata>,
     ended_by: EndedBy,
@@ -118,7 +120,8 @@ impl RuntimeExecutionOutcome {
 
     /// Whether the run counts as verified under the uptime rule.
     fn verified(&self, ready_after: Option<Duration>) -> bool {
-        self.status.as_ref().is_ok_and(|status| {
+        self.failure_reason.is_none()
+            && self.status.as_ref().is_ok_and(|status| {
             run_verified(self.ended_by, status.success(), self.uptime, ready_after)
         })
     }
@@ -714,6 +717,7 @@ fn run_policy_status(
     let protection = RunProtection::configure(run_args, &mut prepared_policy, redaction)?;
     // Acquire the audit capability before the spawn: a run may outlive the
     // agent unlock, and a keychain read after it ends could prompt or fail.
+    // A run that could not record its row is refused here, before the spawn.
     let audit_writer = super::run_audit::RunAuditWriter::acquire(
         context,
         &store,
@@ -721,7 +725,7 @@ fn run_policy_status(
         &profile,
         &policy.name,
         prepared_policy.agent_unlocked,
-    );
+    )?;
     let supervision = ChildSupervision { limit: mode.limit, signals: None };
     // Catch Ctrl-C only once the child is about to start, so prompts above
     // still end Locket. The watch lives until the audit row is written.
@@ -770,6 +774,7 @@ fn run_policy_status(
         run_policy_grant: outcome.run_policy_grant.as_ref(),
         insecure_argv,
         run_end: Some(&run_end),
+        failure_reason: outcome.failure_reason,
     });
     let audit = audit_writer.write(context, &mut store, resolved, &profile, &fields);
     drop(signals);
@@ -2653,14 +2658,24 @@ fn execute_runtime_child(
         completion_audit_sequence: None,
     };
 
+    // The child exists, so its run must still leave a RUN_POLICY row: stop
+    // and reap it, then report the failure through the outcome.
     if let Err(error) = request.store.insert_runtime_session(&session) {
         revoke_run_policy_grant(context, run_policy_grant.as_ref());
         kill_runtime_child(&mut child, target);
-        let _ignored = child.wait();
+        let status = child.wait();
+        let exited_at = Instant::now();
         if let Some(signals) = supervision.signals {
             signals.finish();
         }
-        return Err(error.into());
+        return Ok(RuntimeExecutionOutcome {
+            status,
+            deferred_error: Some(error.into()),
+            failure_reason: Some("runtime_session_insert_failed"),
+            run_policy_grant: run_policy_grant.map(|grant| grant.metadata),
+            ended_by: EndedBy::Exit,
+            uptime: exited_at.saturating_duration_since(spawned_at),
+        });
     }
 
     let (redactor, broker) = protection
@@ -2708,9 +2723,15 @@ fn execute_runtime_child(
         let _ignored =
             writeln!(io::stderr(), "warning: Locket blocked {blocked} egress request(s)");
     }
+    let (deferred_error, failure_reason) = match (completion, redaction) {
+        (Err(error), _) => (Some(error), Some("runtime_session_completion_failed")),
+        (Ok(_), Err(error)) => (Some(error.into()), Some("output_redaction_failed")),
+        (Ok(_), Ok(())) => (None, None),
+    };
     Ok(RuntimeExecutionOutcome {
         status: waited.status,
-        deferred_error: completion.err().or_else(|| redaction.err().map(CliError::from)),
+        deferred_error,
+        failure_reason,
         run_policy_grant: run_policy_grant.map(|grant| grant.metadata),
         ended_by,
         uptime: ended_at.saturating_duration_since(spawned_at),

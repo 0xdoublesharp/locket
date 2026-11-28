@@ -12,22 +12,24 @@ use zeroize::Zeroizing;
 
 use crate::commands::exec::run::agent_invoke;
 use crate::runtime::RuntimeContext;
-use crate::runtime::error::CliError;
+use crate::runtime::error::{CliError, project_not_found_error};
 use crate::{ResolvedProject, load_project_key, now_unix_nanos};
 
 /// Pre-spawn capability to append one `RUN_POLICY` row.
 pub enum RunAuditWriter {
-    /// The project is not registered in this store; nothing is audited.
-    Unregistered,
     /// The agent reserved the row and holds the audit key.
     Agent { reservation_id: String, binding: locket_agent::GrantBinding },
-    /// The audit key was loaded locally before the spawn, or loading failed.
-    Local(Result<Zeroizing<KeyBytes>, CliError>),
+    /// The audit key was loaded locally before the spawn.
+    Local(Zeroizing<KeyBytes>),
 }
 
 impl RunAuditWriter {
     /// Acquires the audit capability for a run of `policy_name` under `profile`.
     /// `agent_unlocked` is the run's single agent probe.
+    ///
+    /// Every spawned child must leave exactly one row, so a run that could not
+    /// write one (an unregistered project, an audit key that will not load) is
+    /// refused here, before the spawn.
     pub fn acquire(
         context: &RuntimeContext,
         store: &Store,
@@ -35,19 +37,17 @@ impl RunAuditWriter {
         profile: &ProfileRecord,
         policy_name: &str,
         agent_unlocked: bool,
-    ) -> Self {
+    ) -> Result<Self, CliError> {
         let project_id = resolved.config.project_id.as_str();
-        match store.get_project(project_id) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Self::Unregistered,
-            Err(error) => return Self::Local(Err(error.into())),
+        if store.get_project(project_id)?.is_none() {
+            return Err(project_not_found_error());
         }
         if agent_unlocked
             && let Ok(writer) = reserve_via_agent(context, resolved, profile, policy_name)
         {
-            return writer;
+            return Ok(writer);
         }
-        Self::Local(load_project_key(context, store, project_id, KeyPurpose::Audit))
+        Ok(Self::Local(load_project_key(context, store, project_id, KeyPurpose::Audit)?))
     }
 
     /// Appends the row. Consumes the reservation or local key.
@@ -60,7 +60,6 @@ impl RunAuditWriter {
         audit: &locket_agent::RunPolicyAudit,
     ) -> Result<(), CliError> {
         match self {
-            Self::Unregistered => Ok(()),
             Self::Agent { reservation_id, binding } => {
                 let request = locket_agent::RecordRunPolicyRequest {
                     reservation_id,
@@ -84,13 +83,12 @@ impl RunAuditWriter {
                             resolved.config.project_id.as_str(),
                             KeyPurpose::Audit,
                         )
-                        .map_err(|_| error);
+                        .map_err(|_| error)?;
                         Self::Local(key).write(context, store, resolved, profile, audit)
                     }
                 }
             }
             Self::Local(audit_key) => {
-                let audit_key = audit_key?;
                 let metadata = audit.metadata_json();
                 store.append_audit(
                     audit_key.as_ref(),
