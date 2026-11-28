@@ -370,6 +370,437 @@ mod listener {
             watch.receive(signal);
         }
     }
+
+    /// The listener's stale-signal window and default-action emulation.
+    ///
+    /// `dispatch` may call `process::exit`, and the listener's handler stays
+    /// installed for the life of the process, so every case runs in a
+    /// re-executed copy of the test binary. Nothing here touches the main test
+    /// process's signal handling.
+    #[cfg(test)]
+    mod tests {
+        use super::super::{ChildSignal, SignalTarget, Slot, WatchState, send_signal};
+        use super::{
+            Instant, LAST_RELEASE, PoisonError, STALE_SIGNAL_WINDOW, WATCHES, dispatch,
+            ensure_running, register, unregister,
+        };
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        const FIXTURE_CASE: &str = "LOCKET_CHILD_SIGNALS_FIXTURE_CASE";
+        const FIXTURE_DIR: &str = "LOCKET_CHILD_SIGNALS_FIXTURE_DIR";
+        /// Written by the fixture once a case has returned instead of exiting.
+        const SURVIVED: &str = "survived";
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+        fn watch_state(forward_interrupt: bool) -> Arc<WatchState> {
+            Arc::new(WatchState {
+                interrupted: AtomicBool::new(false),
+                forward_interrupt,
+                slot: Mutex::new(Slot::default()),
+            })
+        }
+
+        fn last_release() -> Option<Instant> {
+            *LAST_RELEASE.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn set_last_release(at: Option<Instant>) {
+            *LAST_RELEASE.lock().unwrap_or_else(PoisonError::into_inner) = at;
+        }
+
+        /// Registers and unregisters one watch, as a finished run does.
+        fn release_a_run() {
+            let id = register(watch_state(false));
+            unregister(id);
+        }
+
+        fn signal_self(signal: ChildSignal) -> TestResult {
+            let target = SignalTarget { pid: std::process::id(), group: false };
+            if send_signal(target, signal) { Ok(()) } else { Err("could not signal self".into()) }
+        }
+
+        /// Runs one case. Returning means the signal did not end the process.
+        fn run_case(case: &str) -> TestResult {
+            match case {
+                "never_released_interrupt" => dispatch(ChildSignal::Interrupt),
+                "never_released_terminate" => dispatch(ChildSignal::Terminate),
+                "never_released_kill" => dispatch(ChildSignal::Kill),
+                "fresh_release" => {
+                    release_a_run();
+                    if last_release().is_none() {
+                        return Err("unregistering the last watch must record a release".into());
+                    }
+                    dispatch(ChildSignal::Interrupt);
+                    dispatch(ChildSignal::Terminate);
+                }
+                "expired_release" => {
+                    let expired = Instant::now()
+                        .checked_sub(STALE_SIGNAL_WINDOW + Duration::from_millis(100))
+                        .ok_or("monotonic clock too close to its origin")?;
+                    set_last_release(Some(expired));
+                    dispatch(ChildSignal::Interrupt);
+                }
+                "release_inside_window" => {
+                    let recent = Instant::now()
+                        .checked_sub(STALE_SIGNAL_WINDOW.saturating_sub(Duration::from_millis(500)))
+                        .ok_or("monotonic clock too close to its origin")?;
+                    set_last_release(Some(recent));
+                    dispatch(ChildSignal::Terminate);
+                }
+                "only_last_unregister_releases" => {
+                    let first = register(watch_state(false));
+                    let second = register(watch_state(false));
+                    unregister(first);
+                    if last_release().is_some() {
+                        return Err("a release was recorded while a watch was still live".into());
+                    }
+                    unregister(second);
+                    if last_release().is_none() {
+                        return Err("the last unregister must record a release".into());
+                    }
+                }
+                "active_watch_absorbs_signals" => {
+                    let state = watch_state(false);
+                    let id = register(Arc::clone(&state));
+                    dispatch(ChildSignal::Interrupt);
+                    dispatch(ChildSignal::Terminate);
+                    let pending =
+                        state.slot.lock().unwrap_or_else(PoisonError::into_inner).pending.clone();
+                    if !state.interrupted.load(Ordering::SeqCst)
+                        || pending != [ChildSignal::Terminate]
+                    {
+                        return Err(format!("watch state after dispatch: {pending:?}").into());
+                    }
+                    unregister(id);
+                    // A late signal for the run that just ended is dropped.
+                    dispatch(ChildSignal::Interrupt);
+                }
+                "listener_drops_a_signal_right_after_a_run" => {
+                    if !ensure_running() {
+                        return Err("listener did not start".into());
+                    }
+                    release_a_run();
+                    signal_self(ChildSignal::Interrupt)?;
+                    signal_self(ChildSignal::Terminate)?;
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                "listener_exits_on_a_signal_without_a_run" => {
+                    if !ensure_running() {
+                        return Err("listener did not start".into());
+                    }
+                    if !WATCHES.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+                        return Err("unexpected live watch".into());
+                    }
+                    signal_self(ChildSignal::Terminate)?;
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+                other => return Err(format!("unknown fixture case {other}").into()),
+            }
+            Ok(())
+        }
+
+        /// Re-exec entry point; a no-op unless the parent test set the case.
+        #[test]
+        fn dispatch_fixture() -> TestResult {
+            let (Some(case), Some(dir)) =
+                (std::env::var_os(FIXTURE_CASE), std::env::var_os(FIXTURE_DIR))
+            else {
+                return Ok(());
+            };
+            let dir = PathBuf::from(dir);
+            let case = case.into_string().map_err(|_| "non-UTF-8 fixture case")?;
+            std::fs::write(dir.join("started"), &case)?;
+            run_case(&case)?;
+            std::fs::write(dir.join(SURVIVED), case)?;
+            Ok(())
+        }
+
+        /// The fixture's libtest path, without the crate name.
+        fn fixture_test_path() -> String {
+            let module = module_path!();
+            let local = module.split_once("::").map_or(module, |(_, rest)| rest);
+            format!("{local}::dispatch_fixture")
+        }
+
+        /// Runs `case` in a child test process and returns its exit code and
+        /// whether the case returned. Fails unless the fixture really ran.
+        fn run_fixture(case: &str) -> TestResult<(Option<i32>, bool)> {
+            let dir = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &fixture_test_path(), "--nocapture", "--test-threads", "1"])
+                .env(FIXTURE_CASE, case)
+                .env(FIXTURE_DIR, dir.path())
+                .stdin(std::process::Stdio::null())
+                .output()?;
+            let started = read_marker(dir.path(), "started");
+            if started.as_deref() != Some(case) {
+                return Err(format!(
+                    "fixture {} never ran case {case}: {}\n{}",
+                    fixture_test_path(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                )
+                .into());
+            }
+            let survived = read_marker(dir.path(), SURVIVED).as_deref() == Some(case);
+            // libtest exits 101 when the fixture itself failed.
+            if (survived && !output.status.success()) || output.status.code() == Some(101) {
+                return Err(format!(
+                    "fixture case {case} failed: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                )
+                .into());
+            }
+            Ok((output.status.code(), survived))
+        }
+
+        fn read_marker(dir: &Path, name: &str) -> Option<String> {
+            std::fs::read_to_string(dir.join(name)).ok()
+        }
+
+        #[test]
+        fn a_signal_with_no_run_emulates_the_default_exit_code() -> TestResult {
+            for (case, code) in [
+                ("never_released_interrupt", 130),
+                ("never_released_terminate", 143),
+                // Unreachable from a real signal: the listener only receives
+                // SIGINT and SIGTERM. Pinned so the mapping stays conventional.
+                ("never_released_kill", 137),
+                ("expired_release", 130),
+            ] {
+                assert_eq!(run_fixture(case)?, (Some(code), false), "{case}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn signals_inside_the_stale_window_are_dropped() -> TestResult {
+            for case in ["fresh_release", "release_inside_window", "active_watch_absorbs_signals"] {
+                assert_eq!(run_fixture(case)?, (Some(0), true), "{case}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn only_the_last_unregister_starts_the_stale_window() -> TestResult {
+            assert_eq!(run_fixture("only_last_unregister_releases")?, (Some(0), true));
+            Ok(())
+        }
+
+        #[test]
+        fn the_real_listener_drops_late_signals_and_exits_on_unsupervised_ones() -> TestResult {
+            assert_eq!(run_fixture("listener_drops_a_signal_right_after_a_run")?, (Some(0), true));
+            assert_eq!(
+                run_fixture("listener_exits_on_a_signal_without_a_run")?,
+                (Some(143), false)
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The per-run signal queue. These tests never start the listener: they drive
+/// `WatchState` directly and only signal children they spawned themselves.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{
+        Arc, AtomicBool, ChildSignal, ChildSignalWatch, Mutex, Ordering, PoisonError, SignalTarget,
+        Slot, WatchState,
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Child, Command, ExitStatus};
+    use std::time::{Duration, Instant};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn watch_state(forward_interrupt: bool) -> Arc<WatchState> {
+        Arc::new(WatchState {
+            interrupted: AtomicBool::new(false),
+            forward_interrupt,
+            slot: Mutex::new(Slot::default()),
+        })
+    }
+
+    fn pending(state: &WatchState) -> Vec<ChildSignal> {
+        state.slot.lock().unwrap_or_else(PoisonError::into_inner).pending.clone()
+    }
+
+    fn interrupted_at(state: &WatchState) -> Option<Instant> {
+        state.slot.lock().unwrap_or_else(PoisonError::into_inner).interrupted_at
+    }
+
+    /// A watch around `state` that was never registered with the listener.
+    fn watch(state: &Arc<WatchState>) -> ChildSignalWatch {
+        ChildSignalWatch { state: Some(Arc::clone(state)), id: u64::MAX }
+    }
+
+    fn sleeper() -> TestResult<Child> {
+        Ok(Command::new("/bin/sleep").arg("30").spawn()?)
+    }
+
+    fn target(child: &Child) -> SignalTarget {
+        SignalTarget { pid: child.id(), group: false }
+    }
+
+    fn wait_for_exit(child: &mut Child, limit: Duration) -> TestResult<ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if start.elapsed() > limit {
+                let _ignored = child.kill();
+                let _ignored = child.wait();
+                return Err("child did not exit".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn still_running_after(child: &mut Child, wait: Duration) -> TestResult<bool> {
+        std::thread::sleep(wait);
+        Ok(child.try_wait()?.is_none())
+    }
+
+    fn reap(mut child: Child) {
+        let _ignored = child.kill();
+        let _ignored = child.wait();
+    }
+
+    #[test]
+    fn begin_is_inert_while_supervision_is_disabled() -> TestResult {
+        // The test process never enables supervision.
+        let watch = ChildSignalWatch::begin(true);
+        assert!(watch.state.is_none());
+        let mut child = sleeper()?;
+        watch.attach(target(&child));
+        watch.finish();
+        assert!(!watch.interrupted());
+        assert!(watch.interrupted_at().is_none());
+        let running = still_running_after(&mut child, Duration::from_millis(100))?;
+        reap(child);
+        assert!(running, "an inert watch must not signal the child");
+        Ok(())
+    }
+
+    #[test]
+    fn signals_before_the_child_exists_are_queued_in_order() {
+        // SIGINT is queued only when Locket must forward it itself.
+        let state = watch_state(true);
+        state.receive(ChildSignal::Interrupt);
+        let first = interrupted_at(&state);
+        assert!(first.is_some());
+        state.receive(ChildSignal::Terminate);
+        state.receive(ChildSignal::Interrupt);
+        assert_eq!(
+            pending(&state),
+            [ChildSignal::Interrupt, ChildSignal::Terminate, ChildSignal::Interrupt]
+        );
+        assert!(state.interrupted.load(Ordering::SeqCst));
+        // The run is scored from the first signal, not the last.
+        assert_eq!(interrupted_at(&state), first);
+
+        // The terminal already delivered SIGINT to the child; SIGTERM is
+        // always forwarded so `kill <locket-pid>` can stop the run.
+        let state = watch_state(false);
+        state.receive(ChildSignal::Interrupt);
+        assert!(pending(&state).is_empty());
+        assert!(state.interrupted.load(Ordering::SeqCst));
+        assert!(interrupted_at(&state).is_some());
+        state.receive(ChildSignal::Terminate);
+        assert_eq!(pending(&state), [ChildSignal::Terminate]);
+    }
+
+    #[test]
+    fn signals_after_the_run_finished_are_ignored() {
+        for forward_interrupt in [false, true] {
+            let state = watch_state(forward_interrupt);
+            let watch = watch(&state);
+            watch.finish();
+            state.receive(ChildSignal::Interrupt);
+            state.receive(ChildSignal::Terminate);
+            assert!(!watch.interrupted(), "forward={forward_interrupt}");
+            assert!(watch.interrupted_at().is_none(), "forward={forward_interrupt}");
+            assert!(pending(&state).is_empty(), "forward={forward_interrupt}");
+        }
+    }
+
+    #[test]
+    fn finish_clears_the_queue_and_the_target() -> TestResult {
+        let state = watch_state(true);
+        state.receive(ChildSignal::Terminate);
+        let child = sleeper()?;
+        {
+            let mut slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.target = Some(target(&child));
+        }
+        let watch = watch(&state);
+        watch.finish();
+        reap(child);
+        let slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(slot.finished);
+        assert!(slot.target.is_none());
+        assert!(slot.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn attach_delivers_a_queued_signal_to_the_new_child() -> TestResult {
+        for (signal, number) in [(ChildSignal::Terminate, 15), (ChildSignal::Interrupt, 2)] {
+            let state = watch_state(true);
+            state.receive(signal);
+            assert_eq!(pending(&state), [signal]);
+            let mut child = sleeper()?;
+            let watch = watch(&state);
+            watch.attach(target(&child));
+            assert!(pending(&state).is_empty(), "{signal:?}");
+            let status = wait_for_exit(&mut child, Duration::from_secs(10))?;
+            assert_eq!(status.signal(), Some(number), "{signal:?}: {status}");
+            assert!(watch.interrupted(), "{signal:?}");
+            watch.finish();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_signal_after_attach_goes_straight_to_the_child() -> TestResult {
+        let state = watch_state(true);
+        let mut child = sleeper()?;
+        let watch = watch(&state);
+        watch.attach(target(&child));
+        state.receive(ChildSignal::Interrupt);
+        assert!(pending(&state).is_empty());
+        let status = wait_for_exit(&mut child, Duration::from_secs(10))?;
+        assert_eq!(status.signal(), Some(2), "{status}");
+        watch.finish();
+        Ok(())
+    }
+
+    #[test]
+    fn an_unforwarded_interrupt_leaves_the_child_running() -> TestResult {
+        let state = watch_state(false);
+        let mut child = sleeper()?;
+        let watch = watch(&state);
+        watch.attach(target(&child));
+        state.receive(ChildSignal::Interrupt);
+        let running = still_running_after(&mut child, Duration::from_millis(200));
+        if !matches!(running, Ok(true)) {
+            reap(child);
+            return Err(format!("SIGINT must not be forwarded: {running:?}").into());
+        }
+        assert!(watch.interrupted());
+        // SIGTERM is still forwarded.
+        state.receive(ChildSignal::Terminate);
+        let status = wait_for_exit(&mut child, Duration::from_secs(10))?;
+        assert_eq!(status.signal(), Some(15), "{status}");
+        watch.finish();
+        Ok(())
+    }
 }
 
 /// Test-only timing seams, set by the signal fixture in

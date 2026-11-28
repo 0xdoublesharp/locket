@@ -24,6 +24,10 @@ set -euo pipefail
 #                        crates/locket-store/src/access/grants.rs
 #   key_wrapping       - crates/locket-platform/src/storage/master_key.rs
 #                        crates/locket-platform/src/storage/keychain_access.rs
+#   fleet_readiness    - crates/locket-cli/src/commands/project/status.rs
+#                        (archive readiness and fleet state order)
+#   run_supervision    - crates/locket-cli/src/commands/exec/child_signals.rs
+#                        (signal queue, stale-signal window, exit emulation)
 #
 # The fallback path (cargo-mutants not installed) still runs `cargo test` per
 # package so contributors without cargo-mutants get a meaningful smoke. The
@@ -45,6 +49,8 @@ mutation_areas=(
   "typed_error_map:crates/locket-core/src/error.rs,crates/locket-cli/src/runtime/error.rs"
   "authz_boundaries:crates/locket-agent/src/handlers/auth.rs,crates/locket-agent/src/state/grant.rs,crates/locket-store/src/access/grants.rs"
   "key_wrapping:crates/locket-platform/src/storage/master_key.rs,crates/locket-platform/src/storage/keychain_access.rs"
+  "fleet_readiness:crates/locket-cli/src/commands/project/status.rs"
+  "run_supervision:crates/locket-cli/src/commands/exec/child_signals.rs"
 )
 
 # Fallback package set (cargo-mutants not installed). locket-cli is included

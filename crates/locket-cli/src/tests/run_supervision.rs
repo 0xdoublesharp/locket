@@ -548,4 +548,283 @@ mod unix {
         }
         Ok(())
     }
+
+    const STRESS_FIXTURE_ROOT: &str = "LOCKET_RUN_STRESS_FIXTURE_ROOT";
+    /// How long the stress child sleeps before exiting 0 on its own.
+    const STRESS_CHILD_MS: u64 = 150;
+
+    /// Initializes a project, marks it armed, and runs `locket run serve` with
+    /// supervision enabled. The parent signals it at a random moment.
+    #[test]
+    fn run_stress_fixture() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(root) = std::env::var_os(STRESS_FIXTURE_ROOT).map(PathBuf::from) else {
+            return Ok(());
+        };
+        crate::commands::exec::child_signals::enable();
+        let scratch = tempdir()?;
+        let context = RuntimeContext {
+            cwd: root.clone(),
+            store_path: root.join("store.db"),
+            config_path: root.join("config.toml"),
+            template_dir: root.join(".locket").join("templates"),
+            ..test_context(&scratch)
+        };
+        // `exec` so a forwarded SIGINT reaches the sleeping process itself.
+        init_with_policy(&context, ": > ready; exec /bin/sleep 0.15")?;
+        fs::write(root.join("armed"), "")?;
+        let code = locket(&context, &["run", "serve"]).unwrap_or_else(|error| error.exit_code());
+        fs::write(root.join("fixture-exit"), code.to_string())?;
+        Ok(())
+    }
+
+    /// Small deterministic PRNG so the stress loop needs no new dependency.
+    struct XorShift(u64);
+
+    impl XorShift {
+        const fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        const fn below(&mut self, bound: u64) -> u64 {
+            self.next_u64() % bound
+        }
+    }
+
+    fn env_u64(name: &str) -> Option<u64> {
+        std::env::var(name).ok().and_then(|value| value.parse().ok())
+    }
+
+    fn count_rows(root: &Path, sql: &str) -> Result<i64, Box<dyn std::error::Error>> {
+        let store = locket_store::Store::open(root.join("store.db"))?;
+        Ok(store.connection().query_row(sql, [], |row| row.get(0))?)
+    }
+
+    /// Waits for `path` to appear, or for the fixture to exit first.
+    fn wait_for_file(
+        fixture: &mut std::process::Child,
+        path: &Path,
+        limit: Duration,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let start = Instant::now();
+        loop {
+            if path.is_file() {
+                return Ok(true);
+            }
+            if fixture.try_wait()?.is_some() {
+                return Ok(path.is_file());
+            }
+            if start.elapsed() > limit {
+                let _ignored = fixture.kill();
+                return Err(format!("{} never appeared", path.display()).into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// What one stress iteration observed.
+    #[allow(clippy::struct_excessive_bools)]
+    #[derive(Debug)]
+    struct StressOutcome {
+        whole_group: bool,
+        aimed_at_exit: bool,
+        /// Milliseconds from seeing `armed` to sending SIGINT.
+        signalled_after_ms: u128,
+        exited_before_signal: bool,
+        exit: std::process::ExitStatus,
+        fixture_exit: Option<String>,
+        ready: bool,
+        rows: i64,
+        sessions: i64,
+        run_policy: Option<(String, serde_json::Value)>,
+    }
+
+    fn stress_iteration(
+        rng: &mut XorShift,
+        iteration: u64,
+    ) -> Result<StressOutcome, Box<dyn std::error::Error>> {
+        use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+        use std::os::unix::process::CommandExt as _;
+
+        let whole_group = rng.below(2) == 0;
+        let aimed_at_exit = iteration % 2 == 1;
+        let project = tempdir()?;
+        let root = project.path().canonicalize()?;
+        let mut command = TestCommand::new(std::env::current_exe()?);
+        command
+            .args(["--exact", "tests::run_supervision::unix::run_stress_fixture", "--nocapture"])
+            .env(STRESS_FIXTURE_ROOT, &root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if whole_group {
+            command.process_group(0);
+        }
+        let mut fixture = command.spawn()?;
+        if !wait_for_file(&mut fixture, &root.join("armed"), Duration::from_secs(60))? {
+            let output = fixture.wait_with_output()?;
+            return Err(format!(
+                "fixture exited before arming: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        let armed_seen = Instant::now();
+        let delay = if aimed_at_exit {
+            // Around the child's own exit: it sleeps STRESS_CHILD_MS after `ready`.
+            wait_for_file(&mut fixture, &root.join("ready"), Duration::from_secs(60))?;
+            Duration::from_millis(STRESS_CHILD_MS - 30 + rng.below(61))
+        } else {
+            Duration::from_millis(rng.below(301))
+        };
+        std::thread::sleep(delay);
+        let exited_before_signal = fixture.try_wait()?.is_some();
+        let signalled_after_ms = armed_seen.elapsed().as_millis();
+        // `try_wait` reaps an exited fixture, so its PID may already be reused:
+        // signal only a fixture that is still running (or an unreaped zombie).
+        if !exited_before_signal {
+            let pid = Pid::from_child(&fixture);
+            let _sent = if whole_group {
+                kill_process_group(pid, Signal::INT)
+            } else {
+                kill_process(pid, Signal::INT)
+            };
+        }
+        let signalled_at = Instant::now();
+        while fixture.try_wait()?.is_none() {
+            if signalled_at.elapsed() > Duration::from_secs(30) {
+                let _ignored = fixture.kill();
+                let output = fixture.wait_with_output()?;
+                return Err(format!(
+                    "locket run hung after SIGINT (iteration {iteration}): {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = fixture.wait_with_output()?;
+        let rows = count_rows(&root, "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY'")?;
+        let sessions = count_rows(&root, "SELECT COUNT(*) FROM runtime_sessions")?;
+        let run_policy = if rows > 0 { Some(last_run_policy(&root)?) } else { None };
+        Ok(StressOutcome {
+            whole_group,
+            aimed_at_exit,
+            signalled_after_ms,
+            exited_before_signal,
+            exit: output.status,
+            fixture_exit: fs::read_to_string(root.join("fixture-exit")).ok(),
+            ready: root.join("ready").is_file(),
+            rows,
+            sessions,
+            run_policy,
+        })
+    }
+
+    /// Checks one iteration and returns its histogram bucket. Assertion
+    /// failures panic; an outcome outside the expected space is an error.
+    fn check_stress_outcome(outcome: &StressOutcome) -> Result<&'static str, String> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        // Exactly one RUN_POLICY row per spawned child, never more.
+        assert!(outcome.rows <= 1, "{outcome:#?}");
+        assert_eq!(outcome.rows, outcome.sessions, "a spawned child without a row: {outcome:#?}");
+        if outcome.ready {
+            assert_eq!(outcome.rows, 1, "the child ran but no row was written: {outcome:#?}");
+        }
+        let Some((status, metadata)) = &outcome.run_policy else {
+            // No child: SIGINT arrived before Locket spawned one.
+            assert!(!outcome.exited_before_signal, "{outcome:#?}");
+            assert!(!outcome.ready, "{outcome:#?}");
+            return match (
+                outcome.exit.signal(),
+                outcome.exit.code(),
+                outcome.fixture_exit.as_deref(),
+            ) {
+                (Some(2), _, _) => Ok("killed_before_supervision"),
+                (_, Some(130), _) => Ok("exited_130_before_watch"),
+                (_, Some(0), Some("130")) => Ok("cancelled_before_spawn"),
+                _ => Err(format!("unexpected exit without a child: {outcome:#?}")),
+            };
+        };
+        // Locket survived to write the row, so the fixture finished normally.
+        assert!(outcome.exit.success(), "{outcome:#?}");
+        let ended_by = metadata["ended_by"].as_str().unwrap_or_default();
+        let child_exit = metadata["child_exit"].as_i64();
+        let uptime_ms = metadata["uptime_ms"].as_u64().unwrap_or(u64::MAX);
+        match ended_by {
+            "exit" => {
+                assert_eq!(child_exit, Some(0), "{outcome:#?}");
+                assert_eq!(status, "SUCCESS", "{outcome:#?}");
+                assert_eq!(outcome.fixture_exit.as_deref(), Some("0"), "{outcome:#?}");
+                assert!(uptime_ms >= STRESS_CHILD_MS - 50, "{outcome:#?}");
+                Ok("exit")
+            }
+            "interrupt" => {
+                // Well under the 15 s threshold, so never verified.
+                assert_eq!(status, "FAILED", "{outcome:#?}");
+                assert!(!outcome.exited_before_signal, "{outcome:#?}");
+                // Scored at the interrupt: no later than the signal plus slack.
+                let limit = u64::try_from(outcome.signalled_after_ms)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(500);
+                assert!(uptime_ms <= limit, "{outcome:#?}");
+                let expected_exit = if child_exit == Some(0) { "0" } else { "130" };
+                assert_eq!(outcome.fixture_exit.as_deref(), Some(expected_exit), "{outcome:#?}");
+                Ok(if child_exit == Some(0) { "interrupt_after_clean_exit" } else { "interrupt" })
+            }
+            other => Err(format!("unexpected ended_by {other:?}: {outcome:#?}")),
+        }
+    }
+
+    /// Delivers SIGINT to `locket run` at random moments: before supervision,
+    /// while the child runs, and around the child's own exit. Every spawned
+    /// child must get exactly one `RUN_POLICY` row whose `ended_by` matches
+    /// the timing. Run with `--ignored`; set `LOCKET_RUN_STRESS_SEED` to
+    /// replay and `LOCKET_RUN_STRESS_ITERATIONS` to change the count.
+    #[test]
+    #[ignore = "signal-timing stress loop; run with --ignored"]
+    fn sigint_timing_stress_writes_one_run_policy_row_per_child()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seed = env_u64("LOCKET_RUN_STRESS_SEED").unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x9E37_79B9_7F4A_7C15, |since| {
+                    u64::try_from(since.as_nanos() & u128::from(u64::MAX)).unwrap_or(1)
+                })
+        }) | 1;
+        let iterations = env_u64("LOCKET_RUN_STRESS_ITERATIONS").unwrap_or(50);
+        let mut log = std::io::stderr();
+        writeln!(log, "sigint stress: seed={seed} iterations={iterations}")?;
+        let mut rng = XorShift(seed);
+        let mut histogram = std::collections::BTreeMap::<&str, usize>::new();
+        for iteration in 0..iterations {
+            let outcome = stress_iteration(&mut rng, iteration)
+                .map_err(|error| format!("seed={seed} iteration={iteration}: {error}"))?;
+            let bucket = check_stress_outcome(&outcome)
+                .map_err(|error| format!("seed={seed} iteration={iteration}: {error}"))?;
+            writeln!(
+                log,
+                "iteration {iteration}: {bucket} (group={}, aimed_at_exit={}, after={}ms)",
+                outcome.whole_group, outcome.aimed_at_exit, outcome.signalled_after_ms
+            )?;
+            *histogram.entry(bucket).or_default() += 1;
+        }
+        writeln!(log, "sigint stress: seed={seed} outcomes={histogram:?}")?;
+        let spawned: usize = histogram
+            .iter()
+            .filter(|(bucket, _)| {
+                matches!(**bucket, "exit" | "interrupt" | "interrupt_after_clean_exit")
+            })
+            .map(|(_, count)| count)
+            .sum();
+        assert!(spawned > 0, "no iteration reached a child; seed={seed}: {histogram:?}");
+        Ok(())
+    }
 }
