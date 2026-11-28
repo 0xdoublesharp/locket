@@ -148,6 +148,12 @@ fn fleet_failed_locket_run_does_not_count() -> TestResult {
 
     let result = cli(&ctx, &["run", "dev"]);
     assert!(!matches!(result, Ok((0, _))), "the child must fail");
+    let failed_rows: i64 = crate::open_store(&ctx)?.connection().query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY' AND status = 'FAILED'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(failed_rows, 1, "the failed run must still be audited");
 
     let after = fleet.json(&[])?;
     let row = project_row(&after, "app")?;
@@ -417,7 +423,9 @@ fn fleet_template_file_with_missing_profile_prints_ignore_line() -> TestResult {
     let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/true"])?;
     seed_audit(&ctx, "dev", "RUN_POLICY", "SUCCESS")?;
     fs::write(ctx.cwd.join(".env.docker"), "COMPOSE_PROJECT=1\n")?;
-    let toml_path = ctx.cwd.canonicalize()?.join("locket.toml");
+    let before = fleet.json(&[])?;
+    let root = project_row(&before, "app")?["root"].as_str().ok_or("root")?.to_owned();
+    let toml_path = Path::new(&root).join("locket.toml");
 
     let text = fleet.text(&[])?;
     let expected_ignore = format!(
@@ -437,9 +445,14 @@ fn fleet_template_file_with_missing_profile_prints_ignore_line() -> TestResult {
         json!(["locket profile create docker --project app"])
     );
 
+    // An existing [import] table gets a note so the header is not duplicated.
+    let original = fs::read_to_string(&toml_path)?;
+    fs::write(&toml_path, format!("{original}\n[import]\nignore_warnings = [\"compose.yaml\"]\n"))?;
+    let text = fleet.text(&[])?;
+    assert!(text.contains("(put ignore_files in the existing [import] table)"), "{text}");
+
     // Round trip: pasting the printed line clears the file and keeps the policy approved.
-    let existing = fs::read_to_string(&toml_path)?;
-    fs::write(&toml_path, format!("{existing}\n[import]\nignore_files = [\".env.docker\"]\n"))?;
+    fs::write(&toml_path, format!("{original}\n[import]\nignore_files = [\".env.docker\"]\n"))?;
     let after = fleet.json(&[])?;
     let row = project_row(&after, "app")?;
     assert_eq!(row["state"], "ready_to_archive", "{row}");

@@ -296,9 +296,9 @@ const NON_RUNNABLE_PROFILE_NAMES: &[&str] = &["prod", "production", "staging", "
 
 /// Dotenv suffixes that usually hold container, CI, or test scaffolding rather
 /// than a profile's secrets.
-const TEMPLATE_LIKE_ENV_SUFFIXES: &[&str] = &[
-    "docker", "compose", "ci", "test", "testing", "e2e", "default", "defaults", "shared", "common",
-];
+/// Only suffixes that route to their own profile are listed: anything else
+/// targets the default profile, which always exists.
+const TEMPLATE_LIKE_ENV_SUFFIXES: &[&str] = &["docker", "ci", "test", "testing"];
 
 /// Why a live env file counts as ready to archive.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,6 +358,8 @@ struct FleetProjectRow {
     pending_policies: Vec<String>,
     broken_profiles: Vec<String>,
     ignore_files: Vec<String>,
+    /// Whether `locket.toml` already has an `[import]` table.
+    has_import_table: bool,
     env_files_on_disk: Vec<FleetEnvFile>,
 }
 
@@ -448,18 +450,27 @@ fn collect_fleet_summary(
     Ok(summary)
 }
 
+struct ProjectPolicyInfo {
+    policies_total: usize,
+    pending_policies: Vec<String>,
+    ignore_files: Vec<String>,
+    has_import_table: bool,
+}
+
 fn inspect_project_policies(
     store: &locket_store::Store,
     project_id: &str,
     resolved: &ResolvedProject,
-) -> (usize, Vec<String>, Vec<String>) {
+) -> ProjectPolicyInfo {
     let toml_path = resolved.root.join(LOCKET_TOML);
     let mut policies_total = 0_usize;
     let mut pending_policies = Vec::new();
     let mut ignore_files = Vec::new();
+    let mut has_import_table = false;
     if let Ok(raw) = crate::commands::policy::read_locket_toml(&toml_path)
         && let Ok(parsed) = locket_core::PolicyDocument::from_toml_value(&raw)
     {
+        has_import_table = raw.get("import").is_some();
         policies_total = parsed.commands.len();
         ignore_files = parsed.ignore_import_files;
         for name in parsed.commands.keys() {
@@ -479,7 +490,7 @@ fn inspect_project_policies(
             }
         }
     }
-    (policies_total, pending_policies, ignore_files)
+    ProjectPolicyInfo { policies_total, pending_policies, ignore_files, has_import_table }
 }
 
 fn inspect_fleet_project(
@@ -534,12 +545,13 @@ fn inspect_fleet_project(
             pending_policies: Vec::new(),
             broken_profiles,
             ignore_files: Vec::new(),
+            has_import_table: false,
             env_files_on_disk: Vec::new(),
         });
     };
 
     let default_profile = resolved.config.default_profile.as_str();
-    let (policies_total, pending_policies, ignore_files) =
+    let ProjectPolicyInfo { policies_total, pending_policies, ignore_files, has_import_table } =
         inspect_project_policies(store, &project.id, &resolved);
     let env_files_on_disk = list_live_env_files_recursive(
         &resolved.root,
@@ -573,6 +585,7 @@ fn inspect_fleet_project(
         pending_policies,
         broken_profiles,
         ignore_files,
+        has_import_table,
         env_files_on_disk,
     })
 }
@@ -1112,6 +1125,7 @@ struct FleetIgnoreHint {
     paths: Vec<String>,
     line: String,
     replaces_existing: bool,
+    import_table_exists: bool,
 }
 
 struct FleetNextCommands {
@@ -1160,6 +1174,7 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
                 paths: template_paths,
                 line: format!("[import] ignore_files = [{}]", quoted.join(", ")),
                 replaces_existing: !row.ignore_files.is_empty(),
+                import_table_exists: row.has_import_table,
             });
         }
     }
@@ -1243,6 +1258,7 @@ pub fn fleet_status_json(
                 "paths": hint.paths,
                 "line": hint.line,
                 "replaces_existing": hint.replaces_existing,
+                "import_table_exists": hint.import_table_exists,
             })
         })
         .collect();
@@ -1311,6 +1327,39 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn write_fleet_next_commands(
+    output: &mut impl Write,
+    next: &FleetNextCommands,
+) -> Result<(), CliError> {
+    for cmd in &next.repairs {
+        writeln!(output, "next_repair: {cmd}")?;
+    }
+    for cmd in &next.create_profiles {
+        writeln!(output, "next_profile: {cmd}")?;
+    }
+    for hint in &next.ignore_files {
+        if hint.replaces_existing {
+            writeln!(
+                output,
+                "next_ignore: set in {}: {} (replaces the existing ignore_files)",
+                hint.toml_path, hint.line
+            )?;
+        } else if hint.import_table_exists {
+            writeln!(
+                output,
+                "next_ignore: add to {}: {} (put ignore_files in the existing [import] table)",
+                hint.toml_path, hint.line
+            )?;
+        } else {
+            writeln!(output, "next_ignore: add to {}: {}", hint.toml_path, hint.line)?;
+        }
+    }
+    if let Some(cmd) = &next.refresh {
+        writeln!(output, "next_refresh: {cmd}")?;
+    }
+    Ok(())
 }
 
 pub fn fleet_status_text(
@@ -1390,27 +1439,7 @@ pub fn fleet_status_text(
             summary.unmanaged_tracked_only.len()
         )?;
     }
-    let next = build_fleet_next_commands(&summary);
-    for cmd in &next.repairs {
-        writeln!(output, "next_repair: {cmd}")?;
-    }
-    for cmd in &next.create_profiles {
-        writeln!(output, "next_profile: {cmd}")?;
-    }
-    for hint in &next.ignore_files {
-        if hint.replaces_existing {
-            writeln!(
-                output,
-                "next_ignore: set in {}: {} (replaces the existing ignore_files)",
-                hint.toml_path, hint.line
-            )?;
-        } else {
-            writeln!(output, "next_ignore: add to {}: {}", hint.toml_path, hint.line)?;
-        }
-    }
-    if let Some(cmd) = &next.refresh {
-        writeln!(output, "next_refresh: {cmd}")?;
-    }
+    write_fleet_next_commands(output, &build_fleet_next_commands(&summary))?;
     writeln!(
         output,
         "env_comparison: names_only (values not checked while locked; use `locket import --archive-if-matching` to verify values)"
