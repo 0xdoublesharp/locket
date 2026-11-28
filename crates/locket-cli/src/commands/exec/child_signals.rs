@@ -480,9 +480,10 @@ mod listener {
                 .into());
             }
             let survived = read_marker(dir.path(), SURVIVED).as_deref() == Some(case);
-            if survived && !output.status.success() {
+            // libtest exits 101 when the fixture itself failed.
+            if (survived && !output.status.success()) || output.status.code() == Some(101) {
                 return Err(format!(
-                    "case {case} returned but the fixture failed: {}\n{}",
+                    "fixture case {case} failed: {}\n{}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr),
                 )
