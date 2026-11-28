@@ -3485,6 +3485,8 @@ pub(crate) struct RuntimePolicyAuditInput<'a> {
     pub run_policy_grant: Option<&'a commands::exec::run::RunPolicyGrantMetadata>,
     pub insecure_argv: bool,
     pub run_end: Option<&'a RunEndAudit>,
+    /// Why Locket's own bookkeeping failed the run.
+    pub failure_reason: Option<&'a str>,
 }
 
 /// Builds the typed, metadata-only `RUN_POLICY` fields shared by the local
@@ -3561,6 +3563,7 @@ pub(crate) fn runtime_policy_audit_fields(
                 .as_ref()
                 .map(|scope| format_hex(&Sha256::digest(scope.cwd.to_string_lossy().as_bytes()))),
         }),
+        failure_reason: input.failure_reason.map(str::to_owned),
     }
 }
 

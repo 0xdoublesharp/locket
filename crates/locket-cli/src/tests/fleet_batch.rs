@@ -257,6 +257,40 @@ fn skipped_projects_are_left_without_policies() -> TestResult {
 }
 
 #[test]
+fn a_failed_project_save_reports_it_and_approves_the_rest() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    let beta = fleet.project("beta")?;
+    // alpha is saved first; its policy index write fails.
+    let store = locket_store::Store::open(&fleet.base.store_path)?;
+    let alpha_id: String = store.connection().query_row(
+        "SELECT id FROM projects WHERE name = 'alpha'",
+        [],
+        |row| row.get(0),
+    )?;
+    store.connection().execute_batch(&format!(
+        "CREATE TRIGGER fail_alpha_policy BEFORE INSERT ON command_policies
+         WHEN NEW.project_id = '{alpha_id}'
+         BEGIN SELECT RAISE(ABORT, 'fixture policy save failure'); END;"
+    ))?;
+    drop(store);
+
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    let error = result.err().ok_or_else(|| format!("a failed save exited zero: {out}"))?;
+    assert!(error.contains("alpha"), "{error}");
+    assert!(out.contains("failed: alpha:"), "{out}");
+    assert!(out.contains("approved: beta (dev, test)"), "{out}");
+    assert!(out.contains("approved_policies: 2"), "{out}");
+    assert!(out.contains("failed_projects: 1"), "{out}");
+    assert!(fs::read_to_string(beta.cwd.join("locket.toml"))?.contains("[commands.test]"));
+    assert_eq!(fleet.state("beta")?, "staged");
+    // alpha's locket.toml was written, but its policies were never approved.
+    assert_eq!(fleet.state("alpha")?, "pending_approval", "{}", alpha.cwd.display());
+    Ok(())
+}
+
+#[test]
 fn non_interactive_policy_setup_prints_the_proposal_and_writes_nothing() -> TestResult {
     let fleet = Fleet::new()?;
     let alpha = fleet.project("alpha")?;
@@ -452,6 +486,219 @@ fn agent_unlocked_fleet_verifies_and_archives_without_keychain_reads() -> TestRe
     let loads = flow();
     agent.stop()?;
     assert_eq!(loads?, 0, "fleet verify and archive must not read the keychain");
+    Ok(())
+}
+
+/// Makes every `ENV_ARCHIVE` append fail, in the CLI and in the agent alike.
+fn fail_env_archive_rows(ctx: &RuntimeContext) -> TestResult {
+    locket_store::Store::open(&ctx.store_path)?.connection().execute_batch(
+        "CREATE TRIGGER fail_env_archive BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'ENV_ARCHIVE'
+         BEGIN SELECT RAISE(ABORT, 'fixture archive row failure'); END;",
+    )?;
+    Ok(())
+}
+
+/// Archives alpha's `.env` with `--without-verify` and checks that a failed
+/// `ENV_ARCHIVE` append moved nothing.
+fn assert_failed_archive_row_moves_nothing(
+    fleet: &Fleet,
+    alpha: &RuntimeContext,
+) -> TestResult<String> {
+    let archive_root = fleet.root().join("archive");
+    let before = fs::read(alpha.cwd.join(".env"))?;
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &[
+            "archive",
+            "--fleet",
+            "--archive-root",
+            archive_root.to_str().ok_or("path")?,
+            "--without-verify",
+            "alpha",
+        ],
+    )?;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("archived: 0, skipped: 0, failed: 1"), "{out}");
+    assert!(out.contains("ENV_ARCHIVE"), "{out}");
+    assert_eq!(fs::read(alpha.cwd.join(".env"))?, before, "the source was moved: {out}");
+    let leftovers = fs::read_dir(archive_root.join("alpha"))?.count();
+    assert_eq!(leftovers, 0, "the archive copy was left behind: {out}");
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    assert!(!out.contains("fixture-value"), "{out}");
+    Ok(out)
+}
+
+#[test]
+fn a_failed_archive_row_leaves_the_file_in_place() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    fail_env_archive_rows(&fleet.base)?;
+    assert_failed_archive_row_moves_nothing(&fleet, &alpha)?;
+    Ok(())
+}
+
+#[test]
+fn a_failed_agent_archive_row_leaves_the_file_in_place() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempdir()?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let agent_dir = tempfile::Builder::new().prefix("f").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let base = RuntimeContext {
+        agent_data_dir: Some(agent_dir.path().into()),
+        ..test_context_with_key_store(&workspace, keys.clone())
+    };
+    let fleet = Fleet { workspace, base };
+    let agent = FixtureAgent::start(&fleet.base)?;
+    let flow = || -> TestResult<usize> {
+        let alpha = ready_project(&fleet, "alpha")?;
+        FixtureAgent::unlock(&alpha)?;
+        fail_env_archive_rows(&fleet.base)?;
+        // Only the agent can write the row; the keychain refuses.
+        keys.start_refusing();
+        assert_failed_archive_row_moves_nothing(&fleet, &alpha)?;
+        Ok(keys.loads())
+    };
+    let loads = flow();
+    agent.stop()?;
+    assert_eq!(loads?, 0, "the agent path must not read the keychain");
+    Ok(())
+}
+
+/// What goes wrong between the `ENV_ARCHIVE` row and the unlink.
+#[derive(Clone, Copy)]
+enum AfterRow {
+    /// The source is edited, so it no longer matches the copy.
+    SourceChanged,
+    /// The source's directory turns read-only, so the unlink fails.
+    UnlinkFails,
+}
+
+/// Restores a directory's permissions when dropped.
+struct WritableAgain(PathBuf);
+
+impl Drop for WritableAgain {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ignored = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Archives alpha's `.env` with `--without-verify` while `after_row` strikes
+/// after its row, and checks for a SUCCESS row followed by a FAILED
+/// rollback row, the file kept, no archive copy, and a reported failure.
+fn assert_archive_rolled_back(
+    fleet: &Fleet,
+    alpha: &RuntimeContext,
+    after_row: AfterRow,
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = alpha.cwd.join(".env");
+    let before = fs::read(&source)?;
+    let restore = WritableAgain(alpha.cwd.clone());
+    crate::commands::secrets::import::archive_test_seam::set_after_row(
+        move |path| match after_row {
+            AfterRow::SourceChanged => {
+                let _ignored = fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut file| file.write_all(b"EDITED=1\n"));
+            }
+            AfterRow::UnlinkFails => {
+                if let Some(parent) = path.parent() {
+                    let _ignored = fs::set_permissions(parent, fs::Permissions::from_mode(0o555));
+                }
+            }
+        },
+    );
+    let archive_root = fleet.root().join("archive");
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &[
+            "archive",
+            "--fleet",
+            "--archive-root",
+            archive_root.to_str().ok_or("path")?,
+            "--without-verify",
+            "alpha",
+        ],
+    )?;
+    drop(restore);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("archived: 0, skipped: 0, failed: 1"), "{out}");
+    assert!(out.contains("rollback row"), "{out}");
+    assert!(source.is_file(), "the source was removed: {out}");
+    let kept = fs::read(&source)?;
+    match after_row {
+        AfterRow::SourceChanged => assert!(kept.starts_with(&before) && kept != before),
+        AfterRow::UnlinkFails => assert_eq!(kept, before),
+    }
+    assert_eq!(fs::read_dir(archive_root.join("alpha"))?.count(), 0, "copy left: {out}");
+    let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_eq!(rows.len(), 2, "{rows:?} {out}");
+    assert_eq!(rows[0].0, "SUCCESS");
+    assert_eq!(rows[0].1.get("rolled_back"), None, "{rows:?}");
+    assert_eq!(rows[1].0, "FAILED");
+    let rollback = &rows[1].1;
+    assert_eq!(rollback["rolled_back"], true, "{rollback}");
+    let reason = match after_row {
+        AfterRow::SourceChanged => "source_changed",
+        AfterRow::UnlinkFails => "unlink_failed",
+    };
+    assert_eq!(rollback["failure_reason"], reason, "{rollback}");
+    for field in ["source_file", "profile_id", "profile_name", "archive_without_verify"] {
+        assert_eq!(rollback[field], rows[0].1[field], "{field}: {rows:?}");
+    }
+    assert!(!out.contains("fixture-value"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn a_source_change_after_the_archive_row_is_rolled_back() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    assert_archive_rolled_back(&fleet, &alpha, AfterRow::SourceChanged)
+}
+
+#[test]
+fn an_unlink_failure_after_the_archive_row_is_rolled_back() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    assert_archive_rolled_back(&fleet, &alpha, AfterRow::UnlinkFails)
+}
+
+#[test]
+fn agent_archive_rows_are_rolled_back_after_a_source_change_or_unlink_failure() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    for after_row in [AfterRow::SourceChanged, AfterRow::UnlinkFails] {
+        let workspace = tempdir()?;
+        let keys = Arc::new(RefusingKeyStore::default());
+        let agent_dir = tempfile::Builder::new().prefix("f").rand_bytes(4).tempdir()?;
+        fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+        let base = RuntimeContext {
+            agent_data_dir: Some(agent_dir.path().into()),
+            ..test_context_with_key_store(&workspace, keys.clone())
+        };
+        let fleet = Fleet { workspace, base };
+        let agent = FixtureAgent::start(&fleet.base)?;
+        let flow = || -> TestResult<usize> {
+            let alpha = ready_project(&fleet, "alpha")?;
+            FixtureAgent::unlock(&alpha)?;
+            // Only the agent can write either row; the keychain refuses.
+            keys.start_refusing();
+            assert_archive_rolled_back(&fleet, &alpha, after_row)?;
+            Ok(keys.loads())
+        };
+        let loads = flow();
+        agent.stop()?;
+        assert_eq!(loads?, 0, "the agent path must not read the keychain");
+    }
     Ok(())
 }
 

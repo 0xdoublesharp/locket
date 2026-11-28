@@ -120,13 +120,14 @@ mod tests;
 
 pub use mutations::{
     ApplyPolicyRequest, ApplyPolicyResponse, CopySecretToSharedResponse, CreateProfileResponse,
-    DeleteSecretResponse, ImportDiagnostic, ImportDotenvRequest, ImportDotenvResponse,
-    ImportDuplicateMatch, LinkSecretResponse, MutationError, MutationScope,
-    RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest, RecordEnvArchiveResponse,
-    RecordRunPolicyRequest, RecordRunPolicyResponse, ReserveRunAuditRequest,
-    ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy, RunGrantAudit,
-    RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit, RunUserVerificationAudit,
-    UnlinkSecretResponse, apply_policy_with_master, import_dotenv_with_master,
+    DeleteSecretResponse, EnvArchiveFields, EnvArchiveOutcome, ImportDiagnostic,
+    ImportDotenvRequest, ImportDotenvResponse, ImportDuplicateMatch, LinkSecretResponse,
+    MutationError, MutationScope, RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest,
+    RecordEnvArchiveResponse, RecordRunPolicyRequest, RecordRunPolicyResponse,
+    ReserveRunAuditRequest, ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy,
+    RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit,
+    RunUserVerificationAudit, UnlinkSecretResponse, apply_policy_with_master,
+    import_dotenv_with_master,
 };
 
 pub mod team_sync;

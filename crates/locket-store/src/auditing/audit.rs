@@ -878,6 +878,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "revoker_member_id",
     "result_state",
     "role",
+    "rolled_back",
     "root_hash",
     "root_kind",
     "ready_after_ms",

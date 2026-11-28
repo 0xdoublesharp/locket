@@ -226,6 +226,10 @@ pub struct RunPolicyAudit {
     pub run_end: Option<RunEndAuditFields>,
     /// Launch grant metadata.
     pub grant: Option<RunGrantAudit>,
+    /// Why Locket's own bookkeeping failed the run, such as
+    /// `runtime_session_insert_failed`. Such a run is always `FAILED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 impl RunPolicyAudit {
@@ -265,6 +269,9 @@ impl RunPolicyAudit {
             metadata["ended_by"] = json!(run_end.ended_by);
             metadata["uptime_ms"] = json!(run_end.uptime_ms);
             metadata["ready_after_ms"] = json!(run_end.ready_after_ms);
+        }
+        if let Some(reason) = &self.failure_reason {
+            metadata["failure_reason"] = json!(reason);
         }
         if let Some(grant) = &self.grant
             && let Some(object) = metadata.as_object_mut()
@@ -315,6 +322,8 @@ impl RunPolicyAudit {
             && secrets_ok
             && grant_ok
             && self.confirmation_source.as_deref().is_none_or(label_ok)
+            && self.failure_reason.as_deref().is_none_or(label_ok)
+            && (self.failure_reason.is_none() || self.status == RunPolicyAuditStatus::Failed)
         {
             Ok(())
         } else {
@@ -528,4 +537,54 @@ fn append_run_policy_row(
     };
     store.append_audit(reservation.audit_key.as_ref(), &write)?;
     Ok(RecordRunPolicyResponse { recorded: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunCommandType, RunPolicyAudit, RunPolicyAuditStatus, RunUserVerificationAudit};
+
+    fn fields(status: RunPolicyAuditStatus, failure_reason: Option<&str>) -> RunPolicyAudit {
+        RunPolicyAudit {
+            status,
+            policy: "dev".into(),
+            command_type: RunCommandType::Argv,
+            env_mode: "minimal".into(),
+            override_behavior: "locket".into(),
+            override_explicit: false,
+            secret_names: Vec::new(),
+            secrets: Vec::new(),
+            allowed_secret_names: Vec::new(),
+            required_secret_names: Vec::new(),
+            external_env_sources: Vec::new(),
+            external_env_names: Vec::new(),
+            confirmation_source: None,
+            user_verification: RunUserVerificationAudit {
+                required: false,
+                satisfied: false,
+                method: None,
+            },
+            child_exit: None,
+            insecure_argv: false,
+            run_end: None,
+            grant: None,
+            failure_reason: failure_reason.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn failure_reason_is_accepted_only_on_failed_rows_and_rendered() {
+        let failed = fields(RunPolicyAuditStatus::Failed, Some("runtime_session_insert_failed"));
+        assert!(failed.validate("dev").is_ok());
+        assert_eq!(failed.metadata_json()["failure_reason"], "runtime_session_insert_failed");
+
+        let success = fields(RunPolicyAuditStatus::Success, Some("runtime_session_insert_failed"));
+        assert!(success.validate("dev").is_err(), "a SUCCESS row cannot carry a failure_reason");
+
+        let plain = fields(RunPolicyAuditStatus::Success, None);
+        assert!(plain.validate("dev").is_ok());
+        assert!(plain.metadata_json().get("failure_reason").is_none());
+
+        let control = fields(RunPolicyAuditStatus::Failed, Some("bad\nreason"));
+        assert!(control.validate("dev").is_err());
+    }
 }

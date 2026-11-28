@@ -124,6 +124,88 @@ pub struct RecordEnvArchiveRequest {
     /// Whether the user archived without running a verification policy.
     #[serde(default)]
     pub archive_without_verify: bool,
+    /// Whether this row records the archive or the rollback of one.
+    #[serde(default)]
+    pub outcome: EnvArchiveOutcome,
+}
+
+/// What an `ENV_ARCHIVE` row records.
+///
+/// The CLI appends the `Archived` row before it removes the dotenv source.
+/// If the source then changed or could not be removed, the CLI keeps it,
+/// deletes the archive copy, and appends a `FAILED` row with
+/// `rolled_back: true`, so the pair reads as no archive.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvArchiveOutcome {
+    /// The file is being moved into the archive.
+    #[default]
+    Archived,
+    /// Rolled back: the source changed after the `Archived` row.
+    RolledBackSourceChanged,
+    /// Rolled back: the source could not be removed after the `Archived` row.
+    RolledBackUnlinkFailed,
+}
+
+impl EnvArchiveOutcome {
+    /// Audit status of the row.
+    #[must_use]
+    pub const fn status(self) -> &'static str {
+        match self {
+            Self::Archived => "SUCCESS",
+            Self::RolledBackSourceChanged | Self::RolledBackUnlinkFailed => "FAILED",
+        }
+    }
+
+    /// Metadata-only reason for a rolled-back archive.
+    #[must_use]
+    pub const fn failure_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Archived => None,
+            Self::RolledBackSourceChanged => Some("source_changed"),
+            Self::RolledBackUnlinkFailed => Some("unlink_failed"),
+        }
+    }
+}
+
+/// Fields of one `ENV_ARCHIVE` row, rendered identically by the CLI's local
+/// writer and by the agent.
+pub struct EnvArchiveFields<'a> {
+    /// Target profile id.
+    pub profile_id: &'a str,
+    /// Target profile name.
+    pub profile_name: &'a str,
+    /// Bare file name of the dotenv source.
+    pub source_file: &'a str,
+    /// Verification policy that passed before the archive, if any.
+    pub verified_policy: Option<&'a str>,
+    /// Whether the archive ran without a verification policy.
+    pub archive_without_verify: bool,
+    /// Archive or rollback.
+    pub outcome: EnvArchiveOutcome,
+}
+
+impl EnvArchiveFields<'_> {
+    /// Renders the row's metadata JSON.
+    #[must_use]
+    pub fn metadata_json(&self) -> Value {
+        let mut metadata = json!({
+            "schema_version": 1,
+            "action": "ENV_ARCHIVE",
+            "status": self.outcome.status(),
+            "command": "import",
+            "profile_id": self.profile_id,
+            "profile_name": self.profile_name,
+            "source_file": self.source_file,
+            "verified_policy": self.verified_policy,
+            "archive_without_verify": self.archive_without_verify,
+        });
+        if let Some(reason) = self.outcome.failure_reason() {
+            metadata["rolled_back"] = json!(true);
+            metadata["failure_reason"] = json!(reason);
+        }
+        metadata
+    }
 }
 
 /// Metadata-only result of [`RecordEnvArchiveRequest`].
@@ -581,22 +663,20 @@ fn record_env_archive_in_store(
         request.verified_policy.as_deref().map(archive_policy_name).transpose()?;
     let audit_key = unwrap_audit_key_with_master(store, &request.scope.project_id, master)
         .map_err(|_| storage())?;
-    let metadata_json = json!({
-        "schema_version": 1,
-        "action": "ENV_ARCHIVE",
-        "status": "SUCCESS",
-        "command": "import",
-        "profile_id": verified.profile.id,
-        "profile_name": verified.profile.name,
-        "source_file": source_file,
-        "verified_policy": verified_policy,
-        "archive_without_verify": request.archive_without_verify,
-    });
+    let metadata_json = EnvArchiveFields {
+        profile_id: &verified.profile.id,
+        profile_name: &verified.profile.name,
+        source_file,
+        verified_policy,
+        archive_without_verify: request.archive_without_verify,
+        outcome: request.outcome,
+    }
+    .metadata_json();
     let audit = AuditWrite {
         project_id: &request.scope.project_id,
         profile_id: Some(&verified.profile.id),
         action: "ENV_ARCHIVE",
-        status: "SUCCESS",
+        status: request.outcome.status(),
         secret_name: None,
         command: Some("import"),
         metadata_json: &metadata_json,
