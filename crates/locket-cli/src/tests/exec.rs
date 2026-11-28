@@ -653,11 +653,20 @@ fn denied_run_policy_grant_never_spawns_the_child() -> Result<(), Box<dyn std::e
         false,
     );
     let frame = locket_agent::encode_frame(&denial, locket_agent::DEFAULT_MAX_MESSAGE_SIZE)?;
+    // The run first asks whether the vault is unlocked; this agent says locked.
+    let status = locket_agent::SuccessEnvelope::new(
+        "status",
+        json!({"project_id": crate::require_project(&context)?.config.project_id.as_str(), "lock_state": "locked"}),
+    );
+    let status = locket_agent::encode_frame(&status, locket_agent::DEFAULT_MAX_MESSAGE_SIZE)?;
     let invocation = Cli::try_parse_from(["locket", "run", "canary"])?;
-    let result = crate::commands::agent::framing_tests::with_open_peer(vec![frame], move |peer| {
-        context.agent_data_dir = Some(crate::agent_data_dir(peer));
-        run_with_context(invocation, &context, &mut Vec::new())
-    });
+    let result = crate::commands::agent::framing_tests::with_sequential_peer(
+        vec![status, frame],
+        move |peer| {
+            context.agent_data_dir = Some(crate::agent_data_dir(peer));
+            run_with_context(invocation, &context, &mut Vec::new())
+        },
+    );
     assert_error_contains(result, "test grant refusal");
     assert!(!directory.path().join("grant-launch-canary").exists());
     Ok(())

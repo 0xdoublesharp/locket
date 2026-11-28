@@ -405,6 +405,8 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
         method,
         AgentMethod::ImportDotenv
             | AgentMethod::RecordEnvArchive
+            | AgentMethod::ReserveRunAudit
+            | AgentMethod::RecordRunPolicy
             | AgentMethod::ApplyPolicy
             | AgentMethod::WriteConfig
             | AgentMethod::SetActiveProfile

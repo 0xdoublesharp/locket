@@ -1,0 +1,529 @@
+//! Agent-held `RUN_POLICY` audit reservations.
+//!
+//! `locket run` reserves its audit row before it spawns the child. While the
+//! vault is unlocked, the agent unwraps only the project's audit key and keeps
+//! it against a single-use reservation bound to the launching CLI process,
+//! project, profile, and policy. When the child ends, `RecordRunPolicy`
+//! consumes the reservation and the agent builds and appends the row itself,
+//! so the CLI never reads the OS keychain and a run that outlives the unlock
+//! TTL still records its outcome.
+//!
+//! The reserved key can only append audit rows: it cannot decrypt secrets.
+//! An idle-timeout expiry keeps reservations so long dev servers still record
+//! their outcome; an explicit lock, an OS session lock, a team-sync
+//! invalidation, and agent shutdown discard them. Reservations of launchers
+//! that exited without recording are purged on the next reservation.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use locket_crypto::KeyBytes;
+use locket_platform::LocalUserVerificationMethod;
+use locket_store::{AuditWrite, Store};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::{MUTATION_LOCK, MutationError, MutationScope, context, failure, metadata, storage};
+use crate::envelope::{RequestEnvelope, ResponseEnvelope};
+use crate::grant::GrantBinding;
+use crate::keys::{StoreFileIdentity, master_key_array, unwrap_audit_key_with_master};
+use crate::peer_cred::PeerIdentity;
+
+/// Longest time a reservation waits for its run to finish.
+pub const RUN_AUDIT_RESERVATION_MAX_SECONDS: u64 = 24 * 60 * 60;
+/// Live reservations kept at once; older expired entries are purged first.
+const MAX_LIVE_RESERVATIONS: usize = 256;
+const MAX_NAME_LIST: usize = 512;
+const MAX_LABEL_BYTES: usize = 4096;
+
+/// Request to reserve one `RUN_POLICY` audit row before a policy child starts.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReserveRunAuditRequest {
+    /// User-scoped store holding the project.
+    pub store_path: PathBuf,
+    /// Trusted project folder containing `locket.toml`.
+    pub project_root: PathBuf,
+    /// Registered project id.
+    pub project_id: String,
+    /// Profile the policy runs under.
+    pub profile_id: String,
+    /// Saved command policy name.
+    pub policy_name: String,
+    /// Launching CLI process; must match the connecting peer.
+    pub binding: GrantBinding,
+}
+
+/// Metadata-only result of [`ReserveRunAuditRequest`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReserveRunAuditResponse {
+    /// Single-use reservation id passed back to `RecordRunPolicy`.
+    pub reservation_id: String,
+    /// Unix nanoseconds after which the reservation is discarded.
+    pub expires_at_unix_nanos: String,
+}
+
+/// Request to append the reserved `RUN_POLICY` row once the child has ended.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordRunPolicyRequest {
+    /// Reservation returned by `ReserveRunAudit`.
+    pub reservation_id: String,
+    /// Launching CLI process; must equal the reservation's binding.
+    pub binding: GrantBinding,
+    /// Typed, metadata-only row fields.
+    pub audit: RunPolicyAudit,
+}
+
+/// Metadata-only result of [`RecordRunPolicyRequest`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RecordRunPolicyResponse {
+    /// `true` once the audit row is committed.
+    pub recorded: bool,
+}
+
+/// Outcome recorded for a policy run.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RunPolicyAuditStatus {
+    /// The run counts as verified.
+    Success,
+    /// The run failed or ended too early.
+    Failed,
+}
+
+impl RunPolicyAuditStatus {
+    /// Audit-log status string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "SUCCESS",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+/// How a policy child ended.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunEndedBy {
+    /// The child exited on its own.
+    Exit,
+    /// The user interrupted the run.
+    Interrupt,
+    /// `--verify-for` stopped the child at its deadline.
+    Deadline,
+    /// A verification timeout stopped the child.
+    Timeout,
+}
+
+/// Saved command shape.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunCommandType {
+    /// Exact argv.
+    Argv,
+    /// Shell string.
+    Shell,
+}
+
+/// Per-name selection metadata (never a value).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPolicySecretAudit {
+    /// Secret or link name.
+    pub name: String,
+    /// Whether the policy requires it.
+    pub required: bool,
+    /// Candidate sources considered.
+    pub sources: Vec<String>,
+    /// Source that supplied the value, when one did.
+    pub selected_source: Option<String>,
+    /// Version that supplied the value, when one did.
+    pub selected_version: Option<u32>,
+}
+
+/// User-verification gate result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunUserVerificationAudit {
+    /// Whether the policy requires verification.
+    pub required: bool,
+    /// Whether verification succeeded.
+    pub satisfied: bool,
+    /// Mechanism that satisfied the gate.
+    pub method: Option<LocalUserVerificationMethod>,
+}
+
+/// How long the child stayed up and whether it was stopped.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEndAuditFields {
+    /// How the child ended.
+    pub ended_by: RunEndedBy,
+    /// Milliseconds from spawn until the child exited.
+    pub uptime_ms: u64,
+    /// Uptime an interrupted or stopped run needed to count as verified.
+    pub ready_after_ms: Option<u64>,
+}
+
+/// Launch grant metadata.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunGrantAudit {
+    /// Live grant TTL from the command policy.
+    pub ttl_seconds: u64,
+    /// Launcher process id.
+    pub process_id: u32,
+    /// Launcher process start token.
+    pub process_start_time: String,
+    /// SHA-256 of the execution directory, lowercase hex.
+    pub directory_hash: Option<String>,
+}
+
+/// Typed fields of a `RUN_POLICY` audit row.
+///
+/// Both the CLI (local audit key) and the agent (reserved audit key) render
+/// rows through [`RunPolicyAudit::metadata_json`], so the two writers cannot
+/// drift.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPolicyAudit {
+    /// Run outcome.
+    pub status: RunPolicyAuditStatus,
+    /// Saved command policy name.
+    pub policy: String,
+    /// Saved command shape.
+    pub command_type: RunCommandType,
+    /// Policy environment mode.
+    pub env_mode: String,
+    /// Policy override behavior.
+    pub override_behavior: String,
+    /// Whether the override was set explicitly.
+    pub override_explicit: bool,
+    /// Summarized injected names.
+    pub secret_names: Vec<String>,
+    /// Per-name selection metadata.
+    pub secrets: Vec<RunPolicySecretAudit>,
+    /// Summarized allowed names.
+    pub allowed_secret_names: Vec<String>,
+    /// Summarized required names.
+    pub required_secret_names: Vec<String>,
+    /// External environment source labels.
+    pub external_env_sources: Vec<String>,
+    /// Summarized external environment names.
+    pub external_env_names: Vec<String>,
+    /// Confirmation source, such as `interactive`.
+    pub confirmation_source: Option<String>,
+    /// User-verification gate result.
+    pub user_verification: RunUserVerificationAudit,
+    /// Child exit code, when it exited normally.
+    pub child_exit: Option<i32>,
+    /// Whether references were substituted into argv.
+    pub insecure_argv: bool,
+    /// Supervision outcome.
+    pub run_end: Option<RunEndAuditFields>,
+    /// Launch grant metadata.
+    pub grant: Option<RunGrantAudit>,
+}
+
+impl RunPolicyAudit {
+    /// Renders the row's metadata JSON.
+    #[must_use]
+    pub fn metadata_json(&self) -> Value {
+        let mut metadata = json!({
+            "schema_version": 1,
+            "action": "RUN_POLICY",
+            "status": self.status.as_str(),
+            "command": "run",
+            "policy": self.policy,
+            "policy_id": self.policy,
+            "command_type": self.command_type,
+            "env_mode": self.env_mode,
+            "override": self.override_behavior,
+            "override_explicit": self.override_explicit,
+            "secret_names": self.secret_names,
+            "secrets": self.secrets.iter().map(secret_entry_json).collect::<Vec<_>>(),
+            "allowed_secret_names": self.allowed_secret_names,
+            "required_secret_names": self.required_secret_names,
+            "external_env_sources": self.external_env_sources,
+            "external_sources": self.external_env_sources,
+            "external_env_names": self.external_env_names,
+            "confirmation_source": self.confirmation_source,
+            "user_verification": {
+                "required": self.user_verification.required,
+                "satisfied": self.user_verification.satisfied,
+                "method": self.user_verification.method,
+            },
+            "child_exit": self.child_exit,
+        });
+        if self.insecure_argv {
+            metadata["delivery_mode"] = json!("insecure_argv");
+        }
+        if let Some(run_end) = &self.run_end {
+            metadata["ended_by"] = json!(run_end.ended_by);
+            metadata["uptime_ms"] = json!(run_end.uptime_ms);
+            metadata["ready_after_ms"] = json!(run_end.ready_after_ms);
+        }
+        if let Some(grant) = &self.grant
+            && let Some(object) = metadata.as_object_mut()
+        {
+            object.insert("grant_actions".to_owned(), json!(["RunPolicy"]));
+            object.insert("ttl_seconds".to_owned(), json!(grant.ttl_seconds));
+            object.insert("process_id".to_owned(), json!(grant.process_id));
+            object.insert("process_start_time".to_owned(), json!(grant.process_start_time));
+            if let Some(hash) = &grant.directory_hash {
+                object.insert("directory_hash".to_owned(), json!(hash));
+            }
+        }
+        metadata
+    }
+
+    /// Rejects oversized or malformed client-supplied fields.
+    fn validate(&self, policy_name: &str) -> Result<(), MutationError> {
+        let invalid = || failure("MetadataInvalid", "run audit fields are invalid");
+        if self.policy != policy_name {
+            return Err(failure("AccessDenied", "run audit policy does not match reservation"));
+        }
+        let label_ok =
+            |value: &str| value.len() <= MAX_LABEL_BYTES && !value.chars().any(char::is_control);
+        let list_ok =
+            |values: &[String]| values.len() <= MAX_NAME_LIST && values.iter().all(|v| label_ok(v));
+        let labels = [self.env_mode.as_str(), self.override_behavior.as_str()];
+        let lists = [
+            &self.secret_names,
+            &self.allowed_secret_names,
+            &self.required_secret_names,
+            &self.external_env_sources,
+            &self.external_env_names,
+        ];
+        let secrets_ok = self.secrets.len() <= MAX_NAME_LIST
+            && self.secrets.iter().all(|entry| {
+                label_ok(&entry.name)
+                    && list_ok(&entry.sources)
+                    && entry.selected_source.as_deref().is_none_or(label_ok)
+            });
+        let grant_ok = self.grant.as_ref().is_none_or(|grant| {
+            label_ok(&grant.process_start_time)
+                && grant.directory_hash.as_deref().is_none_or(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        });
+        if labels.iter().all(|label| label_ok(label))
+            && lists.iter().all(|list| list_ok(list))
+            && secrets_ok
+            && grant_ok
+            && self.confirmation_source.as_deref().is_none_or(label_ok)
+        {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+}
+
+fn secret_entry_json(entry: &RunPolicySecretAudit) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("name".to_owned(), json!(entry.name));
+    object.insert("required".to_owned(), json!(entry.required));
+    object.insert("sources".to_owned(), json!(entry.sources));
+    if entry.selected_source.is_some() || entry.selected_version.is_some() {
+        object.insert("selected_source".to_owned(), json!(entry.selected_source));
+        object.insert("selected_version".to_owned(), json!(entry.selected_version));
+    }
+    Value::Object(object)
+}
+
+/// One reserved audit row.
+struct RunAuditReservation {
+    project_id: String,
+    profile_id: String,
+    policy_name: String,
+    binding: GrantBinding,
+    store_path: PathBuf,
+    store_identity: StoreFileIdentity,
+    audit_key: Zeroizing<KeyBytes>,
+    expires_at: i128,
+}
+
+/// Live single-use reservations keyed by id.
+#[derive(Default)]
+pub struct RunAuditReservations {
+    entries: BTreeMap<String, RunAuditReservation>,
+}
+
+impl RunAuditReservations {
+    fn insert(&mut self, id: String, reservation: RunAuditReservation, now: i128) -> bool {
+        // A reservation whose launcher exited without recording is abandoned.
+        self.entries
+            .retain(|_, entry| entry.expires_at > now && entry.binding.matches_live_process());
+        if self.entries.len() >= MAX_LIVE_RESERVATIONS {
+            return false;
+        }
+        self.entries.insert(id, reservation);
+        true
+    }
+
+    fn take(&mut self, id: &str) -> Option<RunAuditReservation> {
+        self.entries.remove(id)
+    }
+
+    /// Discards one project's reservations (explicit or session lock).
+    pub fn revoke_for_project(&mut self, project_id: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.project_id != project_id);
+        before - self.entries.len()
+    }
+
+    /// Discards every reservation.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Number of live reservations.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no reservation is live.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+fn peer_matches(peer: Option<PeerIdentity>, binding: &GrantBinding) -> bool {
+    peer.is_some_and(|peer| peer.matches_binding(binding))
+}
+
+/// Reserve a `RUN_POLICY` audit row while the project is unlocked.
+pub async fn handle_reserve_run_audit(
+    request: &RequestEnvelope,
+    state: &crate::AgentSocketState,
+    peer: Option<PeerIdentity>,
+    now: i128,
+) -> ResponseEnvelope {
+    let result = async {
+        let typed: ReserveRunAuditRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| metadata())?;
+        if !peer_matches(peer, &typed.binding) {
+            return Err(failure("AccessDenied", "binding does not match the connecting process"));
+        }
+        super::archive_policy_name(&typed.policy_name)?;
+        let cache = state.unlock_cache.lock().await;
+        let entry = cache.lookup(&typed.project_id, now).ok_or_else(|| {
+            failure("UnlockRequired", "unlock the selected project before retrying")
+        })?;
+        let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
+        let (store, identity) = state
+            .open_store(&typed.store_path, entry.store_identity.as_ref(), true)
+            .map_err(|_| failure("AccessDenied", "could not verify run audit store"))?;
+        drop(cache);
+        let scope = MutationScope {
+            store_path: typed.store_path.clone(),
+            project_root: typed.project_root.clone(),
+            project_id: typed.project_id.clone(),
+            profile_id: typed.profile_id.clone(),
+            grant_id: None,
+            binding: Some(typed.binding.clone()),
+            allow_explicit_profile: true,
+        };
+        context(&store, &scope)?;
+        let audit_key = unwrap_audit_key_with_master(&store, &typed.project_id, &master)
+            .map_err(|_| storage())?;
+        let reservation_id = locket_core::id::GrantId::generate()
+            .map_err(|_| storage())?
+            .as_str()
+            .replacen("lk_grant_", "lk_runaudit_", 1);
+        let ttl = i128::from(RUN_AUDIT_RESERVATION_MAX_SECONDS) * 1_000_000_000;
+        let expires_at = now.saturating_add(ttl);
+        let reservation = RunAuditReservation {
+            project_id: typed.project_id,
+            profile_id: typed.profile_id,
+            policy_name: typed.policy_name,
+            binding: typed.binding,
+            store_path: typed.store_path,
+            store_identity: identity,
+            audit_key,
+            expires_at,
+        };
+        if !state.run_audits.lock().await.insert(reservation_id.clone(), reservation, now) {
+            return Err(failure("ResourceExhausted", "too many pending run audit reservations"));
+        }
+        Ok(ReserveRunAuditResponse {
+            reservation_id,
+            expires_at_unix_nanos: expires_at.to_string(),
+        })
+    }
+    .await;
+    super::response(request, result)
+}
+
+/// Append the reserved `RUN_POLICY` row; consumes the reservation.
+pub async fn handle_record_run_policy(
+    request: &RequestEnvelope,
+    state: &crate::AgentSocketState,
+    peer: Option<PeerIdentity>,
+    now: i128,
+) -> ResponseEnvelope {
+    let result = async {
+        let typed: RecordRunPolicyRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| metadata())?;
+        if !peer_matches(peer, &typed.binding) {
+            return Err(failure("AccessDenied", "binding does not match the connecting process"));
+        }
+        let missing = || failure("GrantRequired", "a matching run audit reservation is required");
+        let reservation = {
+            let mut reservations = state.run_audits.lock().await;
+            let matches = reservations
+                .entries
+                .get(&typed.reservation_id)
+                .is_some_and(|entry| entry.binding == typed.binding);
+            if !matches {
+                return Err(missing());
+            }
+            reservations.take(&typed.reservation_id).ok_or_else(missing)?
+        };
+        if reservation.expires_at <= now {
+            return Err(missing());
+        }
+        typed.audit.validate(&reservation.policy_name)?;
+        let (mut store, _) = state
+            .open_store(&reservation.store_path, Some(&reservation.store_identity), false)
+            .map_err(|_| failure("AccessDenied", "could not verify run audit store"))?;
+        append_run_policy_row(&mut store, &reservation, &typed.audit, now)
+    }
+    .await;
+    super::response(request, result)
+}
+
+fn append_run_policy_row(
+    store: &mut Store,
+    reservation: &RunAuditReservation,
+    audit: &RunPolicyAudit,
+    now: i128,
+) -> Result<RecordRunPolicyResponse, MutationError> {
+    let _guard = MUTATION_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !store
+        .list_profiles(&reservation.project_id)?
+        .iter()
+        .any(|profile| profile.id == reservation.profile_id)
+    {
+        return Err(failure("ProfileNotFound", "run profile no longer exists"));
+    }
+    let metadata_json = audit.metadata_json();
+    let write = AuditWrite {
+        project_id: &reservation.project_id,
+        profile_id: Some(&reservation.profile_id),
+        action: "RUN_POLICY",
+        status: audit.status.as_str(),
+        secret_name: None,
+        command: Some("run"),
+        metadata_json: &metadata_json,
+        timestamp: i64::try_from(now).map_err(|_| storage())?,
+    };
+    store.append_audit(reservation.audit_key.as_ref(), &write)?;
+    Ok(RecordRunPolicyResponse { recorded: true })
+}

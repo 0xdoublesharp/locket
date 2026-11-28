@@ -77,6 +77,31 @@ pub(crate) fn with_open_peer<T: Send + 'static>(
     result.expect("reader must finish on a complete frame while the socket remains open")
 }
 
+/// Answers one request per connection, in order, with each frame.
+pub(crate) fn with_sequential_peer<T: Send + 'static>(
+    frames: Vec<Vec<u8>>,
+    client: impl FnOnce(&crate::RuntimeContext) -> T + Send + 'static,
+) -> T {
+    let directory = tempfile::tempdir().unwrap();
+    let context = crate::tests::test_context(&directory);
+    let listener = UnixListener::bind(crate::agent_socket_path(&context)).unwrap();
+    let server = std::thread::spawn(move || {
+        for frame in frames {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut prefix = [0; 4];
+            stream.read_exact(&mut prefix).unwrap();
+            let mut payload = vec![0; u32::from_le_bytes(prefix) as usize];
+            stream.read_exact(&mut payload).unwrap();
+            stream.write_all(&frame).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    let result = client(&context);
+    server.join().unwrap();
+    result
+}
+
 fn rejects_frame(kind: &str) {
     let result = with_open_peer(vec![invalid_frame(kind)], |context| {
         super::request_status_snapshot(&crate::agent_socket_path(context))

@@ -97,6 +97,10 @@ pub enum AgentMethod {
     ImportDotenv,
     /// Record a completed dotenv archive as an agent-built `ENV_ARCHIVE` audit row.
     RecordEnvArchive,
+    /// Reserve an agent-held `RUN_POLICY` audit row before a policy child starts.
+    ReserveRunAudit,
+    /// Append a reserved `RUN_POLICY` audit row after the policy child ends.
+    RecordRunPolicy,
     /// Persist a selected project policy edit.
     ApplyPolicy,
     /// Switch the active project profile.
@@ -169,6 +173,8 @@ impl AgentMethod {
             Self::ListDuplicates => "ListDuplicates",
             Self::ImportDotenv => "ImportDotenv",
             Self::RecordEnvArchive => "RecordEnvArchive",
+            Self::ReserveRunAudit => "ReserveRunAudit",
+            Self::RecordRunPolicy => "RecordRunPolicy",
             Self::ApplyPolicy => "ApplyPolicy",
             Self::SetActiveProfile => "SetActiveProfile",
             Self::RegisterIdeEnvSession => "RegisterIdeEnvSession",
@@ -233,6 +239,8 @@ impl FromStr for AgentMethod {
             "ListDuplicates" => Ok(Self::ListDuplicates),
             "ImportDotenv" => Ok(Self::ImportDotenv),
             "RecordEnvArchive" => Ok(Self::RecordEnvArchive),
+            "ReserveRunAudit" => Ok(Self::ReserveRunAudit),
+            "RecordRunPolicy" => Ok(Self::RecordRunPolicy),
             "ApplyPolicy" => Ok(Self::ApplyPolicy),
             "SetActiveProfile" => Ok(Self::SetActiveProfile),
             "RegisterIdeEnvSession" => Ok(Self::RegisterIdeEnvSession),

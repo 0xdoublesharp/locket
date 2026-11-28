@@ -481,6 +481,7 @@ pub(super) fn setup_recovery_envelope(
 }
 
 mod agent_first_import;
+mod agent_fixture;
 mod agent_lifecycle;
 mod ai_safe;
 mod ci_exec_cli;
@@ -508,6 +509,7 @@ mod policy_profile_project;
 mod proptest_device_descriptor;
 mod proptest_dotenv;
 mod recovery;
+mod run_audit_agent;
 mod run_supervision;
 mod scan_redact;
 mod secrets_crud;

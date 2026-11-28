@@ -376,6 +376,10 @@ pub struct AgentSocketState {
     /// rows, `RevokeGrant` and `ExpireGrant` remove them, and
     /// `Status` responses surface `live_grant_count` from this table.
     pub grants: Arc<Mutex<crate::grant::GrantTable>>,
+    /// Single-use `RUN_POLICY` audit reservations. They survive idle-timeout
+    /// expiry so long runs still record their outcome, and are discarded by
+    /// explicit and session locks.
+    pub run_audits: Arc<Mutex<crate::mutations::RunAuditReservations>>,
     /// Metadata-only runtime session snapshots used by desktop views.
     pub runtime_sessions: Arc<Mutex<Vec<crate::runtime_sessions::RuntimeSessionSnapshot>>>,
     /// Metadata-only saved command policy snapshots used by desktop views.
@@ -473,6 +477,7 @@ impl AgentSocketState {
             user_config_path: None,
             unlock_cache: Arc::new(Mutex::new(crate::unlock_cache::UnlockCache::default())),
             grants: Arc::new(Mutex::new(crate::grant::GrantTable::default())),
+            run_audits: Arc::new(Mutex::new(crate::mutations::RunAuditReservations::default())),
             runtime_sessions: Arc::new(Mutex::new(Vec::new())),
             command_policies: Arc::new(Mutex::new(Vec::new())),
             status_metrics: Arc::new(Mutex::new(StatusMetrics::default())),
@@ -519,6 +524,7 @@ impl AgentSocketState {
             user_config_path: None,
             unlock_cache: cache,
             grants: Arc::new(Mutex::new(crate::grant::GrantTable::default())),
+            run_audits: Arc::new(Mutex::new(crate::mutations::RunAuditReservations::default())),
             runtime_sessions: Arc::new(Mutex::new(Vec::new())),
             command_policies: Arc::new(Mutex::new(Vec::new())),
             status_metrics: Arc::new(Mutex::new(StatusMetrics::default())),
@@ -865,6 +871,15 @@ impl AgentSocketState {
                 Some(project) => sessions.revoke_project(project),
                 None => sessions.clear(),
             };
+        }
+        {
+            let mut run_audits = self.run_audits.lock().await;
+            match project {
+                Some(project) => {
+                    run_audits.revoke_for_project(project);
+                }
+                None => run_audits.clear(),
+            }
         }
         let outcome = SessionLockOutcome { cached_keys_cleared, live_grants_revoked };
         if outcome.changed() {
@@ -1537,6 +1552,14 @@ pub async fn dispatch_with_peer(
         }
         Ok(AgentMethod::RecordEnvArchive) => {
             crate::mutations::handle_record_env_archive(envelope, state, current_unix_nanos()).await
+        }
+        Ok(AgentMethod::ReserveRunAudit) => {
+            crate::mutations::handle_reserve_run_audit(envelope, state, peer, current_unix_nanos())
+                .await
+        }
+        Ok(AgentMethod::RecordRunPolicy) => {
+            crate::mutations::handle_record_run_policy(envelope, state, peer, current_unix_nanos())
+                .await
         }
         Ok(AgentMethod::ApplyPolicy) => {
             crate::mutations::handle_apply_policy(envelope, state, current_unix_nanos()).await

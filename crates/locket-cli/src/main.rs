@@ -3454,113 +3454,95 @@ pub(crate) struct RunEndAudit {
     pub ready_after: Option<Duration>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_runtime_policy_audit_if_available(
-    context: &RuntimeContext,
-    store: &mut Store,
-    resolved: &ResolvedProject,
-    profile: &ProfileRecord,
-    policy: &CommandPolicy,
-    status: &str,
-    selections: &[PolicySecretSelection],
-    external_env_names: &[String],
-    child_exit: Option<i32>,
-    confirmation_source: Option<&str>,
-    user_verification: Option<&locket_platform::LocalUserVerification>,
-    run_policy_grant: Option<&commands::exec::run::RunPolicyGrantMetadata>,
-    insecure_argv: bool,
-    run_end: Option<&RunEndAudit>,
-) -> Result<(), CliError> {
-    if store.get_project(resolved.config.project_id.as_str())?.is_none() {
-        return Ok(());
-    }
-    let audit_key =
-        load_project_key(context, store, resolved.config.project_id.as_str(), KeyPurpose::Audit)?;
-    let secret_names_raw = selections
+/// Inputs of a `RUN_POLICY` row known once the child has ended.
+pub(crate) struct RuntimePolicyAuditInput<'a> {
+    pub policy: &'a CommandPolicy,
+    pub status: locket_agent::RunPolicyAuditStatus,
+    pub selections: &'a [PolicySecretSelection],
+    pub external_env_names: &'a [String],
+    pub child_exit: Option<i32>,
+    pub confirmation_source: Option<&'a str>,
+    pub user_verification: Option<&'a locket_platform::LocalUserVerification>,
+    pub run_policy_grant: Option<&'a commands::exec::run::RunPolicyGrantMetadata>,
+    pub insecure_argv: bool,
+    pub run_end: Option<&'a RunEndAudit>,
+}
+
+/// Builds the typed, metadata-only `RUN_POLICY` fields shared by the local
+/// and agent writers.
+pub(crate) fn runtime_policy_audit_fields(
+    input: &RuntimePolicyAuditInput<'_>,
+) -> locket_agent::RunPolicyAudit {
+    let policy = input.policy;
+    let secret_names_raw = input
+        .selections
         .iter()
         .filter(|selection| selection.selected.is_some())
         .map(|selection| selection.name.as_str())
         .collect::<Vec<_>>();
-    let secret_names = summarize_names(&secret_names_raw);
-    let external_sources =
-        policy.external_env_sources.iter().map(external_env_source_label).collect::<Vec<_>>();
-    let secrets = policy_secret_audit_entries(selections);
     let allowed_secret_names_raw = policy
         .allowed_secrets
         .iter()
         .chain(&policy.shared_secrets)
         .map(locket_core::SecretName::as_str)
         .collect::<Vec<_>>();
-    let allowed_secret_names = summarize_names(&allowed_secret_names_raw);
     let required_secret_names_raw = policy
         .required_secrets
         .iter()
         .chain(&policy.shared_secrets)
         .map(locket_core::SecretName::as_str)
         .collect::<Vec<_>>();
-    let required_secret_names = summarize_names(&required_secret_names_raw);
-    let user_verification_metadata = json!({
-        "required": policy.require_user_verification,
-        "satisfied": user_verification.is_some(),
-        "method": user_verification.map(|verified| serde_json::to_value(verified.method).unwrap_or(Value::Null)),
-    });
-    let mut metadata = json!({
-        "schema_version": 1,
-        "action": "RUN_POLICY",
-        "status": status,
-        "command": "run",
-        "policy": policy.name,
-        "policy_id": policy.name,
-        "command_type": command_type(&policy.command),
-        "env_mode": policy.env_mode.to_string(),
-        "override": policy.override_behavior.to_string(),
-        "override_explicit": policy.override_explicit(),
-        "secret_names": secret_names,
-        "secrets": secrets,
-        "allowed_secret_names": allowed_secret_names,
-        "required_secret_names": required_secret_names,
-        "external_env_sources": external_sources,
-        "external_sources": external_sources,
-        "external_env_names": summarize_names(&external_env_names.iter().map(String::as_str).collect::<Vec<_>>()),
-        "confirmation_source": confirmation_source,
-        "user_verification": user_verification_metadata,
-        "child_exit": child_exit,
-    });
-    if insecure_argv {
-        metadata["delivery_mode"] = json!("insecure_argv");
-    }
-    if let Some(run_end) = run_end {
-        metadata["ended_by"] = json!(run_end.ended_by);
-        metadata["uptime_ms"] = json!(duration_millis(run_end.uptime));
-        metadata["ready_after_ms"] = json!(run_end.ready_after.map(duration_millis));
-    }
-    if let Some(grant) = run_policy_grant
-        && let Some(metadata) = metadata.as_object_mut()
-    {
-        metadata.insert("grant_actions".to_owned(), json!(["RunPolicy"]));
-        metadata.insert("ttl_seconds".to_owned(), json!(grant.ttl_seconds));
-        metadata.insert("process_id".to_owned(), json!(grant.binding.pid));
-        metadata.insert(
-            "process_start_time".to_owned(),
-            json!(grant.binding.process_start_time.as_str()),
-        );
-        if let Some(scope) = &grant.binding.execution {
-            let hash = Sha256::digest(scope.cwd.to_string_lossy().as_bytes());
-            metadata.insert("directory_hash".to_owned(), json!(format_hex(&hash)));
-        }
-    }
-    let audit = AuditWrite {
-        project_id: resolved.config.project_id.as_str(),
-        profile_id: Some(&profile.id),
-        action: "RUN_POLICY",
-        status,
-        secret_name: None,
-        command: Some("run"),
-        metadata_json: &metadata,
-        timestamp: now_unix_nanos()?,
+    let command_type = match &policy.command {
+        CommandSpec::Argv(_) => locket_agent::RunCommandType::Argv,
+        CommandSpec::Shell(_) => locket_agent::RunCommandType::Shell,
     };
-    store.append_audit(audit_key.as_ref(), &audit)?;
-    Ok(())
+    let ended_by = |label: &str| match label {
+        "interrupt" => locket_agent::RunEndedBy::Interrupt,
+        "deadline" => locket_agent::RunEndedBy::Deadline,
+        "timeout" => locket_agent::RunEndedBy::Timeout,
+        _ => locket_agent::RunEndedBy::Exit,
+    };
+    locket_agent::RunPolicyAudit {
+        status: input.status,
+        policy: policy.name.clone(),
+        command_type,
+        env_mode: policy.env_mode.to_string(),
+        override_behavior: policy.override_behavior.to_string(),
+        override_explicit: policy.override_explicit(),
+        secret_names: summarize_names(&secret_names_raw),
+        secrets: policy_secret_audit_entries(input.selections),
+        allowed_secret_names: summarize_names(&allowed_secret_names_raw),
+        required_secret_names: summarize_names(&required_secret_names_raw),
+        external_env_sources: policy
+            .external_env_sources
+            .iter()
+            .map(external_env_source_label)
+            .collect(),
+        external_env_names: summarize_names(input.external_env_names),
+        confirmation_source: input.confirmation_source.map(str::to_owned),
+        user_verification: locket_agent::RunUserVerificationAudit {
+            required: policy.require_user_verification,
+            satisfied: input.user_verification.is_some(),
+            method: input.user_verification.map(|verified| verified.method),
+        },
+        child_exit: input.child_exit,
+        insecure_argv: input.insecure_argv,
+        run_end: input.run_end.map(|run_end| locket_agent::RunEndAuditFields {
+            ended_by: ended_by(run_end.ended_by),
+            uptime_ms: duration_millis(run_end.uptime),
+            ready_after_ms: run_end.ready_after.map(duration_millis),
+        }),
+        grant: input.run_policy_grant.map(|grant| locket_agent::RunGrantAudit {
+            ttl_seconds: grant.ttl_seconds,
+            process_id: grant.binding.pid,
+            process_start_time: grant.binding.process_start_time.clone(),
+            directory_hash: grant
+                .binding
+                .execution
+                .as_ref()
+                .map(|scope| format_hex(&Sha256::digest(scope.cwd.to_string_lossy().as_bytes()))),
+        }),
+    }
 }
 
 /// Emits a metadata-only `RUN_POLICY` audit row with `status = "DENIED"` for
@@ -3646,19 +3628,17 @@ pub(crate) fn write_runtime_policy_denial_audit_if_available(
     Ok(())
 }
 
-fn policy_secret_audit_entries(selections: &[PolicySecretSelection]) -> Vec<Value> {
+fn policy_secret_audit_entries(
+    selections: &[PolicySecretSelection],
+) -> Vec<locket_agent::RunPolicySecretAudit> {
     selections
         .iter()
-        .map(|selection| {
-            let mut entry = serde_json::Map::new();
-            entry.insert("name".to_owned(), json!(selection.name));
-            entry.insert("required".to_owned(), json!(selection.required));
-            entry.insert("sources".to_owned(), json!(selection.sources));
-            if let Some(secret) = &selection.selected {
-                entry.insert("selected_source".to_owned(), json!(selection.selected_source()));
-                entry.insert("selected_version".to_owned(), json!(secret.current_version));
-            }
-            Value::Object(entry)
+        .map(|selection| locket_agent::RunPolicySecretAudit {
+            name: selection.name.clone(),
+            required: selection.required,
+            sources: selection.sources.clone(),
+            selected_source: selection.selected_source().map(str::to_owned),
+            selected_version: selection.selected.as_ref().map(|secret| secret.current_version),
         })
         .collect()
 }

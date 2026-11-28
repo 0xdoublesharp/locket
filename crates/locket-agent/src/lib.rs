@@ -122,8 +122,11 @@ pub use mutations::{
     ApplyPolicyRequest, ApplyPolicyResponse, CopySecretToSharedResponse, CreateProfileResponse,
     DeleteSecretResponse, ImportDiagnostic, ImportDotenvRequest, ImportDotenvResponse,
     ImportDuplicateMatch, LinkSecretResponse, MutationError, MutationScope,
-    RecordEnvArchiveRequest, RecordEnvArchiveResponse, UnlinkSecretResponse,
-    apply_policy_with_master, import_dotenv_with_master,
+    RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest, RecordEnvArchiveResponse,
+    RecordRunPolicyRequest, RecordRunPolicyResponse, ReserveRunAuditRequest,
+    ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy, RunGrantAudit,
+    RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit, RunUserVerificationAudit,
+    UnlinkSecretResponse, apply_policy_with_master, import_dotenv_with_master,
 };
 
 pub mod team_sync;

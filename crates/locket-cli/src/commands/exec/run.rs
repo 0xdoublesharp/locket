@@ -48,7 +48,7 @@ use crate::{
     EffectiveCommandPolicy, ResolvedProject, RunArgs, effective_command_policy_for_argv,
     effective_command_policy_with_extra_args, effective_policy_profile,
     ensure_trusted_project_root, now_unix_nanos, open_store, require_project,
-    write_runtime_policy_audit_if_available, write_runtime_policy_denial_audit_if_available,
+    runtime_policy_audit_fields, write_runtime_policy_denial_audit_if_available,
 };
 use locket_core::dotenv::{DotenvOptions, parse_dotenv};
 
@@ -685,6 +685,10 @@ fn run_policy_status(
     } else {
         Ok(())
     };
+    // Probe once: an unlocked agent supplies the values and the audit row.
+    let agent_unlocked = vault_access.is_ok()
+        && crate::commands::agent::probe_agent_vault(context, &profile.project_id)
+            == crate::commands::agent::AgentVaultState::Unlocked;
     let mut prepared_policy = vault_access
         .and_then(|()| {
             prepare_policy_execution(
@@ -694,11 +698,21 @@ fn run_policy_status(
                 resolved,
                 &profile,
                 &approved,
-                redaction.is_some(),
+                PrepareOptions { protect_output: redaction.is_some(), agent_unlocked },
             )
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
     let protection = RunProtection::configure(run_args, &mut prepared_policy, redaction)?;
+    // Acquire the audit capability before the spawn: a run may outlive the
+    // agent unlock, and a keychain read after it ends could prompt or fail.
+    let audit_writer = super::run_audit::RunAuditWriter::acquire(
+        context,
+        &store,
+        resolved,
+        &profile,
+        &policy.name,
+        agent_unlocked,
+    );
     let supervision = ChildSupervision { limit: mode.limit, signals: None };
     // Catch Ctrl-C only once the child is about to start, so prompts above
     // still end Locket. The watch lives until the audit row is written.
@@ -726,27 +740,29 @@ fn run_policy_status(
     )?;
     let ready_after = ChildLimit::ready_after(mode.limit);
     let verified = outcome.verified(ready_after);
-    let audit_status = if verified { "SUCCESS" } else { "FAILED" };
-    let audit = write_runtime_policy_audit_if_available(
-        context,
-        &mut store,
-        resolved,
-        &profile,
+    let audit_status = if verified {
+        locket_agent::RunPolicyAuditStatus::Success
+    } else {
+        locket_agent::RunPolicyAuditStatus::Failed
+    };
+    let run_end = crate::RunEndAudit {
+        ended_by: outcome.ended_by.as_str(),
+        uptime: outcome.uptime,
+        ready_after,
+    };
+    let fields = runtime_policy_audit_fields(&crate::RuntimePolicyAuditInput {
         policy,
-        audit_status,
-        &prepared_policy.selections,
-        &prepared_policy.external_env_names,
-        outcome.exit_code(),
+        status: audit_status,
+        selections: &prepared_policy.selections,
+        external_env_names: &prepared_policy.external_env_names,
+        child_exit: outcome.exit_code(),
         confirmation_source,
-        user_verification.as_ref(),
-        outcome.run_policy_grant.as_ref(),
+        user_verification: user_verification.as_ref(),
+        run_policy_grant: outcome.run_policy_grant.as_ref(),
         insecure_argv,
-        Some(&crate::RunEndAudit {
-            ended_by: outcome.ended_by.as_str(),
-            uptime: outcome.uptime,
-            ready_after,
-        }),
-    );
+        run_end: Some(&run_end),
+    });
+    let audit = audit_writer.write(context, &mut store, resolved, &profile, &fields);
     drop(signals);
     let ended_by = outcome.ended_by;
     let uptime = outcome.uptime;
@@ -1245,6 +1261,15 @@ pub fn required_variable_availability(
     Ok(result)
 }
 
+/// How a policy execution is prepared.
+#[derive(Clone, Copy, Default)]
+struct PrepareOptions {
+    /// Child output is redacted.
+    protect_output: bool,
+    /// The agent reported this vault unlocked; values come from the agent.
+    agent_unlocked: bool,
+}
+
 fn prepare_policy_execution(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -1252,8 +1277,9 @@ fn prepare_policy_execution(
     resolved: &ResolvedProject,
     profile: &ProfileRecord,
     approved: &ApprovedRunPolicy,
-    protect_output: bool,
+    options: PrepareOptions,
 ) -> Result<PreparedPolicyExecution, CliError> {
+    let protect_output = options.protect_output;
     let policy = &approved.effective.policy;
     let document = &approved.source.document;
     approved.source.require_current(store, resolved, &policy.name)?;
@@ -1271,6 +1297,7 @@ fn prepare_policy_execution(
         approved,
         &selections,
         &parent_env,
+        options.agent_unlocked,
     )?;
     write_configuration_warnings(document, policy, output)?;
 
@@ -1345,6 +1372,7 @@ fn prepare_policy_execution(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_policy_sources(
     context: &RuntimeContext,
     store: &Store,
@@ -1353,24 +1381,30 @@ fn prepare_policy_sources(
     approved: &ApprovedRunPolicy,
     selections: &[PolicySecretSelection],
     parent_env: &locket_exec::EnvMap,
+    agent_unlocked: bool,
 ) -> Result<(Option<AgentPolicyAccess>, locket_exec::EnvMap), CliError> {
     let policy = &approved.effective.policy;
     // The IDE source needs a grant for its session map and reference lookups.
     let has_ide_source = policy_has_ide_source(policy);
-    let agent_access =
-        if policy.require_agent || policy_command_has_lk_references(policy) || has_ide_source {
-            Some(prepare_agent_policy_access(
-                context,
-                store,
-                resolved,
-                profile,
-                policy,
-                &approved.source,
-                selections,
-            )?)
-        } else {
-            None
-        };
+    // When the agent already holds this vault unlocked, values come from the
+    // agent so the run never reads the OS keychain.
+    let agent_access = if policy.require_agent
+        || policy_command_has_lk_references(policy)
+        || has_ide_source
+        || agent_unlocked
+    {
+        Some(prepare_agent_policy_access(
+            context,
+            store,
+            resolved,
+            profile,
+            policy,
+            &approved.source,
+            selections,
+        )?)
+    } else {
+        None
+    };
     let ide_ctx = agent_access.as_ref().filter(|_| has_ide_source).map(|access| {
         IdeEnvSourceContext { context, resolved, profile, policy, agent_access: access }
     });
@@ -3493,7 +3527,7 @@ default='must-not-inject'
             &resolved,
             &profile,
             &policy,
-            false,
+            PrepareOptions::default(),
         )?;
         assert_eq!(prepared.prepared.env.get("PORT").map(|value| value.as_str()), Some("3001"));
         assert_eq!(
@@ -3561,7 +3595,7 @@ default='must-not-inject'
             &resolved,
             &profile,
             &keep,
-            false,
+            PrepareOptions::default(),
         )?;
         assert_eq!(prepared.prepared.env["PORT"].as_str(), "4000");
         let policy =
@@ -3573,7 +3607,7 @@ default='must-not-inject'
             &resolved,
             &profile,
             &policy,
-            false,
+            PrepareOptions::default(),
         );
         let Err(error) = result else {
             return Err("invalid selected value must fail before spawn".into());

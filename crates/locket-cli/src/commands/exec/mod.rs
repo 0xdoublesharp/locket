@@ -8,6 +8,7 @@ pub mod env;
 #[allow(clippy::module_inception)]
 pub mod exec;
 pub mod run;
+pub mod run_audit;
 
 fn prepare_vault_execution(
     request: &locket_exec::ExecutionRequest,
