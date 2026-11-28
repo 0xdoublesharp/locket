@@ -210,6 +210,61 @@ fn require_import_project(
         .transpose()
 }
 
+/// Infers a non-default environment hint from a dotenv filename such as
+/// `.env.production` or `.env.staging`. Returns `None` for default/local files
+/// (`.env`, `.env.local`, `.env.dev`, `.env.development`).
+pub fn env_file_profile_hint(file_name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let suffix = file_name.strip_prefix(".env.")?;
+    let lower = suffix.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix(".local").unwrap_or(&lower);
+    match trimmed {
+        "prod" | "production" => Some(("prod", &["prod", "production"])),
+        "staging" | "stage" => Some(("staging", &["staging", "stage"])),
+        "test" | "testing" => Some(("test", &["test", "testing"])),
+        "preview" => Some(("preview", &["preview"])),
+        "qa" => Some(("qa", &["qa"])),
+        "docker" => Some(("docker", &["docker"])),
+        "ci" => Some(("ci", &["ci"])),
+        "live" => Some(("live", &["live", "prod", "production"])),
+        _ => None,
+    }
+}
+
+fn check_env_file_profile_alignment(
+    store: &Store,
+    target: &WriteTarget,
+    file_path: &Path,
+    explicit_profile: Option<&str>,
+) -> Result<(), CliError> {
+    if explicit_profile.is_some() || target.project.id.starts_with("lk_proj_shared_") {
+        return Ok(());
+    }
+    let Some(file_name) = file_path.file_name().and_then(OsStr::to_str) else {
+        return Ok(());
+    };
+    let Some((canonical, aliases)) = env_file_profile_hint(file_name) else {
+        return Ok(());
+    };
+    if aliases.iter().any(|alias| target.profile.name.eq_ignore_ascii_case(alias)) {
+        return Ok(());
+    }
+    let matching_profile = store
+        .list_profiles(&target.project.id)?
+        .into_iter()
+        .find(|profile| aliases.iter().any(|alias| profile.name.eq_ignore_ascii_case(alias)));
+    if let Some(existing) = matching_profile {
+        return Err(metadata_invalid_error(format!(
+            "refusing to import {file_name} into default profile '{}' without --profile; pass `--profile {}` (or `--profile {}` explicitly to override)",
+            target.profile.name, existing.name, target.profile.name
+        )));
+    }
+    Err(metadata_invalid_error(format!(
+        "refusing to import {file_name} into default profile '{}' without --profile; create a matching profile first (`locket profile create {canonical} && locket import {file_name} --profile {canonical}`), or pass `--profile {}` explicitly to override",
+        target.profile.name, target.profile.name
+    )))
+}
+
+#[allow(clippy::too_many_lines)]
 fn import_cli(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -233,6 +288,8 @@ fn import_cli(
         }
         select_target(context, &store, selection.project.as_deref(), args.profile.as_deref())?
     };
+    let path = absolutize(&context.cwd, Path::new(&args.file));
+    check_env_file_profile_alignment(&store, &target, &path, args.profile.as_deref())?;
     let mut confirmed_profiles = selection.confirm_dangerous.clone();
     if args.overwrite && !selection.dry_run && target.profile.dangerous {
         if let Some(confirmation) = confirmed_profiles.first() {
@@ -261,7 +318,6 @@ fn import_cli(
     } else {
         import_project_root(context, &store, &target, selection.project.as_deref())?
     };
-    let path = absolutize(&context.cwd, Path::new(&args.file));
     let options = build_import_options(args, selection, confirmed_profiles);
     let file = open_env_file(&path)?;
     let archive_source = options
@@ -270,9 +326,33 @@ fn import_cli(
         .map(|_| Ok::<_, io::Error>((file.try_clone()?, file.metadata()?)))
         .transpose()?;
     let mut report =
-        run_import(context, &mut store, &target, file, &options, |warnings, errors| {
+        match run_import(context, &mut store, &target, file, &options, |warnings, errors| {
             if selection.json { Ok(()) } else { write_import_diagnostics(output, warnings, errors) }
-        })?;
+        }) {
+            Ok(report) => report,
+            Err(error)
+                if error.exit_code() == LocketError::UnlockRequired.exit_code()
+                    && error.to_string().contains("OS keychain requires interactive approval")
+                    && !options.link_shared
+                    && !options.promote_duplicates =>
+            {
+                if let Some(agent_report) = try_import_via_unlocked_agent(
+                    context,
+                    &store,
+                    &target,
+                    root.as_deref(),
+                    &path,
+                    &options,
+                    selection,
+                    output,
+                )? {
+                    agent_report
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        };
     if !selection.dry_run {
         refresh_import_project_files(context, root.as_deref())?;
     }
@@ -282,26 +362,206 @@ fn import_cli(
             detect_archive_consumers(&path, root.as_deref(), &report.env_names),
         );
     }
+    report.archive_without_verify = selection.archive_without_verify;
     let archive_error =
         options.archive.zip(selection.archive.as_ref()).and_then(|(policy, destination)| {
             finalize_archive_action(
+                context,
+                &mut store,
+                &target,
                 &mut report,
                 policy,
                 archive_source,
                 &absolutize(&context.cwd, destination),
                 &path,
                 root.as_deref(),
-                selection.verify_policy.as_deref().map(|name| ArchiveVerification {
-                    context,
-                    store: &store,
-                    name,
-                    timeout: Duration::from_secs(selection.verify_timeout),
-                }),
+                selection
+                    .verify_policy
+                    .as_deref()
+                    .map(|name| (name, Duration::from_secs(selection.verify_timeout))),
+                selection.archive_without_verify,
             )
             .err()
         });
     report.archive_error = archive_error.as_ref().map(ToString::to_string);
     Ok((report, archive_error))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn try_import_via_unlocked_agent(
+    context: &RuntimeContext,
+    store: &Store,
+    target: &WriteTarget,
+    root: Option<&Path>,
+    path: &Path,
+    options: &EnvImportOptions,
+    selection: &ImportSelectionArgs,
+    output: &mut impl Write,
+) -> Result<Option<ImportReport>, CliError> {
+    let project_id = &target.project.id;
+    let Ok(snapshot) =
+        request_project_status_snapshot(&crate::agent_socket_path(context), project_id)
+    else {
+        return Ok(None);
+    };
+    if snapshot["project_id"].as_str() != Some(project_id.as_str())
+        || snapshot["lock_state"].as_str() != Some("unlocked")
+    {
+        return Ok(None);
+    }
+    let project_root = if project_id.starts_with("lk_proj_shared_") {
+        PathBuf::new()
+    } else if let Some(root) = root {
+        root.to_path_buf()
+    } else {
+        return Ok(None);
+    };
+
+    let only = import_filter(&options.only)?;
+    let exclude = import_filter(&options.exclude)?;
+    let proc_binding = locket_platform::current_process_binding()?;
+    let binding =
+        locket_agent::GrantBinding::new(proc_binding.pid, proc_binding.process_start_time);
+    let dangerous_confirmed = !target.profile.dangerous
+        || !options.overwrite
+        || profile_is_confirmed(&options.confirmed_profiles, &target.profile);
+    let grant_payload = locket_agent::RequestGrantPayload {
+        project_id: project_id.clone(),
+        profile_id: target.profile.id.clone(),
+        policy_name: None,
+        action: locket_agent::GrantAction::ImportDotenv,
+        confirm_dangerous: dangerous_confirmed,
+        ttl_seconds: 60,
+        binding: binding.clone(),
+    };
+    let grant: Value = crate::commands::exec::run::agent_invoke(
+        context,
+        locket_agent::AgentMethod::RequestGrant,
+        &grant_payload,
+        "request import grant",
+    )?;
+    let Some(grant_id) = grant["grant_id"].as_str() else {
+        return Ok(None);
+    };
+    let confirmation = options
+        .confirmed_profiles
+        .iter()
+        .find(|name| name.trim_end() == target.profile.name)
+        .map(|name| name.trim_end().to_owned());
+    let source = source_arg_to_str(options.source);
+    let verify_skipped = matches!(options.archive, Some(ArchivePolicy::VerifySkipped));
+    let request = locket_agent::ImportDotenvRequest {
+        scope: locket_agent::MutationScope {
+            store_path: context.store_path.clone(),
+            project_root,
+            project_id: project_id.clone(),
+            profile_id: target.profile.id.clone(),
+            grant_id: Some(grant_id.to_owned()),
+            binding: Some(binding),
+            allow_explicit_profile: true,
+        },
+        env_path: path.to_path_buf(),
+        overwrite: options.overwrite,
+        literal: options.literal,
+        confirmation,
+        target_confirmation: None,
+        target_grant_id: None,
+        dry_run: options.dry_run,
+        link_to_shared: std::collections::BTreeMap::new(),
+        promote_to_shared: std::collections::BTreeMap::new(),
+        only: only.into_iter().collect(),
+        exclude: exclude.into_iter().collect(),
+        source: Some(source.to_owned()),
+        verify_skipped,
+    };
+    let response: locket_agent::ImportDotenvResponse = crate::commands::exec::run::agent_invoke(
+        context,
+        locket_agent::AgentMethod::ImportDotenv,
+        &request,
+        "import dotenv through unlocked agent",
+    )?;
+    let warnings: Vec<Diagnostic> = response
+        .diagnostics
+        .into_iter()
+        .map(|diag| Diagnostic { line: diag.line, message: std::borrow::Cow::Owned(diag.message) })
+        .collect();
+    if !selection.json {
+        write_import_diagnostics(output, &warnings, &[])?;
+    }
+    let imported_names: BTreeSet<String> = response.imported_names.into_iter().collect();
+    let overwritten_names: BTreeSet<String> = response.overwritten_names.into_iter().collect();
+    let skipped_names: BTreeSet<String> = response.skipped_names.into_iter().collect();
+    let verified_matching_names: BTreeSet<String> =
+        response.verified_matching_names.into_iter().collect();
+    let mismatched_names: BTreeSet<String> = response.mismatched_names.into_iter().collect();
+    let filtered_out_names: BTreeSet<String> = response.filtered_out_names.into_iter().collect();
+    let mut env_names = BTreeSet::new();
+    env_names.extend(imported_names.iter().cloned());
+    env_names.extend(overwritten_names.iter().cloned());
+    env_names.extend(skipped_names.iter().cloned());
+    let mut profile_names =
+        active_profile_secret_names(store, &target.project.id, &target.profile.id)?;
+    if options.dry_run {
+        profile_names.extend(imported_names.iter().cloned());
+    }
+    let missing_in_profile = env_names.difference(&profile_names).cloned().collect();
+    let extra_in_profile = profile_names.difference(&env_names).cloned().collect();
+    let duplicate_matches: Vec<CliDuplicateMatch> = response
+        .duplicate_matches
+        .into_iter()
+        .map(|matched| CliDuplicateMatch {
+            local_name: matched.local_name,
+            match_kind: if matched.match_kind == "shared" { "shared" } else { "project" },
+            matched_project_id: matched.matched_project_id,
+            matched_project_name: matched.matched_project_name,
+            matched_profile_name: matched.matched_profile_name,
+            matched_secret_id: matched.matched_secret_id,
+            matched_secret_name: matched.matched_secret_name,
+            is_shared: matched.is_shared,
+        })
+        .collect();
+    Ok(Some(ImportReport {
+        project_id: target.project.id.clone(),
+        project_name: target.project.name.clone(),
+        profile: target.profile.name.clone(),
+        source,
+        dry_run: options.dry_run,
+        imported: usize::try_from(response.imported).unwrap_or(imported_names.len()),
+        overwritten: usize::try_from(response.overwritten).unwrap_or(overwritten_names.len()),
+        skipped: usize::try_from(response.skipped).unwrap_or(skipped_names.len()),
+        linked: usize::try_from(response.linked).unwrap_or(0),
+        promoted: usize::try_from(response.promoted).unwrap_or(0),
+        duplicate_matches,
+        filtered_out: filtered_out_names.len(),
+        invalid: 0,
+        env_names,
+        imported_names,
+        overwritten_names,
+        skipped_names,
+        verified_matching: verified_matching_names.len(),
+        verified_matching_names,
+        mismatched_names,
+        linked_names: BTreeSet::new(),
+        promoted_names: BTreeSet::new(),
+        filtered_out_names,
+        missing_in_profile,
+        extra_in_profile,
+        warnings,
+        delete_env: "kept",
+        archive_scope_note: None,
+        archive_consumer_warnings: Vec::new(),
+        archive_blocked_reason: None,
+        archive_directory: None,
+        archive_error: None,
+        verify_policy: None,
+        verify_policy_status: None,
+        verify_policy_blocked_reason: None,
+        verify_policy_exit_code: None,
+        archive_without_verify: false,
+        archived_to: None,
+        metadata_only: true,
+        profile_name_count: profile_names.len(),
+    }))
 }
 
 fn import_project_root(
@@ -339,14 +599,19 @@ fn refresh_import_project_files(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn finalize_archive_action(
+    context: &RuntimeContext,
+    store: &mut Store,
+    target: &WriteTarget,
     report: &mut ImportReport,
     policy: ArchivePolicy,
     archive_source: Option<(fs::File, fs::Metadata)>,
     destination: &Path,
     path: &Path,
     root: Option<&Path>,
-    verification: Option<ArchiveVerification<'_>>,
+    verify_policy: Option<(&str, Duration)>,
+    archive_without_verify: bool,
 ) -> Result<(), CliError> {
     report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
         root,
@@ -366,7 +631,7 @@ fn finalize_archive_action(
         let seconds = now_unix_nanos()?.div_euclid(NANOS_PER_SECOND);
         let prefix = format!("{project}-{seconds}-");
         let suffix = format!("-{source_name}");
-        if report.dry_run || verification.is_some() {
+        if report.dry_run || verify_policy.is_some() {
             require_archive_git_ignore(&directory.join(format!("{prefix}000000000000{suffix}")))?;
         }
         Ok::<_, CliError>((directory, prefix, suffix))
@@ -376,8 +641,9 @@ fn finalize_archive_action(
         if let Err(error) = prepared {
             report.block_archive(&error);
         }
-        if let Some(verification) = verification {
-            report.verify_policy = Some(verification.name.to_owned());
+        if let Some((name, timeout)) = verify_policy {
+            let verification = ArchiveVerification { context, store, name, timeout };
+            report.verify_policy = Some(name.to_owned());
             report.verify_policy_status =
                 Some(match verification.preview(root, &report.project_id) {
                     Ok(()) => "would-run",
@@ -405,8 +671,10 @@ fn finalize_archive_action(
         ))
     };
     let (directory, prefix, suffix) = prepared.map_err(archive_failure)?;
-    if let Some(verification) = verification {
-        report.verify_policy = Some(verification.name.to_owned());
+    let verified_policy_name = verify_policy.map(|(name, _)| name.to_owned());
+    if let Some((name, timeout)) = verify_policy {
+        let verification = ArchiveVerification { context, store, name, timeout };
+        report.verify_policy = Some(name.to_owned());
         match verification.run(root, &report.project_id) {
             Ok(status) if status.success() => report.verify_policy_status = Some("passed"),
             Ok(status) => {
@@ -430,6 +698,33 @@ fn finalize_archive_action(
         .map_err(archive_failure)?;
     report.delete_env = "archived";
     report.archived_to = Some(archived.display().to_string());
+    if let Ok(audit_key) = load_project_key(context, store, &target.project.id, KeyPurpose::Audit)
+        && let Ok(timestamp) = now_unix_nanos()
+    {
+        let source_file = path.file_name().and_then(OsStr::to_str).unwrap_or(".env");
+        let metadata = serde_json::json!({
+            "schema_version": 1,
+            "action": "ENV_ARCHIVE",
+            "status": "SUCCESS",
+            "command": "import",
+            "profile_id": target.profile.id,
+            "profile_name": target.profile.name,
+            "source_file": source_file,
+            "verified_policy": verified_policy_name,
+            "archive_without_verify": archive_without_verify,
+        });
+        let audit = AuditWrite {
+            project_id: &target.project.id,
+            profile_id: Some(&target.profile.id),
+            action: "ENV_ARCHIVE",
+            status: "SUCCESS",
+            secret_name: None,
+            command: Some("import"),
+            metadata_json: &metadata,
+            timestamp,
+        };
+        let _ignored = store.append_audit(audit_key.as_ref(), &audit);
+    }
     Ok(())
 }
 
@@ -604,6 +899,9 @@ fn write_import_report(
         if let Some(error) = &report.archive_error {
             writeln!(output, "archive_error: {error}")?;
         }
+        if report.archive_without_verify {
+            writeln!(output, "archive_without_verify: yes")?;
+        }
         if let Some(archived_to) = &report.archived_to {
             writeln!(output, "archived_to: {archived_to}")?;
         }
@@ -667,6 +965,8 @@ struct ImportReport {
     verify_policy_blocked_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verify_policy_exit_code: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archive_without_verify: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     archived_to: Option<String>,
     metadata_only: bool,
@@ -820,6 +1120,7 @@ fn run_import(
         verify_policy_status: None,
         verify_policy_blocked_reason: None,
         verify_policy_exit_code: None,
+        archive_without_verify: false,
         archived_to: None,
         metadata_only: true,
         profile_name_count: profile_names.len(),

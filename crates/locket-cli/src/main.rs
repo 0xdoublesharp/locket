@@ -450,6 +450,10 @@ struct DoctorArgs {
     /// Prune expired runtime-session secret-name metadata after reporting it.
     #[arg(long)]
     prune_runtime_session_secret_names: bool,
+    /// Verify wrapped keys in master-keys.v1.json under root:local-v1, then delete
+    /// their legacy per-project OS Keychain entries.
+    #[arg(long)]
+    prune_legacy_keychain: bool,
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -565,6 +569,9 @@ struct ImportSelectionArgs {
     /// Run an approved saved command policy with vault values before archiving the dotenv source.
     #[arg(long, value_name = "POLICY", requires = "archive")]
     pub verify_policy: Option<String>,
+    /// Explicitly acknowledge archiving without running a verification policy (recorded in audit log).
+    #[arg(long, requires = "archive", conflicts_with = "verify_policy")]
+    pub archive_without_verify: bool,
     /// Maximum seconds to wait for `--verify-policy` before aborting archiving (1 to 600).
     #[arg(
         long = "verify-timeout",
@@ -1990,6 +1997,7 @@ fn run_with_context(
                 context,
                 output,
                 args.prune_runtime_session_secret_names,
+                args.prune_legacy_keychain,
             );
         }
         Command::Debug { command } => debug::debug_command(context, output, command)?,

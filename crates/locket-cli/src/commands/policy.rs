@@ -145,35 +145,46 @@ pub fn command(
     }
 }
 
-fn collect_vault_key_names_metadata_only(
+fn collect_vault_key_metadata(
     context: &RuntimeContext,
     root: &Path,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, std::collections::BTreeMap<String, Vec<String>>, Option<String>) {
     let mut keys = BTreeSet::new();
+    let mut key_profiles: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
     let config_path = root.join(LOCKET_TOML);
     let Ok(config) = crate::read_project_config(&config_path) else {
-        return keys;
+        return (keys, key_profiles, None);
     };
+    let default_profile = Some(config.default_profile.as_str().to_owned());
     let Ok(store) = Store::open_read_only(&context.store_path) else {
-        return keys;
+        return (keys, key_profiles, default_profile);
     };
     let project_id = config.project_id.as_str();
     let Ok(profiles) = store.list_profiles(project_id) else {
-        return keys;
+        return (keys, key_profiles, default_profile);
     };
     for profile in profiles {
         if let Ok(rows) = store.list_active_secret_metadata_by_profile(project_id, &profile.id) {
             for row in rows {
-                keys.insert(row.name);
+                keys.insert(row.name.clone());
+                let list = key_profiles.entry(row.name).or_default();
+                if !list.contains(&profile.name) {
+                    list.push(profile.name.clone());
+                }
             }
         }
         if let Ok(links) = store.list_active_secret_links_by_profile(project_id, &profile.id) {
             for link in links {
-                keys.insert(link.link.local_name);
+                keys.insert(link.link.local_name.clone());
+                let list = key_profiles.entry(link.link.local_name).or_default();
+                if !list.contains(&profile.name) {
+                    list.push(profile.name.clone());
+                }
             }
         }
     }
-    keys
+    (keys, key_profiles, default_profile)
 }
 
 fn collect_policy_command_targets(
@@ -225,9 +236,16 @@ fn detect(
     let scan_root = config_root.unwrap_or(&cwd);
     let detected = detect_policy_commands(scan_root, true)?;
     let suggestions = suggest_keys.then(|| {
-        let vault_keys = collect_vault_key_names_metadata_only(context, scan_root);
+        let (vault_keys, key_profiles, default_profile) =
+            collect_vault_key_metadata(context, scan_root);
         let targets = collect_policy_command_targets(scan_root, &detected, policy_filter);
-        suggest_project_keys(scan_root, &vault_keys, &targets)
+        suggest_project_keys(
+            scan_root,
+            &vault_keys,
+            &key_profiles,
+            default_profile.as_deref(),
+            &targets,
+        )
     });
 
     if json_output {
@@ -324,6 +342,15 @@ fn write_key_suggestions_text(
                 entry.excluded_sensitive_keys.len(),
                 entry.excluded_sensitive_keys.join(" ")
             )?;
+        }
+        if !entry.keys_missing_from_default_profile.is_empty() {
+            let default_label = suggestions.default_profile.as_deref().unwrap_or("default");
+            let items: Vec<String> = entry
+                .keys_missing_from_default_profile
+                .iter()
+                .map(|(key, profiles)| format!("{key} (in: {})", profiles.join(", ")))
+                .collect();
+            writeln!(output, "    not_in_default_profile ({default_label}): {}", items.join(", "))?;
         }
         if let Some(cmd) = &entry.suggested_allow_command {
             writeln!(output, "    suggest: {cmd}")?;
@@ -2405,6 +2432,7 @@ fn apply_editor_policy(
             profile_id: profile.id,
             grant_id: None,
             binding: None,
+            allow_explicit_profile: false,
         },
         mode: request.mode.clone(),
         original_name: request.original_name.clone(),

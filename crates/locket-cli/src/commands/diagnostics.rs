@@ -159,8 +159,10 @@ pub fn doctor_command(
     context: &RuntimeContext,
     output: &mut impl Write,
     prune_runtime_session_secret_names: bool,
+    prune_legacy_keychain: bool,
 ) -> Result<u8, CliError> {
-    let report = collect_diagnostics(context, prune_runtime_session_secret_names);
+    let report =
+        collect_diagnostics(context, prune_runtime_session_secret_names, prune_legacy_keychain);
     write_doctor_audit_if_available(context, &report)?;
     write_doctor_report(output, &report)?;
     Ok(report.exit_code())
@@ -178,7 +180,7 @@ pub fn debug_bundle_command(
         ));
     }
 
-    let diagnostics = collect_diagnostics(context, false);
+    let diagnostics = collect_diagnostics(context, false, false);
     let project = resolve_project(&context.cwd)?;
     let redact_names = privacy_redact_names_enabled(context, false)?;
     let alias_replacements =
@@ -316,6 +318,7 @@ fn redact_debug_bundle_value(mut value: Value, replacements: &[(String, String)]
 fn collect_diagnostics(
     context: &RuntimeContext,
     prune_runtime_session_secret_names: bool,
+    prune_legacy_keychain: bool,
 ) -> DiagnosticReport {
     let mut checks = Vec::new();
 
@@ -438,11 +441,48 @@ fn collect_diagnostics(
     checks.push(check_degraded_audit_log_perms(context));
     checks.push(check_hardening(agent_snapshot.as_ref()));
     checks.push(check_degraded_audit_log(context));
+    checks.push(check_master_key_wrapping(prune_legacy_keychain));
     for check in SKIPPED_LOCKED_CHECKS {
         checks.push(DiagnosticCheck::skip(check, "locked-safe metadata-only invocation"));
     }
 
     DiagnosticReport::new(checks)
+}
+
+fn check_master_key_wrapping(prune_legacy_keychain: bool) -> DiagnosticCheck {
+    if !prune_legacy_keychain {
+        return match locket_platform::wrapped_master_key_count() {
+            Ok(0) => DiagnosticCheck::pass(
+                "master_key_wrapping",
+                "0 wrapped project keys in master-keys.v1.json (keys migrate automatically on unlock)",
+            ),
+            Ok(count) => DiagnosticCheck::pass(
+                "master_key_wrapping",
+                format!(
+                    "{count} wrapped project key(s) under root:local-v1; run `locket doctor --prune-legacy-keychain` after verifying unlocks to remove legacy per-project keychain items"
+                ),
+            ),
+            Err(error) => DiagnosticCheck::warn("master_key_wrapping", error.to_string()),
+        };
+    }
+
+    match locket_platform::prune_verified_legacy_master_keys() {
+        Ok(report) if report.failed == 0 => DiagnosticCheck::pass(
+            "master_key_wrapping",
+            format!(
+                "verified={} pruned_legacy={} already_absent={}",
+                report.verified_wrapped, report.pruned_legacy, report.already_absent
+            ),
+        ),
+        Ok(report) => DiagnosticCheck::warn(
+            "master_key_wrapping",
+            format!(
+                "verified={} pruned_legacy={} already_absent={} failed={} (unverified legacy entries were kept)",
+                report.verified_wrapped, report.pruned_legacy, report.already_absent, report.failed
+            ),
+        ),
+        Err(error) => DiagnosticCheck::fail("master_key_wrapping", false, error.to_string()),
+    }
 }
 
 /// Checks the size and line count of the out-of-band degraded-audit log

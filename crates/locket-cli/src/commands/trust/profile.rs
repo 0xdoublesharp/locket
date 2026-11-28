@@ -88,6 +88,7 @@ fn list_profiles(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn create_profile(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -134,12 +135,42 @@ fn create_profile(
 
     // Verify vault key access BEFORE writing the profile row to SQLite so a locked
     // or inaccessible keychain never leaves a keyless orphan profile behind.
-    let (master_key, _) = load_master_key_verified_by_project_key(
+    let (master_key, _) = match load_master_key_verified_by_project_key(
         context,
         &store,
         project_id,
         KeyPurpose::ProjectMetadata,
-    )?;
+    ) {
+        Ok(pair) => pair,
+        Err(error)
+            if error.exit_code() == locket_core::LocketError::UnlockRequired.exit_code()
+                && error.to_string().contains("OS keychain requires interactive approval") =>
+        {
+            if let Some(created) = try_create_profile_via_unlocked_agent(
+                context,
+                &store,
+                project_id,
+                profile_name.as_str(),
+            )? {
+                if created.created {
+                    writeln!(
+                        output,
+                        "created profile {} ({})",
+                        created.profile_name, created.profile_id
+                    )?;
+                } else {
+                    writeln!(
+                        output,
+                        "repaired profile keys for {} ({})",
+                        created.profile_name, created.profile_id
+                    )?;
+                }
+                return Ok(());
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let audit_key = load_project_key(context, &store, project_id, KeyPurpose::Audit)?;
 
     let timestamp = now_unix_nanos()?;
@@ -186,6 +217,73 @@ fn create_profile(
         writeln!(output, "created profile {profile_name} ({profile_id})")?;
     }
     Ok(())
+}
+
+fn try_create_profile_via_unlocked_agent(
+    context: &RuntimeContext,
+    store: &Store,
+    project_id: &str,
+    profile_name: &str,
+) -> Result<Option<locket_agent::CreateProfileResponse>, CliError> {
+    let Ok(snapshot) = crate::commands::agent::request_project_status_snapshot(
+        &crate::agent_socket_path(context),
+        project_id,
+    ) else {
+        return Ok(None);
+    };
+    if snapshot["project_id"].as_str() != Some(project_id)
+        || snapshot["lock_state"].as_str() != Some("unlocked")
+    {
+        return Ok(None);
+    }
+    let Some(resolved) = crate::commands::discovery::trusted_project_config(store, project_id)?
+    else {
+        return Ok(None);
+    };
+    let anchor_profile = store
+        .get_profile_by_name(project_id, resolved.config.default_profile.as_str())?
+        .or_else(|| store.list_profiles(project_id).ok().and_then(|list| list.into_iter().next()));
+    let Some(anchor_profile) = anchor_profile else {
+        return Ok(None);
+    };
+    let proc_binding = locket_platform::current_process_binding()?;
+    let binding =
+        locket_agent::GrantBinding::new(proc_binding.pid, proc_binding.process_start_time);
+    let grant_payload = locket_agent::RequestGrantPayload {
+        project_id: project_id.to_owned(),
+        profile_id: anchor_profile.id.clone(),
+        policy_name: None,
+        action: locket_agent::GrantAction::CreateProfile,
+        confirm_dangerous: anchor_profile.dangerous,
+        ttl_seconds: 60,
+        binding: binding.clone(),
+    };
+    let grant: Value = crate::commands::exec::run::agent_invoke(
+        context,
+        locket_agent::AgentMethod::RequestGrant,
+        &grant_payload,
+        "request profile create grant",
+    )?;
+    let Some(grant_id) = grant["grant_id"].as_str() else {
+        return Ok(None);
+    };
+    let payload = json!({
+        "store_path": context.store_path,
+        "project_root": resolved.root,
+        "project_id": project_id,
+        "profile_id": anchor_profile.id,
+        "grant_id": grant_id,
+        "binding": binding,
+        "allow_explicit_profile": true,
+        "profile_name": profile_name,
+    });
+    let response: locket_agent::CreateProfileResponse = crate::commands::exec::run::agent_invoke(
+        context,
+        locket_agent::AgentMethod::CreateProfile,
+        &payload,
+        "create profile through unlocked agent",
+    )?;
+    Ok(Some(response))
 }
 
 fn set_profile_dangerous(

@@ -376,9 +376,12 @@ pub struct PolicyCommandTarget {
 pub struct PolicyKeySuggestion {
     pub policy: String,
     pub scope: String,
+    pub scope_is_fallback: bool,
     pub referenced_keys: Vec<String>,
     pub could_also_read_keys: Vec<String>,
     pub excluded_sensitive_keys: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keys_missing_from_default_profile: std::collections::BTreeMap<String, Vec<String>>,
     pub key_locations: std::collections::BTreeMap<String, Vec<String>>,
     pub suggested_allow_command: Option<String>,
     pub scanned_files: usize,
@@ -390,6 +393,8 @@ pub struct PolicyKeySuggestion {
 /// Never reads or emits secret values.
 #[derive(Debug, Clone, Serialize)]
 pub struct KeySuggestions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
     pub policies: Vec<PolicyKeySuggestion>,
     pub referenced_keys: Vec<String>,
     pub unreferenced_keys: Vec<String>,
@@ -416,9 +421,12 @@ enum CommandScanScope {
 /// Compose files for `docker compose` / wrapper scripts, targeted package subdirs,
 /// or the project root excluding nested Locket/dotenv projects) and intersects
 /// referenced keys with known project key names (metadata-only).
+#[allow(clippy::too_many_lines)]
 pub fn suggest_project_keys(
     root: &Path,
     vault_keys: &std::collections::BTreeSet<String>,
+    key_profiles: &std::collections::BTreeMap<String, Vec<String>>,
+    default_profile: Option<&str>,
     targets: &[PolicyCommandTarget],
 ) -> KeySuggestions {
     let mut known_keys = vault_keys.clone();
@@ -445,6 +453,7 @@ pub fn suggest_project_keys(
 
     for target in &effective_targets {
         let (scope, scope_label) = resolve_command_scope(root, target);
+        let scope_is_fallback = matches!(scope, CommandScanScope::ProjectRoot);
         let mut found = std::collections::BTreeMap::new();
         let mut secondary_found = std::collections::BTreeMap::new();
         let mut scanned = 0_usize;
@@ -465,6 +474,7 @@ pub fn suggest_project_keys(
         let mut referenced_keys = Vec::new();
         let mut could_also_read_keys = Vec::new();
         let mut excluded_sensitive_keys = Vec::new();
+        let mut keys_missing_from_default_profile = std::collections::BTreeMap::new();
         let mut key_locations = std::collections::BTreeMap::new();
         for key in &known_keys {
             if let Some(paths) = found.get(key) {
@@ -475,6 +485,13 @@ pub fn suggest_project_keys(
                     excluded_sensitive_keys.push(key.clone());
                 } else {
                     referenced_keys.push(key.clone());
+                    if let Some(default_name) = default_profile
+                        && let Some(profiles) = key_profiles.get(key)
+                        && !profiles.is_empty()
+                        && !profiles.iter().any(|p| p == default_name)
+                    {
+                        keys_missing_from_default_profile.insert(key.clone(), profiles.clone());
+                    }
                 }
             } else if secondary_found.contains_key(key) {
                 could_also_read_keys.push(key.clone());
@@ -493,9 +510,11 @@ pub fn suggest_project_keys(
         policy_suggestions.push(PolicyKeySuggestion {
             policy: target.name.clone(),
             scope: scope_label,
+            scope_is_fallback,
             referenced_keys,
             could_also_read_keys,
             excluded_sensitive_keys,
+            keys_missing_from_default_profile,
             key_locations,
             suggested_allow_command,
             scanned_files: scanned,
@@ -509,6 +528,7 @@ pub fn suggest_project_keys(
     let code_only_keys: Vec<String> = all_code_only.into_iter().collect();
 
     KeySuggestions {
+        default_profile: default_profile.map(str::to_owned),
         policies: policy_suggestions,
         referenced_keys,
         unreferenced_keys,
@@ -584,7 +604,7 @@ fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandS
         }
         return (
             CommandScanScope::ProjectRoot,
-            "project source (excluding nested projects)".into(),
+            "project source fallback (broad — review before granting)".into(),
         );
     };
     if let Some(env_file) = extract_cli_env_file_flag(root, &resolved_line) {
@@ -628,7 +648,10 @@ fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandS
             "static check (no runtime secrets expected)".into(),
         );
     }
-    (CommandScanScope::ProjectRoot, "project source (excluding nested projects)".into())
+    (
+        CommandScanScope::ProjectRoot,
+        "project source fallback (broad — review before granting)".into(),
+    )
 }
 
 fn extract_cli_env_file_flag(root: &Path, cmd_line: &str) -> Option<std::path::PathBuf> {

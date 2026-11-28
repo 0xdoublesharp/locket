@@ -3216,5 +3216,143 @@ fn status_fleet_and_import_ignore_warnings_preserve_policy_approval()
     assert_eq!(nested_json["summary"]["archived"], serde_json::json!(0));
     assert_eq!(nested_json["summary"]["staged"], serde_json::json!(2));
     assert_eq!(nested_json["summary"]["unmanaged_dirs"], serde_json::json!(1));
+    assert_eq!(nested_json["env_comparison"], serde_json::json!("names_only"));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn import_refuses_env_profile_mismatch_and_fleet_checks_per_profile_and_non_dotenv()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempdir()?;
+    let proj_dir = workspace.path().join("app");
+    let unmanaged_deep = workspace.path().join("group/sub/raw-repo");
+    fs::create_dir_all(&proj_dir)?;
+    fs::create_dir_all(&unmanaged_deep)?;
+
+    let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
+        Arc::new(MultiProjectTestKeyStore::default());
+    let base_ctx = test_context_with_key_store(&workspace, key_store);
+    let ctx = RuntimeContext { cwd: proj_dir.clone(), ..base_ctx.clone() };
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
+        &ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "prod"])?,
+        &ctx,
+        &mut Vec::new(),
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "dev", "--", "/usr/bin/true"])?,
+        &ctx,
+        &mut Vec::new(),
+    )?;
+    fs::write(proj_dir.join(".env"), "DEV_ONLY=1\nSHARED_KEY=dev\n")?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env", "--keep"])?,
+        &ctx,
+        &mut Vec::new(),
+    )?;
+    fs::remove_file(proj_dir.join(".env"))?;
+
+    // .env.production has 1 key that exists in `dev` (`SHARED_KEY`) + 1 new key (`PROD_ONLY`).
+    fs::write(proj_dir.join(".env.production"), "SHARED_KEY=prod\nPROD_ONLY=2\n")?;
+
+    // 1. Importing `.env.production` without `--profile` MUST refuse instead of silently writing to `dev`.
+    let Err(err) = run_with_context(
+        Cli::try_parse_from(["locket", "import", ".env.production", "--keep"])?,
+        &ctx,
+        &mut Vec::new(),
+    ) else {
+        return Err("expected .env.production without --profile to fail".into());
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("refusing to import .env.production into default profile 'dev'"), "{msg}");
+    assert!(msg.contains("--profile prod"), "{msg}");
+
+    // 2. Fleet status MUST compare `.env.production` against `prod` (empty -> 2 missing), NOT `dev`!
+    // And even if `dev` has a recorded EXEC run, `.env.production` MUST remain `staged`!
+    let proj = crate::require_project(&ctx)?;
+    let dev_profile = crate::open_store(&ctx)?
+        .get_profile_by_name(proj.config.project_id.as_str(), "dev")?
+        .ok_or("dev profile")?;
+    let mut store = crate::open_store(&ctx)?;
+    let audit_key = crate::load_project_key(
+        &ctx,
+        &store,
+        proj.config.project_id.as_str(),
+        locket_crypto::KeyPurpose::Audit,
+    )?;
+    let meta = serde_json::json!({"schema_version": 1, "action": "EXEC", "status": "SUCCESS", "command": "exec"});
+    store.append_audit(
+        audit_key.as_ref(),
+        &locket_store::AuditWrite {
+            project_id: proj.config.project_id.as_str(),
+            profile_id: Some(&dev_profile.id),
+            action: "EXEC",
+            status: "SUCCESS",
+            secret_name: None,
+            command: Some("exec"),
+            metadata_json: &meta,
+            timestamp: 100,
+        },
+    )?;
+    drop(store);
+
+    // Also add unmanaged deep dir with `.env` + `.env.scratch.json` to test BFS & non-dotenv labeling.
+    fs::write(unmanaged_deep.join(".env"), "RAW=1\n")?;
+    fs::write(unmanaged_deep.join(".env.scratch.json"), "{}\n")?;
+
+    let mut fleet_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "status",
+            "--fleet",
+            "--scan-unmanaged",
+            &workspace.path().display().to_string(),
+            "--json",
+        ])?,
+        &base_ctx,
+        &mut fleet_out,
+    )?;
+    let fleet: serde_json::Value = serde_json::from_str(&String::from_utf8(fleet_out)?)?;
+    let app_row = &fleet["projects"][0];
+    assert_eq!(app_row["state"], serde_json::json!("staged"));
+    assert_eq!(app_row["env_files_on_disk"][0]["target_profile"], serde_json::json!("prod"));
+    assert_eq!(app_row["env_files_on_disk"][0]["missing_keys_in_profile"], serde_json::json!(2));
+    assert_eq!(app_row["env_files_on_disk"][0]["comparison"], serde_json::json!("names_only"));
+    let unmanaged = fleet["unmanaged"].as_array().ok_or("unmanaged")?;
+    assert_eq!(unmanaged.len(), 1);
+    let files = unmanaged[0]["files"].as_array().ok_or("files")?;
+    assert!(files.iter().any(|f| f["name"] == ".env.scratch.json" && f["format"] == "non_dotenv"));
+
+    // 3. Explicit `--profile prod --archive <dir> --archive-without-verify` succeeds & records ENV_ARCHIVE audit!
+    let archive_dir = workspace.path().join("archive");
+    let mut arch_out = Vec::new();
+    let code = run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "import",
+            ".env.production",
+            "--profile",
+            "prod",
+            "--archive",
+            &archive_dir.display().to_string(),
+            "--archive-without-verify",
+        ])?,
+        &ctx,
+        &mut arch_out,
+    )?;
+    assert_eq!(code, 0);
+    let arch_text = String::from_utf8(arch_out)?;
+    assert!(arch_text.contains("archive_without_verify: yes"), "{arch_text}");
+    assert!(!proj_dir.join(".env.production").exists());
+    let actions =
+        crate::open_store(&ctx)?.list_recent_audit_actions(proj.config.project_id.as_str(), 10)?;
+    assert!(actions.iter().any(|a| a == "ENV_ARCHIVE"), "{actions:?}");
     Ok(())
 }

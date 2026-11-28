@@ -54,12 +54,12 @@ const SHARED_PROVIDER_KEYS: &[&str] = &[
 #[derive(Serialize)]
 pub(super) struct Diagnostic {
     pub line: usize,
-    pub message: &'static str,
+    pub message: std::borrow::Cow<'static, str>,
 }
 
 impl From<DotenvDiagnostic> for Diagnostic {
     fn from(diagnostic: DotenvDiagnostic) -> Self {
-        Self { line: diagnostic.line, message: diagnostic.message }
+        Self { line: diagnostic.line, message: std::borrow::Cow::Borrowed(diagnostic.message) }
     }
 }
 
