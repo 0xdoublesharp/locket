@@ -3637,3 +3637,202 @@ default='must-not-inject'
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod run_scoring_tests {
+    use super::{ChildLimit, DEFAULT_READY_AFTER, EndedBy, classify_child_end, run_verified};
+    use std::time::Duration;
+
+    const VERIFY_FOR: Duration = Duration::from_secs(20);
+    const ONE_MS: Duration = Duration::from_millis(1);
+    const ENDINGS: [EndedBy; 4] =
+        [EndedBy::Exit, EndedBy::Interrupt, EndedBy::Deadline, EndedBy::Timeout];
+    /// `--verify-for` absent, `--verify-for 20s`, and import's `--verify-timeout`.
+    const LIMITS: [Option<ChildLimit>; 3] =
+        [None, Some(ChildLimit::VerifyFor(VERIFY_FOR)), Some(ChildLimit::Timeout(VERIFY_FOR))];
+
+    /// Uptimes around the threshold, labelled with whether they reach it.
+    fn uptimes(threshold: Duration) -> [(Duration, bool); 5] {
+        [
+            (Duration::ZERO, false),
+            (threshold.saturating_sub(ONE_MS), false),
+            (threshold, true),
+            (threshold + ONE_MS, true),
+            (threshold * 4, true),
+        ]
+    }
+
+    #[test]
+    fn ready_after_is_the_default_threshold_or_the_verify_for_duration() {
+        assert_eq!(ChildLimit::ready_after(None), Some(DEFAULT_READY_AFTER));
+        assert_eq!(DEFAULT_READY_AFTER, Duration::from_secs(15));
+        assert_eq!(ChildLimit::ready_after(Some(ChildLimit::VerifyFor(VERIFY_FOR))), Some(VERIFY_FOR));
+        assert_eq!(
+            ChildLimit::ready_after(Some(ChildLimit::VerifyFor(Duration::from_secs(1)))),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(ChildLimit::ready_after(Some(ChildLimit::Timeout(VERIFY_FOR))), None);
+    }
+
+    #[test]
+    fn run_verified_table_is_exhaustive_around_the_uptime_threshold() {
+        for limit in LIMITS {
+            let ready_after = ChildLimit::ready_after(limit);
+            let threshold = ready_after.unwrap_or(DEFAULT_READY_AFTER);
+            for ended_by in ENDINGS {
+                for exit_success in [true, false] {
+                    for (uptime, reached) in uptimes(threshold) {
+                        let expected = match ended_by {
+                            // Scored by exit status alone, at any uptime.
+                            EndedBy::Exit => exit_success,
+                            // Scored by uptime alone, whatever the exit status;
+                            // finite verification has no uptime threshold.
+                            EndedBy::Interrupt | EndedBy::Deadline => {
+                                ready_after.is_some() && reached
+                            }
+                            EndedBy::Timeout => false,
+                        };
+                        assert_eq!(
+                            run_verified(ended_by, exit_success, uptime, ready_after),
+                            expected,
+                            "{limit:?} {ended_by:?} success={exit_success} uptime={uptime:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn classify_child_end_table_is_exhaustive() {
+        for limit in LIMITS {
+            for limit_reached in [false, true] {
+                for interrupted in [false, true] {
+                    for interrupt_exit in [false, true] {
+                        let expected = if interrupted {
+                            EndedBy::Interrupt
+                        } else if limit_reached
+                            && matches!(limit, Some(ChildLimit::Timeout(_)))
+                        {
+                            EndedBy::Timeout
+                        } else if limit_reached
+                            && matches!(limit, Some(ChildLimit::VerifyFor(_)))
+                        {
+                            EndedBy::Deadline
+                        } else if interrupt_exit {
+                            EndedBy::Interrupt
+                        } else {
+                            EndedBy::Exit
+                        };
+                        assert_eq!(
+                            classify_child_end(limit, limit_reached, interrupted, interrupt_exit),
+                            expected,
+                            "{limit:?} reached={limit_reached} interrupted={interrupted} \
+                             interrupt_exit={interrupt_exit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupt_exits_are_130_143_sigint_and_sigterm_only() {
+        use super::is_interrupt_exit;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        for code in [0, 1, 2, 3, 15, 126, 127, 128, 129, 131, 137, 142, 144, 255] {
+            assert!(!is_interrupt_exit(ExitStatus::from_raw(code << 8)), "exit {code}");
+        }
+        for code in [130, 143] {
+            assert!(is_interrupt_exit(ExitStatus::from_raw(code << 8)), "exit {code}");
+        }
+        for signal in [1, 3, 6, 9, 13, 14] {
+            assert!(!is_interrupt_exit(ExitStatus::from_raw(signal)), "signal {signal}");
+        }
+        for signal in [2, 15] {
+            assert!(is_interrupt_exit(ExitStatus::from_raw(signal)), "signal {signal}");
+        }
+    }
+
+    /// Scores a whole run the way `execute_runtime_child` and
+    /// `run_policy_status` do: child status, Locket's own interrupt, and
+    /// deadline, through `classify_child_end` and `run_verified`.
+    #[cfg(unix)]
+    #[test]
+    fn whole_run_score_matches_the_uptime_rule_for_every_child_status() {
+        use super::is_interrupt_exit;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        // (label, raw wait status, exited 0, looks like an interrupt)
+        let statuses = [
+            ("exit 0", 0, true, false),
+            ("exit 1", 1 << 8, false, false),
+            ("exit 130", 130 << 8, false, true),
+            ("exit 143", 143 << 8, false, true),
+            ("exit 137", 137 << 8, false, false),
+            ("SIGINT", 2, false, true),
+            ("SIGTERM", 15, false, true),
+            ("SIGKILL", 9, false, false),
+        ];
+        for limit in LIMITS {
+            let ready_after = ChildLimit::ready_after(limit);
+            let threshold = ready_after.unwrap_or(DEFAULT_READY_AFTER);
+            // Without a limit the deadline can never fire.
+            let reached_values: &[bool] = if limit.is_some() { &[false, true] } else { &[false] };
+            for &(label, raw, exited_zero, interrupt_like) in &statuses {
+                let status = ExitStatus::from_raw(raw);
+                assert_eq!(status.success(), exited_zero, "{label}");
+                assert_eq!(is_interrupt_exit(status), interrupt_like, "{label}");
+                for &limit_reached in reached_values {
+                    for interrupted in [false, true] {
+                        let ended_by = classify_child_end(
+                            limit,
+                            limit_reached,
+                            interrupted,
+                            is_interrupt_exit(status),
+                        );
+                        for (uptime, reached) in uptimes(threshold) {
+                            let verified =
+                                run_verified(ended_by, status.success(), uptime, ready_after);
+                            let context = format!(
+                                "{limit:?} {label} reached={limit_reached} \
+                                 interrupted={interrupted} uptime={uptime:?} -> {ended_by:?}"
+                            );
+                            match ended_by {
+                                EndedBy::Exit => {
+                                    assert!(!interrupted && !interrupt_like, "{context}");
+                                    assert_eq!(verified, exited_zero, "{context}");
+                                }
+                                EndedBy::Interrupt | EndedBy::Deadline => {
+                                    assert_eq!(verified, ready_after.is_some() && reached, "{context}");
+                                }
+                                EndedBy::Timeout => {
+                                    assert!(limit_reached && !interrupted, "{context}");
+                                    assert!(!verified, "{context}");
+                                }
+                            }
+                            // An early interrupt never verifies, even after a clean exit.
+                            if ended_by == EndedBy::Interrupt && !reached {
+                                assert!(!verified, "{context}");
+                            }
+                            // A finite verification never passes on uptime.
+                            if matches!(limit, Some(ChildLimit::Timeout(_)))
+                                && ended_by != EndedBy::Exit
+                            {
+                                assert!(!verified, "{context}");
+                            }
+                            // SIGKILL and exit 137 are never read as interrupts.
+                            if !interrupt_like && !interrupted && !limit_reached {
+                                assert_eq!(ended_by, EndedBy::Exit, "{context}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
