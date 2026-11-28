@@ -346,4 +346,269 @@ theorem noninteractive_policy_mutation_never_approves (noPrompt stdinIsTty : Boo
   · intro diff
     simp [policyIsApproved, applyPolicyMutation, gateFalse, diff]
 
+/-!
+## Archive gate for `locket import --archive`
+
+Models when `finalize_archive_action` in `crates/locket-cli/src/commands/secrets/import.rs`
+moves the dotenv source into the archive directory, and when a dry run reports
+`would-archive`. Three checks must all clear:
+
+* the destination check (`checkArchiveDestination` above: `validate_archive_directory` and
+  `require_archive_git_ignore`, which the live path also runs inside `archive_env_source`);
+* the value check, `ImportReport::archive_blocker` (`archiveBlocker`): every key was imported,
+  and with `--archive-if-matching` every skipped key was compared with the vault and matched;
+* the verification policy, when `--verify-policy` is given. The dry run only previews it
+  (exists, approved, vault unlocked); the live run must also pass (`verifyPolicyAllowsArchive`).
+
+`--archive-without-verify` conflicts with `--verify-policy` and waives only the policy run.
+The value check never reads it, so a value mismatch blocks the move with or without the flag.
+The flag is copied into the `ENV_ARCHIVE` record, which is written best-effort after a
+successful move. The planned `locket archive --fleet` runs this per-file import path.
+-/
+
+/-- `--archive` alone, or with `--archive-if-matching`. Mirrors `ArchivePolicy`. -/
+inductive ImportArchivePolicy where
+  | completeImport
+  | verifySkipped
+  deriving DecidableEq
+
+/-- Result of importing one key of the dotenv file. -/
+inductive KeyOutcome where
+  /-- Imported, overwritten, linked, or promoted: the vault now holds the file's value. -/
+  | written
+  /-- Skipped as a duplicate; its value matched the vault. -/
+  | skippedMatching
+  /-- Skipped as a duplicate; its value differs from the vault (`mismatched_names`). -/
+  | skippedMismatched
+  /-- Skipped as a duplicate and not compared with the vault. -/
+  | skippedUnverified
+  /-- Removed by `--only` or `--exclude`. -/
+  | filtered
+  deriving DecidableEq
+
+def KeyOutcome.isSkipped : KeyOutcome → Bool
+  | .skippedMatching | .skippedMismatched | .skippedUnverified => true
+  | .written | .filtered => false
+
+inductive ArchiveBlock where
+  | filteredKeys | noKeys | skippedKeys | valuesDiffer | valuesUnverified
+  deriving DecidableEq
+
+def outcomeCount (outcome : KeyOutcome) (keys : List KeyOutcome) : Nat :=
+  keys.countP (· == outcome)
+
+def skippedCount (keys : List KeyOutcome) : Nat := keys.countP KeyOutcome.isSkipped
+
+/-- Mirrors `ImportReport::archive_blocker` over the per-key outcomes that produce its
+`filtered_out`, `env_names`, `skipped`, `mismatched_names`, and `verified_matching` fields. -/
+def archiveBlocker (policy : ImportArchivePolicy) (keys : List KeyOutcome) :
+    Option ArchiveBlock :=
+  if outcomeCount .filtered keys > 0 then some .filteredKeys
+  else if keys.isEmpty then some .noKeys
+  else if skippedCount keys == 0 then none
+  else
+    match policy with
+    | .completeImport => some .skippedKeys
+    | .verifySkipped =>
+      if outcomeCount .skippedMismatched keys > 0 then some .valuesDiffer
+      else if outcomeCount .skippedMatching keys != skippedCount keys then some .valuesUnverified
+      else none
+
+/-- Every value in the file is the value the vault holds. -/
+def AllValuesMatch (keys : List KeyOutcome) : Prop :=
+  ∀ key ∈ keys, key = .written ∨ key = .skippedMatching
+
+private theorem skipped_split (keys : List KeyOutcome) :
+    skippedCount keys = outcomeCount .skippedMatching keys +
+      outcomeCount .skippedMismatched keys + outcomeCount .skippedUnverified keys := by
+  induction keys with
+  | nil => rfl
+  | cons key rest ih =>
+    simp only [skippedCount, outcomeCount] at ih ⊢
+    cases key <;> simp [List.countP_cons, KeyOutcome.isSkipped, ih] <;> omega
+
+private theorem count_pos {outcome : KeyOutcome} {keys : List KeyOutcome}
+    (mem : outcome ∈ keys) : 0 < outcomeCount outcome keys :=
+  List.countP_pos_iff.mpr ⟨outcome, mem, beq_self_eq_true outcome⟩
+
+private theorem count_zero {outcome : KeyOutcome} {keys : List KeyOutcome}
+    (zero : outcomeCount outcome keys = 0) : outcome ∉ keys := fun mem => by
+  have := count_pos mem
+  omega
+
+/-- A clear value check means the file has keys and every value matches the vault. Under
+`--archive` alone no key was skipped. -/
+theorem archiveBlocker_none_sound (policy : ImportArchivePolicy) (keys : List KeyOutcome)
+    (clear : archiveBlocker policy keys = none) :
+    keys ≠ [] ∧ AllValuesMatch keys ∧
+      (policy = .completeImport → ∀ key ∈ keys, key = .written) := by
+  have split := skipped_split keys
+  unfold archiveBlocker at clear
+  by_cases filtered : outcomeCount .filtered keys > 0
+  · simp [filtered] at clear
+  have noFiltered := count_zero (Nat.eq_zero_of_not_pos filtered)
+  by_cases empty : keys.isEmpty = true
+  · simp [filtered, empty] at clear
+  have nonempty : keys ≠ [] := by simpa using empty
+  have notSkippedWritten : ∀ key ∈ keys, key.isSkipped = false → key = .written := by
+    intro key mem notSkipped
+    cases key <;> simp_all [KeyOutcome.isSkipped]
+  by_cases noSkipped : skippedCount keys = 0
+  · have allWritten : ∀ key ∈ keys, key = .written := by
+      intro key mem
+      apply notSkippedWritten key mem
+      have := (List.countP_eq_zero.mp noSkipped) key mem
+      simpa using this
+    exact ⟨nonempty, fun key mem => Or.inl (allWritten key mem), fun _ => allWritten⟩
+  · cases policy with
+    | completeImport => simp [filtered, empty, noSkipped] at clear
+    | verifySkipped =>
+      by_cases differ : outcomeCount .skippedMismatched keys > 0
+      · simp [filtered, empty, noSkipped, differ] at clear
+      by_cases unverified : outcomeCount .skippedMatching keys = skippedCount keys
+      · have noMismatch := count_zero (Nat.eq_zero_of_not_pos differ)
+        have noUnverified : KeyOutcome.skippedUnverified ∉ keys :=
+          count_zero (by omega)
+        refine ⟨nonempty, ?_, fun h => nomatch h⟩
+        intro key mem
+        cases key with
+        | written => exact Or.inl rfl
+        | skippedMatching => exact Or.inr rfl
+        | skippedMismatched => exact absurd mem noMismatch
+        | skippedUnverified => exact absurd mem noUnverified
+        | filtered => exact absurd mem noFiltered
+      · simp [filtered, empty, noSkipped, differ, unverified] at clear
+
+theorem value_mismatch_blocks (policy : ImportArchivePolicy) (keys : List KeyOutcome)
+    (mismatch : KeyOutcome.skippedMismatched ∈ keys) : archiveBlocker policy keys ≠ none := by
+  intro clear
+  have ⟨_, allMatch, _⟩ := archiveBlocker_none_sound policy keys clear
+  rcases allMatch _ mismatch with h | h <;> cases h
+
+/-- One archive request: the observations the gate reads plus the recorded flag. -/
+structure ArchiveRequest where
+  destination : ArchiveDestInput
+  policy : ImportArchivePolicy
+  keys : List KeyOutcome
+  /-- `--verify-policy`; `none` when absent. -/
+  verifyPolicy : Option VerifyPolicyInput
+  /-- `--archive-without-verify`. -/
+  archiveWithoutVerify : Bool
+
+/-- Clap rejects `--archive-without-verify` together with `--verify-policy`. -/
+def ArchiveRequest.flagsValid (request : ArchiveRequest) : Bool :=
+  !(request.archiveWithoutVerify && request.verifyPolicy.isSome)
+
+/-- The checks both paths share. -/
+def archiveGate (destination : ArchiveGate) (blocker : Option ArchiveBlock)
+    (policyClear : Bool) : Bool :=
+  destination == .allow && blocker.isNone && policyClear
+
+/-- Dry run: `ArchiveVerification::preview` checks the policy without running it. -/
+def policyPreviewClear : Option VerifyPolicyInput → Bool
+  | none => true
+  | some input => input.policyExists && input.policyApproved && input.vaultUnlocked
+
+/-- Live run: `ArchiveVerification::run` must pass. -/
+def policyRunClear : Option VerifyPolicyInput → Bool
+  | none => true
+  | some input => verifyPolicyAllowsArchive input
+
+def dryRunWouldArchive (request : ArchiveRequest) : Bool :=
+  archiveGate (dryRunArchiveGate request.destination)
+    (archiveBlocker request.policy request.keys) (policyPreviewClear request.verifyPolicy)
+
+def liveArchiveMoves (request : ArchiveRequest) : Bool :=
+  archiveGate (liveArchiveGate request.destination)
+    (archiveBlocker request.policy request.keys) (policyRunClear request.verifyPolicy)
+
+/-- The live gate is the dry-run gate plus the policy run's outcome. -/
+theorem live_archive_is_dry_run_and_policy_outcome (request : ArchiveRequest) :
+    liveArchiveMoves request =
+      (dryRunWouldArchive request &&
+        match request.verifyPolicy with
+        | none => true
+        | some input => decide (input.outcome = .passed)) := by
+  cases h : request.verifyPolicy with
+  | none => simp [liveArchiveMoves, dryRunWouldArchive, h, policyRunClear, policyPreviewClear,
+      archive_dryrun_matches_live]
+  | some input =>
+    simp only [liveArchiveMoves, dryRunWouldArchive, h, policyRunClear, policyPreviewClear,
+      verifyPolicyAllowsArchive, archiveGate, archive_dryrun_matches_live]
+    cases (liveArchiveGate request.destination == .allow) <;>
+      cases (archiveBlocker request.policy request.keys).isNone <;> simp [Bool.and_assoc]
+
+theorem archive_dryrun_matches_live_without_policy (request : ArchiveRequest)
+    (noPolicy : request.verifyPolicy = none) :
+    dryRunWouldArchive request = liveArchiveMoves request := by
+  simp [live_archive_is_dry_run_and_policy_outcome, noPolicy]
+
+/-- A live archive never moves a file the dry run would keep. -/
+theorem live_archive_implies_dry_run (request : ArchiveRequest)
+    (moves : liveArchiveMoves request = true) : dryRunWouldArchive request = true := by
+  rw [live_archive_is_dry_run_and_policy_outcome] at moves
+  simp only [Bool.and_eq_true] at moves
+  exact moves.1
+
+/-- A moved file passed the destination check, had keys, and every value matched the vault. -/
+theorem archive_moves_only_verified_values (request : ArchiveRequest)
+    (moves : liveArchiveMoves request = true) :
+    checkArchiveDestination request.destination = .allow ∧ request.keys ≠ [] ∧
+      AllValuesMatch request.keys := by
+  simp only [liveArchiveMoves, archiveGate, liveArchiveGate, Bool.and_eq_true, beq_iff_eq,
+    Option.isNone_iff_eq_none] at moves
+  have ⟨nonempty, allMatch, _⟩ := archiveBlocker_none_sound _ _ moves.1.2
+  exact ⟨moves.1.1, nonempty, allMatch⟩
+
+/-- A value mismatch keeps the file in place in both modes, whatever
+`--archive-without-verify` says. -/
+theorem value_mismatch_never_moves (request : ArchiveRequest)
+    (mismatch : KeyOutcome.skippedMismatched ∈ request.keys) :
+    liveArchiveMoves request = false ∧ dryRunWouldArchive request = false := by
+  have blocked := value_mismatch_blocks request.policy request.keys mismatch
+  have notNone : (archiveBlocker request.policy request.keys).isNone = false := by
+    cases h : archiveBlocker request.policy request.keys
+    · exact absurd h blocked
+    · rfl
+  simp [liveArchiveMoves, dryRunWouldArchive, archiveGate, notNone]
+
+/-- The brief form: without the explicit flag, a mismatch never moves the file. -/
+theorem value_mismatch_without_flag_never_moves (request : ArchiveRequest)
+    (mismatch : KeyOutcome.skippedMismatched ∈ request.keys)
+    (_noFlag : request.archiveWithoutVerify = false) : liveArchiveMoves request = false :=
+  (value_mismatch_never_moves request mismatch).1
+
+/-- The gate never reads `--archive-without-verify`. -/
+theorem archive_gate_ignores_without_verify_flag (request : ArchiveRequest) (flag : Bool) :
+    liveArchiveMoves { request with archiveWithoutVerify := flag } = liveArchiveMoves request ∧
+      dryRunWouldArchive { request with archiveWithoutVerify := flag } =
+        dryRunWouldArchive request := ⟨rfl, rfl⟩
+
+/-- With valid flags, a move under `--archive-without-verify` ran no policy: it rests on the
+destination and value checks alone. -/
+theorem without_verify_moves_on_destination_and_values (request : ArchiveRequest)
+    (valid : request.flagsValid = true) (flag : request.archiveWithoutVerify = true) :
+    liveArchiveMoves request =
+      (checkArchiveDestination request.destination == .allow &&
+        (archiveBlocker request.policy request.keys).isNone) := by
+  have noPolicy : request.verifyPolicy = none := by
+    cases h : request.verifyPolicy
+    · rfl
+    · simp [ArchiveRequest.flagsValid, flag, h] at valid
+  simp [liveArchiveMoves, archiveGate, liveArchiveGate, noPolicy, policyRunClear]
+
+/-- The `ENV_ARCHIVE` metadata written after a move. -/
+structure EnvArchiveRecord where
+  verifiedPolicy : Bool
+  archiveWithoutVerify : Bool
+  deriving DecidableEq
+
+/-- Mirrors `EnvArchiveRecord` in `finalize_archive_action`. -/
+def envArchiveRecord (request : ArchiveRequest) : EnvArchiveRecord :=
+  ⟨request.verifyPolicy.isSome, request.archiveWithoutVerify⟩
+
+theorem env_archive_record_carries_flag (request : ArchiveRequest) :
+    (envArchiveRecord request).archiveWithoutVerify = request.archiveWithoutVerify := rfl
+
+
 end LocketProofs.MigrationSafety
