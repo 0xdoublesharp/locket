@@ -371,3 +371,17 @@ async fn an_audit_failure_revokes_every_grant_in_the_batch() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["batch_size"], 2);
 }
+
+#[tokio::test]
+async fn value_revealing_actions_cannot_share_a_batch_approval() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    for action in ["Reveal", "Copy", "Export", "SetSecret", "DeleteSecret"] {
+        let (code, message) =
+            error_of(fixture.batch(vec![item("one", "ImportDotenv"), item("two", action)]).await);
+        assert_eq!(code, "AccessDenied", "{action}: {message}");
+        assert!(message.contains("grant 2 of 2 cannot be batched"), "{action}: {message}");
+    }
+    assert!(fixture.verifications().is_empty());
+    assert!(fixture.state.grants.lock().await.is_empty());
+    assert_eq!(fixture.grant_rows().len(), 0);
+}

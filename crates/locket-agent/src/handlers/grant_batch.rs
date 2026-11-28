@@ -13,6 +13,15 @@ use serde_json::Value;
 
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
 use crate::grant::{IssuedGrant, MAX_GRANT_BATCH, RequestGrantBatchResponse};
+
+/// Grant actions one batch approval may cover: the bulk import, archive and
+/// verification-run grants that fleet commands and archiving imports request.
+const BATCHABLE_ACTIONS: [crate::GrantAction; 4] = [
+    crate::GrantAction::ImportDotenv,
+    crate::GrantAction::ResolveReference,
+    crate::GrantAction::RunPolicy,
+    crate::GrantAction::PrepareExec,
+];
 use crate::method::AgentMethod;
 use crate::peer_cred::PeerIdentity;
 use crate::server::{
@@ -74,6 +83,24 @@ async fn issue_batch(
     let mut held_stores = BTreeSet::new();
     let mut names = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
+        // One prompt may only cover the bulk import, archive and verification
+        // grants that fleet commands use; value-revealing actions keep their
+        // own per-grant prompt.
+        let batchable = item
+            .get("action")
+            .cloned()
+            .and_then(|action| serde_json::from_value::<crate::GrantAction>(action).ok())
+            .is_some_and(|action| BATCHABLE_ACTIONS.contains(&action));
+        if !batchable {
+            return Err(error_response(
+                envelope,
+                "AccessDenied",
+                &format!(
+                    "grant {} of {total} cannot be batched; only import, run-policy and reference grants share one approval",
+                    index + 1
+                ),
+            ));
+        }
         let item_envelope =
             RequestEnvelope::new(envelope.id.clone(), AgentMethod::RequestGrant, item.clone());
         let mut grant = authorize_grant_request(&item_envelope, state, peer, false)
