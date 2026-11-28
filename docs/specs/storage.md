@@ -10,9 +10,12 @@ Default local layout:
 ~/.locket/
   config.toml
   store.db
+  master-keys.v1.json  (0600 owner-only; per-project master keys wrapped under root:local-v1)
   agent.sock           (Unix; on Windows: \\.\pipe\locket-agent-<sid>)
   agent.pid
 ```
+
+Local per-project master keys are wrapped with XChaCha20-Poly1305 (domain-separated AAD bound to `project_id`) in `master-keys.v1.json` under a single OS Keychain wrapping key (`root:local-v1`). **Security tradeoff:** consolidating to one OS Keychain entry avoids per-project Keychain ACL prompts across rebuilds and multi-project unlocks, which means one OS Keychain approval for `root:local-v1` grants local access to unwrap all locally stored project master keys on this machine (appropriate for a single-user workstation; per-command grants and human-presence unlock policies remain enforced per project). Legacy pre-0.3.18 per-project `master:<project_id>` Keychain entries auto-migrate into `master-keys.v1.json` on first load and can be removed once verified with `locket doctor --prune-legacy-keychain`.
 
 Use SQLite through `rusqlite`. Encrypted secret blobs live in the SQLite `blobs` table so metadata and ciphertext updates can be transactional. External blob directories are out of scope for this spec.
 

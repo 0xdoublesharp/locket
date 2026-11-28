@@ -220,6 +220,94 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         doc.entries.insert(project_id.to_owned(), record);
         write_wrapped_file(&self.file_path, &doc)
     }
+
+    /// Verifies each wrapped entry in `master-keys.v1.json` can unwrap under
+    /// `root:local-v1`, then deletes its legacy per-project Keychain item.
+    ///
+    /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] if the wrapped key file or `root:local-v1`
+    /// cannot be read.
+    pub fn prune_verified_legacy_keys(&self) -> Result<LegacyKeyPruneReport, PlatformError> {
+        let doc = {
+            let _guard = WRAPPED_KEYS_FILE_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .map_err(|_| PlatformError::MemoryPoisoned)?;
+            read_wrapped_file(&self.file_path)?
+        };
+        if doc.entries.is_empty() {
+            return Ok(LegacyKeyPruneReport::default());
+        }
+        with_cached_root_kek(|| {
+            let kek = self.load_root_kek()?;
+            let mut report = LegacyKeyPruneReport::default();
+            for (project_id, record) in &doc.entries {
+                if unwrap_project_key(&kek, project_id, record).is_err() {
+                    report.failed += 1;
+                    continue;
+                }
+                report.verified_wrapped += 1;
+                match self.legacy_store.delete_master_key(project_id) {
+                    Ok(()) => report.pruned_legacy += 1,
+                    Err(PlatformError::MasterKeyNotFound) => report.already_absent += 1,
+                    Err(_) => report.failed += 1,
+                }
+            }
+            Ok(report)
+        })
+    }
+}
+
+/// Summary returned by [`prune_verified_legacy_master_keys`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LegacyKeyPruneReport {
+    /// Wrapped project keys verified to unwrap under `root:local-v1`.
+    pub verified_wrapped: usize,
+    /// Legacy `master:<project_id>` Keychain entries deleted after verification.
+    pub pruned_legacy: usize,
+    /// Verified projects whose legacy Keychain entry was already absent.
+    pub already_absent: usize,
+    /// Entries skipped because verification or legacy deletion failed.
+    pub failed: usize,
+}
+
+/// Counts wrapped project master keys currently stored in `master-keys.v1.json`.
+///
+/// # Errors
+///
+/// Returns [`PlatformError`] when `master-keys.v1.json` exists but cannot be
+/// parsed.
+pub fn wrapped_master_key_count() -> Result<usize, PlatformError> {
+    let Some(path) = wrapped_keys_file_path() else {
+        return Ok(0);
+    };
+    let _guard = WRAPPED_KEYS_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| PlatformError::MemoryPoisoned)?;
+    Ok(read_wrapped_file(&path)?.entries.len())
+}
+
+/// Verifies every wrapped project master key in `master-keys.v1.json` unwraps
+/// under `root:local-v1`, then deletes its legacy per-project OS Keychain item.
+///
+/// # Errors
+///
+/// Returns [`PlatformError`] when `master-keys.v1.json` or `root:local-v1`
+/// cannot be accessed.
+pub fn prune_verified_legacy_master_keys() -> Result<LegacyKeyPruneReport, PlatformError> {
+    let Some(path) = wrapped_keys_file_path() else {
+        return Ok(LegacyKeyPruneReport::default());
+    };
+    let store = WrappedMasterKeyStore::new(
+        path,
+        RawKeyringStore { root_mode: true },
+        RawKeyringStore { root_mode: false },
+    );
+    store.prune_verified_legacy_keys()
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeyStore<R, L> {

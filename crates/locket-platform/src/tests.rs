@@ -1146,3 +1146,75 @@ fn without_keyring_user_interaction_is_reentrant() {
     });
     assert_eq!(nested, 42);
 }
+
+#[test]
+fn prune_verified_legacy_keys_deletes_only_verified_wrapped_entries() -> Result<(), PlatformError> {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MapKeyStore(Mutex<BTreeMap<String, zeroize::Zeroizing<[u8; KEY_LEN]>>>);
+
+    impl MasterKeyStore for MapKeyStore {
+        fn store_master_key(
+            &self,
+            project_id: &str,
+            master_key: &[u8; KEY_LEN],
+        ) -> Result<(), PlatformError> {
+            self.0
+                .lock()
+                .map_err(|_| PlatformError::MemoryPoisoned)?
+                .insert(project_id.to_owned(), zeroize::Zeroizing::new(*master_key));
+            Ok(())
+        }
+        fn load_master_key(
+            &self,
+            project_id: &str,
+        ) -> Result<zeroize::Zeroizing<[u8; KEY_LEN]>, PlatformError> {
+            self.0
+                .lock()
+                .map_err(|_| PlatformError::MemoryPoisoned)?
+                .get(project_id)
+                .cloned()
+                .ok_or(PlatformError::MasterKeyNotFound)
+        }
+        fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
+            self.0
+                .lock()
+                .map_err(|_| PlatformError::MemoryPoisoned)?
+                .remove(project_id)
+                .map(|_| ())
+                .ok_or(PlatformError::MasterKeyNotFound)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let file_path = dir.path().join("master-keys.v1.json");
+    let root_store = MapKeyStore::default();
+    let legacy_store = MapKeyStore::default();
+    let key_a = [0x11_u8; 32];
+    let key_b = [0x22_u8; 32];
+    legacy_store.store_master_key("lk_proj_a", &key_a)?;
+    legacy_store.store_master_key("lk_proj_b", &key_b)?;
+
+    let wrapped = crate::WrappedMasterKeyStore::new(file_path, root_store, legacy_store);
+    // Loading migrates lk_proj_a into master-keys.v1.json; lk_proj_b is NOT migrated yet.
+    assert_eq!(*wrapped.load_master_key("lk_proj_a")?, key_a);
+
+    let report = wrapped.prune_verified_legacy_keys()?;
+    assert_eq!(report.verified_wrapped, 1);
+    assert_eq!(report.pruned_legacy, 1);
+    assert_eq!(report.already_absent, 0);
+    assert_eq!(report.failed, 0);
+
+    // Second prune sees lk_proj_a already absent from legacy store.
+    let second = wrapped.prune_verified_legacy_keys()?;
+    assert_eq!(second.verified_wrapped, 1);
+    assert_eq!(second.pruned_legacy, 0);
+    assert_eq!(second.already_absent, 1);
+
+    // lk_proj_a still loads via wrapped file; lk_proj_b still loads via untouched legacy entry.
+    assert_eq!(*wrapped.load_master_key("lk_proj_a")?, key_a);
+    assert_eq!(*wrapped.load_master_key("lk_proj_b")?, key_b);
+    Ok(())
+}

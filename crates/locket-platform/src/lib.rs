@@ -50,8 +50,9 @@ pub use locked_vault_audit::{
     permission_mode as locked_vault_audit_permission_mode,
 };
 pub use master_key::{
-    KeyringMasterKeyStore, MasterKeyStore, MemoryMasterKeyStore, MockMasterKeyStore,
-    MockMasterKeyStoreFailure, WrappedMasterKeyStore, with_cached_root_kek,
+    KeyringMasterKeyStore, LegacyKeyPruneReport, MasterKeyStore, MemoryMasterKeyStore,
+    MockMasterKeyStore, MockMasterKeyStoreFailure, WrappedMasterKeyStore,
+    prune_verified_legacy_master_keys, with_cached_root_kek, wrapped_master_key_count,
 };
 pub use memory_lock::{
     LockedBytes, MemoryLockHardening, lock_process_memory, memory_lock_hardening_state,
