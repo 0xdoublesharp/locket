@@ -198,6 +198,14 @@ fn doctor_reports_legacy_only_vaults_next_to_master_key_wrapping()
     let directory = tempdir()?;
     let (keychain, context) = Keychain::context(&directory);
     let ids = seed_legacy_vaults(&context, &keychain, 3)?;
+    // A passphrase-only vault has no Keychain item to migrate and is not counted.
+    crate::open_store(&context)?.insert_project_if_absent("lk_proj_passphrase", "pass", 1)?;
+    context.passphrase_store.store_master_key(
+        "lk_proj_passphrase",
+        &[9; locket_crypto::KEY_LEN],
+        b"doctor fixture passphrase",
+        crate::now_unix_nanos()?,
+    )?;
     let (_, text) = run(&context, &["doctor"])?;
     assert!(text.contains("master_key_wrapping: 0 wrapped project keys"), "{text}");
     assert!(text.contains("legacy_only: 3 vault(s) not yet wrapped"), "{text}");
@@ -354,6 +362,8 @@ mod fixture_agent {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempdir()?;
         let (keychain, context, ids) = agent_context(&directory, 10)?;
+        // A vault with no profile cannot be unlocked; it is reported, not dropped.
+        crate::open_store(&context)?.insert_project_if_absent("lk_proj_orphan", "orphan", 1)?;
         let _agent = FixtureAgent::start(&context)?;
         keychain.reset();
 
@@ -364,7 +374,8 @@ mod fixture_agent {
             let status = crate::commands::agent::request_project_status_snapshot(&endpoint, id)?;
             assert_eq!(status["lock_state"], "unlocked", "{id}");
         }
-        assert!(text.contains("unlocked: 10\nskipped: 0\n"), "{text}");
+        assert!(text.contains("vault lk_proj_orphan: skipped ("), "{text}");
+        assert!(text.contains("unlocked: 10\nskipped: 1\n"), "{text}");
         assert_eq!(text.matches("keychain:").count(), 1, "{text}");
         assert!(
             text.ends_with("keychain: reads=1 (root=1 legacy=0) migrated=0 cli=0 agent=1\n"),

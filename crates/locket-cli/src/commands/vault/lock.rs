@@ -247,13 +247,20 @@ fn unlock_all(
     args: &UnlockArgs,
 ) -> Result<KeychainAccessReport, CliError> {
     let mut targets = Vec::new();
+    let mut unresolved = Vec::new();
     for project in store.list_projects()? {
-        // A vault without any profile has nothing to unlock.
-        if let Ok(profile) = project_profile(store, &project.id) {
-            targets.push(VaultTarget { profile, explicit: false });
+        match project_profile(store, &project.id) {
+            Ok(profile) => targets.push(VaultTarget { profile, explicit: false }),
+            Err(error) => unresolved.push((project.id, error.to_string())),
         }
     }
+    if targets.is_empty() && unresolved.is_empty() {
+        return Err(project_not_found_error());
+    }
     if targets.is_empty() {
+        for (id, reason) in &unresolved {
+            writeln!(output, "vault {id}: skipped ({reason})")?;
+        }
         return Err(project_not_found_error());
     }
     if targets.len() > MAX_ALL_PROJECTS {
@@ -277,6 +284,7 @@ fn unlock_all(
         ));
     }
     let ttl = unlock_ttl(context, args.ttl)?;
+    warn_about_unwrapped_vaults(context, &targets);
     #[cfg(any(unix, windows))]
     let batch = unlock_agent_batch(context, &targets, ttl, args.verify_user, true)?
         .ok_or_else(|| typed_cli_error(LocketError::AgentUnavailable, "the running agent does not support unlock --all; restart it with `locket agent restart`"))?;
@@ -296,10 +304,35 @@ fn unlock_all(
             writeln!(output, "vault {id}: unlocked")?;
         }
     }
+    for (id, reason) in &unresolved {
+        writeln!(output, "vault {id}: skipped ({reason})")?;
+    }
     writeln!(output, "unlocked: {}", targets.len() - batch.skipped.len())?;
-    writeln!(output, "skipped: {}", batch.skipped.len())?;
+    writeln!(output, "skipped: {}", batch.skipped.len() + unresolved.len())?;
     writeln!(output, "ttl_seconds: {ttl}")?;
     Ok(batch.keychain)
+}
+
+/// Before an `--all` request, warns on stderr when some vaults still have only
+/// a legacy Keychain item: the agent then reads each of them once. Reads only
+/// `master-keys.v1.json`.
+fn warn_about_unwrapped_vaults(context: &RuntimeContext, targets: &[VaultTarget]) {
+    let Some(migration) = context.key_store.legacy_migration() else { return };
+    let Ok(wrapped) = migration.wrapped_project_ids() else { return };
+    let unwrapped = targets
+        .iter()
+        .filter(|target| !wrapped.contains(&target.profile.project_id))
+        .filter(|target| {
+            !context.passphrase_store.contains_project(&target.profile.project_id).unwrap_or(false)
+        })
+        .count();
+    if unwrapped > 0 {
+        let _ = writeln!(
+            io::stderr(),
+            "locket: {unwrapped} vault(s) are not wrapped under root:local-v1 yet, so this unlock can show up to {} Keychain dialogs; run `locket keychain migrate` first to need 1",
+            unwrapped + 1
+        );
+    }
 }
 
 fn noninteractive_unlock_error(

@@ -502,7 +502,13 @@ fn check_legacy_only(
         Ok(None) => Vec::new(),
         Err(error) => return DiagnosticCheck::warn("legacy_only", error.to_string()),
     };
-    let legacy_only = projects.iter().filter(|project| !wrapped.contains(&project.id)).count();
+    // Passphrase-only vaults have no Keychain item to migrate; a file check
+    // keeps them out without reading the Keychain.
+    let legacy_only = projects
+        .iter()
+        .filter(|project| !wrapped.contains(&project.id))
+        .filter(|project| !context.passphrase_store.contains_project(&project.id).unwrap_or(false))
+        .count();
     if legacy_only == 0 {
         DiagnosticCheck::pass("legacy_only", "0 (every vault key is wrapped under root:local-v1)")
     } else {
