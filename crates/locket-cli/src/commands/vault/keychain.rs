@@ -39,7 +39,13 @@ pub fn migrate_command(
     let projects = store.list_projects()?;
     let project_ids: Vec<String> = projects.iter().map(|project| project.id.clone()).collect();
     let wrapped = migration.wrapped_project_ids()?;
-    let pending = project_ids.iter().filter(|id| !wrapped.contains(*id)).count();
+    // Passphrase-only vaults have no Keychain item and add no dialog, as in
+    // `doctor` and `unlock --all`.
+    let pending = project_ids
+        .iter()
+        .filter(|id| !wrapped.contains(*id))
+        .filter(|id| !context.passphrase_store.contains_project(id).unwrap_or(false))
+        .count();
     if pending > 0 {
         // One dialog per unwrapped vault, plus root:local-v1 itself.
         let notice = format!(

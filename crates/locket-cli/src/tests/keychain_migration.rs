@@ -167,6 +167,14 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
     let (keychain, context) = Keychain::context(&directory);
     seed_legacy_vaults(&context, &keychain, 2)?;
     crate::open_store(&context)?.insert_project_if_absent("lk_proj_keyless", "keyless", 1)?;
+    // A passphrase-only vault has no Keychain item, so it adds no dialog.
+    crate::open_store(&context)?.insert_project_if_absent("lk_proj_passphrase", "pass", 1)?;
+    context.passphrase_store.store_master_key(
+        "lk_proj_passphrase",
+        &[9; locket_crypto::KEY_LEN],
+        b"migrate fixture passphrase",
+        crate::now_unix_nanos()?,
+    )?;
 
     let (code, text) = run(&context, &["keychain", "migrate"])?;
     assert_eq!(code, 0, "{text}");
@@ -175,7 +183,8 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
     assert!(notice.is_some() && notice < first_outcome, "{text}");
     assert!(text.contains("vault lk_proj_legacy_00 (legacy-00): migrated"), "{text}");
     assert!(text.contains("vault lk_proj_keyless (keyless): missing_legacy"), "{text}");
-    assert!(text.contains("summary: migrated=2 already_wrapped=0 missing_legacy=1 failed=0"));
+    assert!(text.contains("vault lk_proj_passphrase (pass): missing_legacy"), "{text}");
+    assert!(text.contains("summary: migrated=2 already_wrapped=0 missing_legacy=2 failed=0"));
     // The new root is re-read once under the wrapped-key lock by the first
     // write into the empty file; the total stays within the dialog budget.
     assert!(
