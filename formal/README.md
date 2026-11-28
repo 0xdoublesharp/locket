@@ -280,6 +280,23 @@ for the same rollback guarantee.
   [Grant and lock handlers](../crates/locket-agent/src/transport/server.rs),
   [PrepareExec](../crates/locket-agent/src/handlers/prepare_exec.rs), and
   [IDE sessions](../crates/locket-agent/src/state/ide_env_session.rs)
+- **Batched grant approval is outside the authorization model.**
+  `RequestGrantBatch` authorizes every item with the checks `RequestGrant`
+  uses, then runs one verification for the items that need it, rechecks
+  each vault under the cache and grant-table locks, and issues all grants or
+  none. If an `AGENT_GRANT` append fails, every grant in the batch is revoked
+  before the lock is released. `AgentAuthzProtocol` still explores one
+  pending request and one live grant, so it does not model a batch. A
+  faithful extension would make `pending` a set of requests whose `Finish`
+  consumes one `verified` choice and applies `ConfirmProfile`, the unlock
+  check, and `AuditRollback` to every member at once. The `ENV_ARCHIVE`
+  rollback row now uses the grant that wrote the archive row: after that
+  row, the agent holds the grant for one rollback row of the same archive,
+  rebuilt from the fields it recorded. `FleetBatchArchiveRow` abstracts away
+  grants, so it is unchanged.
+  [Batch handler](../crates/locket-agent/src/handlers/grant_batch.rs),
+  [rollback hold](../crates/locket-agent/src/state/grant.rs), and
+  [CLI grant pool](../crates/locket-cli/src/runtime/grant_pool.rs)
 - **Lock ordering and process binding.** Explicit and native session locks
   serialize with unlock and grant ceremonies. Idle expiry can evict the old
   cached key during verification. Grant issuance rechecks the cache, while
