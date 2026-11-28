@@ -360,6 +360,34 @@ impl SecretWriteKeys {
         project_id: &str,
         profile_id: &str,
     ) -> Result<Self, CliError> {
+        // Check SQLite profile key metadata BEFORE touching the OS keychain so
+        // keyless orphan profiles surface an actionable repair command up front.
+        let has_secret_key = store
+            .get_key_by_scope(project_id, Some(profile_id), KeyPurpose::ProfileSecret.as_str())?
+            .is_some();
+        let has_fp_key = store
+            .get_key_by_scope(
+                project_id,
+                Some(profile_id),
+                KeyPurpose::ProfileFingerprint.as_str(),
+            )?
+            .is_some();
+        if !has_secret_key || !has_fp_key {
+            let profile_name = store
+                .list_profiles(project_id)?
+                .into_iter()
+                .find(|p| p.id == profile_id)
+                .map_or_else(|| profile_id.to_owned(), |p| p.name);
+            let selector = crate::commands::discovery::preferred_unlock_selector(
+                Some(store),
+                project_id,
+                None,
+            );
+            let quoted = crate::support::handoff::shell_quote(&selector);
+            return Err(crate::metadata_invalid_error(format!(
+                "profile {profile_name} is missing its vault keys; run `locket unlock --project {quoted}` then `locket profile create {profile_name} --project {quoted}` to repair it"
+            )));
+        }
         Ok(Self {
             audit: load_project_key(context, store, project_id, KeyPurpose::Audit)?,
             secret: load_profile_key(
