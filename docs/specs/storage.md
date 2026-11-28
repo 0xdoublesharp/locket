@@ -183,6 +183,7 @@ All duration strings in `config.toml`, `locket.toml`, and policy TOML use the ca
 - `editor.default`: command name or absolute path, never shell-expanded.
 - `agent.autostart`: boolean.
 - `agent.unlock_ttl`: duration string, capped by project policy.
+- `fleet.ignore_paths`: array of absolute path globs, or globs starting with `~/` (for example `["~/Workspaces/worktrees/coolify/*"]`). `locket status --fleet --scan-unmanaged` skips each matching folder and its subtree. `*` and `?` match within a single path segment, and a `**` segment matches any number of segments. Locket rejects relative entries, `~user` entries, `.` or `..` segments, `[ ]`/`{ }` patterns and non-string entries, and names the offending entry in the error. Edit this setting directly in `config.toml`; `locket config set` does not manage it.
 - `runtime.session_secret_name_retention`: duration string or `off`, default `90d`. This controls how long `runtime_sessions.secret_names` are retained for local troubleshooting and audit correlation. It does not delete audit rows and does not affect whether execution audit metadata is written.
 - `reveal.ttl`: duration string, default 60 seconds, capped at 5 minutes.
 - `rotation.max_grace_ttl`: duration string, default 7 days, capped at 30 days by the binary. Project config may lower this cap but may not raise it above the binary maximum.

@@ -120,6 +120,7 @@ Project maintenance:
 ```bash
 locket
 locket status
+locket status --fleet [--scan-unmanaged <DIR>] [--json]
 locket setup [status|agent|share]
 locket new --from-template <name>
 locket project trust-root
@@ -130,6 +131,24 @@ locket completion <shell>
 ```
 
 Bare `locket` behaves as `locket status`. It shows active project, active profile, lock state, agent state, running session count, scan warning count, trusted-root state, and one next suggested action if setup is incomplete. `locket setup` is a metadata-only guided entry point for local development: without a project it prints the exact `init`, `import`, policy, and agent setup commands to run; inside a project it prints the active project/profile, policy count, and next safe setup commands. `locket setup agent` prints the receiver/maintainer/accept command sequence for paste-friendly agent onboarding, and `locket setup share` points users to the agent invite, team invite, and sealed bundle paths. Setup guidance must not create files, start agents, modify project state, or print secret values. When `privacy.redact_names = true`, status output uses stable local aliases for project, profile, policy, and secret names while preserving counts and next-action guidance. `locket new --from-template <name>` initializes a new project from a local template at `~/.locket/templates/<name>.toml` or a packaged built-in template. Templates may define profiles, expected secret names, metadata, and command policies, but never secret values. v1 templates are local or bundled only; any future remote/community template channel must define signing, provenance, and review rules before it is enabled.
+
+`locket status --fleet` reports `.env` migration readiness for every registered project. It reads metadata only: it compares key names in live `.env*` files against the target profile, never values. Each project gets one state, checked in this order:
+
+1. `broken_profiles`: a profile is missing its secret or fingerprint key.
+2. `pending_approval`: a command policy in `locket.toml` is not approved.
+3. `archived`: no live `.env*` files remain on disk. This applies whether or not the project has a policy.
+4. `needs_policy`: live `.env*` files remain, but the project has no command policies.
+5. `staged`: at least one live file is not ready.
+6. `ready_to_archive`: every live file is ready.
+
+Each file is matched to a target profile by name (`.env.production` → `prod`, `.env.staging` → `staging`, a custom suffix → the matching profile, anything else → the default profile). A file is ready when it is dotenv-formatted, its target profile exists, Locket could read it, every key name in it is in that profile, and one of these holds:
+
+- `ready_by: verified_run`: a policy run under that profile succeeded. Only `RUN_POLICY` rows (from `locket run` and `import --verify-policy`) and `EXEC` rows with status `SUCCESS` count, each toward its own profile. `PREPARE_EXEC` rows are not counted because they are written before the child starts. A `dev` run never makes a `prod` or `staging` file ready.
+- `ready_by: names_match`: the profile cannot be run locally, so no run is needed. A profile cannot be run locally if it is named `prod`, `production`, `staging` or `stage`, or if it is not the default profile and has no `RUN_POLICY`/`EXEC` rows. Archiving such a file still requires `locket import --archive-if-matching`, which compares values.
+
+Files under the default profile always need a verified run. Text output tags each file with its `ready_by` or its blocker. JSON reports `verified_runs` for each project, and `target_profile_verified_runs`, `runnable_locally`, `ready`, `ready_by`, `names_checked` and `template_like` for each file. If a file's target profile is missing, the command prints a `next_profile:` line with the matching `locket profile create` command. If the file also looks like a template (`.env.docker`, `.env.compose`, `.env.ci`, `.env.test`, and similar), it prints a `next_ignore:` line with the exact `[import] ignore_files = [...]` value to put in that project's `locket.toml`. That value includes any existing entries.
+
+`--scan-unmanaged <DIR>` also walks `DIR` for folders outside registered projects that hold live `.env*` files. Folders with at least one untracked file are listed under `needs_decision`. Folders whose `.env*` files are all git-tracked are listed under `tracked_templates_only`. Text output collapses the tracked-only folders into a single count line, and the `unmanaged_dirs` summary counts only `needs_decision`. Folders that match a user-level `fleet.ignore_paths` glob are skipped together with everything below them.
 
 `locket project trust-root` records the current resolved project root hash for the active project after showing the canonical path and requiring confirmation. If the current root is already trusted, it exits successfully with a notice and updates `last_seen_at` without creating a duplicate root row. `locket project list-roots` prints trusted root hashes, display paths where known, creation timestamps, and last-seen timestamps; it never prints secret values. `locket project untrust-root <root-hash>` requires typed confirmation of the root hash, removes durable trust for that root, revokes live grants bound to that root, invalidates shell/editor grants for that root, writes a `TRUST_ROOT` audit row with removal metadata, and prevents new secret access from that path. It does not terminate already spawned child processes because their environments are already outside Locket's control.
 
