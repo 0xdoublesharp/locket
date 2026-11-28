@@ -690,3 +690,128 @@ fn failed_root_writes_and_legacy_writes_are_not_root_creates() -> TestResult {
     assert!(legacy.inner().contains("lk_proj_a"));
     Ok(())
 }
+
+#[test]
+fn the_cached_root_is_dropped_when_its_scope_ends() -> TestResult {
+    use crate::{with_cached_root_kek, with_keychain_access_report};
+
+    let dir = tempfile::tempdir()?;
+    let store = WrappedMasterKeyStore::new(
+        wrapped_file(dir.path()),
+        MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])]),
+        MapStore::default(),
+    );
+    store.store_master_key("lk_proj_a", &[1; KEY_LEN])?;
+    let (loaded, inside) = with_keychain_access_report(|| {
+        with_cached_root_kek(|| -> Result<(), PlatformError> {
+            store.load_master_key("lk_proj_a")?;
+            store.load_master_key("lk_proj_a")?;
+            Ok(())
+        })
+    });
+    loaded?;
+    assert_eq!(inside.root_reads, 1);
+    // Outside the scope the root is read from the Keychain again.
+    let (loaded, after) = with_keychain_access_report(|| store.load_master_key("lk_proj_a"));
+    assert_eq!(*loaded?, [1; KEY_LEN]);
+    assert_eq!(after.root_reads, 1, "the root wrapping key outlived its cache scope");
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_wrapped_file_is_an_error_not_an_empty_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    // A directory at the file path fails to read with an error other than NotFound.
+    fs::create_dir(&path)?;
+    let store = WrappedMasterKeyStore::new(
+        path.clone(),
+        MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])]),
+        MapStore::with(&[("lk_proj_a", [1; KEY_LEN])]),
+    );
+    assert!(matches!(store.wrapped_project_ids(), Err(PlatformError::Io(_))));
+    assert!(matches!(store.load_master_key("lk_proj_a"), Err(PlatformError::Io(_))));
+    assert!(matches!(
+        store.store_master_key("lk_proj_b", &[2; KEY_LEN]),
+        Err(PlatformError::Io(_))
+    ));
+    assert!(path.is_dir());
+    Ok(())
+}
+
+#[test]
+fn an_empty_prune_keeps_the_dry_run_flag() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = WrappedMasterKeyStore::new(
+        wrapped_file(dir.path()),
+        MapStore::default(),
+        MapStore::default(),
+    );
+    let report = store.prune_verified_legacy_keys(true)?;
+    assert!(report.dry_run);
+    assert_eq!(report.verified_wrapped, 0);
+    assert!(!store.prune_verified_legacy_keys(false)?.dry_run);
+    Ok(())
+}
+
+#[test]
+fn migration_status_labels_are_stable() {
+    use crate::LegacyKeyMigrationStatus;
+
+    assert_eq!(LegacyKeyMigrationStatus::Migrated.as_str(), "migrated");
+    assert_eq!(LegacyKeyMigrationStatus::AlreadyWrapped.as_str(), "already_wrapped");
+    assert_eq!(LegacyKeyMigrationStatus::MissingLegacy.as_str(), "missing_legacy");
+    assert_eq!(LegacyKeyMigrationStatus::Failed.as_str(), "failed");
+}
+
+#[test]
+fn wrapped_stores_expose_their_migration_hooks() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let wrapped = WrappedMasterKeyStore::new(
+        wrapped_file(dir.path()),
+        MapStore::default(),
+        MapStore::default(),
+    );
+    assert!(wrapped.legacy_migration().is_some());
+    let shared = std::sync::Arc::new(wrapped);
+    assert!(shared.legacy_migration().is_some());
+
+    let keyring = super::KeyringMasterKeyStore::in_data_dir(dir.path());
+    let hooks = keyring.legacy_migration().ok_or("no migration hooks")?;
+    // Reads only the (absent) file; never the Keychain.
+    assert!(hooks.wrapped_project_ids()?.is_empty());
+    let debug = format!("{keyring:?}");
+    assert!(debug.starts_with("KeyringMasterKeyStore"), "{debug}");
+    assert!(debug.contains(WRAPPED_MASTER_KEYS_FILE), "{debug}");
+    assert!(super::MemoryMasterKeyStore::default().legacy_migration().is_none());
+    Ok(())
+}
+
+#[test]
+fn each_keychain_interaction_phrase_is_recognized_on_its_own() {
+    use super::is_keyring_interaction_error;
+
+    for phrase in [
+        "User interaction is not allowed.",
+        "interaction not allowed",
+        "User canceled the operation.",
+        "user cancelled",
+        "failed (-25308)",
+        "failed (-128)",
+    ] {
+        assert!(is_keyring_interaction_error(phrase, false), "{phrase}");
+        assert!(is_keyring_interaction_error(phrase, true), "{phrase}");
+    }
+    for phrase in [
+        "The user name or passphrase you entered",
+        "is not correct",
+        "failed (-25293)",
+        "authorization denied",
+        "keychain failure",
+        "item is locked",
+    ] {
+        assert!(is_keyring_interaction_error(phrase, true), "{phrase}");
+        assert!(!is_keyring_interaction_error(phrase, false), "{phrase}");
+    }
+    assert!(!is_keyring_interaction_error("disk full", true));
+}
