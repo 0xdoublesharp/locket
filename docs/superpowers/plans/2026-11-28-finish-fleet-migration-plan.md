@@ -152,3 +152,17 @@ Measured on `main` at `5c0448b4`, before WP7.
   - a signal-timing stress loop;
   - `fleet_readiness` and `run_supervision` mutation areas;
   - the `formal/README.md` note on `unlock --all` exceeding the 8-vault cap.
+
+## Follow-ups found during 0.3.21 (not in this release unless noted)
+
+- **`config.toml` lost update.** The agent's `write_settings` is guarded only by the in-process `CONFIG_WRITES` mutex. The CLI's `config set`/`unset` does a plain, non-atomic `fs::write` with no lock, and an agent audit-failure rollback can overwrite a CLI edit. Fix: the same cross-process lock plus atomic replace used for `master-keys.v1.json`.
+- **Recovery envelope writes.** `team/client.rs` (which prompts for the recovery code mid-write) and device replacement in `team/device.rs` rewrite `.locket/recovery/envelope.bin` without `recovery.lock`, which is private to `vault/recovery.rs`.
+- **Smaller unlocked writes.** The degraded audit log and `agent.log` create and rotate without a lock. `main.rs` creates `locket.toml` with a bare `fs::write`.
+- **The agent blocks a tokio worker** on synchronous `load_master_key` (Keychain dialog, and now the file lock) inside `dispatch`. Move it to `spawn_blocking`.
+- **`keychain migrate` dialog notice** can undercount by one when another binary created the root (re-read under the lock).
+- **Load path error.** Loading a vault that has a wrapped entry but no root returns `MasterKeyNotFound` rather than `RootWrappingKeyMissing`.
+- **`scripts/mutation-smoke.sh` under cargo-steward.** The proxy forces one shared `CARGO_TARGET_DIR` across `cargo mutants --jobs N`, which makes parallel runs invalid. Run cargo-mutants with the real cargo and no target-dir override.
+- **Default profile named `prod`/`staging`** becomes ready on names alone. Fix at integration: check the default profile first (flagged by the Lean, L6 and model lanes).
+- **Windows** wrapped-key file path moved from Local to Roaming app data with no migration. Windows clippy lint at `locket-platform/src/lib.rs:176`.
+- **Plain `locket run`** still decrypts values locally (only verification runs are agent-first). `policy setup --fleet` / `policy refresh --all` approval reads the Keychain from the CLI.
+- **Pre-existing flaky test** `mutation_killers::egress_requires_kernel_containment_unless_explicitly_disabled` (about 1 in 10 hits its 10 s deadline). It may perform a real Keychain lookup.
