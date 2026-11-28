@@ -33,7 +33,7 @@ impl std::fmt::Debug for PreissuedGrants {
 }
 
 /// Whether a pooled grant covers exactly the scope `wanted` asks for. The
-/// lifetime may differ: the batch chose it for the whole run.
+/// lifetime may differ: the batch chose it, capped at `wanted`'s own.
 fn same_scope(pooled: &RequestGrantPayload, wanted: &RequestGrantPayload) -> bool {
     pooled.project_id == wanted.project_id
         && pooled.profile_id == wanted.profile_id
@@ -41,6 +41,14 @@ fn same_scope(pooled: &RequestGrantPayload, wanted: &RequestGrantPayload) -> boo
         && pooled.action == wanted.action
         && pooled.confirm_dangerous == wanted.confirm_dangerous
         && pooled.binding == wanted.binding
+}
+
+/// Whether `grant` is still good to hand out at `now_unix_nanos`.
+fn live(grant: &IssuedGrant, now_unix_nanos: i128) -> bool {
+    grant
+        .expires_at_unix_nanos
+        .parse::<i128>()
+        .is_ok_and(|expiry| expiry.saturating_sub(EXPIRY_MARGIN_NANOS) > now_unix_nanos)
 }
 
 impl PreissuedGrants {
@@ -56,29 +64,31 @@ impl PreissuedGrants {
     /// Hands out a live pooled grant for exactly `wanted`'s scope.
     pub fn take(&self, wanted: &RequestGrantPayload, now_unix_nanos: i128) -> Option<IssuedGrant> {
         self.with_state(|state| {
-            let live = |grant: &IssuedGrant| {
-                grant
-                    .expires_at_unix_nanos
-                    .parse::<i128>()
-                    .is_ok_and(|expiry| expiry.saturating_sub(EXPIRY_MARGIN_NANOS) > now_unix_nanos)
-            };
-            let index = state
-                .ready
-                .iter()
-                .position(|(pooled, grant)| same_scope(pooled, wanted) && live(grant))?;
+            let index = state.ready.iter().position(|(pooled, grant)| {
+                same_scope(pooled, wanted) && live(grant, now_unix_nanos)
+            })?;
             let (_, grant) = state.ready.remove(index);
             state.taken.push(grant.grant_id.clone());
             Some(grant)
         })
     }
 
-    /// The requests in `wanted` that no waiting grant covers, counting
-    /// repeated requests once per grant.
+    /// The requests in `wanted` that no waiting grant [`take`](Self::take)
+    /// would hand out at `now_unix_nanos` covers, counting repeated requests
+    /// once per grant.
     #[must_use]
-    pub fn missing(&self, wanted: Vec<RequestGrantPayload>) -> Vec<RequestGrantPayload> {
+    pub fn missing(
+        &self,
+        wanted: Vec<RequestGrantPayload>,
+        now_unix_nanos: i128,
+    ) -> Vec<RequestGrantPayload> {
         self.with_state(|state| {
-            let mut spare: Vec<&RequestGrantPayload> =
-                state.ready.iter().map(|(pooled, _)| pooled).collect();
+            let mut spare: Vec<&RequestGrantPayload> = state
+                .ready
+                .iter()
+                .filter(|(_, grant)| live(grant, now_unix_nanos))
+                .map(|(pooled, _)| pooled)
+                .collect();
             wanted
                 .into_iter()
                 .filter(|request| {
@@ -171,7 +181,7 @@ mod tests {
         ] {
             assert!(pool.take(&wanted, 0).is_none(), "{wanted:?}");
         }
-        assert_eq!(pool.missing(vec![import.clone(); 3]).len(), 1);
+        assert_eq!(pool.missing(vec![import.clone(); 3], 0).len(), 1);
         assert_eq!(pool.take(&import, 0).unwrap().grant_id, "g1");
         assert_eq!(pool.take(&import, 0).unwrap().grant_id, "g2");
         assert!(pool.take(&import, 0).is_none());
@@ -185,6 +195,7 @@ mod tests {
         let pool = PreissuedGrants::default();
         let import = request("one", GrantAction::ImportDotenv);
         pool.add(import.clone(), issued("old", &import, 4_000_000_000));
+        assert_eq!(pool.missing(vec![import.clone()], 0).len(), 1, "an expiring grant is missing");
         assert!(pool.take(&import, 0).is_none(), "within the expiry margin");
         assert_eq!(pool.drain(&["old".to_owned()]), ["old"]);
     }

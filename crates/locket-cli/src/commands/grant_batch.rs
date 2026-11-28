@@ -44,8 +44,12 @@ impl Drop for GrantBatch {
     }
 }
 
-/// Requests `requests` in one `RequestGrantBatch` with `ttl_seconds` each,
-/// skipping any the pool already covers. Returns `None` when nothing is needed.
+/// Requests `requests` in one `RequestGrantBatch`, skipping any a live pooled
+/// grant already covers. Returns `None` when nothing is needed. Each grant
+/// lives `ttl_seconds`, capped at the TTL its own request carries (a
+/// policy's `ttl` for a reference grant), so batching never extends a grant
+/// past what a single request would get. An item whose pooled grant expired
+/// first requests its own.
 ///
 /// # Errors
 ///
@@ -56,18 +60,15 @@ pub fn request_grant_batch(
     requests: Vec<RequestGrantPayload>,
     ttl_seconds: u64,
 ) -> Result<Option<GrantBatch>, CliError> {
-    let requests = context.preissued_grants.missing(requests);
+    let requests = context.preissued_grants.missing(requests, i128::from(crate::now_unix_nanos()?));
     if requests.is_empty() {
         return Ok(None);
     }
     let mut batch = GrantBatch { context: context.clone(), ids: Vec::new() };
     // A batch larger than the agent accepts takes one approval per chunk.
     for chunk in requests.chunks(locket_agent::MAX_GRANT_BATCH) {
-        let chunk: Vec<RequestGrantPayload> = chunk
-            .iter()
-            .cloned()
-            .map(|request| RequestGrantPayload { ttl_seconds, ..request })
-            .collect();
+        let chunk: Vec<RequestGrantPayload> =
+            chunk.iter().cloned().map(|request| batch_item(request, ttl_seconds)).collect();
         let response: RequestGrantBatchResponse = crate::commands::exec::run::agent_invoke(
             context,
             locket_agent::AgentMethod::RequestGrantBatch,
@@ -102,6 +103,11 @@ pub fn request_grant_batch(
     Ok(Some(batch))
 }
 
+/// `request` as one batch item: the batch's lifetime, capped at its own.
+fn batch_item(request: RequestGrantPayload, ttl_seconds: u64) -> RequestGrantPayload {
+    RequestGrantPayload { ttl_seconds: ttl_seconds.min(request.ttl_seconds), ..request }
+}
+
 /// An agent that predates `RequestGrantBatch` answers with an unknown-method
 /// error; say how to fix it instead.
 fn old_agent_error(error: CliError) -> CliError {
@@ -125,7 +131,7 @@ pub fn take_preissued(context: &RuntimeContext, request: &RequestGrantPayload) -
 
 #[cfg(test)]
 mod tests {
-    use super::old_agent_error;
+    use super::{batch_item, batch_ttl_seconds, old_agent_error};
     use crate::runtime::error::typed_cli_error;
     use locket_core::LocketError;
 
@@ -140,5 +146,24 @@ mod tests {
         }
         let refused = typed_cli_error(LocketError::UnlockRequired, "UnlockRequired: grant 1 of 2");
         assert_eq!(old_agent_error(refused).locket_kind(), Some(LocketError::UnlockRequired));
+    }
+
+    #[test]
+    fn a_batched_grant_never_outlives_its_single_request() {
+        let request = |ttl_seconds| locket_agent::RequestGrantPayload {
+            project_id: "one".to_owned(),
+            profile_id: "one-profile".to_owned(),
+            policy_name: None,
+            action: locket_agent::GrantAction::ResolveReference,
+            confirm_dangerous: false,
+            ttl_seconds,
+            binding: locket_agent::GrantBinding::new(7, "start"),
+        };
+        let batch = batch_ttl_seconds(60, 600, 4);
+        assert_eq!(batch, 2_460);
+        // A policy with a 5-minute TTL keeps it inside a 41-minute batch.
+        assert_eq!(batch_item(request(300), batch).ttl_seconds, 300);
+        // A shorter batch still bounds a longer single request.
+        assert_eq!(batch_item(request(3_600), 120).ttl_seconds, 120);
     }
 }

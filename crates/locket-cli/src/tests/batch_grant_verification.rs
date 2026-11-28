@@ -199,6 +199,36 @@ fn import_archive_if_matching_verifies_once() -> TestResult {
 }
 
 #[test]
+fn an_archiving_import_that_adds_the_first_policy_secret_verifies_once() -> TestResult {
+    let enforced = Enforced::new()?;
+    let alpha = enforced.fleet.project("alpha")?;
+    // The verification policy reads `NEW_KEY`, which the vault does not hold
+    // yet: the import below adds it before the policy runs.
+    fs::write(alpha.cwd.join("check.sh"), "test -n \"$NEW_KEY\"\n")?;
+    cli(&alpha, &["policy", "add", "test", "--", "make", "test"])?;
+    cli(&alpha, &["policy", "allow", "test", "NEW_KEY"])?;
+    fs::write(alpha.cwd.join(".env"), "API_KEY=alpha-fixture-value\nNEW_KEY=new-fixture-value\n")?;
+    enforced.unlock(&[&alpha])?;
+
+    let args = [
+        "import",
+        ".env",
+        "--archive",
+        "backups",
+        "--archive-if-matching",
+        "--verify-policy",
+        "test",
+    ];
+    let (code, out) = cli(&alpha, &args)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(!alpha.cwd.join(".env").exists(), "{out}");
+    assert_eq!(audit_rows(&alpha, "RUN_POLICY")?.len(), 1, "{out}");
+    assert_eq!(enforced.verifier.calls(), 1, "the verification run's grant was planned: {out}");
+    assert_eq!(enforced.live_grants()?, 0, "the batch must not outlive the command");
+    Ok(())
+}
+
+#[test]
 fn a_malformed_file_asks_for_no_grant() -> TestResult {
     let enforced = Enforced::new()?;
     let alpha = enforced.fleet.project("alpha")?;

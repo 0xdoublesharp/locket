@@ -2156,6 +2156,11 @@ fn needs_reference_grant(policy: &CommandPolicy, selections: &[PolicySecretSelec
 /// The `ResolveReference` grant a verification run of `policy_name` from
 /// `context.cwd` will request, when it will take values from an agent that
 /// already holds the vault unlocked. Batched commands request it up front.
+///
+/// An archiving import plans this before it writes, so it may add the
+/// policy's first secret: every declared local secret counts, held or not,
+/// so the run never needs a second approval. A run that ends up needing no
+/// grant leaves its pooled one unused, and the batch revokes it.
 pub(in crate::commands) fn verification_grant_request(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
@@ -2174,8 +2179,11 @@ pub(in crate::commands) fn verification_grant_request(
     let policy = &effective.policy;
     let profile = effective_policy_profile(&store, resolved, &effective)?;
     let selections = policy_secret_selections(&store, resolved, &profile, policy)?;
+    let may_need_grant = policy_command_has_lk_references(policy)
+        || !selections.is_empty()
+        || policy_has_ide_source(policy);
     if selections.iter().any(|selection| selection.shared)
-        || !needs_reference_grant(policy, &selections)
+        || !may_need_grant
         || crate::commands::agent::probe_agent_vault(context, &profile.project_id)
             != crate::commands::agent::AgentVaultState::Unlocked
     {
