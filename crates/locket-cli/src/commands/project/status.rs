@@ -511,9 +511,9 @@ fn inspect_fleet_project(
     let mut profile_infos = std::collections::BTreeMap::new();
     let mut broken_profiles = Vec::new();
     for profile in &profiles {
-        let names = active_secrets_by_name(store, &project.id, &profile.id)?;
-        active_secrets += names.len();
-        let keys: std::collections::BTreeSet<String> = names.into_keys().collect();
+        active_secrets += active_secrets_by_name(store, &project.id, &profile.id)?.len();
+        // Linked `@shared` names count: import skips them and `locket run` serves them.
+        let keys = crate::active_profile_secret_names(store, &project.id, &profile.id)?;
         let runs = runs_by_profile_id.get(&profile.id).copied().unwrap_or_default();
         profile_infos.insert(
             profile.name.to_ascii_lowercase(),

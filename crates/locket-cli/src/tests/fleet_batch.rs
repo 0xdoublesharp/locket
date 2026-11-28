@@ -398,6 +398,46 @@ fn prod_file_is_never_run_and_is_archived_only_on_a_value_match() -> TestResult 
 }
 
 #[test]
+fn a_linked_only_key_counts_toward_readiness_and_archives_on_a_value_match() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let linked_value = "linked-fixture-value";
+    let shared = RuntimeContext {
+        secret_value_reader: Arc::new(StaticSecretValueReader::new(linked_value)),
+        ..alpha.clone()
+    };
+    cli(&shared, &["shared", "init"])?;
+    cli(&shared, &["shared", "set", "GLOBAL_TOKEN"])?;
+    cli(&alpha, &["link", "LINKED", "GLOBAL_TOKEN"])?;
+    fs::write(
+        alpha.cwd.join(".env"),
+        format!("API_KEY=alpha-fixture-value\nLINKED={linked_value}\n"),
+    )?;
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    assert_eq!(code, 0, "{out}");
+    let status = fleet.status()?;
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive", "{status}");
+    assert!(!status.to_string().contains(linked_value));
+
+    let archive_root = fleet.root().join("archive");
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+    )?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
+    assert!(!alpha.cwd.join(".env").exists(), "{out}");
+    let store = crate::open_store(&alpha)?;
+    let project_id = crate::require_project(&alpha)?.config.project_id;
+    let dev = store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("dev")?;
+    assert!(
+        store.get_active_secret(project_id.as_str(), &dev.id, "LINKED", "user-local")?.is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn without_verify_records_archive_without_verify() -> TestResult {
     let fleet = Fleet::new()?;
     let alpha = ready_project(&fleet, "alpha")?;
