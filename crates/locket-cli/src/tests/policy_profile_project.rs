@@ -2124,7 +2124,7 @@ fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_with
 }
 
 #[derive(Default)]
-struct MultiProjectTestKeyStore {
+pub(super) struct MultiProjectTestKeyStore {
     keys: std::sync::Mutex<
         std::collections::BTreeMap<String, zeroize::Zeroizing<locket_crypto::KeyBytes>>,
     >,
@@ -3274,7 +3274,7 @@ fn import_refuses_env_profile_mismatch_and_fleet_checks_per_profile_and_non_dote
     assert!(msg.contains("--profile prod"), "{msg}");
 
     // 2. Fleet status MUST compare `.env.production` against `prod` (empty -> 2 missing), NOT `dev`!
-    // And even if `dev` has a recorded EXEC run, `.env.production` MUST remain `staged`!
+    // And even if `dev` has a verified EXEC run, `.env.production` MUST remain `staged`!
     let proj = crate::require_project(&ctx)?;
     let dev_profile = crate::open_store(&ctx)?
         .get_profile_by_name(proj.config.project_id.as_str(), "dev")?
@@ -3325,7 +3325,7 @@ fn import_refuses_env_profile_mismatch_and_fleet_checks_per_profile_and_non_dote
     assert_eq!(app_row["env_files_on_disk"][0]["target_profile"], serde_json::json!("prod"));
     assert_eq!(app_row["env_files_on_disk"][0]["missing_keys_in_profile"], serde_json::json!(2));
     assert_eq!(app_row["env_files_on_disk"][0]["comparison"], serde_json::json!("names_only"));
-    let unmanaged = fleet["unmanaged"].as_array().ok_or("unmanaged")?;
+    let unmanaged = fleet["unmanaged"]["needs_decision"].as_array().ok_or("unmanaged")?;
     assert_eq!(unmanaged.len(), 1);
     let files = unmanaged[0]["files"].as_array().ok_or("files")?;
     assert!(files.iter().any(|f| f["name"] == ".env.scratch.json" && f["format"] == "non_dotenv"));
@@ -3395,8 +3395,9 @@ fn import_refuses_env_profile_mismatch_and_fleet_checks_per_profile_and_non_dote
     assert_eq!(app_files.len(), 1);
     assert_eq!(app_files[0]["path"], serde_json::json!(".env.local-admin"));
     assert_eq!(app_files[0]["target_profile"], serde_json::json!("admin"));
-    let unmanaged_files =
-        custom_fleet["unmanaged"][0]["env_files"].as_array().ok_or("unmanaged")?;
+    let unmanaged_files = custom_fleet["unmanaged"]["needs_decision"][0]["env_files"]
+        .as_array()
+        .ok_or("unmanaged")?;
     assert!(!unmanaged_files.iter().any(|f| f == ".env.example.txt"));
     Ok(())
 }

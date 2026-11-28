@@ -10,13 +10,13 @@ use crate::commands::agent::{
     agent_snapshot_version, agent_version_mismatch_warning, request_project_status_snapshot,
     request_status_snapshot,
 };
-use crate::commands::config::spec::read_user_config;
+use crate::commands::config::spec::{config_get_value, read_user_config};
 use crate::commands::discovery::{global_vault_project, read_metadata_store};
 use crate::commands::scan::scanner;
 use crate::{
     CliError, EXAMPLE_FILE, LOCKET_TOML, ResolvedProject, RuntimeContext, active_secrets_by_name,
-    agent_socket_path, config_bool_value, invalid_policy_error, open_store, privacy_alias,
-    read_policy_document, resolve_project, root_hash,
+    agent_socket_path, config_bool_value, invalid_policy_error, metadata_invalid_error, open_store,
+    privacy_alias, read_policy_document, resolve_project, root_hash,
 };
 
 pub fn status_json(context: &RuntimeContext, scan: bool) -> Result<Value, CliError> {
@@ -290,20 +290,61 @@ const fn status_next_action(
     }
 }
 
+/// Profile names that are never run locally, so their files become ready on a
+/// key-name match alone (values are checked later by `--archive-if-matching`).
+const NON_RUNNABLE_PROFILE_NAMES: &[&str] = &["prod", "production", "staging", "stage"];
+
+/// Dotenv suffixes that usually hold container, CI, or test scaffolding rather
+/// than a profile's secrets.
+const TEMPLATE_LIKE_ENV_SUFFIXES: &[&str] = &[
+    "docker", "compose", "ci", "test", "testing", "e2e", "default", "defaults", "shared", "common",
+];
+
+/// Why a live env file counts as ready to archive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadyBy {
+    /// A policy run under the file's target profile succeeded.
+    VerifiedRun,
+    /// The target profile is not runnable locally and holds every key name.
+    NamesMatch,
+}
+
+impl ReadyBy {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedRun => "verified_run",
+            Self::NamesMatch => "names_match",
+        }
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
 struct FleetEnvFile {
     rel_path: String,
     target_profile: String,
     target_profile_missing: bool,
-    target_profile_runs: usize,
+    target_profile_verified_runs: usize,
+    runnable_locally: bool,
     world_or_group_readable_mode: Option<u32>,
-    missing_keys_in_profile: usize,
+    /// `None` when the file could not be read (unreadable or too large).
+    missing_keys_in_profile: Option<usize>,
     is_non_dotenv: bool,
+    template_like: bool,
+    ready_by: Option<ReadyBy>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProfileRunCounts {
+    /// `RUN_POLICY`/`EXEC` rows of any status.
+    attempts: usize,
+    /// `RUN_POLICY`/`EXEC` rows with status `SUCCESS`.
+    verified: usize,
 }
 
 struct FleetProfileInfo {
     name: String,
     keys: std::collections::BTreeSet<String>,
-    policy_runs: usize,
+    runs: ProfileRunCounts,
 }
 
 struct FleetProjectRow {
@@ -313,9 +354,10 @@ struct FleetProjectRow {
     state: &'static str,
     active_secrets: usize,
     policies_total: usize,
-    policy_runs: usize,
+    verified_runs: usize,
     pending_policies: Vec<String>,
     broken_profiles: Vec<String>,
+    ignore_files: Vec<String>,
     env_files_on_disk: Vec<FleetEnvFile>,
 }
 
@@ -330,9 +372,18 @@ struct UnmanagedEnvDir {
     env_files: Vec<UnmanagedEnvFile>,
 }
 
+impl UnmanagedEnvDir {
+    fn tracked_templates_only(&self) -> bool {
+        self.env_files.iter().all(|file| file.is_git_tracked)
+    }
+}
+
 struct FleetSummary {
     rows: Vec<FleetProjectRow>,
+    /// Unmanaged folders holding at least one untracked `.env*` file.
     unmanaged: Vec<UnmanagedEnvDir>,
+    /// Unmanaged folders whose only `.env*` files are git-tracked.
+    unmanaged_tracked_only: Vec<UnmanagedEnvDir>,
     archived: usize,
     ready_to_archive: usize,
     staged: usize,
@@ -349,6 +400,7 @@ fn collect_fleet_summary(
     let mut summary = FleetSummary {
         rows: Vec::new(),
         unmanaged: Vec::new(),
+        unmanaged_tracked_only: Vec::new(),
         archived: 0,
         ready_to_archive: 0,
         staged: 0,
@@ -383,9 +435,15 @@ fn collect_fleet_summary(
         }
     }
     if let Some(dir) = scan_unmanaged {
+        let ignore_paths = load_fleet_ignore_paths(context)?;
         let abs = crate::absolutize(&context.cwd, dir);
         let root = abs.canonicalize().unwrap_or(abs);
-        summary.unmanaged = find_unmanaged_env_dirs(&root, &registered_roots);
+        let (tracked_only, needs_decision): (Vec<_>, Vec<_>) =
+            find_unmanaged_env_dirs(&root, &registered_roots, &ignore_paths)
+                .into_iter()
+                .partition(UnmanagedEnvDir::tracked_templates_only);
+        summary.unmanaged = needs_decision;
+        summary.unmanaged_tracked_only = tracked_only;
     }
     Ok(summary)
 }
@@ -430,6 +488,7 @@ fn inspect_fleet_project(
 ) -> Result<FleetProjectRow, CliError> {
     let profiles = store.list_profiles(&project.id)?;
     let runs_by_profile_id = count_policy_runs_by_profile(store, &project.id);
+    let verified_runs: usize = runs_by_profile_id.values().map(|runs| runs.verified).sum();
     let mut active_secrets = 0_usize;
     let mut profile_infos = std::collections::BTreeMap::new();
     let mut broken_profiles = Vec::new();
@@ -437,10 +496,10 @@ fn inspect_fleet_project(
         let names = active_secrets_by_name(store, &project.id, &profile.id)?;
         active_secrets += names.len();
         let keys: std::collections::BTreeSet<String> = names.into_keys().collect();
-        let runs = runs_by_profile_id.get(&profile.id).copied().unwrap_or(0);
+        let runs = runs_by_profile_id.get(&profile.id).copied().unwrap_or_default();
         profile_infos.insert(
             profile.name.to_ascii_lowercase(),
-            FleetProfileInfo { name: profile.name.clone(), keys, policy_runs: runs },
+            FleetProfileInfo { name: profile.name.clone(), keys, runs },
         );
         let has_secret_key = store
             .get_key_by_scope(
@@ -460,7 +519,6 @@ fn inspect_fleet_project(
             broken_profiles.push(profile.name.clone());
         }
     }
-    let policy_runs: usize = runs_by_profile_id.values().sum();
 
     let resolved = crate::commands::discovery::trusted_project_config(store, &project.id)?;
     let Some(resolved) = resolved else {
@@ -472,9 +530,10 @@ fn inspect_fleet_project(
             state,
             active_secrets,
             policies_total: 0,
-            policy_runs,
+            verified_runs,
             pending_policies: Vec::new(),
             broken_profiles,
+            ignore_files: Vec::new(),
             env_files_on_disk: Vec::new(),
         });
     };
@@ -489,21 +548,15 @@ fn inspect_fleet_project(
         &ignore_files,
     );
 
-    let any_unready_file = env_files_on_disk.iter().any(|file| {
-        file.missing_keys_in_profile > 0
-            || file.target_profile_missing
-            || file.target_profile_runs == 0
-            || file.is_non_dotenv
-    });
     let state = if !broken_profiles.is_empty() {
         "broken_profiles"
     } else if !pending_policies.is_empty() {
         "pending_approval"
-    } else if policies_total == 0 {
-        "needs_policy"
     } else if env_files_on_disk.is_empty() {
         "archived"
-    } else if any_unready_file || policy_runs == 0 {
+    } else if policies_total == 0 {
+        "needs_policy"
+    } else if env_files_on_disk.iter().any(|file| file.ready_by.is_none()) {
         "staged"
     } else {
         "ready_to_archive"
@@ -516,36 +569,76 @@ fn inspect_fleet_project(
         state,
         active_secrets,
         policies_total,
-        policy_runs,
+        verified_runs,
         pending_policies,
         broken_profiles,
+        ignore_files,
         env_files_on_disk,
     })
 }
 
+/// Counts policy runs per profile from the audit log.
+///
+/// `RUN_POLICY` (`locket run`, `import --verify-policy`) and `EXEC` rows record
+/// the child's outcome. `PREPARE_EXEC` is written when a grant is issued, before
+/// the child runs, so it says nothing about the outcome and is not counted.
 fn count_policy_runs_by_profile(
     store: &locket_store::Store,
     project_id: &str,
-) -> std::collections::BTreeMap<String, usize> {
+) -> std::collections::BTreeMap<String, ProfileRunCounts> {
     let mut counts = std::collections::BTreeMap::new();
     let Ok(mut stmt) = store.connection().prepare(
-        "SELECT COALESCE(profile_id, ''), COUNT(*) FROM audit_log \
-         WHERE project_id = ?1 AND action IN ('EXEC', 'PREPARE_EXEC') AND status = 'SUCCESS' \
+        "SELECT COALESCE(profile_id, ''), COUNT(*), \
+         COALESCE(SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END), 0) FROM audit_log \
+         WHERE project_id = ?1 AND action IN ('RUN_POLICY', 'EXEC') \
          GROUP BY profile_id",
     ) else {
         return counts;
     };
     let Ok(rows) = stmt.query_map(rusqlite::params![project_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
     }) else {
         return counts;
     };
-    for row in rows.flatten() {
-        if let Ok(count) = usize::try_from(row.1) {
-            counts.insert(row.0, count);
+    for (profile_id, attempts, verified) in rows.flatten() {
+        if let (Ok(attempts), Ok(verified)) = (usize::try_from(attempts), usize::try_from(verified))
+        {
+            counts.insert(profile_id, ProfileRunCounts { attempts, verified });
         }
     }
     counts
+}
+
+/// A profile is runnable locally unless it is named like a deployed
+/// environment, or it is a non-default profile no policy has ever run under.
+fn profile_runnable_locally(profile: &str, default_profile: &str, run_attempts: usize) -> bool {
+    if NON_RUNNABLE_PROFILE_NAMES.iter().any(|name| profile.eq_ignore_ascii_case(name)) {
+        false
+    } else if profile.eq_ignore_ascii_case(default_profile) {
+        true
+    } else {
+        run_attempts > 0
+    }
+}
+
+fn is_template_like_env_filename(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(".env.") else { return false };
+    let lower = suffix.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix(".local").unwrap_or(&lower);
+    TEMPLATE_LIKE_ENV_SUFFIXES.contains(&trimmed)
+}
+
+fn file_ready_by(file: &FleetEnvFile) -> Option<ReadyBy> {
+    if file.is_non_dotenv || file.target_profile_missing || file.missing_keys_in_profile != Some(0)
+    {
+        None
+    } else if file.target_profile_verified_runs > 0 {
+        Some(ReadyBy::VerifiedRun)
+    } else if file.runnable_locally {
+        None
+    } else {
+        Some(ReadyBy::NamesMatch)
+    }
 }
 
 fn is_non_dotenv_env_filename(name: &str) -> bool {
@@ -571,12 +664,17 @@ fn is_live_env_filename(name: &str) -> bool {
         && !lower.contains("template")
 }
 
-fn count_missing_env_keys(path: &Path, vault_keys: &std::collections::BTreeSet<String>) -> usize {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+/// Counts dotenv key names missing from `vault_keys`, or `None` when the file
+/// cannot be inspected.
+fn count_missing_env_keys(
+    path: &Path,
+    vault_keys: &std::collections::BTreeSet<String>,
+) -> Option<usize> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 256 * 1024 {
-        return 0;
+        return None;
     }
-    let Ok(text) = std::fs::read_to_string(path) else { return 0 };
+    let text = std::fs::read_to_string(path).ok()?;
     let mut missing = 0_usize;
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -590,7 +688,7 @@ fn count_missing_env_keys(path: &Path, vault_keys: &std::collections::BTreeSet<S
             missing += 1;
         }
     }
-    missing
+    Some(missing)
 }
 
 #[cfg(unix)]
@@ -633,7 +731,6 @@ fn list_live_env_files_recursive(
         "fixtures",
         "__fixtures__",
     ];
-    let empty_keys = std::collections::BTreeSet::new();
     let mut found = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0_usize)];
     let mut visited = 0_usize;
@@ -665,40 +762,13 @@ fn list_live_env_files_recursive(
                 if ignore_files.iter().any(|pat| pat == &rel_path || pat == name) {
                     continue;
                 }
-                let is_non_dotenv = is_non_dotenv_env_filename(name);
-                let (target_profile, info) = if let Some((canonical, aliases)) =
-                    crate::commands::secrets::import::env_file_profile_hint(name)
-                {
-                    let matched = aliases
-                        .iter()
-                        .find_map(|alias| profile_infos.get(&alias.to_ascii_lowercase()));
-                    let label = matched.map_or_else(|| canonical.to_owned(), |i| i.name.clone());
-                    (label, matched)
-                } else if let Some(custom) =
-                    crate::commands::secrets::import::match_custom_env_file_profile(
-                        name,
-                        profile_infos.values().map(|i| i.name.as_str()),
-                    )
-                {
-                    let matched = profile_infos.get(&custom.to_ascii_lowercase());
-                    (custom, matched)
-                } else {
-                    let matched = profile_infos.get(&default_profile.to_ascii_lowercase());
-                    (default_profile.to_owned(), matched)
-                };
-                let (target_profile_missing, target_profile_runs, keys) = info
-                    .map_or((true, 0, &empty_keys), |info| (false, info.policy_runs, &info.keys));
-                let missing_keys_in_profile =
-                    if is_non_dotenv { 0 } else { count_missing_env_keys(&path, keys) };
-                found.push(FleetEnvFile {
+                found.push(classify_env_file(
+                    &path,
+                    name,
                     rel_path,
-                    target_profile,
-                    target_profile_missing,
-                    target_profile_runs,
-                    world_or_group_readable_mode: world_or_group_readable_mode(&path),
-                    missing_keys_in_profile,
-                    is_non_dotenv,
-                });
+                    default_profile,
+                    profile_infos,
+                ));
             }
         }
     }
@@ -706,9 +776,60 @@ fn list_live_env_files_recursive(
     found
 }
 
+/// Resolves a live env file's target profile and readiness.
+fn classify_env_file(
+    path: &Path,
+    name: &str,
+    rel_path: String,
+    default_profile: &str,
+    profile_infos: &std::collections::BTreeMap<String, FleetProfileInfo>,
+) -> FleetEnvFile {
+    let is_non_dotenv = is_non_dotenv_env_filename(name);
+    let (target_profile, info) = if let Some((canonical, aliases)) =
+        crate::commands::secrets::import::env_file_profile_hint(name)
+    {
+        let matched =
+            aliases.iter().find_map(|alias| profile_infos.get(&alias.to_ascii_lowercase()));
+        let label = matched.map_or_else(|| canonical.to_owned(), |i| i.name.clone());
+        (label, matched)
+    } else if let Some(custom) = crate::commands::secrets::import::match_custom_env_file_profile(
+        name,
+        profile_infos.values().map(|i| i.name.as_str()),
+    ) {
+        let matched = profile_infos.get(&custom.to_ascii_lowercase());
+        (custom, matched)
+    } else {
+        let matched = profile_infos.get(&default_profile.to_ascii_lowercase());
+        (default_profile.to_owned(), matched)
+    };
+    let empty_keys = std::collections::BTreeSet::new();
+    let (target_profile_missing, runs, keys) = info.map_or_else(
+        || (true, ProfileRunCounts::default(), &empty_keys),
+        |info| (false, info.runs, &info.keys),
+    );
+    let missing_keys_in_profile =
+        if is_non_dotenv { Some(0) } else { count_missing_env_keys(path, keys) };
+    let mut file = FleetEnvFile {
+        runnable_locally: profile_runnable_locally(&target_profile, default_profile, runs.attempts),
+        rel_path,
+        target_profile,
+        target_profile_missing,
+        target_profile_verified_runs: runs.verified,
+        world_or_group_readable_mode: world_or_group_readable_mode(path),
+        missing_keys_in_profile,
+        is_non_dotenv,
+        template_like: is_template_like_env_filename(name),
+        ready_by: None,
+    };
+    file.ready_by = file_ready_by(&file);
+    file.ready_by = file_ready_by(&file);
+    file
+}
+
 fn find_unmanaged_env_dirs(
     scan_root: &Path,
     registered_roots: &std::collections::BTreeSet<std::path::PathBuf>,
+    ignore_paths: &[FleetIgnorePath],
 ) -> Vec<UnmanagedEnvDir> {
     const MAX_DEPTH: usize = 5;
     const MAX_DIRS: usize = 4096;
@@ -742,7 +863,7 @@ fn find_unmanaged_env_dirs(
     let mut visited = 0_usize;
     while let Some((dir, depth)) = queue.pop_front() {
         let is_registered = registered_roots.contains(&dir) || dir.join(LOCKET_TOML).is_file();
-        if is_registered {
+        if is_registered || ignore_paths.iter().any(|pattern| pattern.matches(&dir)) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -785,6 +906,176 @@ fn find_unmanaged_env_dirs(
     found
 }
 
+/// One validated `[fleet] ignore_paths` entry: an absolute path glob split into
+/// components. `*` and `?` match within one component; a `**` component matches
+/// zero or more components. A matching folder is skipped with its subtree.
+#[derive(Debug)]
+struct FleetIgnorePath {
+    components: Vec<String>,
+}
+
+impl FleetIgnorePath {
+    fn matches(&self, path: &Path) -> bool {
+        let mut components = Vec::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::Normal(part) => match part.to_str() {
+                    Some(part) => components.push(part),
+                    None => return false,
+                },
+                std::path::Component::ParentDir | std::path::Component::CurDir => return false,
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            }
+        }
+        glob_components_match(&self.components, &components)
+    }
+}
+
+fn load_fleet_ignore_paths(context: &RuntimeContext) -> Result<Vec<FleetIgnorePath>, CliError> {
+    let config = read_user_config(context)?;
+    let Some(value) = config_get_value(&config, "fleet.ignore_paths") else {
+        return Ok(Vec::new());
+    };
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    parse_fleet_ignore_paths(value, home.as_deref())
+}
+
+fn parse_fleet_ignore_paths(
+    value: &toml::Value,
+    home: Option<&Path>,
+) -> Result<Vec<FleetIgnorePath>, CliError> {
+    let Some(entries) = value.as_array() else {
+        return Err(metadata_invalid_error(
+            "fleet.ignore_paths must be an array of path globs, e.g. [\"~/Workspaces/worktrees/*\"]",
+        ));
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let Some(raw) = entry.as_str() else {
+                return Err(metadata_invalid_error(format!(
+                    "fleet.ignore_paths entry {index} must be a string, found {entry}"
+                )));
+            };
+            parse_fleet_ignore_path(raw, home)
+        })
+        .collect()
+}
+
+fn parse_fleet_ignore_path(raw: &str, home: Option<&Path>) -> Result<FleetIgnorePath, CliError> {
+    let invalid =
+        |reason: &str| metadata_invalid_error(format!("fleet.ignore_paths entry {raw:?} {reason}"));
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(invalid("must be a non-empty path without control characters"));
+    }
+    if raw.contains(['[', ']', '{', '}']) {
+        return Err(invalid("uses [ ] or { }; only *, ? and ** are supported"));
+    }
+    let expanded = if raw == "~" || raw.starts_with("~/") {
+        let Some(home) = home else {
+            return Err(invalid("starts with ~ but the home directory is unknown"));
+        };
+        let rest = raw.trim_start_matches('~').trim_start_matches('/');
+        if rest.is_empty() { home.to_path_buf() } else { home.join(rest) }
+    } else if raw.starts_with('~') {
+        return Err(invalid("must start with ~/ (other users' homes are not supported)"));
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+    if !expanded.is_absolute() {
+        return Err(invalid("must be an absolute path or start with ~/"));
+    }
+    let mut components = Vec::new();
+    for component in expanded.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let part = part.to_str().ok_or_else(|| invalid("is not valid UTF-8"))?;
+                if part.contains("**") && part != "**" {
+                    return Err(invalid("uses ** inside a name; ** must be a whole path segment"));
+                }
+                components.push(part.to_owned());
+            }
+            std::path::Component::ParentDir | std::path::Component::CurDir => {
+                return Err(invalid("must not contain . or .. segments"));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+    if components.is_empty() {
+        return Err(invalid("must name a folder below /"));
+    }
+    Ok(FleetIgnorePath { components: canonicalize_literal_prefix(components) })
+}
+
+/// Resolves symlinks in the literal leading segments so patterns compare
+/// against the canonical paths the scan walks.
+fn canonicalize_literal_prefix(components: Vec<String>) -> Vec<String> {
+    let literal = components.iter().take_while(|part| !part.contains(['*', '?'])).count();
+    let prefix: std::path::PathBuf = std::iter::once(std::path::MAIN_SEPARATOR_STR)
+        .chain(components[..literal].iter().map(String::as_str))
+        .collect();
+    let Ok(canonical) = prefix.canonicalize() else { return components };
+    let mut resolved: Vec<String> = Vec::new();
+    for component in canonical.components() {
+        match component {
+            std::path::Component::Normal(part) => match part.to_str() {
+                Some(part) => resolved.push(part.to_owned()),
+                None => return components,
+            },
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            _ => return components,
+        }
+    }
+    resolved.extend(components.into_iter().skip(literal));
+    resolved
+}
+
+fn glob_components_match(pattern: &[String], path: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((first, rest)) if first == "**" => {
+            (0..=path.len()).any(|skip| glob_components_match(rest, &path[skip..]))
+        }
+        Some((first, rest)) => path.split_first().is_some_and(|(head, tail)| {
+            glob_segment_matches(first, head) && glob_components_match(rest, tail)
+        }),
+    }
+}
+
+/// Matches one path segment against `*`/`?` wildcards in linear-ish time.
+fn glob_segment_matches(pattern: &str, value: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
+    let (mut p, mut v) = (0_usize, 0_usize);
+    let mut backtrack: Option<(usize, usize)> = None;
+    while v < value.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                backtrack = Some((p, v));
+                p += 1;
+            }
+            Some('?') => {
+                p += 1;
+                v += 1;
+            }
+            Some(&ch) if ch == value[v] => {
+                p += 1;
+                v += 1;
+            }
+            _ => match backtrack {
+                Some((star, matched)) => {
+                    p = star + 1;
+                    v = matched + 1;
+                    backtrack = Some((star, matched + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|ch| *ch == '*')
+}
+
 fn git_tracked_filenames_in_dir(
     dir: &Path,
     files: &[UnmanagedEnvFile],
@@ -813,8 +1104,27 @@ fn git_tracked_filenames_in_dir(
         .collect()
 }
 
-fn build_fleet_next_commands(summary: &FleetSummary) -> (Vec<String>, Option<String>) {
+/// Suggested `[import] ignore_files` value for template-like files whose
+/// target profile is missing.
+struct FleetIgnoreHint {
+    project: String,
+    toml_path: String,
+    paths: Vec<String>,
+    line: String,
+    replaces_existing: bool,
+}
+
+struct FleetNextCommands {
+    repairs: Vec<String>,
+    create_profiles: Vec<String>,
+    ignore_files: Vec<FleetIgnoreHint>,
+    refresh: Option<String>,
+}
+
+fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
     let mut repairs = Vec::new();
+    let mut create_profiles = Vec::new();
+    let mut ignore_files = Vec::new();
     let mut refresh_projects = Vec::new();
     for row in &summary.rows {
         let selector = crate::support::handoff::shell_quote(&row.name);
@@ -824,10 +1134,54 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> (Vec<String>, Option<Str
         if !row.pending_policies.is_empty() {
             refresh_projects.push(format!("--project {selector}"));
         }
+        let mut missing_profiles = std::collections::BTreeSet::new();
+        let mut template_paths = Vec::new();
+        for file in row.env_files_on_disk.iter().filter(|file| file.target_profile_missing) {
+            if !file.is_non_dotenv && missing_profiles.insert(file.target_profile.as_str()) {
+                create_profiles.push(format!(
+                    "locket profile create {} --project {selector}",
+                    crate::support::handoff::shell_quote(&file.target_profile)
+                ));
+            }
+            if file.template_like {
+                template_paths.push(file.rel_path.clone());
+            }
+        }
+        if let (Some(root), false) = (&row.root, template_paths.is_empty()) {
+            let quoted: Vec<String> = row
+                .ignore_files
+                .iter()
+                .chain(&template_paths)
+                .map(|path| toml::Value::String(path.clone()).to_string())
+                .collect();
+            ignore_files.push(FleetIgnoreHint {
+                project: row.name.clone(),
+                toml_path: Path::new(root).join(LOCKET_TOML).display().to_string(),
+                paths: template_paths,
+                line: format!("[import] ignore_files = [{}]", quoted.join(", ")),
+                replaces_existing: !row.ignore_files.is_empty(),
+            });
+        }
     }
-    let refresh_cmd = (!refresh_projects.is_empty())
+    let refresh = (!refresh_projects.is_empty())
         .then(|| format!("locket policy refresh --all {}", refresh_projects.join(" ")));
-    (repairs, refresh_cmd)
+    FleetNextCommands { repairs, create_profiles, ignore_files, refresh }
+}
+
+fn unmanaged_dir_json(entry: &UnmanagedEnvDir) -> Value {
+    let names: Vec<&str> = entry.env_files.iter().map(|f| f.name.as_str()).collect();
+    let details: Vec<Value> = entry
+        .env_files
+        .iter()
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "format": if f.is_non_dotenv { "non_dotenv" } else { "dotenv" },
+                "git_tracked": f.is_git_tracked,
+            })
+        })
+        .collect();
+    json!({ "path": entry.path, "env_files": names, "files": details })
 }
 
 pub fn fleet_status_json(
@@ -835,7 +1189,7 @@ pub fn fleet_status_json(
     scan_unmanaged: Option<&Path>,
 ) -> Result<Value, CliError> {
     let summary = collect_fleet_summary(context, scan_unmanaged)?;
-    let (repairs, refresh_cmd) = build_fleet_next_commands(&summary);
+    let next = build_fleet_next_commands(&summary);
     let projects: Vec<Value> = summary
         .rows
         .iter()
@@ -848,11 +1202,16 @@ pub fn fleet_status_json(
                         "path": file.rel_path,
                         "target_profile": file.target_profile,
                         "target_profile_missing": file.target_profile_missing,
-                        "target_profile_runs": file.target_profile_runs,
+                        "target_profile_verified_runs": file.target_profile_verified_runs,
+                        "runnable_locally": file.runnable_locally,
+                        "ready": file.ready_by.is_some(),
+                        "ready_by": file.ready_by.map(ReadyBy::as_str),
+                        "names_checked": file.missing_keys_in_profile.is_some(),
                         "missing_keys_in_profile": file.missing_keys_in_profile,
                         "missing_keys_in_vault": file.missing_keys_in_profile,
                         "comparison": "names_only",
                         "format": if file.is_non_dotenv { "non_dotenv" } else { "dotenv" },
+                        "template_like": file.template_like,
                         "world_or_group_readable_mode": file.world_or_group_readable_mode.map(|m| format!("{m:04o}")),
                     })
                 })
@@ -864,30 +1223,27 @@ pub fn fleet_status_json(
                 "state": row.state,
                 "active_secrets": row.active_secrets,
                 "policies_total": row.policies_total,
-                "policy_runs": row.policy_runs,
+                "verified_runs": row.verified_runs,
                 "pending_policies": row.pending_policies,
                 "broken_profiles": row.broken_profiles,
                 "env_files_on_disk": env_files,
             })
         })
         .collect();
-    let unmanaged: Vec<Value> = summary
-        .unmanaged
+    let needs_decision: Vec<Value> = summary.unmanaged.iter().map(unmanaged_dir_json).collect();
+    let tracked_only: Vec<Value> =
+        summary.unmanaged_tracked_only.iter().map(unmanaged_dir_json).collect();
+    let ignore_hints: Vec<Value> = next
+        .ignore_files
         .iter()
-        .map(|entry| {
-            let names: Vec<&str> = entry.env_files.iter().map(|f| f.name.as_str()).collect();
-            let details: Vec<Value> = entry
-                .env_files
-                .iter()
-                .map(|f| {
-                    json!({
-                        "name": f.name,
-                        "format": if f.is_non_dotenv { "non_dotenv" } else { "dotenv" },
-                        "git_tracked": f.is_git_tracked,
-                    })
-                })
-                .collect();
-            json!({ "path": entry.path, "env_files": names, "files": details })
+        .map(|hint| {
+            json!({
+                "project": hint.project,
+                "toml_path": hint.toml_path,
+                "paths": hint.paths,
+                "line": hint.line,
+                "replaces_existing": hint.replaces_existing,
+            })
         })
         .collect();
     Ok(json!({
@@ -903,12 +1259,18 @@ pub fn fleet_status_json(
             "needs_policy": summary.needs_policy,
             "missing_root": summary.missing_root,
             "unmanaged_dirs": summary.unmanaged.len(),
+            "unmanaged_tracked_templates_only": summary.unmanaged_tracked_only.len(),
         },
         "projects": projects,
-        "unmanaged": unmanaged,
+        "unmanaged": {
+            "needs_decision": needs_decision,
+            "tracked_templates_only": tracked_only,
+        },
         "next_commands": {
-            "repair_profiles": repairs,
-            "refresh_policies": refresh_cmd,
+            "repair_profiles": next.repairs,
+            "create_profiles": next.create_profiles,
+            "ignore_files": ignore_hints,
+            "refresh_policies": next.refresh,
         },
     }))
 }
@@ -918,20 +1280,25 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
         .iter()
         .map(|file| {
             let mut tags = Vec::new();
-            if file.is_non_dotenv {
+            if let Some(ready_by) = file.ready_by {
+                tags.push(format!("ready_by {}", ready_by.as_str()));
+            } else if file.is_non_dotenv {
                 tags.push("not dotenv format, cannot be imported".to_owned());
             } else if file.target_profile_missing {
-                tags.push(format!(
-                    "{} not in profile '{}' (profile missing)",
-                    file.missing_keys_in_profile, file.target_profile
+                let template = if file.template_like { ", looks like a template" } else { "" };
+                let profile = &file.target_profile;
+                tags.push(file.missing_keys_in_profile.map_or_else(
+                    || format!("profile '{profile}' missing{template}"),
+                    |missing| {
+                        format!("{missing} not in profile '{profile}' (profile missing{template})")
+                    },
                 ));
-            } else if file.missing_keys_in_profile > 0 {
-                tags.push(format!(
-                    "{} not in profile '{}'",
-                    file.missing_keys_in_profile, file.target_profile
-                ));
-            } else if file.target_profile_runs == 0 {
-                tags.push(format!("profile '{}': 0 runs", file.target_profile));
+            } else if let Some(missing) = file.missing_keys_in_profile.filter(|m| *m > 0) {
+                tags.push(format!("{missing} not in profile '{}'", file.target_profile));
+            } else if file.missing_keys_in_profile.is_none() {
+                tags.push("key names not checked (unreadable or over 256 KiB)".to_owned());
+            } else {
+                tags.push(format!("profile '{}': 0 verified runs", file.target_profile));
             }
             if let Some(mode) = file.world_or_group_readable_mode {
                 tags.push(format!("mode {mode:04o}"));
@@ -973,20 +1340,15 @@ pub fn fleet_status_text(
             "broken_profiles" => format!("missing keys on: {}", row.broken_profiles.join(", ")),
             "pending_approval" => format!("pending policies: {}", row.pending_policies.join(", ")),
             "ready_to_archive" | "staged" => format!(
-                "{} policy runs; env files: {}",
-                row.policy_runs,
+                "{} verified runs; env files: {}",
+                row.verified_runs,
                 format_env_file_summary(&row.env_files_on_disk)
             ),
-            "needs_policy" => {
-                if row.env_files_on_disk.is_empty() {
-                    "no policies configured (no .env on disk)".to_owned()
-                } else {
-                    format!(
-                        "no policies configured ({})",
-                        format_env_file_summary(&row.env_files_on_disk)
-                    )
-                }
-            }
+            "needs_policy" => format!(
+                "no policies configured ({})",
+                format_env_file_summary(&row.env_files_on_disk)
+            ),
+            "archived" if row.policies_total == 0 => "no policies, 0 .env on disk".to_owned(),
             "archived" => format!("{} policies approved, 0 .env on disk", row.policies_total),
             _ => "no trusted root on disk".to_owned(),
         };
@@ -1021,11 +1383,32 @@ pub fn fleet_status_text(
             writeln!(output, "  {} — {formatted}", entry.path)?;
         }
     }
-    let (repairs, refresh_cmd) = build_fleet_next_commands(&summary);
-    for cmd in repairs {
+    if !summary.unmanaged_tracked_only.is_empty() {
+        writeln!(
+            output,
+            "tracked templates only: {} directories hold only git-tracked .env files (listed under unmanaged.tracked_templates_only in --json)",
+            summary.unmanaged_tracked_only.len()
+        )?;
+    }
+    let next = build_fleet_next_commands(&summary);
+    for cmd in &next.repairs {
         writeln!(output, "next_repair: {cmd}")?;
     }
-    if let Some(cmd) = refresh_cmd {
+    for cmd in &next.create_profiles {
+        writeln!(output, "next_profile: {cmd}")?;
+    }
+    for hint in &next.ignore_files {
+        if hint.replaces_existing {
+            writeln!(
+                output,
+                "next_ignore: set in {}: {} (replaces the existing ignore_files)",
+                hint.toml_path, hint.line
+            )?;
+        } else {
+            writeln!(output, "next_ignore: add to {}: {}", hint.toml_path, hint.line)?;
+        }
+    }
+    if let Some(cmd) = &next.refresh {
         writeln!(output, "next_refresh: {cmd}")?;
     }
     writeln!(
@@ -1034,4 +1417,56 @@ pub fn fleet_status_text(
     )?;
     writeln!(output, "metadata_only: yes")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{glob_segment_matches, parse_fleet_ignore_path, profile_runnable_locally};
+    use std::path::Path;
+
+    #[test]
+    fn ignore_path_expands_home_and_matches_one_segment_per_star()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = Path::new("/nonexistent-home/user");
+        let pattern = parse_fleet_ignore_path("~/Workspaces/worktrees/coolify/*", Some(home))?;
+        assert!(
+            pattern.matches(Path::new("/nonexistent-home/user/Workspaces/worktrees/coolify/a"))
+        );
+        assert!(!pattern.matches(Path::new("/nonexistent-home/user/Workspaces/worktrees/coolify")));
+        assert!(
+            !pattern.matches(Path::new("/nonexistent-home/user/Workspaces/worktrees/coolify/a/b"))
+        );
+        assert!(!pattern.matches(Path::new("/other/Workspaces/worktrees/coolify/a")));
+
+        let deep = parse_fleet_ignore_path("~/**/node-copy?", Some(home))?;
+        assert!(deep.matches(Path::new("/nonexistent-home/user/node-copy1")));
+        assert!(deep.matches(Path::new("/nonexistent-home/user/a/b/node-copy2")));
+        assert!(!deep.matches(Path::new("/nonexistent-home/user/a/node-copy")));
+
+        assert!(parse_fleet_ignore_path("~/x", None).is_err());
+        assert!(parse_fleet_ignore_path("~other/x", Some(home)).is_err());
+        assert!(parse_fleet_ignore_path("/a/b**", Some(home)).is_err());
+        assert!(parse_fleet_ignore_path("/", Some(home)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn glob_segment_supports_star_and_question_mark() {
+        assert!(glob_segment_matches("*", ""));
+        assert!(glob_segment_matches("bitgem*copy", "bitgem-recovery copy"));
+        assert!(glob_segment_matches("a?c", "abc"));
+        assert!(!glob_segment_matches("a?c", "ac"));
+        assert!(!glob_segment_matches("*.env", "x.envy"));
+        assert!(glob_segment_matches("**", "anything"));
+    }
+
+    #[test]
+    fn deployed_profiles_are_not_runnable_locally() {
+        for name in ["prod", "Production", "staging", "STAGE"] {
+            assert!(!profile_runnable_locally(name, "dev", 5), "{name}");
+        }
+        assert!(profile_runnable_locally("dev", "dev", 0));
+        assert!(!profile_runnable_locally("admin", "dev", 0));
+        assert!(profile_runnable_locally("admin", "dev", 1));
+    }
 }

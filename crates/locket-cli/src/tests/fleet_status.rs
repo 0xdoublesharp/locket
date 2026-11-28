@@ -1,0 +1,456 @@
+//! `locket status --fleet` readiness, state order, and unmanaged-scan tests.
+
+use super::policy_profile_project::MultiProjectTestKeyStore;
+#[allow(unused_imports)]
+use super::*;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Fleet {
+    workspace: tempfile::TempDir,
+    base: RuntimeContext,
+}
+
+impl Fleet {
+    fn new() -> TestResult<Self> {
+        let workspace = tempdir()?;
+        let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
+            Arc::new(MultiProjectTestKeyStore::default());
+        let base = test_context_with_key_store(&workspace, key_store);
+        Ok(Self { workspace, base })
+    }
+
+    fn root(&self) -> PathBuf {
+        self.workspace.path().to_path_buf()
+    }
+
+    fn project(&self, name: &str) -> TestResult<RuntimeContext> {
+        let dir = self.root().join(name);
+        fs::create_dir_all(&dir)?;
+        let ctx = RuntimeContext { cwd: dir, ..self.base.clone() };
+        cli(&ctx, &["init", "--name", name, "--profile", "dev"])?;
+        Ok(ctx)
+    }
+
+    fn json(&self, extra: &[&str]) -> TestResult<serde_json::Value> {
+        let mut args = vec!["status", "--fleet", "--json"];
+        args.extend_from_slice(extra);
+        let (_, out) = cli(&self.base, &args)?;
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn text(&self, extra: &[&str]) -> TestResult<String> {
+        let mut args = vec!["status", "--fleet"];
+        args.extend_from_slice(extra);
+        Ok(cli(&self.base, &args)?.1)
+    }
+}
+
+fn cli(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(u8, String)> {
+    let mut output = Vec::new();
+    let code = run_with_context(
+        Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?,
+        ctx,
+        &mut output,
+    )?;
+    Ok((code, String::from_utf8(output)?))
+}
+
+fn project_row<'a>(fleet: &'a serde_json::Value, name: &str) -> TestResult<&'a serde_json::Value> {
+    fleet["projects"]
+        .as_array()
+        .ok_or("projects")?
+        .iter()
+        .find(|row| row["name"] == name)
+        .ok_or_else(|| format!("project {name} missing from {fleet}").into())
+}
+
+fn env_file<'a>(row: &'a serde_json::Value, path: &str) -> TestResult<&'a serde_json::Value> {
+    row["env_files_on_disk"]
+        .as_array()
+        .ok_or("env_files_on_disk")?
+        .iter()
+        .find(|file| file["path"] == path)
+        .ok_or_else(|| format!("{path} missing from {row}").into())
+}
+
+fn seed_audit(ctx: &RuntimeContext, profile: &str, action: &str, status: &str) -> TestResult {
+    let project = crate::require_project(ctx)?;
+    let project_id = project.config.project_id.as_str();
+    let mut store = crate::open_store(ctx)?;
+    let profile = store.get_profile_by_name(project_id, profile)?.ok_or("profile")?;
+    let audit_key =
+        crate::load_project_key(ctx, &store, project_id, locket_crypto::KeyPurpose::Audit)?;
+    let meta = json!({"schema_version": 1, "action": action, "status": status, "command": "run"});
+    store.append_audit(
+        audit_key.as_ref(),
+        &locket_store::AuditWrite {
+            project_id,
+            profile_id: Some(&profile.id),
+            action,
+            status,
+            secret_name: None,
+            command: Some("run"),
+            metadata_json: &meta,
+            timestamp: crate::now_unix_nanos()?,
+        },
+    )?;
+    Ok(())
+}
+
+/// A project with an approved `dev` policy and an imported `.env` kept on disk.
+fn staged_dev_project(fleet: &Fleet, name: &str, argv: &[&str]) -> TestResult<RuntimeContext> {
+    let ctx = fleet.project(name)?;
+    let mut add = vec!["policy", "add", "dev", "--"];
+    add.extend_from_slice(argv);
+    cli(&ctx, &add)?;
+    fs::write(ctx.cwd.join(".env"), "API_KEY=value\n")?;
+    cli(&ctx, &["import", ".env", "--keep"])?;
+    Ok(ctx)
+}
+
+#[cfg(unix)]
+#[test]
+fn fleet_successful_locket_run_moves_project_to_ready_to_archive() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/true"])?;
+
+    let before = fleet.json(&[])?;
+    let row = project_row(&before, "app")?;
+    assert_eq!(row["state"], "staged", "{row}");
+    assert_eq!(row["verified_runs"], 0, "{row}");
+    assert!(row.get("policy_runs").is_none(), "{row}");
+
+    let (code, _) = cli(&ctx, &["run", "dev"])?;
+    assert_eq!(code, 0);
+
+    let after = fleet.json(&[])?;
+    let row = project_row(&after, "app")?;
+    assert_eq!(row["state"], "ready_to_archive", "{row}");
+    assert_eq!(row["verified_runs"], 1, "{row}");
+    let file = env_file(row, ".env")?;
+    assert_eq!(file["target_profile_verified_runs"], 1, "{file}");
+    assert_eq!(file["ready"], true, "{file}");
+    assert_eq!(file["ready_by"], "verified_run", "{file}");
+
+    let text = fleet.text(&[])?;
+    assert!(text.contains("1 ready to archive"), "{text}");
+    assert!(text.contains("1 verified runs"), "{text}");
+    assert!(text.contains(".env [ready_by verified_run"), "{text}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn fleet_failed_locket_run_does_not_count() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/false"])?;
+
+    let result = cli(&ctx, &["run", "dev"]);
+    assert!(!matches!(result, Ok((0, _))), "the child must fail");
+
+    let after = fleet.json(&[])?;
+    let row = project_row(&after, "app")?;
+    assert_eq!(row["state"], "staged", "{row}");
+    assert_eq!(row["verified_runs"], 0, "{row}");
+    let file = env_file(row, ".env")?;
+    assert_eq!(file["ready"], false, "{file}");
+    assert_eq!(file["ready_by"], serde_json::Value::Null, "{file}");
+    let text = fleet.text(&[])?;
+    assert!(text.contains("profile 'dev': 0 verified runs"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn fleet_prepare_exec_alone_does_not_count() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/true"])?;
+    // PREPARE_EXEC is written when a grant is issued, before the child runs.
+    seed_audit(&ctx, "dev", "PREPARE_EXEC", "SUCCESS")?;
+
+    let after = fleet.json(&[])?;
+    let row = project_row(&after, "app")?;
+    assert_eq!(row["state"], "staged", "{row}");
+    assert_eq!(row["verified_runs"], 0, "{row}");
+    Ok(())
+}
+
+#[test]
+fn fleet_dev_run_never_makes_another_profile_ready() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/true"])?;
+    cli(&ctx, &["profile", "create", "admin"])?;
+    fs::write(ctx.cwd.join(".env.admin"), "ADMIN_KEY=value\n")?;
+    cli(&ctx, &["import", ".env.admin", "--profile", "admin", "--keep"])?;
+    // `admin` has been run before (and failed), so it is runnable and needs its own verified run.
+    seed_audit(&ctx, "admin", "RUN_POLICY", "FAILED")?;
+    seed_audit(&ctx, "dev", "RUN_POLICY", "SUCCESS")?;
+
+    let after = fleet.json(&[])?;
+    let row = project_row(&after, "app")?;
+    assert_eq!(row["state"], "staged", "{row}");
+    assert_eq!(env_file(row, ".env")?["ready_by"], "verified_run", "{row}");
+    let admin = env_file(row, ".env.admin")?;
+    assert_eq!(admin["runnable_locally"], true, "{admin}");
+    assert_eq!(admin["ready"], false, "{admin}");
+    assert_eq!(admin["target_profile_verified_runs"], 0, "{admin}");
+    Ok(())
+}
+
+#[test]
+fn fleet_project_without_env_files_is_archived_even_without_policy() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("finished")?;
+    fs::write(ctx.cwd.join(".env"), "API_KEY=value\n")?;
+    cli(&ctx, &["import", ".env", "--keep"])?;
+    fs::remove_file(ctx.cwd.join(".env"))?;
+
+    let after = fleet.json(&[])?;
+    let row = project_row(&after, "finished")?;
+    assert_eq!(row["policies_total"], 0, "{row}");
+    assert_eq!(row["active_secrets"], 1, "{row}");
+    assert_eq!(row["state"], "archived", "{row}");
+    assert_eq!(after["summary"]["needs_policy"], 0);
+    assert_eq!(after["summary"]["archived"], 1);
+    let text = fleet.text(&[])?;
+    assert!(text.contains("finished (1 secrets) — no policies, 0 .env on disk"), "{text}");
+
+    // pending_approval stays ahead of archived.
+    let toml = ctx.cwd.join("locket.toml");
+    let existing = fs::read_to_string(&toml)?;
+    fs::write(&toml, format!("{existing}\n[commands.dev]\nargv = [\"/usr/bin/true\"]\n"))?;
+    let pending = fleet.json(&[])?;
+    assert_eq!(project_row(&pending, "finished")?["state"], "pending_approval");
+    Ok(())
+}
+
+#[test]
+fn fleet_prod_file_is_ready_when_names_match_without_a_run() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    cli(&ctx, &["profile", "create", "prod"])?;
+    fs::write(ctx.cwd.join(".env.production"), "PROD_KEY=value\nOTHER=1\n")?;
+    cli(&ctx, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    assert_eq!(row["verified_runs"], 0, "{row}");
+    assert_eq!(row["state"], "ready_to_archive", "{row}");
+    let file = env_file(row, ".env.production")?;
+    assert_eq!(file["runnable_locally"], false, "{file}");
+    assert_eq!(file["ready"], true, "{file}");
+    assert_eq!(file["ready_by"], "names_match", "{file}");
+    let text = fleet.text(&[])?;
+    assert!(text.contains(".env.production [ready_by names_match"), "{text}");
+
+    // A key the prod profile lacks keeps the file staged.
+    fs::write(ctx.cwd.join(".env.production"), "PROD_KEY=value\nOTHER=1\nNEW_KEY=2\n")?;
+    let missing = fleet.json(&[])?;
+    let row = project_row(&missing, "app")?;
+    assert_eq!(row["state"], "staged", "{row}");
+    assert_eq!(env_file(row, ".env.production")?["ready"], false, "{row}");
+    Ok(())
+}
+
+#[test]
+fn fleet_dev_file_without_a_run_stays_staged_beside_a_ready_prod_file() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/true"])?;
+    cli(&ctx, &["profile", "create", "staging"])?;
+    fs::write(ctx.cwd.join(".env.staging"), "STAGE_KEY=value\n")?;
+    cli(&ctx, &["import", ".env.staging", "--profile", "staging", "--keep"])?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    assert_eq!(row["state"], "staged", "{row}");
+    let dev = env_file(row, ".env")?;
+    assert_eq!(dev["runnable_locally"], true, "{dev}");
+    assert_eq!(dev["ready"], false, "{dev}");
+    assert_eq!(env_file(row, ".env.staging")?["ready_by"], "names_match", "{row}");
+    Ok(())
+}
+
+#[test]
+fn fleet_non_default_profile_without_run_history_is_ready_by_names() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    cli(&ctx, &["profile", "create", "admin"])?;
+    fs::write(ctx.cwd.join(".env.admin"), "ADMIN_KEY=value\n")?;
+    cli(&ctx, &["import", ".env.admin", "--profile", "admin", "--keep"])?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    let admin = env_file(row, ".env.admin")?;
+    assert_eq!(admin["runnable_locally"], false, "{admin}");
+    assert_eq!(admin["ready_by"], "names_match", "{admin}");
+    assert_eq!(row["state"], "ready_to_archive", "{row}");
+    Ok(())
+}
+
+#[test]
+fn fleet_unreadable_file_is_not_ready_by_names() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    cli(&ctx, &["profile", "create", "prod"])?;
+    // Too large to inspect: key names cannot be compared, so the file is not ready.
+    let mut big = String::from("PROD_KEY=value\n");
+    big.push_str(&"# padding\n".repeat(30_000));
+    fs::write(ctx.cwd.join(".env.prod"), big)?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    let file = env_file(row, ".env.prod")?;
+    assert_eq!(file["names_checked"], false, "{file}");
+    assert_eq!(file["ready"], false, "{file}");
+    assert_eq!(row["state"], "staged", "{row}");
+    let text = fleet.text(&[])?;
+    assert!(text.contains("key names not checked"), "{text}");
+    Ok(())
+}
+
+fn git(dir: &Path, args: &[&str]) -> TestResult {
+    let status = TestCommand::new("git")
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .args(args)
+        .status()?;
+    if !status.success() {
+        return Err(format!("git {args:?} failed").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn fleet_scan_unmanaged_splits_tracked_template_only_folders() -> TestResult {
+    let fleet = Fleet::new()?;
+    let raw = fleet.root().join("raw-repo");
+    let templates = fleet.root().join("templates-repo");
+    fs::create_dir_all(&raw)?;
+    fs::create_dir_all(&templates)?;
+    fs::write(raw.join(".env"), "RAW=1\n")?;
+    fs::write(templates.join(".env.dev"), "PLACEHOLDER=\n")?;
+    git(&templates, &["init", "-q"])?;
+    git(&templates, &["add", ".env.dev"])?;
+
+    let scan_root = fleet.root().canonicalize()?.display().to_string();
+    let fleet_json = fleet.json(&["--scan-unmanaged", &scan_root])?;
+    assert_eq!(fleet_json["summary"]["unmanaged_dirs"], 1, "{fleet_json}");
+    assert_eq!(fleet_json["summary"]["unmanaged_tracked_templates_only"], 1, "{fleet_json}");
+    let needs = fleet_json["unmanaged"]["needs_decision"].as_array().ok_or("needs_decision")?;
+    assert_eq!(needs.len(), 1);
+    assert!(needs[0]["path"].as_str().is_some_and(|p| p.ends_with("raw-repo")), "{needs:?}");
+    let tracked = fleet_json["unmanaged"]["tracked_templates_only"]
+        .as_array()
+        .ok_or("tracked_templates_only")?;
+    assert_eq!(tracked.len(), 1);
+    assert!(tracked[0]["path"].as_str().is_some_and(|p| p.ends_with("templates-repo")));
+    assert_eq!(tracked[0]["files"][0]["git_tracked"], true);
+
+    let text = fleet.text(&["--scan-unmanaged", &scan_root])?;
+    assert!(text.contains("unmanaged plaintext (1 directories):"), "{text}");
+    assert!(text.contains("raw-repo — .env"), "{text}");
+    assert!(!text.contains("templates-repo"), "{text}");
+    assert!(
+        text.contains("tracked templates only: 1 directories hold only git-tracked .env files"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fleet_ignore_paths_skip_matching_folders_in_unmanaged_scan() -> TestResult {
+    let fleet = Fleet::new()?;
+    let root = fleet.root().canonicalize()?;
+    for dir in ["worktrees/coolify/one", "worktrees/coolify/two/nested", "bitgem copy", "keep"] {
+        fs::create_dir_all(root.join(dir))?;
+        fs::write(root.join(dir).join(".env"), "RAW=1\n")?;
+    }
+    let pattern = |rel: &str| toml::Value::String(root.join(rel).display().to_string()).to_string();
+    fs::write(
+        &fleet.base.config_path,
+        format!(
+            "[agent]\nunlock_ttl = \"15m\"\n\n[fleet]\nignore_paths = [{}, {}]\n",
+            pattern("worktrees/coolify/*"),
+            pattern("bitgem copy")
+        ),
+    )?;
+
+    let scan_root = root.display().to_string();
+    let fleet_json = fleet.json(&["--scan-unmanaged", &scan_root])?;
+    let needs = fleet_json["unmanaged"]["needs_decision"].as_array().ok_or("needs_decision")?;
+    let paths: Vec<&str> = needs.iter().filter_map(|d| d["path"].as_str()).collect();
+    assert_eq!(paths, [root.join("keep").display().to_string()], "{fleet_json}");
+    assert_eq!(fleet_json["summary"]["unmanaged_dirs"], 1);
+
+    // Bad entries fail loudly, naming the key and the entry.
+    for (bad, needle) in [
+        ("ignore_paths = [\"relative/dir\"]", "relative/dir"),
+        ("ignore_paths = \"/not/a/list\"", "array"),
+        ("ignore_paths = [42]", "string"),
+        ("ignore_paths = [\"/a/../b\"]", ".."),
+        ("ignore_paths = [\"/a/[bc]\"]", "["),
+    ] {
+        fs::write(&fleet.base.config_path, format!("[fleet]\n{bad}\n"))?;
+        let Err(error) = cli(&fleet.base, &["status", "--fleet", "--scan-unmanaged", &scan_root])
+        else {
+            return Err(format!("expected {bad} to be rejected").into());
+        };
+        let message = error.to_string();
+        assert!(message.contains("fleet.ignore_paths"), "{message}");
+        assert!(message.contains(needle), "{bad}: {message}");
+    }
+    // Without --scan-unmanaged the setting is not consulted.
+    let plain = fleet.json(&[])?;
+    assert_eq!(plain["summary"]["total"], 0);
+    Ok(())
+}
+
+#[test]
+fn fleet_template_file_with_missing_profile_prints_ignore_line() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/true"])?;
+    seed_audit(&ctx, "dev", "RUN_POLICY", "SUCCESS")?;
+    fs::write(ctx.cwd.join(".env.docker"), "COMPOSE_PROJECT=1\n")?;
+    let toml_path = ctx.cwd.canonicalize()?.join("locket.toml");
+
+    let text = fleet.text(&[])?;
+    let expected_ignore = format!(
+        "next_ignore: add to {}: [import] ignore_files = [\".env.docker\"]",
+        toml_path.display()
+    );
+    assert!(text.contains(&expected_ignore), "{text}");
+    assert!(text.contains("next_profile: locket profile create docker --project app"), "{text}");
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    assert_eq!(row["state"], "staged");
+    assert_eq!(env_file(row, ".env.docker")?["template_like"], true);
+    let ignores = fleet_json["next_commands"]["ignore_files"].as_array().ok_or("ignore_files")?;
+    assert_eq!(ignores[0]["line"], "[import] ignore_files = [\".env.docker\"]");
+    assert_eq!(
+        fleet_json["next_commands"]["create_profiles"],
+        json!(["locket profile create docker --project app"])
+    );
+
+    // Round trip: pasting the printed line clears the file and keeps the policy approved.
+    let existing = fs::read_to_string(&toml_path)?;
+    fs::write(&toml_path, format!("{existing}\n[import]\nignore_files = [\".env.docker\"]\n"))?;
+    let after = fleet.json(&[])?;
+    let row = project_row(&after, "app")?;
+    assert_eq!(row["state"], "ready_to_archive", "{row}");
+    assert!(after["next_commands"]["ignore_files"].as_array().is_some_and(Vec::is_empty));
+
+    // With an existing ignore list, the hint prints the merged list to replace it with.
+    fs::write(ctx.cwd.join(".env.ci"), "CI_ONLY=1\n")?;
+    let text = fleet.text(&[])?;
+    assert!(
+        text.contains("[import] ignore_files = [\".env.docker\", \".env.ci\"] (replaces the existing ignore_files)"),
+        "{text}"
+    );
+    Ok(())
+}
