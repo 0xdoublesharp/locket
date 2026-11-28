@@ -1810,7 +1810,7 @@ async fn prepare_unlock_batch(
     let now = current_unix_nanos();
     let mut verification_required = request.verify_user;
     let mut labels = Vec::with_capacity(batch_size);
-    let mut prepared = Vec::with_capacity(batch_size);
+    let mut pending_items = Vec::with_capacity(batch_size);
     let mut batch_store = None;
     for mut payload in request.projects {
         let opened = batch_unlock_store(envelope, state, &payload, now).await?;
@@ -1819,12 +1819,6 @@ async fn prepare_unlock_batch(
         verification_required |= required || payload.verify_user;
         labels.push(label);
         let passphrase = payload.passphrase.take();
-        let key = resolve_master_key(
-            envelope,
-            state,
-            passphrase.as_ref().map(|value| value.as_str()),
-            &payload.project_id,
-        )?;
         if let Some((_, identity)) = &batch_store {
             if identity != &opened.identity {
                 return Err(error_response(
@@ -1836,8 +1830,21 @@ async fn prepare_unlock_batch(
         } else {
             batch_store = Some((opened.store, opened.identity));
         }
-        prepared.push(PreparedBatchUnlock { payload, context: opened.context, key });
+        pending_items.push((payload, opened.context, passphrase));
     }
+    let prepared = locket_platform::with_cached_root_kek(|| {
+        let mut resolved = Vec::with_capacity(pending_items.len());
+        for (payload, context, passphrase) in pending_items {
+            let key = resolve_master_key(
+                envelope,
+                state,
+                passphrase.as_ref().map(|value| value.as_str()),
+                &payload.project_id,
+            )?;
+            resolved.push(PreparedBatchUnlock { payload, context, key });
+        }
+        Ok(resolved)
+    })?;
     let Some((store, identity)) = batch_store else {
         return Err(error_response(
             envelope,

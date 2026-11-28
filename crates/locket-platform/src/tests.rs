@@ -196,6 +196,83 @@ fn keyring_interaction_errors_map_to_actionable_variant() {
     ));
 }
 
+#[test]
+fn wrapped_master_key_store_uses_single_root_key_auto_migrates_and_binds_project_aad()
+-> Result<(), PlatformError> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStore {
+        inner: MemoryMasterKeyStore,
+        loads: Arc<AtomicUsize>,
+    }
+    impl MasterKeyStore for CountingStore {
+        fn store_master_key(
+            &self,
+            project_id: &str,
+            master_key: &[u8; KEY_LEN],
+        ) -> Result<(), PlatformError> {
+            self.inner.store_master_key(project_id, master_key)
+        }
+        fn load_master_key(
+            &self,
+            project_id: &str,
+        ) -> Result<zeroize::Zeroizing<[u8; KEY_LEN]>, PlatformError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.inner.load_master_key(project_id)
+        }
+        fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
+            self.inner.delete_master_key(project_id)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("master-keys.v1.json");
+    let root_loads = Arc::new(AtomicUsize::new(0));
+    let legacy_store = MockMasterKeyStore::default();
+    let legacy_key = [99_u8; KEY_LEN];
+    legacy_store.store_master_key("lk_proj_legacy", &legacy_key)?;
+
+    let store = super::WrappedMasterKeyStore::new(
+        path.clone(),
+        CountingStore { inner: MemoryMasterKeyStore::default(), loads: Arc::clone(&root_loads) },
+        legacy_store,
+    );
+
+    // 1. Store 2 new projects under the single root wrapping key.
+    let key_a = [11_u8; KEY_LEN];
+    let key_b = [22_u8; KEY_LEN];
+    store.store_master_key("lk_proj_a", &key_a)?;
+    store.store_master_key("lk_proj_b", &key_b)?;
+
+    // 2. Loading inside `with_cached_root_kek` reads the root KEK only ONCE across both projects.
+    root_loads.store(0, Ordering::SeqCst);
+    super::with_cached_root_kek(|| -> Result<(), PlatformError> {
+        assert_eq!(&*store.load_master_key("lk_proj_a")?, &key_a);
+        assert_eq!(&*store.load_master_key("lk_proj_b")?, &key_b);
+        Ok(())
+    })?;
+    assert_eq!(root_loads.load(Ordering::SeqCst), 1);
+
+    // 3. Legacy project loads via fallback AND auto-migrates into `master-keys.v1.json`.
+    assert_eq!(&*store.load_master_key("lk_proj_legacy")?, &legacy_key);
+    let file_text = std::fs::read_to_string(&path)?;
+    assert!(file_text.contains("lk_proj_legacy"));
+
+    // 4. Swapping ciphertext between project IDs fails AAD authentication.
+    let mut json: serde_json::Value =
+        serde_json::from_str(&file_text).map_err(|_| PlatformError::InvalidMasterKey)?;
+    let entry_a = json["entries"]["lk_proj_a"].clone();
+    json["entries"]["lk_proj_b"] = entry_a;
+    std::fs::write(&path, serde_json::to_vec(&json).map_err(|_| PlatformError::InvalidMasterKey)?)?;
+    assert!(matches!(store.load_master_key("lk_proj_b"), Err(PlatformError::InvalidMasterKey)));
+
+    // 5. Deleting removes the project cleanly.
+    store.delete_master_key("lk_proj_a")?;
+    assert!(matches!(store.load_master_key("lk_proj_a"), Err(PlatformError::MasterKeyNotFound)));
+    Ok(())
+}
+
 // Regression: keyring v3 ships with all OS backends behind cargo features.
 // If `locket-platform` forgets to enable the per-OS feature, the crate
 // silently falls back to a stub that returns Ok from `set_password` but

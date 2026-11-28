@@ -18,9 +18,12 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
     // this mock or can install a host backend while these adapters are running.
     const CHILD: &str = "LOCKET_PLATFORM_MOCK_KEYRING_CHILD";
     if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir()?;
+        let wrapped_file = dir.path().join("master-keys.v1.json");
         let output = Command::new(std::env::current_exe()?)
             .args(["production_keyring_adapters_use_the_process_local_mock", "--nocapture"])
             .env(CHILD, "1")
+            .env("LOCKET_WRAPPED_KEYS_FILE", &wrapped_file)
             .env_remove("LOCKET_KEYRING_HOST_TEST")
             .output()?;
         let transcript = String::from_utf8_lossy(&output.stdout);
@@ -56,35 +59,41 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
 fn exercise_master_adapter() -> Result<(), Box<dyn std::error::Error>> {
     let store = KeyringMasterKeyStore;
     let project = "lk_proj_mock_provider";
-    let entry =
+    let root_entry = Entry::new(LocketInstance::current().keyring_service(), "root:local-v1")?;
+    let legacy_entry =
         Entry::new(LocketInstance::current().keyring_service(), "master:lk_proj_mock_provider")?;
     assert!(matches!(store.load_master_key(project), Err(PlatformError::MasterKeyNotFound)));
 
     store.store_master_key(project, &KEY)?;
     assert_eq!(*store.load_master_key(project)?, KEY);
     assert!(matches!(store.load_master_key("another"), Err(PlatformError::MasterKeyNotFound)));
-    assert_eq!(entry.get_secret()?, data_encoding::BASE64URL_NOPAD.encode(&KEY).as_bytes());
+    // Master keys are wrapped under the single root:local-v1 Keychain item.
+    assert_eq!(root_entry.get_secret()?.len(), 43);
 
-    entry.set_secret(&[0xff; 43])?;
+    // Corrupting the root KEK causes unwrap to fail with InvalidMasterKey.
+    let saved_root = root_entry.get_secret()?;
+    root_entry.set_secret(&[0xff; 43])?;
     assert!(matches!(store.load_master_key(project), Err(PlatformError::InvalidMasterKey)));
-    inject_access_denial(&entry)?;
+    root_entry.set_secret(&saved_root)?;
+
+    inject_access_denial(&root_entry)?;
     assert!(matches!(
         store.load_master_key(project),
         Err(PlatformError::Keyring(Error::NoStorageAccess(_)))
     ));
-    inject_access_denial(&entry)?;
+    inject_access_denial(&root_entry)?;
     assert!(matches!(
         store.store_master_key(project, &KEY),
-        Err(PlatformError::Keyring(Error::NoStorageAccess(_)))
-    ));
-    inject_access_denial(&entry)?;
-    assert!(matches!(
-        store.delete_master_key(project),
         Err(PlatformError::Keyring(Error::NoStorageAccess(_)))
     ));
 
     store.delete_master_key(project)?;
     assert!(matches!(store.load_master_key(project), Err(PlatformError::MasterKeyNotFound)));
+    inject_access_denial(&legacy_entry)?;
+    assert!(matches!(
+        store.delete_master_key(project),
+        Err(PlatformError::Keyring(Error::NoStorageAccess(_)))
+    ));
     assert!(matches!(
         store.delete_master_key(project),
         Err(PlatformError::Keyring(Error::NoEntry))

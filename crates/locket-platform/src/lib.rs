@@ -51,7 +51,7 @@ pub use locked_vault_audit::{
 };
 pub use master_key::{
     KeyringMasterKeyStore, MasterKeyStore, MemoryMasterKeyStore, MockMasterKeyStore,
-    MockMasterKeyStoreFailure,
+    MockMasterKeyStoreFailure, WrappedMasterKeyStore, with_cached_root_kek,
 };
 pub use memory_lock::{
     LockedBytes, MemoryLockHardening, lock_process_memory, memory_lock_hardening_state,
