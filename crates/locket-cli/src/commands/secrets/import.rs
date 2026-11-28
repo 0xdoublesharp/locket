@@ -1109,13 +1109,11 @@ fn finalize_archive_action(
     // archive, so a SUCCESS row never stands while the source remains.
     let mut audit =
         EnvArchiveAudit::prepare(context, store, target, root).map_err(archive_failure)?;
-    let operation_id = match locket_core::id::ArchiveOperationId::generate() {
-        Ok(id) => id.into_string(),
-        Err(_) => {
-            audit.release(context);
-            return Err(archive_failure(metadata_invalid_error("archive id generation failed")));
-        }
+    let Ok(operation_id) = locket_core::id::ArchiveOperationId::generate() else {
+        audit.release(context);
+        return Err(archive_failure(metadata_invalid_error("archive id generation failed")));
     };
+    let operation_id = operation_id.into_string();
     // The copy's name is fixed, from the operation id, before anything moves,
     // so the PENDING row can say where a moved source is.
     let token = operation_id
@@ -1802,6 +1800,7 @@ const fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_import(
     context: &RuntimeContext,
     store: &mut Store,

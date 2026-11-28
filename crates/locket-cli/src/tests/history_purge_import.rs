@@ -1737,7 +1737,8 @@ fn import_archive_if_matching_checks_the_machine_local_winner()
 fn import_skips_names_a_higher_source_already_resolves_and_archives_on_the_effective_value()
 -> Result<(), Box<dyn std::error::Error>> {
     let canaries = ["effective-live-fixture", "effective-stale-fixture"];
-    for (source, live) in [(crate::SecretSourceArg::MachineLocal, canaries[0])] {
+    let (source, live) = (crate::SecretSourceArg::MachineLocal, canaries[0]);
+    {
         let project = tempdir()?;
         let context = test_context(&project);
         let env = project.path().join(".env");

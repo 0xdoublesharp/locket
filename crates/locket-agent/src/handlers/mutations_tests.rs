@@ -2925,8 +2925,9 @@ async fn dotenv_import_skips_and_verifies_against_the_effective_value_under_sour
     let matching =
         success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=override-baz\n")).await);
     assert_eq!(matching["verified_matching_names"], json!(["BAZ"]));
-    let stale = success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=team-baz\n")).await);
-    assert_eq!(stale["mismatched_names"], json!(["BAZ"]));
+    let outdated =
+        success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=team-baz\n")).await);
+    assert_eq!(outdated["mismatched_names"], json!(["BAZ"]));
 
     // `--overwrite` rotates the import source.
     let mut overwrite = fixture.import("BAZ=override-baz-2\n", true);
