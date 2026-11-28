@@ -7,6 +7,8 @@
 #[allow(unused_imports)]
 use super::*;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::agent_fixture::{FixtureAgent, RefusingKeyStore};
 use crate::CliError;
 
