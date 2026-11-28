@@ -268,3 +268,438 @@ fn read_manifest(path: &Path, follow_links: bool) -> Result<Option<String>, CliE
         Err(error) => Err(error.into()),
     }
 }
+
+const KEY_SCAN_MAX_DEPTH: usize = 6;
+const KEY_SCAN_MAX_DIRS: usize = 256;
+const KEY_SCAN_MAX_FILES: usize = 512;
+const KEY_SCAN_MAX_FILE_BYTES: u64 = 128 * 1024;
+const KEY_SCAN_MAX_LOCATIONS_PER_KEY: usize = 3;
+
+const KEY_SCAN_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".output",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".turbo",
+    ".cache",
+    "vendor",
+    "coverage",
+    "test",
+    "tests",
+    "__tests__",
+    "fixtures",
+    "__fixtures__",
+    "e2e",
+    "cypress",
+    "docs",
+    "public",
+    "static",
+    "assets",
+    "migrations",
+    "generated",
+    "storybook",
+    "stories",
+];
+
+const KEY_SCAN_EXTENSIONS: &[&str] = &[
+    "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "sol", "sh", "bash",
+    "zsh", "toml", "yaml", "yml", "prisma", "vue", "svelte", "astro",
+];
+
+const ENV_FILES_FOR_KEY_NAMES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.development.local",
+    ".env.production",
+    ".env.production.local",
+    ".env.staging",
+    ".env.staging.local",
+    ".env.test",
+    ".env.example",
+];
+
+const STANDARD_RUNTIME_ENV_KEYS: &[&str] = &[
+    "CI",
+    "COLORTERM",
+    "DEBUG",
+    "EDITOR",
+    "HOME",
+    "HOST",
+    "HOSTNAME",
+    "LANG",
+    "LC_ALL",
+    "LOG_LEVEL",
+    "NEXT_RUNTIME",
+    "NODE_ENV",
+    "NO_COLOR",
+    "PATH",
+    "PORT",
+    "PWD",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    "USER",
+    "VERCEL",
+    "VERCEL_ENV",
+    "VISUAL",
+];
+
+/// Metadata-only static key suggestions derived from project source files and
+/// known key names (vault metadata + local `.env*` key names). Never reads or
+/// emits secret values.
+#[derive(Debug, Clone, Serialize)]
+pub struct KeySuggestions {
+    pub referenced_keys: Vec<String>,
+    pub unreferenced_keys: Vec<String>,
+    pub code_only_keys: Vec<String>,
+    pub key_locations: std::collections::BTreeMap<String, Vec<String>>,
+    pub scanned_files: usize,
+    pub scan_truncated: bool,
+    pub suggested_require_commands: Vec<String>,
+}
+
+/// Scans project source files and intersects referenced environment variable
+/// names with known project key names (from vault metadata and `.env*` key
+/// names only; values are never inspected).
+pub fn suggest_project_keys(
+    root: &Path,
+    vault_keys: &std::collections::BTreeSet<String>,
+    detected: &[PolicyDetection],
+) -> KeySuggestions {
+    let mut known_keys = vault_keys.clone();
+    collect_env_file_key_names(root, &mut known_keys);
+
+    let mut found_in_code: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut scanned_files = 0_usize;
+    let mut scan_truncated = false;
+    scan_source_tree_for_env_keys(
+        root,
+        &known_keys,
+        &mut found_in_code,
+        &mut scanned_files,
+        &mut scan_truncated,
+    );
+
+    let mut referenced_keys = Vec::new();
+    let mut unreferenced_keys = Vec::new();
+    let mut key_locations = std::collections::BTreeMap::new();
+    for key in &known_keys {
+        if let Some(paths) = found_in_code.get(key) {
+            referenced_keys.push(key.clone());
+            key_locations.insert(key.clone(), paths.clone());
+        } else {
+            unreferenced_keys.push(key.clone());
+        }
+    }
+
+    let code_only_keys: Vec<String> = found_in_code
+        .keys()
+        .filter(|key| {
+            !known_keys.contains(*key) && !STANDARD_RUNTIME_ENV_KEYS.contains(&key.as_str())
+        })
+        .cloned()
+        .collect();
+
+    let mut suggested_require_commands = Vec::new();
+    if !referenced_keys.is_empty() {
+        let joined = referenced_keys.join(" ");
+        if let Some(first) = detected.first() {
+            suggested_require_commands
+                .push(format!("locket policy require {} {joined}", first.name));
+        } else {
+            suggested_require_commands.push(format!("locket policy require <policy> {joined}"));
+        }
+    }
+
+    KeySuggestions {
+        referenced_keys,
+        unreferenced_keys,
+        code_only_keys,
+        key_locations,
+        scanned_files,
+        scan_truncated,
+        suggested_require_commands,
+    }
+}
+
+fn collect_env_file_key_names(root: &Path, into: &mut std::collections::BTreeSet<String>) {
+    for name in ENV_FILES_FOR_KEY_NAMES {
+        let path = root.join(name);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() > KEY_SCAN_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+            let Some((raw_key, _)) = line.split_once('=') else { continue };
+            let key = raw_key.trim();
+            if locket_core::SecretName::new(key).is_ok() {
+                into.insert(key.to_owned());
+            }
+        }
+    }
+}
+
+fn scan_source_tree_for_env_keys(
+    root: &Path,
+    known_keys: &std::collections::BTreeSet<String>,
+    found: &mut std::collections::BTreeMap<String, Vec<String>>,
+    scanned_files: &mut usize,
+    truncated: &mut bool,
+) {
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    let mut visited_dirs = 0_usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut children: Vec<std::path::PathBuf> =
+            entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        children.sort_unstable();
+
+        for path in children {
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if meta.is_dir() {
+                if file_name.starts_with('.') || KEY_SCAN_SKIP_DIRS.contains(&file_name) {
+                    continue;
+                }
+                if depth + 1 >= KEY_SCAN_MAX_DEPTH || visited_dirs >= KEY_SCAN_MAX_DIRS {
+                    *truncated = true;
+                    continue;
+                }
+                visited_dirs += 1;
+                stack.push((path, depth + 1));
+            } else if meta.is_file() {
+                if file_name == LOCKET_TOML
+                    || file_name.starts_with(".env")
+                    || is_test_source_file(file_name)
+                {
+                    continue;
+                }
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !KEY_SCAN_EXTENSIONS.contains(&ext) {
+                    continue;
+                }
+                if meta.len() > KEY_SCAN_MAX_FILE_BYTES {
+                    continue;
+                }
+                if *scanned_files >= KEY_SCAN_MAX_FILES {
+                    *truncated = true;
+                    return;
+                }
+                let Ok(text) = fs::read_to_string(&path) else { continue };
+                *scanned_files += 1;
+                let rel = path
+                    .strip_prefix(root)
+                    .map_or_else(|_| path.display().to_string(), |p| p.display().to_string());
+                let keys_in_file = extract_env_references(&text, known_keys);
+                for key in keys_in_file {
+                    let locations = found.entry(key).or_default();
+                    if locations.len() < KEY_SCAN_MAX_LOCATIONS_PER_KEY && !locations.contains(&rel)
+                    {
+                        locations.push(rel.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_test_source_file(file_name: &str) -> bool {
+    file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.contains("_test.")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.go")
+        || file_name.starts_with("test_")
+}
+
+const fn is_env_ident_byte(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+}
+
+fn is_valid_env_ident(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_uppercase()
+        && bytes.iter().all(|&b| is_env_ident_byte(b))
+        && locket_core::SecretName::new(candidate).is_ok()
+}
+
+fn extract_quoted_arg(after_open: &str) -> Option<&str> {
+    let trimmed = after_open.trim_start();
+    let quote = trimmed.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let end = rest.find(char::from(quote))?;
+    let candidate = &rest[..end];
+    is_valid_env_ident(candidate).then_some(candidate)
+}
+
+fn extract_env_references(
+    text: &str,
+    known_keys: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    let mut found = std::collections::BTreeSet::new();
+
+    // 1. Direct property / bracket access: process.env.KEY, process.env?.KEY,
+    //    process.env['KEY'], import.meta.env.KEY, Bun.env.KEY, os.environ['KEY']
+    for prefix in ["process.env", "import.meta.env", "Bun.env", "os.environ"] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(prefix) {
+            let after = &rest[idx + prefix.len()..];
+            if let Some(prop) = after.strip_prefix('.').or_else(|| after.strip_prefix("?.")) {
+                let end = prop.bytes().take_while(|&b| is_env_ident_byte(b)).count();
+                let candidate = &prop[..end];
+                if is_valid_env_ident(candidate) {
+                    found.insert(candidate.to_owned());
+                }
+            } else if let Some(bracket) = after.strip_prefix('[')
+                && let Some(candidate) = extract_quoted_arg(bracket)
+            {
+                found.insert(candidate.to_owned());
+            } else if let Some(get_call) = after.strip_prefix(".get(")
+                && let Some(candidate) = extract_quoted_arg(get_call)
+            {
+                found.insert(candidate.to_owned());
+            }
+            rest = after;
+        }
+    }
+
+    // 2. Call-style readers across TS/Deno/Python/Rust/Go/Foundry/Prisma.
+    for call_prefix in [
+        "Deno.env.get(",
+        "os.getenv(",
+        "os.Getenv(",
+        "os.LookupEnv(",
+        "env::var(",
+        "env::var_os(",
+        "env!(",
+        "option_env!(",
+        "vm.envString(",
+        "vm.envUint(",
+        "vm.envAddress(",
+        "vm.envBytes32(",
+        "vm.envBool(",
+        "vm.envOr(",
+        "env(",
+    ] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(call_prefix) {
+            let boundary_ok = idx == 0 || {
+                let prev = rest.as_bytes()[idx - 1];
+                !(prev.is_ascii_alphanumeric() || prev == b'_')
+            };
+            let after = &rest[idx + call_prefix.len()..];
+            if boundary_ok && let Some(candidate) = extract_quoted_arg(after) {
+                found.insert(candidate.to_owned());
+            }
+            rest = after;
+        }
+    }
+
+    extract_env_destructuring_and_interpolation(text, known_keys, &mut found);
+    found
+}
+
+fn extract_env_destructuring_and_interpolation(
+    text: &str,
+    known_keys: &std::collections::BTreeSet<String>,
+    found: &mut std::collections::BTreeSet<String>,
+) {
+    // 3. Destructuring: `const { FOO, BAR: bar } = process.env` / `import.meta.env` / `Bun.env`
+    for rhs in ["= process.env", "= import.meta.env", "= Bun.env"] {
+        let mut search_from = 0_usize;
+        while let Some(rel) = text[search_from..].find(rhs) {
+            let pos = search_from + rel;
+            let before = &text[..pos];
+            if let Some(close_brace) = before.rfind('}')
+                && before[close_brace + 1..].trim().is_empty()
+                && let Some(open_brace) = before[..close_brace].rfind('{')
+            {
+                for part in before[open_brace + 1..close_brace].split(',') {
+                    let ident = part.trim().split([':', '=']).next().map_or("", str::trim);
+                    if is_valid_env_ident(ident) {
+                        found.insert(ident.to_owned());
+                    }
+                }
+            }
+            search_from = pos + rhs.len();
+        }
+    }
+
+    // 4. Shell / YAML / compose `${KEY}` interpolation and `$KEY` for known keys.
+    let mut rest = text;
+    while let Some(idx) = rest.find("${") {
+        let after = &rest[idx + 2..];
+        let end = after.bytes().take_while(|&b| is_env_ident_byte(b)).count();
+        let candidate = &after[..end];
+        let next = after.as_bytes().get(end).copied();
+        if is_valid_env_ident(candidate) && matches!(next, Some(b'}' | b':' | b'-' | b'?' | b'+')) {
+            found.insert(candidate.to_owned());
+        }
+        rest = after;
+    }
+
+    // 5. Fallback for known project keys: check explicit `$KEY` in shell/compose
+    //    or quoted `"KEY"` / `'KEY'` in files that read env dynamically (e.g. helper wrappers
+    //    like `requireEnv("DATABASE_URL")`).
+    if !known_keys.is_empty()
+        && (text.contains("env") || text.contains("ENV") || text.contains('$'))
+    {
+        for key in known_keys {
+            if found.contains(key) {
+                continue;
+            }
+            if contains_whole_token(text, key)
+                && (text.contains(&format!("${key}"))
+                    || text.contains(&format!("\"{key}\""))
+                    || text.contains(&format!("'{key}'")))
+            {
+                found.insert(key.clone());
+            }
+        }
+    }
+}
+
+fn contains_whole_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0_usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let right_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}

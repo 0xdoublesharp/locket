@@ -17,9 +17,9 @@ use crate::commands::config::spec::{
     config_get_value, read_user_config, validate_config_key, validate_stored_config_value,
 };
 use crate::commands::exec::run::agent_invoke;
-use crate::commands::project::detect::detect_policy_commands;
+use crate::commands::project::detect::{detect_policy_commands, suggest_project_keys};
 use crate::commands::scan::scanner::{ScanPolicy, read_scan_policy};
-use crate::runtime::error::typed_cli_error;
+use crate::runtime::error::{tty_required_error, typed_cli_error};
 use crate::{
     CliError, LOCKET_TOML, ResolvedProject, RuntimeContext, confirmation_failed_error,
     default_profile, invalid_policy_error, invalid_reference_error, invalid_secret_name_error,
@@ -43,6 +43,9 @@ pub enum PolicyCommand {
         /// Emit JSON for agents and automation.
         #[arg(long)]
         json: bool,
+        /// Statically scan source files to suggest which secret keys to require (metadata-only).
+        #[arg(long)]
+        suggest_keys: bool,
     },
     /// Append optional secret names to a policy.
     Allow(PolicySecretsArgs),
@@ -50,13 +53,13 @@ pub enum PolicyCommand {
     Require(PolicySecretsArgs),
     /// Remove secret names from a policy (required, optional, and shared).
     #[command(visible_alias = "revoke")]
-    Remove(PolicySecretsArgs),
+    Remove(PolicyRemoveSecretsArgs),
     /// Delete a command policy.
     Delete(PolicyDeleteArgs),
     /// Edit a command policy in the configured editor.
     Edit(PolicyEditArgs),
     /// Review and approve the current policy source for execution.
-    Refresh(PolicyEditArgs),
+    Refresh(PolicyRefreshArgs),
     /// Validate policy metadata in locket.toml.
     Doctor,
 }
@@ -83,6 +86,15 @@ pub struct PolicySecretsArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct PolicyRemoveSecretsArgs {
+    /// Command policy name.
+    name: String,
+    /// Secret names to remove.
+    #[arg(required = true)]
+    keys: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct PolicyDeleteArgs {
     /// Command policy name.
     name: String,
@@ -94,6 +106,19 @@ pub struct PolicyEditArgs {
     name: String,
 }
 
+#[derive(Debug, Args)]
+pub struct PolicyRefreshArgs {
+    /// Command policy name (omit when using --all).
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    name: Option<String>,
+    /// Review and approve all unapproved or changed policies in one interactive confirmation.
+    #[arg(long)]
+    all: bool,
+    /// Select projects by name, id, or trusted root (repeatable; requires --all).
+    #[arg(long = "project", value_name = "PROJECT", requires = "all")]
+    projects: Vec<String>,
+}
+
 pub fn command(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -102,7 +127,7 @@ pub fn command(
     match command {
         PolicyCommand::Apply => apply_editor_command(context, output),
         PolicyCommand::Add(args) => add(context, output, args),
-        PolicyCommand::Detect { json } => detect(context, output, json),
+        PolicyCommand::Detect { json, suggest_keys } => detect(context, output, json, suggest_keys),
         PolicyCommand::Allow(args) => allow(context, output, args),
         PolicyCommand::Require(args) => require(context, output, args),
         PolicyCommand::Remove(args) => remove(context, output, args),
@@ -113,42 +138,136 @@ pub fn command(
     }
 }
 
+fn collect_vault_key_names_metadata_only(
+    context: &RuntimeContext,
+    root: &Path,
+) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let config_path = root.join(LOCKET_TOML);
+    let Ok(config) = crate::read_project_config(&config_path) else {
+        return keys;
+    };
+    let Ok(store) = Store::open_read_only(&context.store_path) else {
+        return keys;
+    };
+    let project_id = config.project_id.as_str();
+    let Ok(profiles) = store.list_profiles(project_id) else {
+        return keys;
+    };
+    for profile in profiles {
+        if let Ok(rows) = store.list_active_secret_metadata_by_profile(project_id, &profile.id) {
+            for row in rows {
+                keys.insert(row.name);
+            }
+        }
+        if let Ok(links) = store.list_active_secret_links_by_profile(project_id, &profile.id) {
+            for link in links {
+                keys.insert(link.link.local_name);
+            }
+        }
+    }
+    keys
+}
+
 fn detect(
     context: &RuntimeContext,
     output: &mut impl Write,
     json_output: bool,
+    suggest_keys: bool,
 ) -> Result<(), CliError> {
     let cwd = context.cwd.canonicalize()?;
     let config_root = cwd.ancestors().find(|root| root.join(LOCKET_TOML).is_file());
-    let detected = detect_policy_commands(config_root.unwrap_or(&cwd), true)?;
+    let scan_root = config_root.unwrap_or(&cwd);
+    let detected = detect_policy_commands(scan_root, true)?;
+    let suggestions = suggest_keys.then(|| {
+        let vault_keys = collect_vault_key_names_metadata_only(context, scan_root);
+        suggest_project_keys(scan_root, &vault_keys, &detected)
+    });
 
     if json_output {
-        serde_json::to_writer_pretty(&mut *output, &detected)?;
+        if let Some(suggestions) = suggestions {
+            let payload = json!({
+                "commands": detected,
+                "key_suggestions": suggestions,
+            });
+            serde_json::to_writer_pretty(&mut *output, &payload)?;
+        } else {
+            serde_json::to_writer_pretty(&mut *output, &detected)?;
+        }
         writeln!(output)?;
-    } else if detected.is_empty() {
-        writeln!(output, "No runnable commands detected.")?;
     } else {
-        for row in &detected {
-            writeln!(
-                output,
-                "{}: {} (source_file={}, already_configured={})",
-                row.name, row.command_preview, row.source_file, row.already_configured
-            )?;
-            if !row.already_configured {
-                writeln!(output, "  add: {}", row.suggested_command)?;
+        if detected.is_empty() {
+            writeln!(output, "No runnable commands detected.")?;
+        } else {
+            for row in &detected {
+                writeln!(
+                    output,
+                    "{}: {} (source_file={}, already_configured={})",
+                    row.name, row.command_preview, row.source_file, row.already_configured
+                )?;
+                if !row.already_configured {
+                    writeln!(output, "  add: {}", row.suggested_command)?;
+                }
+            }
+            if detected.iter().any(|row| !row.already_configured) {
+                writeln!(
+                    output,
+                    "next: grant required secrets explicitly with `locket policy require <name> <KEY>...`"
+                )?;
+                writeln!(
+                    output,
+                    "tip: use finite, offline check commands that do not install packages \
+                     (such as test, typecheck, build, or `pnpm --offline ...`) \
+                     with `locket import --verify-policy <name>`"
+                )?;
             }
         }
-        if detected.iter().any(|row| !row.already_configured) {
+        if let Some(suggestions) = suggestions {
             writeln!(
                 output,
-                "next: grant required secrets explicitly with `locket policy require <name> <KEY>...`"
+                "key_suggestions (metadata_only=yes, scanned_files={}):",
+                suggestions.scanned_files
             )?;
-            writeln!(
-                output,
-                "tip: use finite, offline check commands that do not install packages \
-                 (such as test, typecheck, build, or `pnpm --offline ...`) \
-                 with `locket import --verify-policy <name>`"
-            )?;
+            if suggestions.referenced_keys.is_empty() {
+                writeln!(output, "  referenced_keys: (none)")?;
+            } else {
+                writeln!(
+                    output,
+                    "  referenced_keys ({}): {}",
+                    suggestions.referenced_keys.len(),
+                    suggestions.referenced_keys.join(" ")
+                )?;
+                for key in &suggestions.referenced_keys {
+                    if let Some(paths) = suggestions.key_locations.get(key) {
+                        writeln!(output, "    {key}: {}", paths.join(", "))?;
+                    }
+                }
+            }
+            if !suggestions.unreferenced_keys.is_empty() {
+                writeln!(
+                    output,
+                    "  unreferenced_keys ({}): {}",
+                    suggestions.unreferenced_keys.len(),
+                    suggestions.unreferenced_keys.join(" ")
+                )?;
+            }
+            if !suggestions.code_only_keys.is_empty() {
+                writeln!(
+                    output,
+                    "  code_only_keys ({}): {}",
+                    suggestions.code_only_keys.len(),
+                    suggestions.code_only_keys.join(" ")
+                )?;
+            }
+            for cmd in &suggestions.suggested_require_commands {
+                writeln!(output, "  suggest: {cmd}")?;
+            }
+            if suggestions.scan_truncated {
+                writeln!(
+                    output,
+                    "  note: scan stopped early at size/depth limit; review locket.toml if keys were missed"
+                )?;
+            }
         }
     }
     Ok(())
@@ -279,7 +398,7 @@ fn require(
 fn remove(
     context: &RuntimeContext,
     output: &mut impl Write,
-    args: PolicySecretsArgs,
+    args: PolicyRemoveSecretsArgs,
 ) -> Result<(), CliError> {
     let resolved = require_project(context)?;
     let path = resolved.root.join(LOCKET_TOML);
@@ -361,9 +480,16 @@ fn edit(
 fn refresh(
     context: &RuntimeContext,
     output: &mut impl Write,
-    args: &PolicyEditArgs,
+    args: &PolicyRefreshArgs,
 ) -> Result<(), CliError> {
-    validate_policy_name(&args.name)?;
+    if args.all {
+        return refresh_all(context, output, &args.projects);
+    }
+    let name = args
+        .name
+        .as_deref()
+        .ok_or_else(|| invalid_reference_error("policy name is required unless --all is set"))?;
+    validate_policy_name(name)?;
     let resolved = require_project(context)?;
     let store = open_store(context)?;
     crate::ensure_trusted_project_root(&store, &resolved)?;
@@ -371,14 +497,15 @@ fn refresh(
     let source = read_locket_toml(&path)?;
     let parsed = PolicyDocument::from_toml_value(&source)
         .map_err(|_| metadata_invalid_error("Invalid policy configuration. Check locket.toml."))?;
-    let policy = parsed.commands.get(&args.name).ok_or_else(|| {
-        policy_not_found_error(format!("command policy not found: {}", args.name))
-    })?;
+    let policy = parsed
+        .commands
+        .get(name)
+        .ok_or_else(|| policy_not_found_error(format!("command policy not found: {name}")))?;
     let status = if let Some(index) =
-        store.get_command_policy_index(resolved.config.project_id.as_str(), &args.name)?
+        store.get_command_policy_index(resolved.config.project_id.as_str(), name)?
     {
-        let digest = locket_core::policy::policy_source_digest(&source, &args.name)?;
-        if policy_index_matches_source(&index, &resolved, &source, &args.name, &digest)? {
+        let digest = locket_core::policy::policy_source_digest(&source, name)?;
+        if policy_index_matches_source(&index, &resolved, &source, name, &digest)? {
             "already approved"
         } else {
             "changed since last approval"
@@ -387,15 +514,15 @@ fn refresh(
         "new approval"
     };
     drop(store);
-    writeln!(output, "policy_refresh: {}", args.name)?;
+    writeln!(output, "policy_refresh: {name}")?;
     writeln!(output, "status: {status}")?;
     writeln!(output, "review_source: {:?}", path.display().to_string())?;
     write_refresh_review(output, policy, &parsed)?;
     writeln!(output, "review the command, path scopes, and secret ACLs in this file")?;
-    writeln!(output, "type '{}' to confirm policy refresh", args.name)?;
+    writeln!(output, "type '{name}' to confirm policy refresh")?;
     output.flush()?;
     let confirmation = context.confirmation_reader.read_confirmation("policy refresh")?;
-    if confirmation.trim_end_matches(['\r', '\n']) != args.name {
+    if confirmation.trim_end_matches(['\r', '\n']) != name {
         return Err(confirmation_failed_error("confirmation did not match policy name"));
     }
     let current = read_locket_toml(&path)?;
@@ -404,16 +531,182 @@ fn refresh(
             "command configuration changed during approval; retry policy refresh",
         ));
     }
-    write_policy_index_update_if_available(
-        context,
-        resolved.config.project_id.as_str(),
-        &source,
-        &parsed,
-        &args.name,
-        "refresh",
-    )?;
+    write_policy_index_update_for_root(context, &resolved, &source, &parsed, name, "refresh")?;
     pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
-    write_policy_update(output, &args.name, "refresh", true)
+    write_policy_update(output, name, "refresh", true)
+}
+
+struct PendingRefreshProject {
+    resolved: ResolvedProject,
+    path: PathBuf,
+    source: locket_platform::PolicyFileDocument,
+    parsed: PolicyDocument,
+    pending: Vec<(String, &'static str)>,
+}
+
+fn collect_pending_refresh_projects(
+    context: &RuntimeContext,
+    project_selectors: &[String],
+) -> Result<(Vec<PendingRefreshProject>, usize), CliError> {
+    let store = open_store(context)?;
+    let mut targets = Vec::new();
+    let mut seen_project_ids = BTreeSet::new();
+
+    if project_selectors.is_empty() {
+        let resolved = require_project(context)?;
+        crate::ensure_trusted_project_root(&store, &resolved)?;
+        seen_project_ids.insert(resolved.config.project_id.as_str().to_owned());
+        targets.push(resolved);
+    } else {
+        for selector in project_selectors {
+            let project =
+                crate::commands::discovery::select_project(&store, &context.cwd, selector)?;
+            if !seen_project_ids.insert(project.id.clone()) {
+                continue;
+            }
+            let resolved = crate::commands::discovery::trusted_project_config(&store, &project.id)?
+                .ok_or_else(|| {
+                    typed_cli_error(
+                        LocketError::ProjectRootUntrusted,
+                        format!(
+                            "project {} has no trusted root containing locket.toml",
+                            project.name
+                        ),
+                    )
+                })?;
+            crate::ensure_trusted_project_root(&store, &resolved)?;
+            targets.push(resolved);
+        }
+    }
+
+    let mut pending_projects = Vec::new();
+    let mut total_pending = 0_usize;
+    for resolved in targets {
+        let path = resolved.root.join(LOCKET_TOML);
+        let source = read_locket_toml(&path)?;
+        let parsed = PolicyDocument::from_toml_value(&source).map_err(|_| {
+            metadata_invalid_error(format!(
+                "Invalid policy configuration in {}. Check locket.toml.",
+                path.display()
+            ))
+        })?;
+        let mut pending = Vec::new();
+        for name in parsed.commands.keys() {
+            let status = if let Some(index) =
+                store.get_command_policy_index(resolved.config.project_id.as_str(), name)?
+            {
+                let digest = locket_core::policy::policy_source_digest(&source, name)?;
+                if policy_index_matches_source(&index, &resolved, &source, name, &digest)? {
+                    continue;
+                }
+                "changed since last approval"
+            } else {
+                "new approval"
+            };
+            pending.push((name.clone(), status));
+        }
+        total_pending += pending.len();
+        if !pending.is_empty() {
+            pending_projects.push(PendingRefreshProject {
+                resolved,
+                path,
+                source,
+                parsed,
+                pending,
+            });
+        }
+    }
+    Ok((pending_projects, total_pending))
+}
+
+fn refresh_all(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    project_selectors: &[String],
+) -> Result<(), CliError> {
+    if !allows_immediate_policy_approval(context) {
+        return Err(tty_required_error("policy refresh --all requires interactive confirmation"));
+    }
+    let (pending_projects, total_pending) =
+        collect_pending_refresh_projects(context, project_selectors)?;
+
+    if total_pending == 0 {
+        writeln!(output, "policy_refresh_all: up_to_date")?;
+        writeln!(output, "pending: 0")?;
+        writeln!(output, "metadata_only: yes")?;
+        return Ok(());
+    }
+
+    writeln!(
+        output,
+        "policy_refresh_all: {total_pending} pending across {} project(s)",
+        pending_projects.len()
+    )?;
+    for project in &pending_projects {
+        for (name, status) in &project.pending {
+            let policy = project.parsed.commands.get(name).ok_or_else(|| {
+                policy_not_found_error(format!("command policy not found: {name}"))
+            })?;
+            writeln!(
+                output,
+                "project: {} ({})",
+                project.resolved.config.name, project.resolved.config.project_id
+            )?;
+            writeln!(output, "policy_refresh: {name}")?;
+            writeln!(output, "status: {status}")?;
+            writeln!(output, "review_source: {:?}", project.path.display().to_string())?;
+            write_refresh_review(output, policy, &project.parsed)?;
+        }
+    }
+
+    let expected = if total_pending == 1 {
+        "approve 1 policy".to_owned()
+    } else {
+        format!("approve {total_pending} policies")
+    };
+    writeln!(output, "review every command, path scope, and secret ACL above")?;
+    writeln!(output, "type '{expected}' to confirm batch policy refresh")?;
+    output.flush()?;
+    let confirmation = context.confirmation_reader.read_confirmation("policy refresh --all")?;
+    if confirmation.trim_end_matches(['\r', '\n']) != expected {
+        return Err(confirmation_failed_error(
+            "confirmation did not match expected approval phrase",
+        ));
+    }
+
+    // Verify no locket.toml changed while waiting for confirmation before writing any approval.
+    for project in &pending_projects {
+        let current = read_locket_toml(&project.path)?;
+        if *current != *project.source {
+            return Err(metadata_invalid_error(format!(
+                "command configuration changed during approval in {}; retry policy refresh --all",
+                project.path.display()
+            )));
+        }
+    }
+
+    for project in &pending_projects {
+        for (name, _) in &project.pending {
+            write_policy_index_update_for_root(
+                context,
+                &project.resolved,
+                &project.source,
+                &project.parsed,
+                name,
+                "refresh",
+            )?;
+        }
+        pump_policies_to_agent(
+            context,
+            project.resolved.config.project_id.as_str(),
+            &project.parsed,
+        );
+    }
+
+    writeln!(output, "approved_policies: {total_pending}")?;
+    writeln!(output, "projects: {}", pending_projects.len())?;
+    writeln!(output, "metadata_only: yes")?;
+    Ok(())
 }
 
 fn write_refresh_review(
@@ -1599,6 +1892,29 @@ fn write_policy_index_update_if_available(
     policy_name: &str,
     operation: &str,
 ) -> Result<(), CliError> {
+    let source = require_project(context)?;
+    if source.config.project_id.as_str() != project_id {
+        return Err(metadata_invalid_error("command source project changed before index refresh"));
+    }
+    write_policy_index_update_for_root(
+        context,
+        &source,
+        raw_document,
+        policy_document,
+        policy_name,
+        operation,
+    )
+}
+
+fn write_policy_index_update_for_root(
+    context: &RuntimeContext,
+    source: &ResolvedProject,
+    raw_document: &toml::Value,
+    policy_document: &PolicyDocument,
+    policy_name: &str,
+    operation: &str,
+) -> Result<(), CliError> {
+    let project_id = source.config.project_id.as_str();
     let mut store = open_store(context)?;
     if store.get_project(project_id)?.is_none() {
         return Ok(());
@@ -1608,10 +1924,6 @@ fn write_policy_index_update_if_available(
         metadata_invalid_error(format!("command policy missing after validation: {policy_name}"))
     })?;
     let mut normalized_json = normalized_policy_json(policy);
-    let source = require_project(context)?;
-    if source.config.project_id.as_str() != project_id {
-        return Err(metadata_invalid_error("command source project changed before index refresh"));
-    }
     normalized_json["source_path"] = json!(source.root.join(LOCKET_TOML));
     normalized_json["source_digest"] =
         json!(locket_core::policy::policy_source_digest(raw_document, policy_name)?);

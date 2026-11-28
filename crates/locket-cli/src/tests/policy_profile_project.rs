@@ -2677,3 +2677,242 @@ fn policy_doctor_reports_all_matching_nested_overlap_without_false_diff()
     assert!(!text.contains("identical-secret-2"), "{text}");
     Ok(())
 }
+
+#[test]
+fn policy_remove_help_says_secret_names_to_remove() -> Result<(), Box<dyn std::error::Error>> {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let policy = cmd.find_subcommand_mut("policy").ok_or("policy subcommand missing")?;
+    let remove = policy.find_subcommand_mut("remove").ok_or("remove subcommand missing")?;
+    let mut help = Vec::new();
+    remove.write_long_help(&mut help)?;
+    let text = String::from_utf8(help)?;
+    assert!(text.contains("Secret names to remove"), "{text}");
+    assert!(!text.contains("Secret names to add"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn error_json_surfaces_unlock_required_for_keyring_interaction() {
+    let err = crate::CliError::Platform(locket_platform::PlatformError::KeyringInteractionRequired);
+    assert_eq!(err.exit_code(), locket_core::LocketError::UnlockRequired.exit_code());
+    let json = crate::commands::discovery::error_json(&err);
+    assert_eq!(json["error"]["code"], serde_json::json!("UnlockRequired"));
+    assert_eq!(
+        json["error"]["exit_code"],
+        serde_json::json!(locket_core::LocketError::UnlockRequired.exit_code())
+    );
+    let msg = json["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("locket unlock"), "{msg}");
+    assert!(!msg.contains("vault operation failed"), "{msg}");
+}
+
+#[test]
+fn profile_list_flags_keyless_orphan_and_create_project_repairs_remotely()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempdir()?;
+    let proj_dir = workspace.path().join("shipkeeper");
+    let other_dir = workspace.path().join("elsewhere");
+    fs::create_dir_all(&proj_dir)?;
+    fs::create_dir_all(&other_dir)?;
+
+    let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
+        Arc::new(MultiProjectTestKeyStore::default());
+    let base_ctx = test_context_with_key_store(&workspace, Arc::clone(&key_store));
+    let proj_ctx = RuntimeContext { cwd: proj_dir, ..base_ctx.clone() };
+    let other_ctx = RuntimeContext { cwd: other_dir, ..base_ctx };
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "shipkeeper", "--profile", "dev"])?,
+        &proj_ctx,
+        &mut Vec::new(),
+    )?;
+
+    // Simulate a legacy keyless orphan profile created by pre-0.3.14 `profile create`.
+    let resolved = crate::require_project(&proj_ctx)?;
+    let store = crate::open_store(&proj_ctx)?;
+    store.insert_profile_if_absent(
+        "lk_prof_orphan_prod",
+        resolved.config.project_id.as_str(),
+        "prod",
+        false,
+        1,
+    )?;
+    drop(store);
+
+    // Listing from another directory flags the orphan with the exact repair command.
+    let mut list_before = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "list", "--project", "shipkeeper"])?,
+        &other_ctx,
+        &mut list_before,
+    )?;
+    let before_text = String::from_utf8(list_before)?;
+    assert!(
+        before_text.contains(
+            "[missing keys; run `locket profile create prod --project shipkeeper` to repair]"
+        ),
+        "{before_text}"
+    );
+
+    // Repairing remotely via `--project shipkeeper` installs both profile keys.
+    let mut repair_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "prod", "--project", "shipkeeper"])?,
+        &other_ctx,
+        &mut repair_out,
+    )?;
+    let repair_text = String::from_utf8(repair_out)?;
+    assert!(repair_text.contains("repaired profile keys for prod"), "{repair_text}");
+
+    // Subsequent listing shows healthy profile with no missing-key flag.
+    let mut list_after = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "list", "--project", "shipkeeper"])?,
+        &other_ctx,
+        &mut list_after,
+    )?;
+    let after_text = String::from_utf8(list_after)?;
+    assert!(after_text.contains("prod (lk_prof_orphan_prod)"), "{after_text}");
+    assert!(!after_text.contains("missing keys"), "{after_text}");
+    Ok(())
+}
+
+struct NonInteractiveTestReader;
+
+impl crate::ConfirmationReader for NonInteractiveTestReader {
+    fn read_confirmation(&self, _prompt: &str) -> Result<String, crate::CliError> {
+        Ok("approve 2 policies\n".to_owned())
+    }
+    fn is_interactive(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn policy_refresh_all_approves_multiple_projects_in_one_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempdir()?;
+    let alpha_dir = workspace.path().join("alpha");
+    let beta_dir = workspace.path().join("beta");
+    let outside_dir = workspace.path().join("outside");
+    fs::create_dir_all(&alpha_dir)?;
+    fs::create_dir_all(&beta_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+
+    let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
+        Arc::new(MultiProjectTestKeyStore::default());
+    let base_ctx = test_context_with_key_store(&workspace, Arc::clone(&key_store));
+    for (dir, proj, policy) in [(&alpha_dir, "alpha", "dev"), (&beta_dir, "beta", "build")] {
+        let ctx = RuntimeContext { cwd: dir.clone(), ..base_ctx.clone() };
+        run_with_context(
+            Cli::try_parse_from(["locket", "init", "--name", proj, "--profile", "dev"])?,
+            &ctx,
+            &mut Vec::new(),
+        )?;
+        let toml_path = dir.join("locket.toml");
+        let existing = fs::read_to_string(&toml_path)?;
+        fs::write(
+            &toml_path,
+            format!(
+                "{existing}\n[commands.{policy}]\nargv = [\"/usr/bin/true\"]\noverride = \"locket\"\n"
+            ),
+        )?;
+    }
+
+    let refresh_args =
+        ["locket", "policy", "refresh", "--all", "--project", "alpha", "--project", "beta"];
+    let bad_ctx = RuntimeContext {
+        cwd: outside_dir.clone(),
+        ..context_with_confirmation(&base_ctx, "approve 1 policy\n")
+    };
+    assert_error_contains(
+        run_with_context(Cli::try_parse_from(refresh_args)?, &bad_ctx, &mut Vec::new()),
+        "confirmation did not match",
+    );
+
+    let non_tty_ctx = RuntimeContext {
+        cwd: outside_dir.clone(),
+        confirmation_reader: Arc::new(NonInteractiveTestReader),
+        ..base_ctx.clone()
+    };
+    assert_error_contains(
+        run_with_context(Cli::try_parse_from(refresh_args)?, &non_tty_ctx, &mut Vec::new()),
+        "requires interactive confirmation",
+    );
+
+    let ok_ctx = RuntimeContext {
+        cwd: outside_dir,
+        ..context_with_confirmation(&base_ctx, "approve 2 policies\n")
+    };
+    let mut out = Vec::new();
+    run_with_context(Cli::try_parse_from(refresh_args)?, &ok_ctx, &mut out)?;
+    let out_text = String::from_utf8(out)?;
+    assert!(out_text.contains("policy_refresh_all: 2 pending across 2 project(s)"), "{out_text}");
+    assert!(out_text.contains("approved_policies: 2"), "{out_text}");
+
+    let mut again = Vec::new();
+    run_with_context(Cli::try_parse_from(refresh_args)?, &ok_ctx, &mut again)?;
+    let again_text = String::from_utf8(again)?;
+    assert!(again_text.contains("policy_refresh_all: up_to_date"), "{again_text}");
+    assert!(again_text.contains("pending: 0"), "{again_text}");
+    Ok(())
+}
+
+#[test]
+fn policy_detect_suggest_keys_intersects_source_and_vault_without_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let root = directory.path();
+    let context = test_context(&directory);
+    fs::write(root.join("package.json"), r#"{"scripts":{"dev":"next dev"}}"#)?;
+    fs::write(
+        root.join(".env"),
+        "DATABASE_URL=super-secret-db-pass\nSTRIPE_KEY=sk_live_secret_123\nUNUSED_LEGACY_VAR=unused-secret-val\n",
+    )?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("src/server.ts"),
+        "const db = process.env.DATABASE_URL;\nconst { STRIPE_KEY } = process.env;\nconst extra = process.env.MISSING_FROM_ENV;\n",
+    )?;
+    // Test files should not cause UNUSED_LEGACY_VAR to be suggested.
+    fs::write(root.join("src/server.test.ts"), "const x = process.env.UNUSED_LEGACY_VAR;\n")?;
+
+    let mut text_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "detect", "--suggest-keys"])?,
+        &context,
+        &mut text_out,
+    )?;
+    let text = String::from_utf8(text_out)?;
+    assert!(text.contains("referenced_keys (2): DATABASE_URL STRIPE_KEY"), "{text}");
+    assert!(text.contains("unreferenced_keys (1): UNUSED_LEGACY_VAR"), "{text}");
+    assert!(text.contains("code_only_keys (1): MISSING_FROM_ENV"), "{text}");
+    assert!(text.contains("locket policy require dev DATABASE_URL STRIPE_KEY"), "{text}");
+    assert!(!text.contains("super-secret-db-pass"), "{text}");
+    assert!(!text.contains("sk_live_secret_123"), "{text}");
+    assert!(!text.contains("unused-secret-val"), "{text}");
+
+    let mut json_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "detect", "--suggest-keys", "--json"])?,
+        &context,
+        &mut json_out,
+    )?;
+    let json_text = String::from_utf8(json_out)?;
+    let parsed: serde_json::Value = serde_json::from_str(&json_text)?;
+    assert_eq!(
+        parsed["key_suggestions"]["referenced_keys"],
+        serde_json::json!(["DATABASE_URL", "STRIPE_KEY"])
+    );
+    assert_eq!(
+        parsed["key_suggestions"]["unreferenced_keys"],
+        serde_json::json!(["UNUSED_LEGACY_VAR"])
+    );
+    assert_eq!(
+        parsed["key_suggestions"]["code_only_keys"],
+        serde_json::json!(["MISSING_FROM_ENV"])
+    );
+    assert!(!json_text.contains("super-secret-db-pass"), "{json_text}");
+    Ok(())
+}
