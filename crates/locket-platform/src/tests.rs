@@ -161,6 +161,41 @@ fn keyring_account_is_project_scoped() {
     assert_eq!(master_key_account(PROJECT_ID), "master:lk_proj_test");
 }
 
+#[test]
+fn keyring_interaction_errors_map_to_actionable_variant() {
+    use super::storage::master_key::{
+        is_keyring_interaction_error, map_keyring_get_error_with_mode, map_keyring_write_error,
+    };
+
+    assert!(is_keyring_interaction_error(
+        "Platform secure storage failure: User interaction is not allowed. (-25308)",
+        false
+    ));
+    assert!(is_keyring_interaction_error(
+        "Platform secure storage failure: The user name or passphrase you entered is not correct.",
+        true
+    ));
+    assert!(!is_keyring_interaction_error(
+        "Platform secure storage failure: The user name or passphrase you entered is not correct.",
+        false
+    ));
+
+    let err = keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other(
+        "The user name or passphrase you entered is not correct.",
+    )));
+    assert!(matches!(
+        map_keyring_get_error_with_mode(err, true),
+        PlatformError::KeyringInteractionRequired
+    ));
+    let write_err = keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other(
+        "User interaction is not allowed (-25308)",
+    )));
+    assert!(matches!(
+        map_keyring_write_error(write_err, false),
+        PlatformError::KeyringInteractionRequired
+    ));
+}
+
 // Regression: keyring v3 ships with all OS backends behind cargo features.
 // If `locket-platform` forgets to enable the per-OS feature, the crate
 // silently falls back to a stub that returns Ok from `set_password` but

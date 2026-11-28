@@ -9,6 +9,11 @@ pub enum PlatformError {
     /// OS keyring returned an error.
     #[error(transparent)]
     Keyring(#[from] keyring_core::Error),
+    /// OS keychain requires interactive user approval (e.g., `LOCKET_NO_PROMPT` is set or keychain ACL dialog was blocked).
+    #[error(
+        "OS keychain requires interactive approval; run `locket unlock` from an interactive terminal or unlock in Locket Desktop"
+    )]
+    KeyringInteractionRequired,
     /// No master key exists for the requested project.
     #[error("master key not found")]
     MasterKeyNotFound,

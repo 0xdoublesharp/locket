@@ -1144,9 +1144,10 @@ fn verify_import_vault_unlock(
 
 fn import_verification_key_error(error: CliError) -> CliError {
     match error {
-        CliError::Platform(locket_platform::PlatformError::MasterKeyNotFound) => {
-            import_verification_unlock_required()
-        }
+        CliError::Platform(
+            locket_platform::PlatformError::MasterKeyNotFound
+            | locket_platform::PlatformError::KeyringInteractionRequired,
+        ) => import_verification_unlock_required(),
         _ => error,
     }
 }

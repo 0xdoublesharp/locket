@@ -52,41 +52,38 @@ impl MasterKeyStore for KeyringMasterKeyStore {
         project_id: &str,
         master_key: &KeyBytes,
     ) -> Result<(), PlatformError> {
+        let prompts_disabled = crate::keyring_prompts_disabled();
         let write = || {
             let entry = master_key_entry(project_id)?;
-            entry.set_password(&encode_key(master_key)).map_err(PlatformError::Keyring)
+            entry
+                .set_password(&encode_key(master_key))
+                .map_err(|err| map_keyring_write_error(err, prompts_disabled))
         };
-        if crate::keyring_prompts_disabled() {
-            crate::without_keyring_user_interaction(write)
-        } else {
-            write()
-        }
+        if prompts_disabled { crate::without_keyring_user_interaction(write) } else { write() }
     }
 
     fn load_master_key(&self, project_id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        let prompts_disabled = crate::keyring_prompts_disabled();
         let read = || {
             let entry = master_key_entry(project_id)?;
-            let encoded = Zeroizing::new(entry.get_secret().map_err(map_keyring_get_error)?);
+            let encoded = Zeroizing::new(
+                entry
+                    .get_secret()
+                    .map_err(|err| map_keyring_get_error_with_mode(err, prompts_disabled))?,
+            );
             drop(entry);
             decode_key(&encoded)
         };
-        if crate::keyring_prompts_disabled() {
-            crate::without_keyring_user_interaction(read)
-        } else {
-            read()
-        }
+        if prompts_disabled { crate::without_keyring_user_interaction(read) } else { read() }
     }
 
     fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
+        let prompts_disabled = crate::keyring_prompts_disabled();
         let delete = || {
             let entry = master_key_entry(project_id)?;
-            entry.delete_credential().map_err(PlatformError::Keyring)
+            entry.delete_credential().map_err(|err| map_keyring_write_error(err, prompts_disabled))
         };
-        if crate::keyring_prompts_disabled() {
-            crate::without_keyring_user_interaction(delete)
-        } else {
-            delete()
-        }
+        if prompts_disabled { crate::without_keyring_user_interaction(delete) } else { delete() }
     }
 }
 
@@ -266,9 +263,43 @@ pub fn decode_key(encoded: &[u8]) -> Result<Zeroizing<KeyBytes>, PlatformError> 
     Ok(key)
 }
 
-pub fn map_keyring_get_error(error: keyring_core::Error) -> PlatformError {
+pub fn is_keyring_interaction_error(message: &str, prompts_disabled: bool) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("interaction is not allowed")
+        || lower.contains("interaction not allowed")
+        || lower.contains("user canceled")
+        || lower.contains("user cancelled")
+        || lower.contains("-25308")
+        || lower.contains("-128")
+        || (prompts_disabled
+            && (lower.contains("user name or passphrase")
+                || lower.contains("not correct")
+                || lower.contains("-25293")
+                || lower.contains("authorization")
+                || lower.contains("keychain")
+                || lower.contains("locked")))
+}
+
+pub fn map_keyring_get_error_with_mode(
+    error: keyring_core::Error,
+    prompts_disabled: bool,
+) -> PlatformError {
     match error {
         keyring_core::Error::NoEntry => PlatformError::MasterKeyNotFound,
+        other if is_keyring_interaction_error(&other.to_string(), prompts_disabled) => {
+            PlatformError::KeyringInteractionRequired
+        }
         other => PlatformError::Keyring(other),
+    }
+}
+
+pub fn map_keyring_write_error(
+    error: keyring_core::Error,
+    prompts_disabled: bool,
+) -> PlatformError {
+    if is_keyring_interaction_error(&error.to_string(), prompts_disabled) {
+        PlatformError::KeyringInteractionRequired
+    } else {
+        PlatformError::Keyring(error)
     }
 }

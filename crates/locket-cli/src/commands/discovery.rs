@@ -226,14 +226,20 @@ pub fn write_json_result(
 }
 
 pub fn error_json(error: &CliError) -> Value {
-    let message = if matches!(error, CliError::Typed { .. }) {
-        error.to_string()
-    } else {
-        "vault operation failed".to_owned()
-    };
-    let code = match error {
-        CliError::Typed { kind, .. } => format!("{kind:?}"),
-        _ => "VaultOperationFailed".to_owned(),
+    let (code, message) = match error {
+        CliError::Typed { kind, .. } => (format!("{kind:?}"), error.to_string()),
+        CliError::Platform(locket_platform::PlatformError::KeyringInteractionRequired) => {
+            ("UnlockRequired".to_owned(), error.to_string())
+        }
+        CliError::Platform(locket_platform::PlatformError::MasterKeyNotFound) => (
+            "UnlockRequired".to_owned(),
+            "master key not found; run `locket unlock` from an interactive terminal or unlock in Locket Desktop".to_owned(),
+        ),
+        CliError::Platform(
+            locket_platform::PlatformError::LocalUserVerificationFailed
+            | locket_platform::PlatformError::LocalUserVerificationUnavailable,
+        ) => ("UserVerificationFailed".to_owned(), error.to_string()),
+        _ => ("VaultOperationFailed".to_owned(), "vault operation failed".to_owned()),
     };
     json!({ "error": { "code": code, "message": message, "exit_code": error.exit_code() } })
 }

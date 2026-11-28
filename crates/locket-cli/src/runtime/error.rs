@@ -48,6 +48,7 @@ const fn crypto_error_exit_code(error: locket_crypto::CryptoError) -> u8 {
 const fn platform_error_exit_code(error: &locket_platform::PlatformError) -> u8 {
     match error {
         locket_platform::PlatformError::MasterKeyNotFound
+        | locket_platform::PlatformError::KeyringInteractionRequired
         | locket_platform::PlatformError::InvalidPassphrase
         | locket_platform::PlatformError::DevicePrivateKeyNotFound => {
             LocketError::UnlockRequired.exit_code()

@@ -85,6 +85,24 @@ pub fn load_master_key(
         Ok(master_key) => (master_key, MasterKeySource::OsKeyStore),
         Err(primary_error) => {
             if !context.passphrase_store.contains_project(project_id)? {
+                if matches!(
+                    primary_error,
+                    locket_platform::PlatformError::KeyringInteractionRequired
+                ) {
+                    let store = Store::open_read_only(&context.store_path).ok();
+                    let selector = crate::commands::discovery::preferred_unlock_selector(
+                        store.as_ref(),
+                        project_id,
+                        None,
+                    );
+                    let quoted = crate::support::handoff::shell_quote(&selector);
+                    return Err(typed_cli_error(
+                        LocketError::UnlockRequired,
+                        format!(
+                            "OS keychain requires interactive approval for vault {selector}; run `locket unlock --project {quoted}` from an interactive terminal or unlock in Locket Desktop"
+                        ),
+                    ));
+                }
                 return Err(primary_error.into());
             }
             (load_fallback_master_key(context, project_id)?, MasterKeySource::PassphraseFallback)
@@ -235,9 +253,15 @@ pub fn load_profile_key_with_master(
     let record = store
         .get_key_by_scope(project_id, Some(profile_id), purpose.as_str())?
         .ok_or_else(|| {
+            let hint = store
+                .list_profiles(project_id)
+                .ok()
+                .and_then(|profiles| profiles.into_iter().find(|p| p.id == profile_id))
+                .map(|p| format!("; run `locket profile create {}` to repair it", p.name))
+                .unwrap_or_default();
             typed_cli_error(
                 LocketError::AuditIntegrityFailed,
-                format!("profile {} key is missing", purpose.as_str()),
+                format!("profile {} key is missing{hint}", purpose.as_str()),
             )
         })?;
     let wrapping_key = derive_wrapping_key_v1(
