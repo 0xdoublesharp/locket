@@ -162,7 +162,7 @@ Measured on `main` at `5c0448b4`, before WP7.
 - **`keychain migrate` dialog notice** can undercount by one when another binary created the root (re-read under the lock).
 - **Load path error.** Loading a vault that has a wrapped entry but no root returns `MasterKeyNotFound` rather than `RootWrappingKeyMissing`.
 - **`scripts/mutation-smoke.sh` under cargo-steward.** The proxy forces one shared `CARGO_TARGET_DIR` across `cargo mutants --jobs N`, which makes parallel runs invalid. Run cargo-mutants with the real cargo and no target-dir override.
-- **Default profile named `prod`/`staging`** becomes ready on names alone. Fix at integration: check the default profile first (flagged by the Lean, L6 and model lanes).
+- **Default profile named `prod`/`staging`** (fixed in 0.3.21). It used to become ready on names alone. `profile_runnable_locally` now checks the default profile first, so its files are ready only through a verified run (flagged by the Lean, L6 and model lanes; pinned by `FleetReadiness` and the `status.rs` tables).
 - **Windows** wrapped-key file path moved from Local to Roaming app data with no migration. Windows clippy lint at `locket-platform/src/lib.rs:176`.
 - **Plain `locket run`** still decrypts values locally (only verification runs are agent-first). `policy setup --fleet` / `policy refresh --all` approval reads the Keychain from the CLI.
 - **Pre-existing flaky test** `mutation_killers::egress_requires_kernel_containment_unless_explicitly_disabled` (about 1 in 10 hits its 10 s deadline). It may perform a real Keychain lookup.

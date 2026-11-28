@@ -56,20 +56,21 @@ case "$scan_status" in
     *) die "could not scan Lean sources" ;;
 esac
 
+# Checks a model against its own configuration, or against the named one.
 check_model() {
-    local model=$1
-    local log="$work/$model.log"
+    local model=$1 config=${2:-$1}
+    local log="$work/$config.log"
     local workers=${COMPUTE_JOBS:-2}
-    printf 'Checking %s with TLC\n' "$model"
-    cp -- "$root/formal/tla/$model.tla" "$root/formal/tla/$model.cfg" "$work/"
+    printf 'Checking %s with TLC\n' "$config"
+    cp -- "$root/formal/tla/$model.tla" "$root/formal/tla/$config.cfg" "$work/"
     if ! (
         cd -- "$work"
         "$java_bin" -Xmx512m -XX:+UseParallelGC -Djava.io.tmpdir="$work" \
-            -cp "$jar" tlc2.TLC -deadlock -workers "$workers" -metadir "$work/$model-states" \
-            -config "$model.cfg" "$model.tla"
+            -cp "$jar" tlc2.TLC -deadlock -workers "$workers" -metadir "$work/$config-states" \
+            -config "$config.cfg" "$model.tla"
     ) >"$log" 2>&1; then
         cat -- "$log" >&2
-        die "$model failed"
+        die "$config failed"
     fi
     local counts
     counts=$(awk '/^[0-9]+ states generated, .*distinct states found, 0 states left on queue/ {
@@ -77,11 +78,11 @@ check_model() {
     }' "$log")
     if [[ -z "$counts" ]] || ! grep -Fq 'No error has been found' "$log"; then
         cat -- "$log" >&2
-        die "$model did not report an exhaustive pass"
+        die "$config did not report an exhaustive pass"
     fi
     if grep -Eiq '(^|[[:space:]])warning:' "$log"; then
         cat -- "$log" >&2
-        die "$model emitted a TLC warning"
+        die "$config emitted a TLC warning"
     fi
     printf '  %s states, 0 errors, 0 warnings\n' "$counts"
 }
@@ -128,6 +129,8 @@ check_model MasterKeyWrapping
 check_violation MasterKeyWrapping MasterKeyWrappingUnlocked KeyRecoverable
 check_model RunSupervision
 check_model FleetBatch
+# A source change or unlink failure after the ENV_ARCHIVE row is rolled back.
+check_model FleetBatch FleetBatchArchiveRow
 check_violation RunSupervision RunSupervisionNoCatch ExactlyOneRow
 check_violation RunSupervision RunSupervisionGracefulRace EarlyInterruptNeverVerified
 
@@ -140,4 +143,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all fifteen TLC models, three negative canaries, and all sixteen Lean modules.\n'
+printf 'Formal checks passed for all sixteen TLC model configurations, three negative canaries, and all sixteen Lean modules.\n'

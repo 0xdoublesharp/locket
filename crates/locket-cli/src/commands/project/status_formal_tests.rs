@@ -79,7 +79,7 @@ fn profile_runnable_locally_matches_lean_vector() -> Result<(), String> {
             }
         }
     }
-    assert_eq!(pack_hex(&bits, 1)?, "dd000055");
+    assert_eq!(pack_hex(&bits, 1)?, "dd300055");
     Ok(())
 }
 

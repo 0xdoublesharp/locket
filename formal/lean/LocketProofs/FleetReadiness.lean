@@ -114,8 +114,8 @@ def isDeployedName (name : ProfileName) : Bool :=
 
 /-- Mirrors `profile_runnable_locally`. -/
 def profileRunnableLocally (profile defaultProfile : ProfileName) (runAttempts : Nat) : Bool :=
-  if isDeployedName profile then false
-  else if eqIgnoreAsciiCase profile defaultProfile then true
+  if eqIgnoreAsciiCase profile defaultProfile then true
+  else if isDeployedName profile then false
   else decide (0 < runAttempts)
 
 theorem isDeployedName_congr (a b : ProfileName) (same : eqIgnoreAsciiCase a b = true) :
@@ -165,25 +165,26 @@ theorem ready_file_complete (defaultProfile : ProfileName) (runs : ProfileName �
   unfold FleetEnvFile.complete classifyEnvFile at h
   cases nd : obs.isNonDotenv <;> cases ex : obs.targetExists <;> simp_all
 
-/-- A file targeting the default profile becomes ready only through a verified run, unless
-the default profile itself has a deployed name (`prod`, `production`, `staging`, `stage`),
-where the deployed-name rule wins. -/
+/-- A file targeting the default profile becomes ready only through a verified run, whatever
+the default profile is named: the default profile is what `locket run` uses, so it is always
+runnable locally, even when it is named `prod`, `production`, `staging`, or `stage`. -/
 theorem default_profile_ready_only_by_verified_run (defaultProfile : ProfileName)
     (runs : ProfileName → RunCounts) (obs : EnvFileObs)
     (targetsDefault : eqIgnoreAsciiCase obs.targetProfile defaultProfile = true)
-    (defaultNotDeployed : isDeployedName defaultProfile = false)
     (ready : ReadyBy) (isReady : fileReady defaultProfile runs obs = some ready) :
     ready = .verifiedRun := by
   apply runnable_file_ready_only_by_verified_run _ _ ready isReady
-  have notDeployed : isDeployedName obs.targetProfile = false := by
-    rw [isDeployedName_congr _ _ targetsDefault]; exact defaultNotDeployed
-  simp [classifyEnvFile, profileRunnableLocally, notDeployed, targetsDefault]
+  simp [classifyEnvFile, profileRunnableLocally, targetsDefault]
 
-/-- The deployed-name hypothesis above is needed: with default profile `prod`, a complete
-`.env` with no runs is ready by key names alone. -/
-theorem deployed_default_profile_ready_by_names :
-    fileReady "prod".toList (fun _ => ⟨0, 0⟩) ⟨false, "prod".toList, true, some 0⟩ =
-      some .namesMatch := by
+/-- With default profile `prod`, a complete `.env` is not ready with no runs and is ready by a
+verified run once one passes. The same file is ready by key names when `prod` is not the
+default profile. -/
+theorem deployed_named_default_profile_ready_only_by_verified_run :
+    fileReady "prod".toList (fun _ => ⟨0, 0⟩) ⟨false, "prod".toList, true, some 0⟩ = none ∧
+      fileReady "prod".toList (fun _ => ⟨1, 1⟩) ⟨false, "prod".toList, true, some 0⟩ =
+        some .verifiedRun ∧
+      fileReady "dev".toList (fun _ => ⟨0, 0⟩) ⟨false, "prod".toList, true, some 0⟩ =
+        some .namesMatch := by
   decide +kernel
 
 /-- Readiness of a file depends only on its own target profile's run counts. -/
@@ -361,7 +362,7 @@ def profileRunnableVector : Nat :=
 theorem fileReadyByVector_value : fileReadyByVector = 0x008500000000000000000000 := by
   decide +kernel
 
-theorem profileRunnableVector_value : profileRunnableVector = 0xdd000055 := by
+theorem profileRunnableVector_value : profileRunnableVector = 0xdd300055 := by
   decide +kernel
 
 end LocketProofs.FleetReadiness

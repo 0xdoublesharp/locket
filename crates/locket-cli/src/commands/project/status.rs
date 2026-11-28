@@ -629,13 +629,14 @@ fn count_policy_runs_by_profile(
     counts
 }
 
-/// A profile is runnable locally unless it is named like a deployed
-/// environment, or it is a non-default profile no policy has ever run under.
+/// The default profile is what `locket run` uses, so it is always runnable
+/// locally, whatever its name. Any other profile is runnable unless it is named
+/// like a deployed environment or no policy has ever run under it.
 fn profile_runnable_locally(profile: &str, default_profile: &str, run_attempts: usize) -> bool {
-    if NON_RUNNABLE_PROFILE_NAMES.iter().any(|name| profile.eq_ignore_ascii_case(name)) {
-        false
-    } else if profile.eq_ignore_ascii_case(default_profile) {
+    if profile.eq_ignore_ascii_case(default_profile) {
         true
+    } else if NON_RUNNABLE_PROFILE_NAMES.iter().any(|name| profile.eq_ignore_ascii_case(name)) {
+        false
     } else {
         run_attempts > 0
     }
@@ -1519,7 +1520,8 @@ mod tests {
     enum ProfileKind {
         /// The project's default profile, always runnable locally.
         Default,
-        /// Named like a deployed environment, never runnable locally.
+        /// Named like a deployed environment, never runnable locally unless it
+        /// is the default profile.
         ProdLike,
         /// Any other profile: runnable once a policy has run under it.
         Other,
@@ -1642,11 +1644,15 @@ mod tests {
                 );
             }
         }
-        // Every deployed-environment name is covered, in any case.
+        // Every deployed-environment name is covered, in any case, and is
+        // runnable when it is itself the default profile.
         for name in NON_RUNNABLE_PROFILE_NAMES {
             for variant in [(*name).to_owned(), name.to_ascii_uppercase()] {
                 assert!(!profile_runnable_locally(&variant, DEFAULT_PROFILE, 0), "{variant}");
                 assert!(!profile_runnable_locally(&variant, DEFAULT_PROFILE, 9), "{variant}");
+                for attempts in [0, 9] {
+                    assert!(profile_runnable_locally(&variant, name, attempts), "{variant}");
+                }
             }
         }
         // A deployed-environment substring is not a deployed-environment name.
@@ -1725,28 +1731,33 @@ mod tests {
         }
     }
 
-    /// Pins current behaviour: a default profile named like a deployed
-    /// environment is treated as deployed, so its files become ready on a
-    /// key-name match without any run. This contradicts "a default-profile file
-    /// is ready only through a verified run"; it is reported, not fixed here.
+    /// A default profile named like a deployed environment is still the
+    /// profile `locket run` uses, so its files become ready only through a
+    /// verified run, never on a key-name match alone.
     #[test]
-    fn default_profile_named_like_a_deployment_is_ready_by_names_today() {
-        for default in ["prod", "staging"] {
-            assert!(!profile_runnable_locally(default, default, 0), "{default}");
-            assert!(!profile_runnable_locally(default, default, 4), "{default}");
-            let file = FleetEnvFile {
-                rel_path: ".env".to_owned(),
-                target_profile: default.to_owned(),
-                target_profile_missing: false,
-                target_profile_verified_runs: 0,
-                runnable_locally: profile_runnable_locally(default, default, 0),
-                world_or_group_readable_mode: None,
-                missing_keys_in_profile: Some(0),
-                is_non_dotenv: false,
-                template_like: false,
-                ready_by: None,
-            };
-            assert_eq!(file_ready_by(&file).map(ReadyBy::as_str), Some("names_match"), "{default}");
+    fn default_profile_named_like_a_deployment_is_ready_only_by_a_verified_run() {
+        for default in ["prod", "Production", "staging", "STAGE"] {
+            for attempts in [0, 4] {
+                assert!(profile_runnable_locally(default, default, attempts), "{default}");
+            }
+            // The same name is still deployed when it is not the default.
+            assert!(!profile_runnable_locally(default, DEFAULT_PROFILE, 4), "{default}");
+            for verified in [0, 1] {
+                let file = FleetEnvFile {
+                    rel_path: ".env".to_owned(),
+                    target_profile: default.to_owned(),
+                    target_profile_missing: false,
+                    target_profile_verified_runs: verified,
+                    runnable_locally: profile_runnable_locally(default, default, verified),
+                    world_or_group_readable_mode: None,
+                    missing_keys_in_profile: Some(0),
+                    is_non_dotenv: false,
+                    template_like: false,
+                    ready_by: None,
+                };
+                let expected = (verified > 0).then_some("verified_run");
+                assert_eq!(file_ready_by(&file).map(ReadyBy::as_str), expected, "{default}");
+            }
         }
     }
 }
