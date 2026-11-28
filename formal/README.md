@@ -384,6 +384,20 @@ for the same rollback guarantee.
   [Run executor](../crates/locket-cli/src/commands/exec/run.rs),
   [signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs),
   and [run audit](../crates/locket-cli/src/commands/exec/run_audit.rs)
+- **Archive value check under source precedence (fixed).** `KeyOutcome` in
+  `MigrationSafety` assumes a name that already has a value takes the skipped
+  path and is compared with the value runtime serves. The Rust did not match:
+  both import paths treated a name as existing only when the import source had
+  a row, and the agent compared against that row before the effective value.
+  A `machine-local` value shadowing `user-local`, or a lone `machine-local` or
+  `team-managed` row, let a stale `.env` value verify, or be imported as a
+  shadowed `user-local` row and archived. Both paths now skip any name that
+  `Store::resolve_effective_secret` resolves (local rows by
+  `source_precedence`, or an outranking `@shared` link) and compare against
+  that value, so the model's assumption holds without a model change.
+  [Dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs),
+  [agent import](../crates/locket-agent/src/handlers/mutations.rs), and
+  [effective resolver](../crates/locket-store/src/secret/links.rs)
 - **Default profile with a deployed name (fixed).** `profile_runnable_locally`
   checked the deployed names (`prod`, `production`, `staging`, `stage`) before
   the default profile, so a project whose default profile was named `prod` had
