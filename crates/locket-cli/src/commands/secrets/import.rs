@@ -143,7 +143,7 @@ pub fn import_selected_command(
         if selection.verify_policy.is_some() && !(1..=600).contains(&selection.verify_timeout) {
             Err(metadata_invalid_error("--verify-timeout must be between 1 and 600 seconds"))
         } else {
-            import_cli(context, output, args, selection)
+            import_cli(context, output, args, selection, None)
         };
     let (report, archive_error) = match result {
         Ok(result) => result,
@@ -176,19 +176,26 @@ pub struct ArchiveImportOutcome {
     pub archive_error: Option<String>,
 }
 
+/// A check run immediately before an archive moves the source (before its
+/// `PENDING` row). `Some(reason)` keeps the file in place as a blocked archive.
+pub type PreMoveGate<'a> = &'a dyn Fn(&Store) -> Option<String>;
+
 /// Runs `locket import <file> --profile <profile> --archive <dir>
 /// --archive-if-matching [--archive-without-verify]` through the same code
-/// path as the command, from `context.cwd`, without prompting.
+/// path as the command, from `context.cwd`, without prompting. `pre_move`
+/// re-checks the caller's own conditions right before the move.
 pub fn import_and_archive_if_matching(
     context: &RuntimeContext,
     file: &Path,
     profile: &str,
     archive_dir: &Path,
     archive_without_verify: bool,
+    pre_move: PreMoveGate<'_>,
 ) -> Result<ArchiveImportOutcome, CliError> {
     let (args, selection) =
         archive_if_matching_args(file, profile, archive_dir, archive_without_verify);
-    let (report, archive_error) = import_cli(context, &mut io::sink(), &args, &selection)?;
+    let (report, archive_error) =
+        import_cli(context, &mut io::sink(), &args, &selection, Some(pre_move))?;
     Ok(ArchiveImportOutcome {
         delete_env: report.delete_env,
         archived_to: report.archived_to,
@@ -483,6 +490,7 @@ fn import_cli(
     output: &mut impl Write,
     args: &ImportArgs,
     selection: &ImportSelectionArgs,
+    pre_move: Option<PreMoveGate<'_>>,
 ) -> Result<(ImportReport, Option<CliError>), CliError> {
     let resolved = require_import_project(context, selection)?;
     let mut store =
@@ -572,6 +580,7 @@ fn import_cli(
                     .as_deref()
                     .map(|name| (name, verification_limit(selection))),
                 selection.archive_without_verify,
+                pre_move,
             )
             .err()
         });
@@ -999,6 +1008,7 @@ fn finalize_archive_action(
     root: Option<&Path>,
     verify_policy: Option<(&str, ChildLimit)>,
     archive_without_verify: bool,
+    pre_move: Option<PreMoveGate<'_>>,
 ) -> Result<(), CliError> {
     report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
         root,
@@ -1083,6 +1093,11 @@ fn finalize_archive_action(
                 return Err(error);
             }
         }
+    }
+    // The caller's conditions, re-checked now rather than when it planned.
+    if let Some(reason) = pre_move.and_then(|gate| gate(store)) {
+        report.archive_blocked_reason = Some(reason);
+        return Ok(());
     }
     // An archive is two ENV_ARCHIVE rows sharing one operation id. The rows'
     // writer is acquired first, then a PENDING row is appended before

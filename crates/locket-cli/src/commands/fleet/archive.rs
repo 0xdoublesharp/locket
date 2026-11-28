@@ -13,7 +13,7 @@ use super::{
     confirm_phrase, interactive, plural, project_context, row_root, select_project_ids, select_rows,
 };
 use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
-use crate::commands::project::status::ReadyBy;
+use crate::commands::project::status::{FleetEnvFile, ReadyBy, fleet_env_file};
 use crate::commands::secrets::import::{
     archive_consumer_warnings, archive_if_matching_grant_requests, archive_name_fragment,
     import_and_archive_if_matching,
@@ -145,19 +145,7 @@ pub fn plan_fleet_archive(
                 file: file.rel_path.clone(),
                 reason,
             };
-            let included = file.ready_by.is_some() || skip_unverified;
-            if !included {
-                plan.skipped.push(skip("not ready; run `locket fleet verify`".to_owned()));
-            } else if file.is_non_dotenv {
-                plan.skipped.push(skip("not a dotenv file".to_owned()));
-            } else if file.target_profile_missing {
-                plan.skipped.push(skip(format!(
-                    "profile '{}' does not exist; create it first",
-                    file.target_profile
-                )));
-            } else if file.missing_keys_in_profile.is_none() {
-                plan.skipped.push(skip("its key names could not be read".to_owned()));
-            } else if let Some(reason) = consumer_skip_reason(&root, &file.rel_path) {
+            if let Some(reason) = file_skip_reason(&root, file, skip_unverified) {
                 plan.skipped.push(skip(reason));
             } else {
                 plan.targets.push(ArchiveTarget {
@@ -176,6 +164,41 @@ pub fn plan_fleet_archive(
         }
     }
     Ok(plan)
+}
+
+/// Why `file` stays, or `None` when it may be archived. `include_unverified`
+/// admits a file without readiness evidence (`--without-verify`). The plan
+/// and the re-check right before each move both decide with this.
+fn file_skip_reason(root: &Path, file: &FleetEnvFile, include_unverified: bool) -> Option<String> {
+    if file.ready_by.is_none() && !include_unverified {
+        Some("not ready; run `locket fleet verify`".to_owned())
+    } else if file.is_non_dotenv {
+        Some("not a dotenv file".to_owned())
+    } else if file.target_profile_missing {
+        Some(format!("profile '{}' does not exist; create it first", file.target_profile))
+    } else if file.missing_keys_in_profile.is_none() {
+        Some("its key names could not be read".to_owned())
+    } else {
+        consumer_skip_reason(root, &file.rel_path)
+    }
+}
+
+/// Re-checks `target` against the store and the file system as they are now,
+/// right before its move: the plan was made before the confirmation and the
+/// import, and readiness or a consumer may have changed since. A file planned
+/// on a verified run must still have one.
+fn apply_skip_reason(store: &locket_store::Store, target: &ArchiveTarget) -> Option<String> {
+    let reason = match fleet_env_file(store, &target.project_id, &target.file) {
+        Err(error) => format!("its readiness could not be re-checked ({error})"),
+        Ok(None) => "it is no longer a live env file of the project".to_owned(),
+        Ok(Some(file)) if file.target_profile != target.profile => {
+            format!("its target profile is now '{}'", file.target_profile)
+        }
+        Ok(Some(file)) => {
+            file_skip_reason(Path::new(&target.root), &file, target.archive_without_verify)?
+        }
+    };
+    Some(format!("{reason} (re-checked before the move)"))
 }
 
 /// Why a file stays because a Makefile, Compose file, script, or loader may
@@ -356,6 +379,7 @@ fn archive_one(context: &RuntimeContext, target: &ArchiveTarget) -> ArchiveResul
         &target.profile,
         &destination,
         target.archive_without_verify,
+        &|store| apply_skip_reason(store, target),
     ) {
         Ok(outcome) if outcome.delete_env == "archived" => ArchiveResult {
             imported: outcome.imported,

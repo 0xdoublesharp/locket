@@ -460,6 +460,9 @@ fn collect_fleet_summary(
 struct ProjectPolicyInfo {
     policies_total: usize,
     pending_policies: Vec<String>,
+    /// Each command of the live `locket.toml` whose approved index matches it,
+    /// with its source digest: the only revisions a run can verify.
+    approved_digests: std::collections::BTreeMap<String, String>,
     ignore_files: Vec<String>,
     has_import_table: bool,
 }
@@ -472,6 +475,7 @@ fn inspect_project_policies(
     let toml_path = resolved.root.join(LOCKET_TOML);
     let mut policies_total = 0_usize;
     let mut pending_policies = Vec::new();
+    let mut approved_digests = std::collections::BTreeMap::new();
     let mut ignore_files = Vec::new();
     let mut has_import_table = false;
     if let Ok(raw) = crate::commands::policy::read_locket_toml(&toml_path)
@@ -481,23 +485,50 @@ fn inspect_project_policies(
         policies_total = parsed.commands.len();
         ignore_files = parsed.ignore_import_files;
         for name in parsed.commands.keys() {
-            let approved = locket_core::policy::policy_source_digest(&raw, name)
-                .ok()
-                .and_then(|digest| {
-                    store.get_command_policy_index(project_id, name).ok().flatten().map(|idx| {
-                        crate::commands::policy::policy_index_matches_source(
-                            &idx, resolved, &raw, name, &digest,
-                        )
-                        .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if !approved {
-                pending_policies.push(name.clone());
+            let approved = locket_core::policy::policy_source_digest(&raw, name).ok().filter(
+                |digest| {
+                    store.get_command_policy_index(project_id, name).ok().flatten().is_some_and(
+                        |idx| {
+                            crate::commands::policy::policy_index_matches_source(
+                                &idx, resolved, &raw, name, digest,
+                            )
+                            .unwrap_or(false)
+                        },
+                    )
+                },
+            );
+            match approved {
+                Some(digest) => {
+                    approved_digests.insert(name.clone(), digest);
+                }
+                None => pending_policies.push(name.clone()),
             }
         }
     }
-    ProjectPolicyInfo { policies_total, pending_policies, ignore_files, has_import_table }
+    ProjectPolicyInfo {
+        policies_total,
+        pending_policies,
+        approved_digests,
+        ignore_files,
+        has_import_table,
+    }
+}
+
+/// The live env file at `rel_path` of the project, as `status --fleet` sees
+/// it now. `None` when the project has no trusted root or the file is no
+/// longer a live env file.
+///
+/// # Errors
+///
+/// Fails when the store cannot be read.
+pub fn fleet_env_file(
+    store: &locket_store::Store,
+    project_id: &str,
+    rel_path: &str,
+) -> Result<Option<FleetEnvFile>, CliError> {
+    let Some(project) = store.get_project(project_id)? else { return Ok(None) };
+    let row = inspect_fleet_project(store, &project)?;
+    Ok(row.env_files_on_disk.into_iter().find(|file| file.rel_path == rel_path))
 }
 
 fn inspect_fleet_project(
@@ -505,7 +536,15 @@ fn inspect_fleet_project(
     project: &locket_store::ProjectRecord,
 ) -> Result<FleetProjectRow, CliError> {
     let profiles = store.list_profiles(&project.id)?;
-    let runs_by_profile_id = count_policy_runs_by_profile(store, &project.id);
+    let resolved = crate::commands::discovery::trusted_project_config(store, &project.id)?;
+    // A run verifies only a revision the live `locket.toml` still holds and
+    // that is approved, so no root or an unreadable file verifies nothing.
+    let policy_info = resolved
+        .as_ref()
+        .map(|resolved| inspect_project_policies(store, &project.id, resolved));
+    let approved_digests =
+        policy_info.as_ref().map(|info| info.approved_digests.clone()).unwrap_or_default();
+    let runs_by_profile_id = count_policy_runs_by_profile(store, &project.id, &approved_digests);
     let verified_runs: usize = runs_by_profile_id.values().map(|runs| runs.verified).sum();
     let mut active_secrets = 0_usize;
     let mut profile_infos = std::collections::BTreeMap::new();
@@ -538,8 +577,7 @@ fn inspect_fleet_project(
         }
     }
 
-    let resolved = crate::commands::discovery::trusted_project_config(store, &project.id)?;
-    let Some(resolved) = resolved else {
+    let (Some(resolved), Some(policy_info)) = (resolved, policy_info) else {
         let state = if broken_profiles.is_empty() { "missing_root" } else { "broken_profiles" };
         return Ok(FleetProjectRow {
             name: project.name.clone(),
@@ -558,8 +596,9 @@ fn inspect_fleet_project(
     };
 
     let default_profile = resolved.config.default_profile.as_str();
-    let ProjectPolicyInfo { policies_total, pending_policies, ignore_files, has_import_table } =
-        inspect_project_policies(store, &project.id, &resolved);
+    let ProjectPolicyInfo {
+        policies_total, pending_policies, ignore_files, has_import_table, ..
+    } = policy_info;
     let env_files_on_disk = list_live_env_files_recursive(
         &resolved.root,
         default_profile,
@@ -601,42 +640,53 @@ fn inspect_fleet_project(
 ///
 /// `RUN_POLICY` (`locket run`, `import --verify-policy`) and `EXEC` rows record
 /// the child's outcome and count as attempts. Only a `RUN_POLICY` `SUCCESS`
-/// whose recorded `policy_digest` is the policy's currently approved revision
-/// counts as verified, so a run of a policy that was since replaced and
-/// re-approved no longer counts. `EXEC` runs an arbitrary command with no
-/// policy or revision, so it shows the profile is runnable but never verifies
-/// it. `PREPARE_EXEC` is written when a grant is issued, before the child
-/// runs, so it says nothing about the outcome and is not counted.
+/// whose recorded `policy_digest` is the digest of the command as the live
+/// `locket.toml` holds it, and as it was approved (`approved_digests`), counts
+/// as verified. A run of a policy that was since edited, removed, or replaced
+/// and re-approved no longer counts, even before a refresh. `EXEC` runs an
+/// arbitrary command with no policy or revision, so it shows the profile is
+/// runnable but never verifies it. `PREPARE_EXEC` is written when a grant is
+/// issued, before the child runs, so it says nothing about the outcome and is
+/// not counted.
 fn count_policy_runs_by_profile(
     store: &locket_store::Store,
     project_id: &str,
+    approved_digests: &std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<String, ProfileRunCounts> {
-    let mut counts = std::collections::BTreeMap::new();
-    // A row without a digest, or a policy no longer approved, compares as
-    // NULL and is never verified.
+    let mut counts: std::collections::BTreeMap<String, ProfileRunCounts> =
+        std::collections::BTreeMap::new();
     let Ok(mut stmt) = store.connection().prepare(
-        "SELECT COALESCE(a.profile_id, ''), COUNT(*), \
-         COALESCE(SUM(CASE WHEN a.action = 'RUN_POLICY' AND a.status = 'SUCCESS' \
-           AND json_extract(a.metadata_json, '$.policy_digest') = \
-               json_extract(c.normalized_json, '$.source_digest') \
-           THEN 1 ELSE 0 END), 0) \
-         FROM audit_log a LEFT JOIN command_policies c \
-           ON c.project_id = a.project_id \
-          AND c.name = json_extract(a.metadata_json, '$.policy') \
-         WHERE a.project_id = ?1 AND a.action IN ('RUN_POLICY', 'EXEC') \
-         GROUP BY a.profile_id",
+        "SELECT COALESCE(profile_id, ''), action = 'RUN_POLICY' AND status = 'SUCCESS', \
+         json_extract(metadata_json, '$.policy'), \
+         json_extract(metadata_json, '$.policy_digest'), COUNT(*) \
+         FROM audit_log \
+         WHERE project_id = ?1 AND action IN ('RUN_POLICY', 'EXEC') \
+         GROUP BY 1, 2, 3, 4",
     ) else {
         return counts;
     };
     let Ok(rows) = stmt.query_map(rusqlite::params![project_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, Option<String>>(2).ok().flatten(),
+            row.get::<_, Option<String>>(3).ok().flatten(),
+            row.get::<_, i64>(4)?,
+        ))
     }) else {
         return counts;
     };
-    for (profile_id, attempts, verified) in rows.flatten() {
-        if let (Ok(attempts), Ok(verified)) = (usize::try_from(attempts), usize::try_from(verified))
-        {
-            counts.insert(profile_id, ProfileRunCounts { attempts, verified });
+    for (profile_id, succeeded, policy, digest, rows) in rows.flatten() {
+        let Ok(rows) = usize::try_from(rows) else { continue };
+        let verified = succeeded
+            && policy
+                .as_deref()
+                .and_then(|policy| approved_digests.get(policy))
+                .is_some_and(|approved| digest.as_deref() == Some(approved.as_str()));
+        let entry = counts.entry(profile_id).or_default();
+        entry.attempts += rows;
+        if verified {
+            entry.verified += rows;
         }
     }
     counts

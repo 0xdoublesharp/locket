@@ -15,7 +15,8 @@ Models the archive-readiness rules behind `locket status --fleet`, all in
 * `classifyEnvFile` mirrors how `classify_env_file` fills a `FleetEnvFile` from the file's
   resolved target profile and the per-profile run counts of `count_policy_runs_by_profile`
   (`RUN_POLICY`/`EXEC` rows grouped by `profile_id`; `verified` counts `RUN_POLICY` rows with
-  status `SUCCESS` whose `policy_digest` is the policy's currently approved revision).
+  status `SUCCESS` whose `policy_digest` is the digest of the command as the live `locket.toml`
+  holds it and as it was approved, so an edit or removal without a refresh stops counting).
   Target-profile resolution (`env_file_profile_hint`, custom suffixes) and the key-name count
   (`count_missing_env_keys`) are inputs.
 * `projectState` mirrors the state chain in `inspect_fleet_project`, including the

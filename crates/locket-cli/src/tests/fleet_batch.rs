@@ -1205,3 +1205,129 @@ fn archive_without_a_terminal_or_confirmation_moves_nothing() -> TestResult {
     }
     Ok(())
 }
+
+/// Answers one confirmation after running a hook, so the hook lands between
+/// the archive plan and its apply.
+struct HookReader {
+    answer: String,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for HookReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("HookReader").finish_non_exhaustive()
+    }
+}
+
+impl crate::runtime::prompts::ConfirmationReader for HookReader {
+    fn read_confirmation(&self, _prompt: &str) -> Result<String, crate::CliError> {
+        if let Some(hook) = self.hook.lock().ok().and_then(|mut hook| hook.take()) {
+            hook();
+        }
+        Ok(self.answer.clone())
+    }
+
+    fn is_interactive(&self) -> bool {
+        true
+    }
+}
+
+/// Runs `archive --fleet` and runs `hook` once the plan is printed, before
+/// anything moves.
+fn archive_with_hook(
+    fleet: &Fleet,
+    hook: impl FnOnce() + Send + 'static,
+) -> TestResult<(u8, String)> {
+    let archive_root = fleet.root().join("archive");
+    let reader = Arc::new(HookReader {
+        answer: "archive 1 file".to_owned(),
+        hook: Mutex::new(Some(Box::new(hook))),
+    });
+    let context = RuntimeContext { confirmation_reader: reader, ..fleet.base.clone() };
+    cli(&context, &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?])
+}
+
+/// Rewrites alpha's `[commands.test]` without approving the change.
+fn edit_test_command(locket_toml: &Path, remove: bool) -> TestResult {
+    let mut document: toml::Table = toml::from_str(&fs::read_to_string(locket_toml)?)?;
+    let commands =
+        document.get_mut("commands").and_then(toml::Value::as_table_mut).ok_or("commands")?;
+    if remove {
+        commands.remove("test");
+    } else {
+        let test = commands.get_mut("test").and_then(toml::Value::as_table_mut).ok_or("test")?;
+        test.insert("ttl".to_owned(), toml::Value::String("120s".to_owned()));
+    }
+    fs::write(locket_toml, toml::to_string(&document)?)?;
+    Ok(())
+}
+
+#[test]
+fn a_command_edited_or_removed_without_a_refresh_no_longer_verifies() -> TestResult {
+    for remove in [false, true] {
+        let fleet = Fleet::new()?;
+        let alpha = ready_project(&fleet, "alpha")?;
+        cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+        assert_eq!(verified_runs(&fleet, "alpha")?, 1);
+        assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+
+        edit_test_command(&alpha.cwd.join("locket.toml"), remove)?;
+        assert_eq!(verified_runs(&fleet, "alpha")?, 0, "remove={remove}");
+        assert_ne!(fleet.state("alpha")?, "ready_to_archive");
+        let status = fleet.status()?;
+        let files = status["projects"][0]["env_files_on_disk"].as_array().ok_or("files")?;
+        assert!(files.iter().all(|file| file["ready_by"].is_null()), "{status}");
+
+        let archive_root = fleet.root().join("archive");
+        let reader = ScriptedReader::new(&["archive 1 file"], true);
+        let (code, out) = cli(
+            &fleet.with_reader(&reader),
+            &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+        )?;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("stays: alpha/.env (not ready"), "{out}");
+        assert!(out.contains("archive_fleet: 0 files"), "{out}");
+        assert!(alpha.cwd.join(".env").is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_command_edited_between_plan_and_apply_keeps_the_file() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    let locket_toml = alpha.cwd.join("locket.toml");
+    let (code, out) = archive_with_hook(&fleet, move || {
+        let _ignored = edit_test_command(&locket_toml, false);
+    })?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archive_fleet: 1 file"), "{out}");
+    assert!(out.contains("alpha/.env: skipped: not ready"), "{out}");
+    assert!(out.contains("re-checked before the move"), "{out}");
+    assert!(out.contains("archived: 0, skipped: 1, failed: 0"), "{out}");
+    assert!(alpha.cwd.join(".env").is_file());
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_consumer_added_between_plan_and_apply_keeps_the_file() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    let makefile = alpha.cwd.join("Makefile");
+    let (code, out) = archive_with_hook(&fleet, move || {
+        let _ignored = fs::write(&makefile, format!("include .env\n{MAKEFILE}"));
+    })?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archive_fleet: 1 file"), "{out}");
+    assert!(out.contains("alpha/.env: skipped: archive warnings: "), "{out}");
+    assert!(out.contains("includes .env in Makefile"), "{out}");
+    assert!(out.contains("archived: 0, skipped: 1, failed: 0"), "{out}");
+    assert!(alpha.cwd.join(".env").is_file());
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    Ok(())
+}
