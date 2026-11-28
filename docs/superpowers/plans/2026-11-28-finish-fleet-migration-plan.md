@@ -120,7 +120,7 @@ The decision table above is answered beforehand. Expect about 15–20 minutes.
 4. `locket fleet verify --verify-for 20s`: tests, builds and dev servers run; stacks left running are listed at the end.
 5. `locket archive --fleet`: confirm once.
 
-Meanwhile, the [Migrate from .env to Locket](t3-thread://v2/25ece845-528b-47e1-bca9-e279e32d75d5/ae151525-9de6-4519-ae1c-3667f8588057) thread uses the live unlock for the two imports that need judgment: `hyper-rip-frontend .env.production --profile prod` (11 keys, which also tests WP5 live) and the ensemble staging profile (D5). It also applies the D4 and D5 ignores and creates the D4 projects, then re-runs `status --fleet` against the targets.
+Meanwhile, the "Migrate from .env to Locket" agent thread uses the live unlock for the two imports that need judgment: `hyper-rip-frontend .env.production --profile prod` (11 keys, which also tests WP5 live) and the ensemble staging profile (D5). It also applies the D4 and D5 ignores and creates the D4 projects, then re-runs `status --fleet` against the targets.
 
 Afterwards: `locket doctor --prune-legacy-keychain --dry-run`, then without `--dry-run`, then WP8.
 

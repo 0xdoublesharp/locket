@@ -835,7 +835,6 @@ fn classify_env_file(
         ready_by: None,
     };
     file.ready_by = file_ready_by(&file);
-    file.ready_by = file_ready_by(&file);
     file
 }
 
