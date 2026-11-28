@@ -319,11 +319,16 @@ fn archive_one(
             )),
             outcome.mismatched_names,
         ),
+        // The import ran but the archive step errored, such as a failed
+        // ENV_ARCHIVE row: a failure, not a deliberate skip.
+        Ok(outcome) if outcome.archive_error.is_some() => {
+            let reason = outcome.archive_error.unwrap_or_default();
+            result("failed", None, Some(format!("{reason}; file left in place")), Vec::new())
+        }
         Ok(outcome) => {
-            let reason =
-                outcome.archive_error.or(outcome.archive_blocked_reason).unwrap_or_else(|| {
-                    format!("archive did not run (delete_env={})", outcome.delete_env)
-                });
+            let reason = outcome.archive_blocked_reason.unwrap_or_else(|| {
+                format!("archive did not run (delete_env={})", outcome.delete_env)
+            });
             result("skipped", None, Some(format!("{reason}; file left in place")), Vec::new())
         }
         Err(error) => result("failed", None, Some(error.to_string()), Vec::new()),

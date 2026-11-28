@@ -84,12 +84,23 @@ impl PolicySetupPlan {
 }
 
 /// How `policy setup --fleet` ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SetupOutcome {
     /// Nothing needed a policy (or only the proposal was printed).
     NothingToDo,
-    /// This many policies were written and approved.
-    Approved(usize),
+    /// The confirmed projects were attempted one by one: `approved` policies
+    /// were written and approved, and the named projects failed.
+    Applied { approved: usize, failed: Vec<String> },
+}
+
+impl SetupOutcome {
+    /// `1` when any confirmed project could not be approved.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::NothingToDo => 0,
+            Self::Applied { failed, .. } => u8::from(!failed.is_empty()),
+        }
+    }
 }
 
 /// Builds the proposal without writing anything or reading secret values.
@@ -218,7 +229,16 @@ pub fn policy_setup_command(
     output: &mut impl Write,
     args: &PolicySetupArgs,
 ) -> Result<(), CliError> {
-    policy_setup_fleet(context, output, args).map(|_| ())
+    match policy_setup_fleet(context, output, args)? {
+        SetupOutcome::Applied { failed, .. } if !failed.is_empty() => {
+            Err(crate::metadata_invalid_error(format!(
+                "policy setup --fleet could not approve {}: {}",
+                plural(failed.len(), "project", "projects"),
+                failed.join(", ")
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Reviews the proposal, lets the user skip projects, and approves the rest
@@ -317,20 +337,37 @@ pub fn policy_setup_fleet(
             )));
         }
     }
-    locket_platform::with_cached_root_kek(|| -> Result<(), CliError> {
-        for project in &mut staged {
-            let new = new_policies(project.proposal);
-            stage_new_policies(&mut project.document, &new)?;
-            let names: Vec<String> = new.into_iter().map(|policy| policy.name).collect();
-            save_and_approve_policies(context, &project.resolved, &project.document, &names)?;
-            writeln!(output, "approved: {} ({})", project.proposal.project, names.join(", "))?;
-        }
-        Ok(())
-    })?;
-    writeln!(output, "approved_policies: {total}")?;
-    writeln!(output, "projects: {}", staged.len())?;
+    // Each confirmed project is saved on its own: a failure is reported and
+    // the rest of the batch still runs, like verify and archive.
+    let (approved, failed) =
+        locket_platform::with_cached_root_kek(|| -> Result<(usize, Vec<String>), CliError> {
+            let mut approved = 0;
+            let mut failed = Vec::new();
+            for project in &mut staged {
+                let new = new_policies(project.proposal);
+                let names: Vec<String> = new.iter().map(|policy| policy.name.clone()).collect();
+                let saved = stage_new_policies(&mut project.document, &new).and_then(|_| {
+                    save_and_approve_policies(context, &project.resolved, &project.document, &names)
+                });
+                let name = &project.proposal.project;
+                match saved {
+                    Ok(()) => {
+                        approved += names.len();
+                        writeln!(output, "approved: {name} ({})", names.join(", "))?;
+                    }
+                    Err(error) => {
+                        writeln!(output, "failed: {name}: {error}")?;
+                        failed.push(name.clone());
+                    }
+                }
+            }
+            Ok((approved, failed))
+        })?;
+    writeln!(output, "approved_policies: {approved}")?;
+    writeln!(output, "approved_projects: {}", staged.len() - failed.len())?;
+    writeln!(output, "failed_projects: {}", failed.len())?;
     writeln!(output, "metadata_only: yes")?;
-    Ok(SetupOutcome::Approved(total))
+    Ok(SetupOutcome::Applied { approved, failed })
 }
 
 fn write_project_review(

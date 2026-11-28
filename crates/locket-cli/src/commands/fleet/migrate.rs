@@ -88,7 +88,7 @@ fn run_step(
         }
         2 => {
             let setup = PolicySetupArgs { fleet: true, projects: Vec::new(), json: false };
-            policy_setup_fleet(context, output, &setup).map(|_| 0)
+            policy_setup_fleet(context, output, &setup).map(|outcome| outcome.exit_code())
         }
         3 => {
             let verify = FleetVerifyArgs {

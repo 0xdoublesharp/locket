@@ -835,16 +835,34 @@ fn finalize_archive_action(
             }
         }
     }
-    let archived = archive_env_source(path, file, &original, &directory, &prefix, &suffix)
+    // The move and its ENV_ARCHIVE row are all-or-nothing. The row's writer
+    // is acquired first, then the source is copied into the archive, then the
+    // row is appended, and only then is the source removed. A failed append
+    // deletes the copy and leaves the source in place, so a moved file never
+    // lacks its row.
+    let audit = EnvArchiveAudit::prepare(context, store, target, root).map_err(archive_failure)?;
+    let staged = stage_env_archive(path, file, &original, &directory, &prefix, &suffix)
         .map_err(archive_failure)?;
-    report.delete_env = "archived";
-    report.archived_to = Some(archived.display().to_string());
     let archive = EnvArchiveRecord {
         source_file: path.file_name().and_then(OsStr::to_str).unwrap_or(".env"),
         verified_policy: verified_policy_name.as_deref(),
         archive_without_verify,
     };
-    record_env_archive(context, store, target, root, &archive);
+    if let Err(error) = audit.record(context, store, target, &archive) {
+        let _ignored = fs::remove_file(&staged);
+        return Err(archive_failure(CliError::from(metadata_invalid_error(format!(
+            "the ENV_ARCHIVE audit row could not be written, so the file was not moved: {error}"
+        )))));
+    }
+    if let Err(error) = fs::remove_file(path) {
+        let _ignored = fs::remove_file(&staged);
+        return Err(archive_failure(CliError::from(metadata_invalid_error(format!(
+            "the ENV_ARCHIVE audit row was written but {} could not be removed and is still in place: {error}",
+            path.display()
+        )))));
+    }
+    report.delete_env = "archived";
+    report.archived_to = Some(staged.display().to_string());
     Ok(())
 }
 
@@ -854,83 +872,96 @@ struct EnvArchiveRecord<'a> {
     archive_without_verify: bool,
 }
 
-/// Writes the best-effort `ENV_ARCHIVE` audit row after a successful archive.
+/// Writer for the `ENV_ARCHIVE` row of one archive, acquired before the
+/// source is touched.
 ///
-/// When the agent holds the vault unlocked the agent builds and appends the
-/// row, so the OS keychain is never read. Otherwise the audit key is loaded
-/// locally as before. Failures never undo the completed archive.
-fn record_env_archive(
-    context: &RuntimeContext,
-    store: &mut Store,
-    target: &WriteTarget,
-    root: Option<&Path>,
-    archive: &EnvArchiveRecord<'_>,
-) {
-    if probe_agent_vault(context, &target.project.id) == AgentVaultState::Unlocked {
-        let _ignored = record_env_archive_via_agent(context, target, root, archive);
-        return;
-    }
-    if let Ok(audit_key) = load_project_key(context, store, &target.project.id, KeyPurpose::Audit)
-        && let Ok(timestamp) = now_unix_nanos()
-    {
-        let metadata = serde_json::json!({
-            "schema_version": 1,
-            "action": "ENV_ARCHIVE",
-            "status": "SUCCESS",
-            "command": "import",
-            "profile_id": target.profile.id,
-            "profile_name": target.profile.name,
-            "source_file": archive.source_file,
-            "verified_policy": archive.verified_policy,
-            "archive_without_verify": archive.archive_without_verify,
-        });
-        let audit = AuditWrite {
-            project_id: &target.project.id,
-            profile_id: Some(&target.profile.id),
-            action: "ENV_ARCHIVE",
-            status: "SUCCESS",
-            secret_name: None,
-            command: Some("import"),
-            metadata_json: &metadata,
-            timestamp,
-        };
-        let _ignored = store.append_audit(audit_key.as_ref(), &audit);
-    }
+/// When the agent holds the vault unlocked, the agent builds and appends the
+/// row under an import grant, so the OS keychain is never read. Otherwise the
+/// audit key is loaded locally. Failing to acquire either refuses the archive.
+enum EnvArchiveAudit {
+    Agent { project_root: PathBuf, grant_id: String, binding: locket_agent::GrantBinding },
+    Local(Zeroizing<KeyBytes>),
 }
 
-fn record_env_archive_via_agent(
-    context: &RuntimeContext,
-    target: &WriteTarget,
-    root: Option<&Path>,
-    archive: &EnvArchiveRecord<'_>,
-) -> Result<(), CliError> {
-    let project_root = agent_project_root(&target.project.id, root)
-        .ok_or_else(|| metadata_invalid_error("archive audit requires a trusted project root"))?;
-    // Recording an audit row is not a dangerous write, so no profile confirmation applies.
-    let Some((grant_id, binding)) = request_import_grant(context, target, true)? else {
-        return Err(metadata_invalid_error("agent returned no import grant"));
-    };
-    let request = locket_agent::RecordEnvArchiveRequest {
-        scope: locket_agent::MutationScope {
-            store_path: context.store_path.clone(),
-            project_root,
-            project_id: target.project.id.clone(),
-            profile_id: target.profile.id.clone(),
-            grant_id: Some(grant_id),
-            binding: Some(binding),
-            allow_explicit_profile: true,
-        },
-        source_file: archive.source_file.to_owned(),
-        verified_policy: archive.verified_policy.map(str::to_owned),
-        archive_without_verify: archive.archive_without_verify,
-    };
-    let _: locket_agent::RecordEnvArchiveResponse = crate::commands::exec::run::agent_invoke(
-        context,
-        locket_agent::AgentMethod::RecordEnvArchive,
-        &request,
-        "record dotenv archive through unlocked agent",
-    )?;
-    Ok(())
+impl EnvArchiveAudit {
+    fn prepare(
+        context: &RuntimeContext,
+        store: &Store,
+        target: &WriteTarget,
+        root: Option<&Path>,
+    ) -> Result<Self, CliError> {
+        if probe_agent_vault(context, &target.project.id) == AgentVaultState::Unlocked {
+            let project_root = agent_project_root(&target.project.id, root).ok_or_else(|| {
+                metadata_invalid_error("archive audit requires a trusted project root")
+            })?;
+            // Recording an audit row is not a dangerous write, so no profile confirmation applies.
+            let Some((grant_id, binding)) = request_import_grant(context, target, true)? else {
+                return Err(metadata_invalid_error("agent returned no import grant"));
+            };
+            return Ok(Self::Agent { project_root, grant_id, binding });
+        }
+        Ok(Self::Local(load_project_key(context, store, &target.project.id, KeyPurpose::Audit)?))
+    }
+
+    fn record(
+        self,
+        context: &RuntimeContext,
+        store: &mut Store,
+        target: &WriteTarget,
+        archive: &EnvArchiveRecord<'_>,
+    ) -> Result<(), CliError> {
+        match self {
+            Self::Agent { project_root, grant_id, binding } => {
+                let request = locket_agent::RecordEnvArchiveRequest {
+                    scope: locket_agent::MutationScope {
+                        store_path: context.store_path.clone(),
+                        project_root,
+                        project_id: target.project.id.clone(),
+                        profile_id: target.profile.id.clone(),
+                        grant_id: Some(grant_id),
+                        binding: Some(binding),
+                        allow_explicit_profile: true,
+                    },
+                    source_file: archive.source_file.to_owned(),
+                    verified_policy: archive.verified_policy.map(str::to_owned),
+                    archive_without_verify: archive.archive_without_verify,
+                };
+                let _: locket_agent::RecordEnvArchiveResponse =
+                    crate::commands::exec::run::agent_invoke(
+                        context,
+                        locket_agent::AgentMethod::RecordEnvArchive,
+                        &request,
+                        "record dotenv archive through unlocked agent",
+                    )?;
+                Ok(())
+            }
+            Self::Local(audit_key) => {
+                let metadata = serde_json::json!({
+                    "schema_version": 1,
+                    "action": "ENV_ARCHIVE",
+                    "status": "SUCCESS",
+                    "command": "import",
+                    "profile_id": target.profile.id,
+                    "profile_name": target.profile.name,
+                    "source_file": archive.source_file,
+                    "verified_policy": archive.verified_policy,
+                    "archive_without_verify": archive.archive_without_verify,
+                });
+                let audit = AuditWrite {
+                    project_id: &target.project.id,
+                    profile_id: Some(&target.profile.id),
+                    action: "ENV_ARCHIVE",
+                    status: "SUCCESS",
+                    secret_name: None,
+                    command: Some("import"),
+                    metadata_json: &metadata,
+                    timestamp: now_unix_nanos()?,
+                };
+                store.append_audit(audit_key.as_ref(), &audit)?;
+                Ok(())
+            }
+        }
+    }
 }
 
 fn classify_verify_policy_blocked_reason(error: &CliError) -> String {
@@ -1954,7 +1985,10 @@ fn format_name_set(names: &BTreeSet<String>) -> String {
     }
 }
 
-fn archive_env_source(
+/// Copies the dotenv source into the archive directory and returns the copy.
+/// The source stays in place; the caller removes it once the `ENV_ARCHIVE`
+/// row is written.
+fn stage_env_archive(
     path: &Path,
     mut source: fs::File,
     original: &fs::Metadata,
@@ -1989,12 +2023,18 @@ fn archive_env_source(
     }
     backup.as_file().sync_all()?;
     let (_, archived) = backup.keep().map_err(|error| error.error)?;
-    #[cfg(unix)]
-    fs::File::open(&directory)?.sync_all()?;
-    if !same_archive_source(original, &fs::symlink_metadata(path)?)? {
-        return Err(metadata_invalid_error("dotenv source changed during import"));
+    let settled = (|| {
+        #[cfg(unix)]
+        fs::File::open(&directory)?.sync_all()?;
+        if !same_archive_source(original, &fs::symlink_metadata(path)?)? {
+            return Err(metadata_invalid_error("dotenv source changed during import"));
+        }
+        Ok::<_, CliError>(())
+    })();
+    if let Err(error) = settled {
+        let _ignored = fs::remove_file(&archived);
+        return Err(error);
     }
-    fs::remove_file(path)?;
     Ok(archived)
 }
 
