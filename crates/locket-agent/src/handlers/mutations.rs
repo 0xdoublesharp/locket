@@ -41,16 +41,21 @@ pub struct MutationScope {
     pub project_root: PathBuf,
     /// Registered project id.
     pub project_id: String,
-    /// Actual active profile id, never its display name.
+    /// Actual target profile id, never its display name.
     pub profile_id: String,
     /// Live grant for this operation.
     pub grant_id: Option<String>,
     /// Native caller process binding.
     pub binding: Option<GrantBinding>,
+    /// When `true`, allows targeting any valid profile of `project_id` rather
+    /// than requiring `profile_id` to equal `locket.toml`'s `default_profile`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_explicit_profile: bool,
 }
 
 /// Request to import a selected env file without exporting its contents.
 #[derive(Clone, Deserialize, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ImportDotenvRequest {
     /// Authorized scope.
     #[serde(flatten)]
@@ -78,6 +83,19 @@ pub struct ImportDotenvRequest {
     /// Map of `local_env_name -> target_shared_name` to store once in `@shared` and link.
     #[serde(default)]
     pub promote_to_shared: BTreeMap<String, String>,
+    /// Optional allow-list of secret names to import.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
+    /// Optional deny-list of secret names to skip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Optional runtime source override (`user-local` or `machine-local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// When `true`, compare skipped keys in constant time inside the agent and
+    /// return metadata-only matching/mismatched key names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_skipped: bool,
 }
 
 /// Safe parser diagnostic.
@@ -130,6 +148,24 @@ pub struct ImportDotenvResponse {
     /// Number of keys stored once in the Global Vault and linked back to the project.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub promoted: u32,
+    /// Metadata-only list of newly imported secret names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_names: Vec<String>,
+    /// Metadata-only list of rotated secret names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overwritten_names: Vec<String>,
+    /// Metadata-only list of skipped secret names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_names: Vec<String>,
+    /// Metadata-only list of skipped secret names verified equal to vault values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_matching_names: Vec<String>,
+    /// Metadata-only list of skipped secret names that differ from vault values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatched_names: Vec<String>,
+    /// Metadata-only list of secret names filtered out by `only`/`exclude`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filtered_out_names: Vec<String>,
     /// Duplicate value matches detected across `@shared` and other local projects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub duplicate_matches: Vec<ImportDuplicateMatch>,
@@ -239,12 +275,26 @@ fn context(store: &Store, scope: &MutationScope) -> Result<Context, MutationErro
     if !store.project_root_is_trusted(&scope.project_id, &hash)? {
         return Err(failure("ProjectNotTrusted", "selected project folder is not trusted"));
     }
-    let profile = store
-        .get_profile_by_name(&scope.project_id, config.default_profile.as_str())?
-        .ok_or_else(metadata)?;
-    if profile.id != scope.profile_id {
-        return Err(failure("ProfileNotFound", "active profile changed; refresh before retrying"));
-    }
+    let profile = if scope.allow_explicit_profile {
+        store
+            .list_profiles(&scope.project_id)?
+            .into_iter()
+            .find(|profile| profile.id == scope.profile_id)
+            .ok_or_else(|| {
+                failure("ProfileNotFound", "target profile not found; refresh before retrying")
+            })?
+    } else {
+        let profile = store
+            .get_profile_by_name(&scope.project_id, config.default_profile.as_str())?
+            .ok_or_else(metadata)?;
+        if profile.id != scope.profile_id {
+            return Err(failure(
+                "ProfileNotFound",
+                "active profile changed; refresh before retrying",
+            ));
+        }
+        profile
+    };
     Ok(Context { root: Some(root), profile })
 }
 
@@ -510,6 +560,30 @@ fn import_dotenv_in_store(
         ));
     };
     let mut document = read_dotenv(&path, request.literal)?;
+    let source_name = match request.source.as_deref() {
+        None | Some("user-local") => "user-local",
+        Some("machine-local") => "machine-local",
+        Some(_) => {
+            return Err(failure("InvalidSource", "invalid secret source for import"));
+        }
+    };
+    let only_set: std::collections::BTreeSet<&str> =
+        request.only.iter().map(String::as_str).collect();
+    let exclude_set: std::collections::BTreeSet<&str> =
+        request.exclude.iter().map(String::as_str).collect();
+    let mut filtered_out_names = Vec::new();
+    let mut active_entries = Vec::with_capacity(document.entries.len());
+    for mut entry in std::mem::take(&mut document.entries) {
+        if (!only_set.is_empty() && !only_set.contains(entry.key.as_str()))
+            || exclude_set.contains(entry.key.as_str())
+        {
+            zeroize::Zeroize::zeroize(&mut entry.value);
+            filtered_out_names.push(entry.key);
+        } else {
+            active_entries.push(entry);
+        }
+    }
+    document.entries = active_entries;
     let shared_fp = shared_ctx.and_then(|(cache, identity)| {
         crate::shared_links::shared_fingerprint_key_from_cache(
             &store,
@@ -524,6 +598,12 @@ fn import_dotenv_in_store(
         skipped: 0,
         linked: 0,
         promoted: 0,
+        imported_names: Vec::new(),
+        overwritten_names: Vec::new(),
+        skipped_names: Vec::new(),
+        verified_matching_names: Vec::new(),
+        mismatched_names: Vec::new(),
+        filtered_out_names,
         duplicate_matches: Vec::new(),
         diagnostics: document
             .warnings
@@ -568,12 +648,32 @@ fn import_dotenv_in_store(
     if request.dry_run {
         let planned = (|| {
             for entry in &document.entries {
-                match plan_import_entry(&store, request, &entry.key, timestamp)? {
+                match plan_import_entry(&store, request, source_name, &entry.key, timestamp)? {
                     ImportEntryAction::Link { .. } => result.linked += 1,
                     ImportEntryAction::Promote(_) => result.promoted += 1,
-                    ImportEntryAction::Skip => result.skipped += 1,
-                    ImportEntryAction::Write { rotate: true } => result.overwritten += 1,
-                    ImportEntryAction::Write { rotate: false } => result.imported += 1,
+                    ImportEntryAction::Skip => {
+                        result.skipped += 1;
+                        result.skipped_names.push(entry.key.clone());
+                        if request.verify_skipped {
+                            verify_skipped_value(
+                                &store,
+                                request,
+                                source_name,
+                                &entry.key,
+                                &entry.value,
+                                master,
+                                &mut result,
+                            )?;
+                        }
+                    }
+                    ImportEntryAction::Write { rotate: true } => {
+                        result.overwritten += 1;
+                        result.overwritten_names.push(entry.key.clone());
+                    }
+                    ImportEntryAction::Write { rotate: false } => {
+                        result.imported += 1;
+                        result.imported_names.push(entry.key.clone());
+                    }
                 }
             }
             Ok::<_, MutationError>(result)
@@ -603,7 +703,7 @@ fn import_dotenv_in_store(
             )?;
         }
         for entry in &document.entries {
-            let action = plan_import_entry(store, request, &entry.key, timestamp)?;
+            let action = plan_import_entry(store, request, source_name, &entry.key, timestamp)?;
             let value = Zeroizing::new(entry.value.clone());
 
             if let ImportEntryAction::Link { target_secret } = action {
@@ -811,14 +911,26 @@ fn import_dotenv_in_store(
 
             let ImportEntryAction::Write { rotate } = action else {
                 result.skipped += 1;
+                result.skipped_names.push(entry.key.clone());
+                if request.verify_skipped {
+                    verify_skipped_value(
+                        store,
+                        request,
+                        source_name,
+                        &entry.key,
+                        &value,
+                        master,
+                        &mut result,
+                    )?;
+                }
                 continue;
             };
             let operation = SetSecretOperation {
                 project_id: &request.scope.project_id,
                 profile_id: &request.scope.profile_id,
                 name: &entry.key,
-                source: "user-local",
-                source_was_omitted: false,
+                source: source_name,
+                source_was_omitted: request.source.is_none(),
                 value: &value,
                 rotate,
                 grace_until: None,
@@ -840,8 +952,10 @@ fn import_dotenv_in_store(
             }
             if rotate {
                 result.overwritten += 1;
+                result.overwritten_names.push(entry.key.clone());
             } else {
                 result.imported += 1;
+                result.imported_names.push(entry.key.clone());
             }
         }
         Ok::<(), MutationError>(())
@@ -865,15 +979,60 @@ enum ImportEntryAction<'a> {
     Promote(&'a str),
 }
 
+fn verify_skipped_value(
+    store: &Store,
+    request: &ImportDotenvRequest,
+    source_name: &str,
+    name: &str,
+    candidate: &str,
+    master: &KeyBytes,
+    result: &mut ImportDotenvResponse,
+) -> Result<(), MutationError> {
+    let Some(existing) = store.get_active_secret(
+        &request.scope.project_id,
+        &request.scope.profile_id,
+        name,
+        source_name,
+    )?
+    else {
+        return Ok(());
+    };
+    let decrypted = crate::reveal::decrypt_secret(
+        store,
+        &request.scope.project_id,
+        &request.scope.profile_id,
+        &existing,
+        existing.current_version,
+        master,
+    )
+    .map_err(|_| storage())?;
+    let a = candidate.as_bytes();
+    let b = decrypted.as_bytes();
+    let equal = a.len() == b.len() && {
+        let mut diff = 0_u8;
+        for (&lhs, &rhs) in a.iter().zip(b) {
+            diff |= std::hint::black_box(lhs ^ rhs);
+        }
+        diff == 0
+    };
+    if equal {
+        result.verified_matching_names.push(name.to_owned());
+    } else {
+        result.mismatched_names.push(name.to_owned());
+    }
+    Ok(())
+}
+
 fn plan_import_entry<'a>(
     store: &Store,
     request: &'a ImportDotenvRequest,
+    source_name: &str,
     name: &str,
     timestamp: i64,
 ) -> Result<ImportEntryAction<'a>, MutationError> {
     let project_id = &request.scope.project_id;
     let profile_id = &request.scope.profile_id;
-    let existing = store.get_secret_by_source(project_id, profile_id, name, "user-local")?;
+    let existing = store.get_secret_by_source(project_id, profile_id, name, source_name)?;
     if !is_shared_project_id(project_id) {
         let target_name = request.link_to_shared.get(name);
         let promote_name = request.promote_to_shared.get(name);

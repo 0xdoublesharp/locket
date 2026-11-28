@@ -276,34 +276,51 @@ fn create_profile(
     let project = &scope.project_id;
     let name = ProfileName::new(request.profile_name)
         .map_err(|_| failure("InvalidProfileName", "invalid profile name"))?;
-    let id = ProfileId::generate().map_err(|_| storage())?;
-    if !store.insert_profile_if_absent(id.as_str(), project, name.as_str(), false, timestamp)? {
-        return Err(failure("SecretAlreadyExists", "profile already exists"));
-    }
+    let existing = store.get_profile_by_name(project, name.as_str())?;
+    let (id_str, repaired) = if let Some(existing) = existing {
+        let has_secret_key = store
+            .get_key_by_scope(project, Some(&existing.id), KeyPurpose::ProfileSecret.as_str())?
+            .is_some();
+        let has_fp_key = store
+            .get_key_by_scope(project, Some(&existing.id), KeyPurpose::ProfileFingerprint.as_str())?
+            .is_some();
+        if has_secret_key && has_fp_key {
+            return Err(failure("SecretAlreadyExists", "profile already exists"));
+        }
+        (existing.id, true)
+    } else {
+        let id = ProfileId::generate().map_err(|_| storage())?;
+        if !store.insert_profile_if_absent(id.as_str(), project, name.as_str(), false, timestamp)? {
+            return Err(failure("SecretAlreadyExists", "profile already exists"));
+        }
+        (id.into_string(), false)
+    };
     for purpose in [KeyPurpose::ProfileSecret, KeyPurpose::ProfileFingerprint] {
-        store.insert_key(&wrap_profile_key(project, id.as_str(), purpose, master, timestamp)?)?;
+        if store.get_key_by_scope(project, Some(&id_str), purpose.as_str())?.is_none() {
+            store.insert_key(&wrap_profile_key(project, &id_str, purpose, master, timestamp)?)?;
+        }
     }
     let key = unwrap_audit_key_with_master(store, project, master).map_err(|_| storage())?;
     let audit = AuditWrite {
         project_id: project,
-        profile_id: Some(id.as_str()),
+        profile_id: Some(id_str.as_str()),
         action: "PROFILE_CREATE",
         status: "SUCCESS",
         secret_name: None,
         command: None,
         metadata_json: &json!({
             "schema_version": 1, "action": "PROFILE_CREATE", "status": "SUCCESS",
-            "project_id": project, "profile_id": id.as_str(), "profile_name": name.as_str(),
+            "project_id": project, "profile_id": id_str.as_str(), "profile_name": name.as_str(),
             "dangerous": false, "key_purposes_initialized": ["profile-secret", "profile-fingerprint"],
         }),
         timestamp,
     };
     store.append_audit(key.as_ref(), &audit)?;
     Ok(CreateProfileResponse {
-        profile_id: id.into_string(),
+        profile_id: id_str,
         profile_name: name.as_str().to_owned(),
         dangerous: false,
-        created: true,
+        created: !repaired,
     })
 }
 

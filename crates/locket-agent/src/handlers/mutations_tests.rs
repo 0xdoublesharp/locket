@@ -60,6 +60,7 @@ impl Fixture {
             profile_id: PROFILE.into(),
             grant_id: Some("lk_grant_mutation".into()),
             binding: Some(GrantBinding::new(std::process::id(), "test-start")),
+            allow_explicit_profile: false,
         };
         let mut store = Store::open(&scope.store_path)?;
         store.initialize_schema()?;
@@ -88,6 +89,10 @@ impl Fixture {
             dry_run: false,
             link_to_shared: std::collections::BTreeMap::new(),
             promote_to_shared: std::collections::BTreeMap::new(),
+            only: Vec::new(),
+            exclude: Vec::new(),
+            source: None,
+            verify_skipped: false,
         }
     }
     fn policy(&self) -> ApplyPolicyRequest {
@@ -1311,6 +1316,7 @@ async fn promote_links_under_alias_detects_import_duplicates_and_warns_before_sh
         profile_id: DEST_PROFILE.into(),
         grant_id: fixture.scope.grant_id.clone(),
         binding: fixture.scope.binding.clone(),
+        allow_explicit_profile: false,
     };
     unlock_pinned(&state, &fixture.scope, &MASTER).await?;
     let shared_fixture = Fixture { directory: fixture.directory, scope: shared_scope.clone() };
@@ -2171,5 +2177,66 @@ async fn reads_reject_grants_revoked_while_waiting_for_the_vault()
     assert_eq!(rows.iter().filter(|row| row.status == "DENIED").count(), 4);
     assert!(rows.iter().all(|row| !row.metadata_json.contains(CANARY)));
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_profile_import_verify_skipped_and_orphan_profile_repair_work_in_agent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::CreateProfile).await;
+    let store = fixture.store();
+
+    // Seed an orphan prod profile with no keys, then repair via CreateProfile.
+    let prod_id = "lk_prof_orphan_prod";
+    store.insert_profile_if_absent(prod_id, PROJECT, "prod", true, 1)?;
+    let repair_req =
+        crud_request(AgentMethod::CreateProfile, &fixture.scope, json!({ "profile_name": "prod" }));
+    let repaired = success(call_crud(&state, &repair_req).await);
+    assert_eq!(repaired["profile_id"], prod_id);
+    assert_eq!(repaired["created"], false);
+
+    // Import into the non-default `prod` profile with allow_explicit_profile = true.
+    let mut prod_scope = fixture.scope.clone();
+    prod_scope.profile_id = prod_id.into();
+    prod_scope.allow_explicit_profile = true;
+    grant_scope(&state, &prod_scope, GrantAction::ImportDotenv).await;
+    let env_path = prod_scope.project_root.join(".env.production");
+    std::fs::write(&env_path, "PROD_A=alpha\nPROD_B=beta\nSKIP_ME=gamma\n")?;
+    let mut req = ImportDotenvRequest {
+        scope: prod_scope.clone(),
+        env_path,
+        overwrite: false,
+        literal: false,
+        confirmation: None,
+        target_confirmation: None,
+        target_grant_id: None,
+        dry_run: false,
+        link_to_shared: std::collections::BTreeMap::new(),
+        promote_to_shared: std::collections::BTreeMap::new(),
+        only: Vec::new(),
+        exclude: vec!["SKIP_ME".into()],
+        source: Some("user-local".into()),
+        verify_skipped: false,
+    };
+    let first = success(
+        handle_import_dotenv(&envelope(AgentMethod::ImportDotenv, &req), &state, NOW).await,
+    );
+    assert_eq!(first["imported"], 2);
+    assert_eq!(first["filtered_out_names"], json!(["SKIP_ME"]));
+
+    // Second import with verify_skipped=true detects matching vs mismatched values inside agent without exposing values.
+    std::fs::write(&req.env_path, "PROD_A=alpha\nPROD_B=CHANGED\n")?;
+    req.exclude.clear();
+    req.verify_skipped = true;
+    grant_scope(&state, &prod_scope, GrantAction::ImportDotenv).await;
+    let second = success(
+        handle_import_dotenv(&envelope(AgentMethod::ImportDotenv, &req), &state, NOW).await,
+    );
+    assert_eq!(second["skipped"], 2);
+    assert_eq!(second["verified_matching_names"], json!(["PROD_A"]));
+    assert_eq!(second["mismatched_names"], json!(["PROD_B"]));
+    let serialized = serde_json::to_string(&second)?;
+    assert!(!serialized.contains("alpha") && !serialized.contains("CHANGED"));
     Ok(())
 }
