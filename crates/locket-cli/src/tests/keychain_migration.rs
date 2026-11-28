@@ -524,6 +524,10 @@ mod older_agent {
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("summary: migrated=3 "), "{text}");
         assert_eq!(legacy.item_counts()?, (1, 3));
+        let legacy = Legacy::new()?;
+        let (_, output) = run_capturing(&fresh(&legacy.context), &["migrate", "--fleet"])?;
+        assert!(output.contains("== step 1/5: locket keychain migrate\n"), "{output}");
+        assert!(output.contains("summary: migrated=3 "), "{output}");
 
         let legacy = Legacy::new()?;
         let _agent = ScriptedAgent::status_then(
@@ -579,6 +583,12 @@ mod older_agent {
             status(Some(env!("CARGO_PKG_VERSION"))),
             refusing_writes(),
         )?;
+        run(&fresh(&legacy.context), &["doctor", "--prune-legacy-keychain"])?;
+        assert_eq!(legacy.item_counts()?, (1, 0));
+
+        // No agent running: prune proceeds.
+        let legacy = Legacy::new()?;
+        run(&fresh(&legacy.context), &["keychain", "migrate"])?;
         run(&fresh(&legacy.context), &["doctor", "--prune-legacy-keychain"])?;
         assert_eq!(legacy.item_counts()?, (1, 0));
         Ok(())
