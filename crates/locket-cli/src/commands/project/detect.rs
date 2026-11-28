@@ -533,30 +533,55 @@ fn merge_locations(
     }
 }
 
+fn is_static_check_policy(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "lint" | "typecheck" | "type-check" | "format" | "check")
+        || lower.starts_with("lint:")
+        || lower.starts_with("format:")
+        || lower.starts_with("typecheck:")
+        || lower.starts_with("type-check:")
+}
+
 fn is_non_runtime_policy(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "test" | "tests" | "lint" | "typecheck" | "type-check" | "build" | "format" | "check"
-    ) || lower.starts_with("test:")
-        || lower.starts_with("lint:")
+    is_static_check_policy(name)
+        || matches!(lower.as_str(), "test" | "tests" | "build")
+        || lower.starts_with("test:")
         || lower.starts_with("forge-test")
+        || lower.starts_with("forge-build")
         || lower.starts_with("cargo-test")
 }
 
 fn is_sensitive_key_name(key: &str) -> bool {
     key == "PRIVATE_KEY"
         || key.ends_with("_PRIVATE_KEY")
+        || key.contains("PRIVATE_KEY")
         || key == "MNEMONIC"
         || key.ends_with("_MNEMONIC")
         || key == "SEED_PHRASE"
         || key.ends_with("_SEED_PHRASE")
-        || key == "DEPLOYER_KEY"
+        || key.contains("DEPLOYER")
+        || key.contains("SIGN_KEY")
+        || key.contains("SIGNING_KEY")
+        || key.contains("PEPPER")
+        || key.contains("MASTER_KEY")
+        || key.contains("ENCRYPTION_KEY")
+        || key.contains("JWT_SECRET")
+        || key.contains("SESSION_SECRET")
+        || key.contains("COOKIE_SECRET")
+        || key.contains("ADMIN_PASSWORD")
+        || key.contains("ROOT_PASSWORD")
         || key == "SIGNER_KEY"
 }
 
 fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandScanScope, String) {
     let Some(resolved_line) = resolve_underlying_command_line(root, target) else {
+        if is_static_check_policy(&target.name) {
+            return (
+                CommandScanScope::Files(Vec::new()),
+                "static check (no runtime secrets expected)".into(),
+            );
+        }
         return (
             CommandScanScope::ProjectRoot,
             "project source (excluding nested projects)".into(),
@@ -596,6 +621,12 @@ fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandS
     if let Some(dir) = extract_targeted_directory(root, &resolved_line) {
         let rel = display_rel(root, &dir);
         return (CommandScanScope::Directory(dir), format!("package ({rel})"));
+    }
+    if is_static_check_policy(&target.name) {
+        return (
+            CommandScanScope::Files(Vec::new()),
+            "static check (no runtime secrets expected)".into(),
+        );
     }
     (CommandScanScope::ProjectRoot, "project source (excluding nested projects)".into())
 }
@@ -1160,6 +1191,7 @@ fn extract_env_destructuring_and_interpolation(
         extract_dynamic_env_prefixes(text, known_keys, found);
     }
 
+    let is_shell = matches!(ext, Some("sh" | "bash" | "zsh"));
     if !known_keys.is_empty()
         && (text.contains("env") || text.contains("ENV") || text.contains('$'))
     {
@@ -1167,15 +1199,37 @@ fn extract_env_destructuring_and_interpolation(
             if found.contains(key) {
                 continue;
             }
-            if contains_whole_token(text, key)
-                && (text.contains(&format!("${key}"))
-                    || text.contains(&format!("\"{key}\""))
-                    || text.contains(&format!("'{key}'")))
-            {
+            let matched = if is_shell {
+                contains_shell_var_read(text, key)
+            } else {
+                contains_whole_token(text, key)
+                    && (text.contains(&format!("${key}"))
+                        || text.contains(&format!("\"{key}\""))
+                        || text.contains(&format!("'{key}'")))
+            };
+            if matched {
                 found.insert(key.clone());
             }
         }
     }
+}
+
+fn contains_shell_var_read(text: &str, key: &str) -> bool {
+    let dollar = format!("${key}");
+    let bytes = text.as_bytes();
+    let mut offset = 0_usize;
+    while let Some(rel) = text[offset..].find(&dollar) {
+        let end = offset + rel + dollar.len();
+        let right_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if right_ok {
+            return true;
+        }
+        offset += rel + 1;
+    }
+    false
 }
 
 fn extract_dynamic_env_prefixes(

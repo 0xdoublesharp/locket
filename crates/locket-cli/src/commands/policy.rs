@@ -748,8 +748,24 @@ fn refresh_all(
     writeln!(output, "review every command, path scope, and secret ACL above")?;
     writeln!(output, "type '{expected}' to confirm batch policy refresh")?;
     output.flush()?;
-    let confirmation = context.confirmation_reader.read_confirmation("policy refresh --all")?;
-    if confirmation.trim_end_matches(['\r', '\n']) != expected {
+    let max_confirm_attempts: usize = 3;
+    let mut confirmed = false;
+    for attempt in 1..=max_confirm_attempts {
+        let confirmation = context.confirmation_reader.read_confirmation("policy refresh --all")?;
+        if confirmation.trim_end_matches(['\r', '\n']) == expected {
+            confirmed = true;
+            break;
+        }
+        if attempt < max_confirm_attempts {
+            writeln!(
+                output,
+                "confirmation did not match; type '{expected}' (attempt {}/{max_confirm_attempts}, Ctrl-C to cancel)",
+                attempt + 1
+            )?;
+            output.flush()?;
+        }
+    }
+    if !confirmed {
         return Err(confirmation_failed_error(
             "confirmation did not match expected approval phrase",
         ));
@@ -766,23 +782,26 @@ fn refresh_all(
         }
     }
 
-    for project in &pending_projects {
-        for (name, _) in &project.pending {
-            write_policy_index_update_for_root(
+    locket_platform::with_cached_root_kek(|| -> Result<(), CliError> {
+        for project in &pending_projects {
+            for (name, _) in &project.pending {
+                write_policy_index_update_for_root(
+                    context,
+                    &project.resolved,
+                    &project.source,
+                    &project.parsed,
+                    name,
+                    "refresh",
+                )?;
+            }
+            pump_policies_to_agent(
                 context,
-                &project.resolved,
-                &project.source,
+                project.resolved.config.project_id.as_str(),
                 &project.parsed,
-                name,
-                "refresh",
-            )?;
+            );
         }
-        pump_policies_to_agent(
-            context,
-            project.resolved.config.project_id.as_str(),
-            &project.parsed,
-        );
-    }
+        Ok(())
+    })?;
 
     writeln!(output, "approved_policies: {total_pending}")?;
     writeln!(output, "projects: {}", pending_projects.len())?;
