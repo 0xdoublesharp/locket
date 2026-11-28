@@ -127,10 +127,7 @@ pub fn migrate_command(
 }
 
 /// JSON form of the `keychain:` report line.
-fn keychain_json(
-    cli: &KeychainAccessReport,
-    agent: &KeychainAccessReport,
-) -> serde_json::Value {
+fn keychain_json(cli: &KeychainAccessReport, agent: &KeychainAccessReport) -> serde_json::Value {
     let total = cli.combined(agent);
     json!({
         "reads": total.reads(),

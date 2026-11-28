@@ -32,7 +32,15 @@ fn parses_repeated_vault_selectors() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(
         lock.command, Some(crate::Command::Lock(args)) if args.project == ["api", "@shared"] && args.shared
     ));
-    assert!(Cli::try_parse_from(["locket", "unlock", "--all"]).is_err());
+    let all = Cli::try_parse_from(["locket", "unlock", "--all", "--ttl", "3600"])?;
+    assert!(matches!(
+        all.command, Some(crate::Command::Unlock(args))
+        if args.all && args.project.is_empty() && !args.shared && args.ttl == Some(3600)
+    ));
+    // --all selects every vault, so it cannot be combined with explicit selectors.
+    assert!(Cli::try_parse_from(["locket", "unlock", "--all", "--project", "api"]).is_err());
+    assert!(Cli::try_parse_from(["locket", "unlock", "--all", "--shared"]).is_err());
+    assert!(Cli::try_parse_from(["locket", "lock", "--all"]).is_err());
     Ok(())
 }
 
