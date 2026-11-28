@@ -1237,7 +1237,6 @@ async fn serve_until_signal(
     owns_pid_file: &mut bool,
 ) -> io::Result<()> {
     use locket_agent::{SessionLockSource, handle_connection};
-    use std::os::unix::fs::OpenOptionsExt as _;
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut term = signal(SignalKind::terminate())?;
@@ -1247,9 +1246,8 @@ async fn serve_until_signal(
     if let Some(parent) = pid_file.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let mut pid = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(pid_file)?;
+    publish_pid_file(pid_file)?;
     *owns_pid_file = true;
-    writeln!(pid, "{}", std::process::id())?;
     let result: io::Result<()> = async {
     loop {
         tokio::select! {
@@ -1301,6 +1299,33 @@ async fn serve_until_signal(
     let cleanup = lock_before_observer_shutdown(&state).await;
     drop(observer);
     result.and(cleanup)
+}
+
+/// Writes this process's PID to `pid_file` so that readers never see the
+/// file empty: the PID goes into a private temporary file first, which is
+/// then hard-linked into place. Like `create_new`, the link fails when
+/// `pid_file` already exists.
+#[cfg(unix)]
+fn publish_pid_file(pid_file: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut staged = pid_file.as_os_str().to_os_string();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    let staged = Path::new(&staged);
+    if let Err(error) = fs::remove_file(staged)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(staged)
+        .and_then(|mut file| writeln!(file, "{}", std::process::id()))
+        .and_then(|()| fs::hard_link(staged, pid_file));
+    let _ignored = fs::remove_file(staged);
+    written
 }
 
 #[cfg(any(unix, target_os = "windows"))]
