@@ -422,8 +422,56 @@ fn call_tool(context: &RuntimeContext, name: &str, mut args: Value) -> Result<Va
         "locket_unlink_secret" => {
             unlink_secret_mcp(context, &args_as::<UnlinkSecretMcpArgs>(args)?)
         }
+        "locket_fleet_status" => crate::commands::project::status::fleet_status_json(context, None),
+        "locket_fleet_policy_setup_plan" => fleet_policy_setup_plan(context, args_as(args)?),
+        "locket_fleet_verify_plan" => fleet_verify_plan(context, args_as(args)?),
+        "locket_fleet_archive_plan" => fleet_archive_plan(context, args_as(args)?),
         _ => Err(metadata_invalid_error("unknown MCP tool")),
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FleetPlanArgs {
+    projects: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FleetArchivePlanArgs {
+    projects: Vec<String>,
+    without_verify: Vec<String>,
+    archive_root: Option<PathBuf>,
+}
+
+/// Read-only proposal of `policy setup --fleet`; approval stays in the terminal.
+fn fleet_policy_setup_plan(
+    context: &RuntimeContext,
+    args: FleetPlanArgs,
+) -> Result<Value, CliError> {
+    let plan = crate::commands::fleet::setup::plan_policy_setup(context, &args.projects)?;
+    Ok(serde_json::to_value(plan)?)
+}
+
+/// Read-only run list of `fleet verify`; nothing is run.
+fn fleet_verify_plan(context: &RuntimeContext, args: FleetPlanArgs) -> Result<Value, CliError> {
+    let plan = crate::commands::fleet::verify::plan_fleet_verify(context, &args.projects)?;
+    Ok(serde_json::to_value(plan)?)
+}
+
+/// Read-only file list of `archive --fleet`; nothing is moved or compared.
+fn fleet_archive_plan(
+    context: &RuntimeContext,
+    args: FleetArchivePlanArgs,
+) -> Result<Value, CliError> {
+    let root = args.archive_root.unwrap_or_else(|| PathBuf::from("~/.locket-archive"));
+    let plan = crate::commands::fleet::archive::plan_fleet_archive(
+        context,
+        &root,
+        &args.without_verify,
+        &args.projects,
+    )?;
+    Ok(serde_json::to_value(plan)?)
 }
 
 fn inspect_env(context: &RuntimeContext, args: &InspectEnvArgs) -> Result<Value, CliError> {
@@ -1230,6 +1278,30 @@ fn tools() -> Vec<Value> {
             "List metadata and run hints for saved command policies.",
             &json!({"project": string}),
             &["project"],
+        ),
+        tool(
+            "locket_fleet_status",
+            "Read-only migration readiness for every registered project (locket status --fleet --json).",
+            &json!({}),
+            &[],
+        ),
+        tool(
+            "locket_fleet_policy_setup_plan",
+            "Read-only proposal of `locket policy setup --fleet`. Writes and approves nothing; approval needs the user's terminal.",
+            &json!({"projects": key_list}),
+            &[],
+        ),
+        tool(
+            "locket_fleet_verify_plan",
+            "Read-only run list of `locket fleet verify`. Runs nothing.",
+            &json!({"projects": key_list}),
+            &[],
+        ),
+        tool(
+            "locket_fleet_archive_plan",
+            "Read-only file list of `locket archive --fleet`. Moves and compares nothing.",
+            &json!({"projects": key_list, "without_verify": key_list, "archive_root": string}),
+            &[],
         ),
     ]
 }

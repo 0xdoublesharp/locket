@@ -482,10 +482,11 @@ fn assert_locked_shared_execution_is_refused(
                     locket_agent::UnlockMethod::OsKeychain,
                 ),
             );
-            for _ in 0..2 {
-                let (stream, _) =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
-                        .await??;
+            // Serve every request (status probes, grants) until the client is done.
+            while let Ok(accepted) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
+            {
+                let (stream, _) = accepted?;
                 let _ = locket_agent::handle_connection(stream, state.clone()).await;
             }
             Ok(())
@@ -1024,6 +1025,10 @@ fn mcp_roundtrip_lists_tools_and_never_returns_values() -> Result<(), Box<dyn Er
         "locket_detect_commands",
         "locket_discover_secrets",
         "locket_find_duplicates",
+        "locket_fleet_archive_plan",
+        "locket_fleet_policy_setup_plan",
+        "locket_fleet_status",
+        "locket_fleet_verify_plan",
         "locket_generate_secret",
         "locket_get_secret_metadata",
         "locket_import_env",

@@ -454,3 +454,47 @@ fn agent_unlocked_fleet_verifies_and_archives_without_keychain_reads() -> TestRe
     assert_eq!(loads?, 0, "fleet verify and archive must not read the keychain");
     Ok(())
 }
+
+#[test]
+fn mcp_fleet_tools_return_plans_and_write_nothing() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    let before = fs::read(alpha.cwd.join("locket.toml"))?;
+    let call = |id: u64, name: &str, arguments: serde_json::Value| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        .to_string()
+    };
+    let requests = [
+        call(1, "locket_fleet_status", json!({})),
+        call(2, "locket_fleet_policy_setup_plan", json!({})),
+        call(3, "locket_fleet_verify_plan", json!({"projects": ["alpha"]})),
+        call(
+            4,
+            "locket_fleet_archive_plan",
+            json!({"without_verify": ["alpha"], "archive_root": "/nonexistent-archive"}),
+        ),
+    ];
+    let mut input = std::io::Cursor::new(requests.join("\n"));
+    let mut output = Vec::new();
+    crate::commands::mcp::serve(&mut input, &mut output, &fleet.base)?;
+    let replies: Vec<serde_json::Value> =
+        String::from_utf8(output)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    let payload = |index: usize| -> TestResult<serde_json::Value> {
+        let reply = &replies[index];
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        Ok(serde_json::from_str(reply["result"]["content"][0]["text"].as_str().ok_or("text")?)?)
+    };
+    assert_eq!(payload(0)?["summary"]["needs_policy"], 1);
+    assert_eq!(payload(1)?["projects"][0]["policies"][0]["name"], "dev");
+    assert_eq!(payload(2)?["runs"], json!([]));
+    let archive = payload(3)?;
+    assert_eq!(archive["targets"][0]["archive_without_verify"], true, "{archive}");
+    assert_eq!(fs::read(alpha.cwd.join("locket.toml"))?, before);
+    assert!(alpha.cwd.join(".env").exists());
+    assert!(!Path::new("/nonexistent-archive").exists());
+    assert_eq!(fleet.state("alpha")?, "needs_policy");
+    Ok(())
+}
