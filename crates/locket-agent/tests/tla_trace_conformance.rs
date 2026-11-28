@@ -226,32 +226,7 @@ fn seed_project(store: &mut Store, dir: &Path, project: Project, dangerous: bool
     let name = if project.id == SHARED.id { "@shared" } else { project.label };
     store.insert_project_if_absent(project.id, name, 1).unwrap();
     store.insert_profile_if_absent(project.profile, project.id, "default", dangerous, 1).unwrap();
-    for (purpose, profile, material) in [
-        (KeyPurpose::Audit, None, &AUDIT),
-        (KeyPurpose::ProfileSecret, Some(project.profile), &[8; 32]),
-        (KeyPurpose::ProfileFingerprint, Some(project.profile), &FINGERPRINT_KEY),
-    ] {
-        let id = format!("lk_key_{}_{}", project.label, purpose.as_str());
-        let wrapping = derive_wrapping_key_v1(
-            &project.master(),
-            &HkdfWrapInfo::new(project.id, profile, purpose),
-        )
-        .unwrap();
-        let aad =
-            key_wrap_aad_v1(&KeyWrapAad::new(project.id, &id, profile, 0, purpose.into())).unwrap();
-        let wrapped = wrap_key_material_v1(&wrapping, material, &aad).unwrap();
-        store
-            .insert_key(&KeyRecord {
-                id,
-                project_id: project.id.into(),
-                profile_id: profile.map(str::to_owned),
-                purpose: purpose.as_str().into(),
-                wrapped_material: wrapped.ciphertext,
-                nonce: wrapped.nonce,
-                created_at: 1,
-            })
-            .unwrap();
-    }
+    insert_project_keys(store, project.id, project.profile, project.label, &project.master());
 
     let root = dir.join(project.label);
     fs::create_dir(&root).unwrap();
@@ -279,6 +254,41 @@ fn seed_project(store: &mut Store, dir: &Path, project: Project, dangerous: bool
             None,
         )
         .unwrap();
+}
+
+/// Wraps the audit and default-profile keys under `master`, as `locket init`
+/// does for a new vault.
+fn insert_project_keys(
+    store: &Store,
+    project_id: &str,
+    profile_id: &str,
+    label: &str,
+    master: &KeyBytes,
+) {
+    for (purpose, profile, material) in [
+        (KeyPurpose::Audit, None, &AUDIT),
+        (KeyPurpose::ProfileSecret, Some(profile_id), &[8; 32]),
+        (KeyPurpose::ProfileFingerprint, Some(profile_id), &FINGERPRINT_KEY),
+    ] {
+        let id = format!("lk_key_{label}_{}", purpose.as_str());
+        let wrapping =
+            derive_wrapping_key_v1(master, &HkdfWrapInfo::new(project_id, profile, purpose))
+                .unwrap();
+        let aad =
+            key_wrap_aad_v1(&KeyWrapAad::new(project_id, &id, profile, 0, purpose.into())).unwrap();
+        let wrapped = wrap_key_material_v1(&wrapping, material, &aad).unwrap();
+        store
+            .insert_key(&KeyRecord {
+                id,
+                project_id: project_id.into(),
+                profile_id: profile.map(str::to_owned),
+                purpose: purpose.as_str().into(),
+                wrapped_material: wrapped.ciphertext,
+                nonce: wrapped.nonce,
+                created_at: 1,
+            })
+            .unwrap();
+    }
 }
 
 #[track_caller]
@@ -2022,7 +2032,10 @@ fn master_key_wrapping() {
 
 #[cfg(unix)]
 mod cli_traces {
-    use super::{AgentMethod, RequestEnvelope, Store, Trace, fs, json, success, tla_bool};
+    use super::{
+        AgentMethod, Arc, MASTER, MemoryMasterKeyStore, PassphraseFallbackMasterKeyStore,
+        RequestEnvelope, Store, Trace, fs, insert_project_keys, json, success, tla_bool,
+    };
     use locket_core::{ProfileId, ProjectId};
     use locket_platform::LocketInstance;
     use serde_json::Value;
@@ -2132,12 +2145,16 @@ mod cli_traces {
     }
 
     fn status(socket: &Path) -> Value {
+        rpc(socket, AgentMethod::Status, Value::Null)
+    }
+
+    fn rpc(socket: &Path, method: AgentMethod, payload: Value) -> Value {
         use locket_agent::{DEFAULT_MAX_MESSAGE_SIZE, decode_response_frame, encode_frame};
 
         let mut stream = UnixStream::connect(socket).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
-        let request = RequestEnvelope::new("status", AgentMethod::Status, Value::Null);
+        let request = RequestEnvelope::new("trace", method, payload);
         stream.write_all(&encode_frame(&request, DEFAULT_MAX_MESSAGE_SIZE).unwrap()).unwrap();
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).unwrap();
@@ -2193,7 +2210,88 @@ mod cli_traces {
         trace.emit("AgentDaemonLifecycle");
     }
 
-    fn initialize_egress_project(root: &Path, upstream: SocketAddr) -> (PathBuf, PathBuf) {
+    const EGRESS_PASSPHRASE: &str = "synthetic egress trace passphrase";
+
+    struct EgressProject {
+        store: PathBuf,
+        project: ProjectId,
+        profile: ProfileId,
+        socket: PathBuf,
+    }
+
+    /// An agent served from this test process, so its master-key store can
+    /// be an empty in-memory keychain. `internal-agent-serve` always asks
+    /// the OS keychain first, and the sandboxed `HOME` has no keychain.
+    struct HostedAgent {
+        socket: PathBuf,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HostedAgent {
+        fn start(store: &Path, socket: &Path) -> Self {
+            use locket_agent::{
+                AgentSocketConfig, AgentSocketState, bind_socket_listener, current_process_uid,
+                handle_connection,
+            };
+            use locket_platform::MemoryLocalUserVerifier;
+
+            let version = env!("CARGO_PKG_VERSION");
+            let state = AgentSocketState::with_stores(
+                version,
+                current_process_uid(),
+                Arc::new(MemoryMasterKeyStore::default()),
+                Arc::new(PassphraseFallbackMasterKeyStore::new(
+                    store.parent().unwrap().join("passphrase-fallback"),
+                )),
+            )
+            .with_canonical_store_path(store.to_path_buf())
+            // As `internal-agent-serve` does, verify the user and approve run
+            // grants against the store. The memory verifier approves.
+            .with_user_verifier(Arc::new(MemoryLocalUserVerifier::allowing()))
+            .with_daemon_user_verification(true);
+            let config = AgentSocketConfig::new(socket.to_path_buf(), version);
+            let (shutdown, mut stop) = tokio::sync::oneshot::channel();
+            let (ready, bound) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async move {
+                    let listener = bind_socket_listener(&config).unwrap();
+                    ready.send(()).unwrap();
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop => break,
+                            accepted = listener.accept() => {
+                                let (stream, _) = accepted.unwrap();
+                                tokio::spawn(handle_connection(stream, state.clone()));
+                            }
+                        }
+                    }
+                });
+            });
+            bound.recv_timeout(WAIT).unwrap();
+            assert!(status(socket).is_object());
+            Self { socket: socket.to_path_buf(), shutdown: Some(shutdown), thread: Some(thread) }
+        }
+    }
+
+    impl Drop for HostedAgent {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let _ = fs::remove_file(&self.socket);
+        }
+    }
+
+    /// Sets up the project `locket init` would leave behind, except that the
+    /// master key is protected only by the passphrase fallback beside
+    /// `store.db`, so no step reads the OS keychain.
+    fn initialize_egress_project(root: &Path, upstream: SocketAddr) -> EgressProject {
         let instance = LocketInstance::Dev;
         let dirs = instance.project_dirs().unwrap();
         let data_base = if cfg!(target_os = "macos") {
@@ -2203,13 +2301,18 @@ mod cli_traces {
         };
         let data = data_base.join(dirs.project_path());
         fs::create_dir_all(&data).unwrap();
-        let mut store = Store::open(data.join("store.db")).unwrap();
+        let store_path = data.join("store.db");
+        let mut store = Store::open(&store_path).unwrap();
         store.initialize_schema().unwrap();
         let project = ProjectId::generate().unwrap();
         let profile = ProfileId::generate().unwrap();
         store.insert_project_if_absent(project.as_str(), "trace-egress", 1).unwrap();
         store
             .insert_profile_if_absent(profile.as_str(), project.as_str(), "default", false, 1)
+            .unwrap();
+        insert_project_keys(&store, project.as_str(), profile.as_str(), "egress", &MASTER);
+        PassphraseFallbackMasterKeyStore::new(data.join("passphrase-fallback"))
+            .store_master_key(project.as_str(), &MASTER, EGRESS_PASSPHRASE.as_bytes(), 1)
             .unwrap();
         let path = root.join("locket.toml");
         let program =
@@ -2252,7 +2355,7 @@ env_mode = "strict"
             )
             .unwrap();
         let agent = instance.agent_data_dir(std::env::consts::OS, root, Some(root.as_os_str()));
-        (agent.join("agent.sock"), agent.join("agent.pid"))
+        EgressProject { store: store_path, project, profile, socket: agent.join("agent.sock") }
     }
 
     #[test]
@@ -2292,12 +2395,27 @@ env_mode = "strict"
         let Some(mut command) = cli(&root) else { return };
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         upstream.set_nonblocking(true).unwrap();
-        let (socket, pid) = initialize_egress_project(&root, upstream.local_addr().unwrap());
-        let mut worker =
-            Worker::start(&mut serve(cli(&root).unwrap(), &socket, &pid), &socket, &pid);
-        // The fixture has no OS keychain entry. The later run-policy audit
-        // can fail after the child and broker have already finished.
+        let fixture = initialize_egress_project(&root, upstream.local_addr().unwrap());
+        let agent = HostedAgent::start(&fixture.store, &fixture.socket);
+        // `locket run` refuses to spawn a child unless it can write the run's
+        // audit row. Unlock through the passphrase fallback, as on a machine
+        // without a usable keychain, so the agent reserves that row and
+        // neither process reads the OS keychain.
+        rpc(
+            &fixture.socket,
+            AgentMethod::Unlock,
+            json!({
+                "project_id": fixture.project.as_str(),
+                "passphrase": EGRESS_PASSPHRASE,
+                "method": "Passphrase",
+                "ttl_seconds": 300,
+                "audit": {"store_path": fixture.store, "profile_id": fixture.profile.as_str()},
+            }),
+        );
+        // The CLI sends its store path to the agent, which resolves it in
+        // this process. Spell `HOME` out so it names the same sandbox.
         let output = command
+            .env("HOME", &root)
             .args([
                 "run",
                 "--egress-host",
@@ -2312,6 +2430,17 @@ env_mode = "strict"
         assert!(diagnostics.contains("Locket blocked 2 egress request(s)"), "{diagnostics}");
         let transcript = String::from_utf8(output.stdout).unwrap();
         assert!(transcript.contains("test result: ok. 1 passed"), "{transcript}");
+        assert!(output.status.success(), "{diagnostics}");
+        let run_rows: Vec<String> = Store::open(&fixture.store)
+            .unwrap()
+            .connection()
+            .prepare("SELECT status FROM audit_log WHERE action = 'RUN_POLICY'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(run_rows, ["SUCCESS"]);
         let forwarded = match upstream.accept() {
             Ok(_) => true,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
@@ -2332,7 +2461,7 @@ env_mode = "strict"
         let screened = trace_for("valid", "valid: HTTP/1.1 403 Forbidden");
         let unauthenticated =
             trace_for("missing", "missing: HTTP/1.1 407 Proxy Authentication Required");
-        worker.stop();
+        drop(agent);
         screened.emit_with_rejection("EgressProxyAndRedaction", Some(unauthenticated));
     }
 
