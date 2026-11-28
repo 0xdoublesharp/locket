@@ -1358,3 +1358,65 @@ fn local_value_fingerprints_group_cross_project_duplicates_and_clear_on_purge()
     assert_eq!(store.list_duplicate_value_groups()?.len(), 0);
     Ok(())
 }
+
+#[test]
+fn effective_secret_follows_runtime_source_precedence() -> Result<(), Box<dyn Error>> {
+    let mut fixture = open_initialized_store()?;
+    let store = &mut fixture.store;
+    insert_project_profile(store)?;
+    store.insert_project_if_absent("lk_proj_shared_test", "@shared", 1)?;
+    store.insert_profile_if_absent("lk_prof_shared", "lk_proj_shared_test", "default", false, 1)?;
+    let insert = |store: &Store, id: &str, project: &str, profile: &str, source: &str| {
+        store.connection().execute(
+            "INSERT INTO secrets(
+               id, project_id, profile_id, name, source, origin, required,
+               current_version, state, created_at, updated_at, last_rotated_at, deleted_at
+             )
+             VALUES (?1, ?2, ?3, 'FOO', ?4, 'manual', 0, 1, 'active', 1, 1, NULL, NULL)",
+            rusqlite::params![id, project, profile, source],
+        )
+    };
+    let effective = |store: &Store| {
+        store
+            .resolve_effective_secret("lk_proj_test", "lk_prof_test", "FOO")
+            .map(|found| found.map(|found| (found.secret.id, found.linked)))
+    };
+    assert_eq!(effective(store)?, None);
+
+    insert(store, "lk_sec_shared_foo", "lk_proj_shared_test", "lk_prof_shared", "user-local")?;
+    store.upsert_secret_link_with_audit(
+        &crate::SecretLinkRecord {
+            id: "lk_link_foo".into(),
+            project_id: "lk_proj_test".into(),
+            profile_id: "lk_prof_test".into(),
+            local_name: "FOO".into(),
+            target_project_id: "lk_proj_shared_test".into(),
+            target_profile_id: "lk_prof_shared".into(),
+            target_secret_id: "lk_sec_shared_foo".into(),
+            created_at: 1,
+            updated_at: 1,
+        },
+        None,
+    )?;
+    // A link alone resolves to its `@shared` target.
+    assert_eq!(effective(store)?, Some(("lk_sec_shared_foo".to_owned(), true)));
+    // A link outranks team-managed rows.
+    insert(store, "lk_sec_team", "lk_proj_test", "lk_prof_test", "team-managed")?;
+    assert_eq!(effective(store)?, Some(("lk_sec_shared_foo".to_owned(), true)));
+    // user-local outranks the link, and machine-local outranks user-local.
+    insert(store, "lk_sec_user", "lk_proj_test", "lk_prof_test", "user-local")?;
+    assert_eq!(effective(store)?, Some(("lk_sec_user".to_owned(), false)));
+    insert(store, "lk_sec_machine", "lk_proj_test", "lk_prof_test", "machine-local")?;
+    assert_eq!(effective(store)?, Some(("lk_sec_machine".to_owned(), false)));
+    // Deleted rows and a link to an inactive target do not count.
+    store.connection().execute(
+        "UPDATE secrets SET state = 'deleted' WHERE id IN ('lk_sec_machine', 'lk_sec_user')",
+        [],
+    )?;
+    assert_eq!(effective(store)?, Some(("lk_sec_shared_foo".to_owned(), true)));
+    store
+        .connection()
+        .execute("UPDATE secrets SET state = 'deleted' WHERE id = 'lk_sec_shared_foo'", [])?;
+    assert_eq!(effective(store)?, Some(("lk_sec_team".to_owned(), false)));
+    Ok(())
+}

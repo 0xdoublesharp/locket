@@ -1727,6 +1727,66 @@ fn import_archive_if_matching_checks_the_machine_local_winner()
 }
 
 #[test]
+fn import_skips_names_another_source_already_resolves_and_archives_on_the_effective_value()
+-> Result<(), Box<dyn std::error::Error>> {
+    let canaries = ["effective-live-fixture", "effective-stale-fixture", "effective-team-fixture"];
+    for (source, live) in [
+        (crate::SecretSourceArg::MachineLocal, canaries[0]),
+        (crate::SecretSourceArg::TeamManaged, canaries[2]),
+    ] {
+        let project = tempdir()?;
+        let context = test_context(&project);
+        let env = project.path().join(".env");
+        run_env_command(&context, &["init", "--no-device", "--no-passkey"], &canaries)?;
+        crate::set_secret_value(
+            &context,
+            &test_secret_write_args_for_source("TOKEN", source),
+            live,
+            "manual",
+            1000,
+        )?;
+        let user_local =
+            |context: &crate::RuntimeContext| -> Result<bool, Box<dyn std::error::Error>> {
+                let store = crate::open_store(context)?;
+                let project_id = store.list_projects()?.first().ok_or("project")?.id.clone();
+                let profile =
+                    store.list_profiles(&project_id)?.first().ok_or("profile")?.id.clone();
+                Ok(store.get_active_secret(&project_id, &profile, "TOKEN", "user-local")?.is_some())
+            };
+
+        // A stale value is skipped, never imported as a user-local row, and
+        // keeps the file in place.
+        let stale = format!("TOKEN={}\n", canaries[1]);
+        fs::write(&env, &stale)?;
+        let args = ["import", ".env", "--archive", "backups", "--archive-if-matching", "--json"];
+        let (code, report) = run_env_json(&context, &args, &canaries)?;
+        assert_eq!(code, 0);
+        assert_eq!(report["imported"], 0, "{report}");
+        assert_eq!(report["skipped_names"], serde_json::json!(["TOKEN"]));
+        assert_eq!(report["mismatched_names"], serde_json::json!(["TOKEN"]));
+        assert_eq!(report["delete_env"], "kept");
+        assert!(fs::read(&env)?.as_slice().eq(stale.as_bytes()), "source changed");
+        assert!(!user_local(&context)?, "a shadowed user-local row was written");
+
+        // A plain import does not override the other source either.
+        let (code, report) =
+            run_env_json(&context, &["import", ".env", "--keep", "--json"], &canaries)?;
+        assert_eq!(code, 0);
+        assert_eq!(report["skipped_names"], serde_json::json!(["TOKEN"]));
+        assert!(!user_local(&context)?, "a user-local override was written");
+
+        // The effective value archives.
+        fs::write(&env, format!("TOKEN={live}\n"))?;
+        let (code, report) = run_env_json(&context, &args, &canaries)?;
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["verified_matching_names"], serde_json::json!(["TOKEN"]));
+        assert_eq!(report["delete_env"], "archived", "{report}");
+        assert!(!env.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn import_archive_if_matching_requires_archive() {
     let result = Cli::try_parse_from(["locket", "import", ".env", "--archive-if-matching"]);
     assert!(

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use locket_core::source_precedence;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -40,6 +41,15 @@ pub struct ResolvedSecretLink {
     pub link: SecretLinkRecord,
     /// Active target secret in `@shared`.
     pub target_secret: SecretRecord,
+}
+
+/// The secret row a name resolves to at runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectiveSecret {
+    /// The local row, or the `@shared` target row when `linked` is true.
+    pub secret: SecretRecord,
+    /// The value comes from an active Global Vault link.
+    pub linked: bool,
 }
 
 /// Reverse-lookup consumer row describing a project using a `@shared` secret.
@@ -416,6 +426,41 @@ impl Store {
             })
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Resolves the value `name` reads at runtime in this profile: the active
+    /// local row with the highest source precedence, or the active `@shared`
+    /// link when it outranks that row (`locket_core::source_precedence`).
+    ///
+    /// Value access, `locket run`, and the import skip and archive checks all
+    /// use this, so they agree on which value a name has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when `SQLite` cannot query the rows.
+    pub fn resolve_effective_secret(
+        &self,
+        project_id: &str,
+        profile_id: &str,
+        name: &str,
+    ) -> Result<Option<EffectiveSecret>, StoreError> {
+        let local = self
+            .list_secrets_by_name(project_id, profile_id, name)?
+            .into_iter()
+            .filter(|secret| secret.state == "active")
+            .max_by_key(|secret| source_precedence(&secret.source));
+        let link = self.resolve_active_secret_link(project_id, profile_id, name)?;
+        Ok(match (local, link) {
+            (Some(local), Some(link))
+                if source_precedence("shared-link") > source_precedence(&local.source) =>
+            {
+                Some(EffectiveSecret { secret: link.target_secret, linked: true })
+            }
+            (None, Some(link)) => {
+                Some(EffectiveSecret { secret: link.target_secret, linked: true })
+            }
+            (local, _) => local.map(|secret| EffectiveSecret { secret, linked: false }),
+        })
     }
 
     /// Lists all active links in a consuming profile paired with their active target secrets.

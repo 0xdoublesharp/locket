@@ -1648,11 +1648,12 @@ impl<'a> ImportPlanner<'a> {
                     ImportAction::Overwrite(Box::new(secret))
                 }
                 (None, Some(_)) => ImportAction::Skip,
-                // A local copy would shadow the Global Vault link.
+                // A name with a value from any source, including an `@shared`
+                // link, is skipped: a new row could shadow or override it.
                 (None, None)
                     if !self.options.overwrite
                         && store
-                            .resolve_active_secret_link(project_id, profile_id, name)?
+                            .resolve_effective_secret(project_id, profile_id, name)?
                             .is_some() =>
                 {
                     ImportAction::Skip

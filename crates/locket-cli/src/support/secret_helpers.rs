@@ -196,19 +196,10 @@ pub fn resolve_active_secret_in_profile(
     profile: &ProfileRecord,
     name: &SecretName,
 ) -> Result<SecretRecord, CliError> {
-    let rows = store.list_secrets_by_name(&profile.project_id, &profile.id, name.as_str())?;
-    let active_local = select_highest_precedence_secret(
-        rows.into_iter().filter(|secret| secret.state == "active"),
-    );
-    if let Some(link) =
-        store.resolve_active_secret_link(&profile.project_id, &profile.id, name.as_str())?
-        && active_local
-            .as_ref()
-            .is_none_or(|local| source_precedence("shared-link") > source_precedence(&local.source))
-    {
-        return Ok(link.target_secret);
-    }
-    active_local.ok_or_else(|| secret_not_found_error("secret not found"))
+    store
+        .resolve_effective_secret(&profile.project_id, &profile.id, name.as_str())?
+        .map(|effective| effective.secret)
+        .ok_or_else(|| secret_not_found_error("secret not found"))
 }
 
 pub fn resolve_active_secret_for_source(

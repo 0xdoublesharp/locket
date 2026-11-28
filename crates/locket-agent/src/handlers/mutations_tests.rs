@@ -2506,3 +2506,58 @@ async fn dotenv_import_skips_linked_names_and_verifies_them_against_the_global_v
     assert!(store.get_active_secret(PROJECT, PROFILE, "FIRST", "user-local")?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn dotenv_import_skips_and_verifies_against_the_effective_value_under_source_precedence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::SetSecret).await;
+    let store = fixture.store();
+    let scope = fixture.scope.clone();
+    let verify = |text: &str| {
+        let mut request = fixture.import(text, false);
+        request.verify_skipped = true;
+        request
+    };
+
+    // machine-local LIVE outranks user-local OLD: OLD in .env must not verify.
+    set_link_fixture_value(&state, &scope, "FOO", "machine-local", "live-fixture").await;
+    set_link_fixture_value(&state, &scope, "FOO", "user-local", "old-fixture").await;
+    let stale =
+        success(import_with_fresh_grant(&fixture, &state, &verify("FOO=old-fixture\n")).await);
+    assert_eq!(stale["skipped_names"], json!(["FOO"]));
+    assert_eq!(stale["mismatched_names"], json!(["FOO"]));
+    assert!(stale.get("verified_matching_names").is_none());
+    let live =
+        success(import_with_fresh_grant(&fixture, &state, &verify("FOO=live-fixture\n")).await);
+    assert_eq!(live["verified_matching_names"], json!(["FOO"]));
+
+    // Only machine-local: a stale .env value is skipped and mismatched, never
+    // imported as a shadowed user-local row.
+    set_link_fixture_value(&state, &scope, "BAR", "machine-local", "live-bar").await;
+    let shadowed =
+        success(import_with_fresh_grant(&fixture, &state, &verify("BAR=stale-bar\n")).await);
+    assert_eq!(shadowed["skipped_names"], json!(["BAR"]));
+    assert_eq!(shadowed["mismatched_names"], json!(["BAR"]));
+    assert!(shadowed.get("imported_names").is_none());
+    assert!(store.get_active_secret(PROJECT, PROFILE, "BAR", "user-local")?.is_none());
+
+    // Only team-managed: a plain import does not create a user-local override.
+    set_link_fixture_value(&state, &scope, "BAZ", "team-managed", "team-baz").await;
+    let plain = fixture.import("BAZ=override-baz\n", false);
+    let team = success(import_with_fresh_grant(&fixture, &state, &plain).await);
+    assert_eq!(team["skipped_names"], json!(["BAZ"]));
+    assert!(team.get("skipped_linked_names").is_none());
+    assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_none());
+    let matching =
+        success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=team-baz\n")).await);
+    assert_eq!(matching["verified_matching_names"], json!(["BAZ"]));
+
+    // `--overwrite` still writes the import source.
+    let mut overwrite = fixture.import("BAZ=override-baz\n", true);
+    overwrite.source = Some("user-local".into());
+    let written = success(import_with_fresh_grant(&fixture, &state, &overwrite).await);
+    assert_eq!(written["imported_names"], json!(["BAZ"]));
+    assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_some());
+    Ok(())
+}
