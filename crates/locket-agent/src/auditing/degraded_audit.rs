@@ -4,8 +4,7 @@
 //! The agent cannot append to the encrypted audit chain while the vault
 //! is locked because the audit key is sealed with the master key. Each
 //! `UnlockRequired` early-return therefore mirrors a metadata-only row
-//! into the degraded-audit log under
-//! `${LOCKET_HOME}/audit-degraded.log`. See
+//! into `audit-degraded.log` beside the request's `store.db`. See
 //! `crates/locket-platform/src/locked_vault_audit.rs` for the format,
 //! rotation policy, and 0600 permission contract.
 //!
@@ -16,32 +15,16 @@ use std::path::{Path, PathBuf};
 
 use locket_platform::{LockedVaultAuditLogger, LockedVaultDenialRow};
 
-/// Resolves `${LOCKET_HOME}` for the agent. Prefers `store_path.parent()`
-/// when the request supplied a store path, then the `LOCKET_HOME`
-/// environment variable, and finally the current instance's platform
-/// data directory the rest of the agent uses for production stores.
+/// Resolves the directory that holds `audit-degraded.log`: the parent of
+/// the request's (or the daemon's canonical) `store.db`. Returns `None`
+/// without a store path so the agent never guesses a location. Daemons
+/// always pass their canonical store, and in-process test states without
+/// one must not write into the host's instance data directory.
 fn locket_home(store_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(parent) = store_path.and_then(Path::parent)
-        && !parent.as_os_str().is_empty()
-    {
-        return Some(parent.to_path_buf());
-    }
-    if let Ok(value) = std::env::var("LOCKET_HOME")
-        && !value.is_empty()
-    {
-        return Some(PathBuf::from(value));
-    }
-    // Never write unit-test denials into the host user's real Locket-Dev directory.
-    #[cfg(test)]
-    {
-        None
-    }
-    #[cfg(not(test))]
-    {
-        locket_platform::LocketInstance::current()
-            .project_dirs()
-            .map(|dirs| dirs.data_dir().to_path_buf())
-    }
+    store_path
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
 }
 
 fn ts_unix_nanos(now_unix_nanos: i128) -> i64 {
@@ -108,15 +91,12 @@ mod tests {
     }
 
     #[test]
-    fn record_locked_refusal_with_no_store_path_uses_project_dirs_or_skips() {
-        // We cannot guarantee a project-dirs path on every CI host, but
-        // the helper must not panic when one is unavailable.
-        record_locked_refusal(
-            "PREPARE_EXEC",
-            None,
-            "agent.PrepareExec",
-            None,
-            1_700_000_000_000_000_000,
+    fn locket_home_never_guesses_without_a_store_path() {
+        assert_eq!(locket_home(None), None);
+        assert_eq!(locket_home(Some(Path::new("store.db"))), None);
+        assert_eq!(
+            locket_home(Some(Path::new("/vault/store.db"))),
+            Some(PathBuf::from("/vault"))
         );
     }
 }

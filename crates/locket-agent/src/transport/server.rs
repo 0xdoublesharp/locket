@@ -15,10 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use locket_crypto::KeyBytes;
-#[cfg(not(test))]
-use locket_platform::KeyringMasterKeyStore;
 use locket_platform::{
-    KeychainAccessReport, LocalUserVerificationMethod, LocalUserVerificationRequest,
+    KeychainAccessReport, KeyringMasterKeyStore, LocalUserVerificationMethod, LocalUserVerificationRequest,
     LocalUserVerifier, MasterKeyStore, PassphraseFallbackMasterKeyStore, PlatformError,
 };
 use locket_store::{Store, StoreError};
@@ -53,30 +51,30 @@ use crate::unlock_cache::{UnlockAuditContext, UnlockEntry, UnlockMethod};
 type PeerCredentialValidator =
     dyn Fn(&UnixStream, u32, u64) -> Result<PeerIdentity, SocketServerError> + Send + Sync;
 
-/// Resolves the default on-disk directory the passphrase-fallback
-/// envelope store should use when callers don't supply one explicitly.
-/// Falls back to a temp-directory subpath when `directories` cannot
-/// resolve a project data dir; tests that don't perform passphrase
-/// unlocks never touch the filesystem regardless.
-fn default_passphrase_fallback_dir() -> PathBuf {
-    locket_platform::LocketInstance::current().project_dirs().map_or_else(
-        || std::env::temp_dir().join("locket-agent-passphrase-fallback"),
-        |dirs| dirs.data_dir().join("passphrase-fallback"),
-    )
+/// Directory name for passphrase-fallback envelopes beside `store.db`.
+/// Matches the CLI's `RuntimeContext`, which keeps both in the instance
+/// data directory.
+const PASSPHRASE_FALLBACK_DIR: &str = "passphrase-fallback";
+
+/// Process-private scratch directory for the passphrase-fallback store of
+/// states built without a canonical store (tests and in-process fixtures).
+/// It lives under the system temp dir so those states never resolve the
+/// instance's data directory, and it is created only when a passphrase
+/// envelope is actually written.
+fn scratch_passphrase_fallback_dir() -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("locket-agent-{}-{PASSPHRASE_FALLBACK_DIR}", std::process::id()))
 }
 
-/// Resolves the default master-key store. Production agents use the OS
-/// keychain; unit tests use a process-local `MemoryMasterKeyStore` so
-/// `seed_master_key` writes never touch the host keychain.
-#[cfg(not(test))]
-fn default_master_key_store() -> Arc<dyn MasterKeyStore + Send + Sync> {
-    Arc::new(KeyringMasterKeyStore::default_location().unwrap_or_else(|| {
-        KeyringMasterKeyStore::in_data_dir(&std::env::temp_dir().join("locket-agent"))
-    }))
+/// Passphrase-fallback store used by states built without a canonical store.
+fn scratch_passphrase_store() -> Arc<PassphraseFallbackMasterKeyStore> {
+    Arc::new(PassphraseFallbackMasterKeyStore::new(scratch_passphrase_fallback_dir()))
 }
 
-#[cfg(test)]
-fn default_master_key_store() -> Arc<dyn MasterKeyStore + Send + Sync> {
+/// In-memory master-key store used by states built without a canonical
+/// store, so `seed_master_key` writes never reach the OS Keychain or a
+/// `master-keys.v1.json` file.
+fn memory_master_key_store() -> Arc<dyn MasterKeyStore + Send + Sync> {
     Arc::new(locket_platform::MemoryMasterKeyStore::default())
 }
 
@@ -425,33 +423,56 @@ pub struct AgentSocketState {
 }
 
 impl AgentSocketState {
-    /// Builds an initial state with an empty unlock cache.
+    /// Builds the daemon state for the canonical store at `store_path`.
     ///
-    /// The daemon UID is captured from the live process when the
-    /// state is constructed, which matches how `locket agent start`
-    /// will boot the listener.
+    /// This is the only default that wires persistent key storage: project
+    /// master keys use the OS Keychain with wrapped keys in
+    /// `master-keys.v1.json` beside `store.db`, passphrase-fallback
+    /// envelopes live in `passphrase-fallback/` beside `store.db`, and the
+    /// daemon refuses requests for any other store. `locket agent serve`
+    /// uses it; tests use [`Self::locked`] or [`Self::with_stores`].
+    #[must_use]
+    pub fn for_canonical_store(agent_version: impl Into<String>, store_path: &Path) -> Self {
+        let data_dir = store_path.parent().unwrap_or_else(|| Path::new(""));
+        Self::with_stores(
+            agent_version,
+            current_daemon_uid(),
+            Arc::new(KeyringMasterKeyStore::beside_store(store_path)),
+            Arc::new(PassphraseFallbackMasterKeyStore::new(data_dir.join(PASSPHRASE_FALLBACK_DIR))),
+        )
+        .with_canonical_store_path(store_path.to_path_buf())
+    }
+
+    /// Builds a locked state with an empty unlock cache and no persistent
+    /// key storage.
+    ///
+    /// Master keys live in memory and passphrase-fallback envelopes in a
+    /// process-private directory under the system temp dir, so tests and
+    /// in-process fixtures never touch the OS Keychain or the instance's
+    /// data directory. The daemon UID is captured from the live process.
+    /// Daemons use [`Self::for_canonical_store`].
     #[must_use]
     pub fn locked(agent_version: impl Into<String>) -> Self {
         Self::with_daemon_uid(agent_version, current_daemon_uid())
     }
 
-    /// Builds an initial state with an explicit daemon UID. Tests use
-    /// this to drive the peer-validation rejection path without
-    /// running as a different user.
+    /// Same as [`Self::locked`] with an explicit daemon UID. Tests use
+    /// this to drive the peer-validation rejection path without running
+    /// as a different user.
     #[must_use]
     pub fn with_daemon_uid(agent_version: impl Into<String>, daemon_uid: u32) -> Self {
         Self::with_stores(
             agent_version,
             daemon_uid,
-            default_master_key_store(),
-            Arc::new(PassphraseFallbackMasterKeyStore::new(default_passphrase_fallback_dir())),
+            memory_master_key_store(),
+            scratch_passphrase_store(),
         )
     }
 
     /// Builds an initial state with explicit master-key and passphrase
-    /// fallback stores. Production callers (`locket agent start`)
-    /// inject the OS keychain and the user-data passphrase fallback
-    /// store; tests inject in-memory stores.
+    /// fallback stores. [`Self::for_canonical_store`] injects the OS
+    /// Keychain and the passphrase fallback beside `store.db`; tests
+    /// inject in-memory stores and temp directories.
     #[must_use]
     pub fn with_stores(
         agent_version: impl Into<String>,
@@ -525,10 +546,8 @@ impl AgentSocketState {
             session_monitoring: Arc::new(Mutex::new(None)),
             automation_challenges: Arc::new(Mutex::new(BTreeMap::new())),
             ide_env_sessions: crate::ide_env_session::new_registry(),
-            master_key_store: Arc::new(locket_platform::MemoryMasterKeyStore::default()),
-            passphrase_store: Arc::new(PassphraseFallbackMasterKeyStore::new(
-                default_passphrase_fallback_dir(),
-            )),
+            master_key_store: memory_master_key_store(),
+            passphrase_store: scratch_passphrase_store(),
             status_hub,
             shutdown: Arc::new(Notify::new()),
             session_gate: Arc::new(Mutex::new(BTreeSet::new())),
@@ -540,17 +559,6 @@ impl AgentSocketState {
             #[cfg(unix)]
             peer_credential_validator: Arc::new(crate::peer_cred::validate_peer_stream),
         }
-    }
-
-    /// Replaces the master-key store. `locket agent serve` passes an OS
-    /// Keychain store whose wrapped keys live beside the canonical `store.db`.
-    #[must_use]
-    pub fn with_master_key_store(
-        mut self,
-        master_key_store: Arc<dyn MasterKeyStore + Send + Sync>,
-    ) -> Self {
-        self.master_key_store = master_key_store;
-        self
     }
 
     /// Restricts requests to the configured store. If it does not exist yet, pin

@@ -1157,11 +1157,7 @@ fn bind_and_record(
         env!("CARGO_PKG_VERSION"),
     ))
     .map_err(socket_error_to_cli)?;
-    let state = AgentSocketState::locked(env!("CARGO_PKG_VERSION"))
-        .with_master_key_store(std::sync::Arc::new(
-            locket_platform::KeyringMasterKeyStore::beside_store(store_path),
-        ))
-        .with_canonical_store_path(store_path.to_path_buf())
+    let state = AgentSocketState::for_canonical_store(env!("CARGO_PKG_VERSION"), store_path)
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true);
     Ok((listener, state))
@@ -1334,11 +1330,10 @@ pub fn run_internal_agent_serve(
         let config = locket_agent::AgentPipeConfig::current_user(args.socket.clone())
             .map_err(|error| io::Error::other(error.to_string()))?;
         let mut listener = locket_agent::bind_named_pipe_listener(&config)?;
-        let state = locket_agent::AgentSocketState::locked(env!("CARGO_PKG_VERSION"))
-            .with_master_key_store(std::sync::Arc::new(
-                locket_platform::KeyringMasterKeyStore::beside_store(store_path),
-            ))
-            .with_canonical_store_path(store_path.to_path_buf())
+        let state = locket_agent::AgentSocketState::for_canonical_store(
+            env!("CARGO_PKG_VERSION"),
+            store_path,
+        )
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true);
         let mut observer = start_session_observer(&state, args.require_session_monitoring).await?;
