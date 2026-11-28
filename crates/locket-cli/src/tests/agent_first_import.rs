@@ -368,3 +368,165 @@ fn agent_unlocked_import_of_a_malformed_file_keeps_line_diagnostics()
     assert_eq!(profile_secret_names(&fixture.local, "prod")?, Vec::<String>::new());
     Ok(())
 }
+
+/// Multi-vault keyring double that counts reads and always answers, so the
+/// project vault and the Global Vault can both live in it.
+#[derive(Default)]
+struct CountingProjectKeys {
+    keys: super::cross_project::ProjectKeys,
+    loads: AtomicUsize,
+}
+
+impl CountingProjectKeys {
+    fn loads(&self) -> usize {
+        self.loads.load(Ordering::SeqCst)
+    }
+}
+
+impl MasterKeyStore for CountingProjectKeys {
+    fn store_master_key(
+        &self,
+        project_id: &str,
+        key: &locket_crypto::KeyBytes,
+    ) -> Result<(), PlatformError> {
+        self.keys.store_master_key(project_id, key)
+    }
+
+    fn load_master_key(
+        &self,
+        project_id: &str,
+    ) -> Result<zeroize::Zeroizing<locket_crypto::KeyBytes>, PlatformError> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        self.keys.load_master_key(project_id)
+    }
+
+    fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
+        self.keys.delete_master_key(project_id)
+    }
+}
+
+const LINKED_VALUE: &str = "agent-first-linked-fixture";
+
+struct LinkedFixture {
+    project: tempfile::TempDir,
+    _agent_dir: tempfile::TempDir,
+    keys: Arc<CountingProjectKeys>,
+    local: RuntimeContext,
+    agent_context: RuntimeContext,
+    shared_project_id: String,
+}
+
+/// A project whose default profile links `ALIAS` to `@shared/TOKEN`, with a
+/// `.env` that holds the linked value.
+fn linked_fixture() -> Result<LinkedFixture, Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = tempdir()?;
+    let keys = Arc::new(CountingProjectKeys::default());
+    let context = |dir: &tempfile::TempDir| {
+        test_context_with_key_store_confirmation_and_secret(
+            dir,
+            keys.clone(),
+            "app\n",
+            LINKED_VALUE,
+        )
+    };
+    let local = context(&project);
+    run(&local, &["init", "--name", "app", "--profile", "dev", "--no-device", "--no-passkey"])?;
+    run(&local, &["shared", "init"])?;
+    run(&local, &["shared", "set", "TOKEN"])?;
+    run(&local, &["link", "ALIAS", "TOKEN"])?;
+    fs::write(project.path().join(".env"), format!("ALIAS={LINKED_VALUE}\n"))?;
+    let store = crate::open_store(&local)?;
+    let shared_project_id = crate::commands::discovery::global_vault_project(&store)?
+        .ok_or("missing Global Vault")?
+        .id;
+    drop(store);
+    let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let agent_context =
+        RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..context(&project) };
+    Ok(LinkedFixture { project, _agent_dir: agent_dir, keys, local, agent_context, shared_project_id })
+}
+
+fn unlock_in_agent(
+    context: &RuntimeContext,
+    project_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = serde_json::json!({
+        "project_id": project_id,
+        "passphrase": serde_json::Value::Null,
+        "ttl_seconds": 120_u64,
+        "method": locket_agent::UnlockMethod::OsKeychain,
+    });
+    let _: serde_json::Value = crate::commands::exec::run::agent_invoke(
+        context,
+        locket_agent::AgentMethod::Unlock,
+        &payload,
+        "unlock for agent-first linked test",
+    )?;
+    Ok(())
+}
+
+const LINKED_ARCHIVE_ARGS: [&str; 6] =
+    ["import", ".env", "--archive", "backups", "--archive-if-matching", "--json"];
+
+#[test]
+fn agent_unlocked_import_into_a_linked_profile_stays_on_the_local_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = linked_fixture()?;
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    let project_id = crate::require_project(&fixture.local)?.config.project_id;
+    unlock_in_agent(&fixture.agent_context, project_id.as_str())?;
+    unlock_in_agent(&fixture.agent_context, &fixture.shared_project_id)?;
+
+    let loads_before = fixture.keys.loads();
+    let result = run(&fixture.agent_context, &LINKED_ARCHIVE_ARGS);
+    let loads = fixture.keys.loads() - loads_before;
+    agent.stop()?;
+    let (code, output) = result?;
+    assert_eq!(code, 0, "{output}");
+    assert!(!output.contains(LINKED_VALUE));
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    // The local path skips the link-only name and verifies it against
+    // `@shared`; the agent path would have imported it as a new secret.
+    assert_eq!(report["imported"], 0, "{report}");
+    assert_eq!(report["skipped_names"], serde_json::json!(["ALIAS"]), "{report}");
+    assert_eq!(report["verified_matching_names"], serde_json::json!(["ALIAS"]), "{report}");
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert!(loads > 0, "a linked profile must take the local keychain path");
+    assert_eq!(profile_secret_names(&fixture.local, "dev")?, Vec::<String>::new());
+    assert!(!fixture.project.path().join(".env").exists());
+    assert_eq!(env_archive_rows(&fixture.local)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn agent_unlocked_import_into_a_linked_profile_fails_closed_while_shared_is_locked()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = linked_fixture()?;
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    let project_id = crate::require_project(&fixture.local)?.config.project_id;
+    // Only the project vault is unlocked; the keychain still answers.
+    unlock_in_agent(&fixture.agent_context, project_id.as_str())?;
+
+    let result = run(&fixture.agent_context, &LINKED_ARCHIVE_ARGS);
+    agent.stop()?;
+    let Err(error) = result else {
+        return Err("a locked Global Vault must stop the linked verification".into());
+    };
+    assert!(
+        matches!(
+            &error,
+            CliError::Typed { kind: locket_core::LocketError::UnlockRequired, message }
+                if message.contains("locket unlock --shared") && !message.contains(LINKED_VALUE)
+        ),
+        "{error:?}"
+    );
+    let source = fixture.project.path().join(".env");
+    assert_eq!(fs::read_to_string(&source)?, format!("ALIAS={LINKED_VALUE}\n"));
+    assert_eq!(archived_files(&fixture.project.path().join("backups"))?, 0);
+    assert_eq!(env_archive_rows(&fixture.local)?, Vec::<serde_json::Value>::new());
+    assert_eq!(profile_secret_names(&fixture.local, "dev")?, Vec::<String>::new());
+    Ok(())
+}
