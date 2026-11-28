@@ -1566,7 +1566,7 @@ fn require_verification_vault_unlocked(
     )
 }
 
-pub(super) fn require_vault_unlocked(
+pub(in crate::commands) fn require_vault_unlocked(
     context: &RuntimeContext,
     project_id: &str,
     vault_name: &str,

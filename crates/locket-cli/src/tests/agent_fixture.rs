@@ -112,8 +112,16 @@ impl FixtureAgent {
 
     pub(super) fn unlock(context: &RuntimeContext) -> Result<(), Box<dyn std::error::Error>> {
         let resolved = crate::require_project(context)?;
+        Self::unlock_vault(context, resolved.config.project_id.as_str())
+    }
+
+    /// Unlocks one vault by ID in the fixture agent, including `@shared`.
+    pub(super) fn unlock_vault(
+        context: &RuntimeContext,
+        project_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = serde_json::json!({
-            "project_id": resolved.config.project_id.as_str(),
+            "project_id": project_id,
             "passphrase": serde_json::Value::Null,
             "ttl_seconds": 120_u64,
             "method": locket_agent::UnlockMethod::OsKeychain,

@@ -126,8 +126,8 @@ pub use mutations::{
     RecordEnvArchiveResponse, RecordRunPolicyRequest, RecordRunPolicyResponse,
     ReserveRunAuditRequest, ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy,
     RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit,
-    RunUserVerificationAudit, UnlinkSecretResponse, apply_policy_with_master,
-    import_dotenv_with_master,
+    RunUserVerificationAudit, SHARED_LINK_UNLOCK_REQUIRED_MESSAGE, UnlinkSecretResponse,
+    apply_policy_with_master, import_dotenv_with_master,
 };
 
 pub mod team_sync;
