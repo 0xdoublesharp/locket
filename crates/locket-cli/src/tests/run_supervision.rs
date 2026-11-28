@@ -462,7 +462,7 @@ mod unix {
     struct XorShift(u64);
 
     impl XorShift {
-        fn next(&mut self) -> u64 {
+        const fn next_u64(&mut self) -> u64 {
             let mut x = self.0;
             x ^= x << 13;
             x ^= x >> 7;
@@ -471,8 +471,8 @@ mod unix {
             x
         }
 
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
+        const fn below(&mut self, bound: u64) -> u64 {
+            self.next_u64() % bound
         }
     }
 
@@ -508,6 +508,7 @@ mod unix {
     }
 
     /// What one stress iteration observed.
+    #[allow(clippy::struct_excessive_bools)]
     #[derive(Debug)]
     struct StressOutcome {
         whole_group: bool,
@@ -565,13 +566,16 @@ mod unix {
         std::thread::sleep(delay);
         let exited_before_signal = fixture.try_wait()?.is_some();
         let signalled_after_ms = armed_seen.elapsed().as_millis();
-        let pid = Pid::from_child(&fixture);
-        // The fixture may already be gone; a failed kill is part of the space.
-        let _sent = if whole_group {
-            kill_process_group(pid, Signal::INT)
-        } else {
-            kill_process(pid, Signal::INT)
-        };
+        // `try_wait` reaps an exited fixture, so its PID may already be reused:
+        // signal only a fixture that is still running (or an unreaped zombie).
+        if !exited_before_signal {
+            let pid = Pid::from_child(&fixture);
+            let _sent = if whole_group {
+                kill_process_group(pid, Signal::INT)
+            } else {
+                kill_process(pid, Signal::INT)
+            };
+        }
         let signalled_at = Instant::now();
         while fixture.try_wait()?.is_none() {
             if signalled_at.elapsed() > Duration::from_secs(30) {
@@ -604,8 +608,9 @@ mod unix {
         })
     }
 
-    /// Checks one iteration and returns its histogram bucket.
-    fn check_stress_outcome(outcome: &StressOutcome) -> &'static str {
+    /// Checks one iteration and returns its histogram bucket. Assertion
+    /// failures panic; an outcome outside the expected space is an error.
+    fn check_stress_outcome(outcome: &StressOutcome) -> Result<&'static str, String> {
         use std::os::unix::process::ExitStatusExt as _;
 
         // Exactly one RUN_POLICY row per spawned child, never more.
@@ -623,10 +628,10 @@ mod unix {
                 outcome.exit.code(),
                 outcome.fixture_exit.as_deref(),
             ) {
-                (Some(2), _, _) => "killed_before_supervision",
-                (_, Some(130), _) => "exited_130_before_watch",
-                (_, Some(0), Some("130")) => "cancelled_before_spawn",
-                _ => panic!("unexpected exit without a child: {outcome:#?}"),
+                (Some(2), _, _) => Ok("killed_before_supervision"),
+                (_, Some(130), _) => Ok("exited_130_before_watch"),
+                (_, Some(0), Some("130")) => Ok("cancelled_before_spawn"),
+                _ => Err(format!("unexpected exit without a child: {outcome:#?}")),
             };
         };
         // Locket survived to write the row, so the fixture finished normally.
@@ -640,20 +645,22 @@ mod unix {
                 assert_eq!(status, "SUCCESS", "{outcome:#?}");
                 assert_eq!(outcome.fixture_exit.as_deref(), Some("0"), "{outcome:#?}");
                 assert!(uptime_ms >= STRESS_CHILD_MS - 50, "{outcome:#?}");
-                "exit"
+                Ok("exit")
             }
             "interrupt" => {
                 // Well under the 15 s threshold, so never verified.
                 assert_eq!(status, "FAILED", "{outcome:#?}");
                 assert!(!outcome.exited_before_signal, "{outcome:#?}");
                 // Scored at the interrupt: no later than the signal plus slack.
-                let limit = u64::try_from(outcome.signalled_after_ms).unwrap_or(u64::MAX) + 500;
+                let limit = u64::try_from(outcome.signalled_after_ms)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(500);
                 assert!(uptime_ms <= limit, "{outcome:#?}");
                 let expected_exit = if child_exit == Some(0) { "0" } else { "130" };
                 assert_eq!(outcome.fixture_exit.as_deref(), Some(expected_exit), "{outcome:#?}");
-                if child_exit == Some(0) { "interrupt_after_clean_exit" } else { "interrupt" }
+                Ok(if child_exit == Some(0) { "interrupt_after_clean_exit" } else { "interrupt" })
             }
-            other => panic!("unexpected ended_by {other:?}: {outcome:#?}"),
+            other => Err(format!("unexpected ended_by {other:?}: {outcome:#?}")),
         }
     }
 
@@ -674,20 +681,23 @@ mod unix {
                 })
         }) | 1;
         let iterations = env_u64("LOCKET_RUN_STRESS_ITERATIONS").unwrap_or(50);
-        eprintln!("sigint stress: seed={seed} iterations={iterations}");
+        let mut log = std::io::stderr();
+        writeln!(log, "sigint stress: seed={seed} iterations={iterations}")?;
         let mut rng = XorShift(seed);
         let mut histogram = std::collections::BTreeMap::<&str, usize>::new();
         for iteration in 0..iterations {
             let outcome = stress_iteration(&mut rng, iteration)
                 .map_err(|error| format!("seed={seed} iteration={iteration}: {error}"))?;
-            let bucket = check_stress_outcome(&outcome);
-            eprintln!(
+            let bucket = check_stress_outcome(&outcome)
+                .map_err(|error| format!("seed={seed} iteration={iteration}: {error}"))?;
+            writeln!(
+                log,
                 "iteration {iteration}: {bucket} (group={}, aimed_at_exit={}, after={}ms)",
                 outcome.whole_group, outcome.aimed_at_exit, outcome.signalled_after_ms
-            );
+            )?;
             *histogram.entry(bucket).or_default() += 1;
         }
-        eprintln!("sigint stress: seed={seed} outcomes={histogram:?}");
+        writeln!(log, "sigint stress: seed={seed} outcomes={histogram:?}")?;
         let spawned: usize = histogram
             .iter()
             .filter(|(bucket, _)| {

@@ -449,7 +449,7 @@ mod listener {
             let case = case.into_string().map_err(|_| "non-UTF-8 fixture case")?;
             std::fs::write(dir.join("started"), &case)?;
             run_case(&case)?;
-            std::fs::write(dir.join(SURVIVED), &case)?;
+            std::fs::write(dir.join(SURVIVED), case)?;
             Ok(())
         }
 

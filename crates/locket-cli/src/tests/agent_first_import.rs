@@ -518,19 +518,18 @@ fn agent_unlocked_import_into_a_linked_profile_fails_closed_while_shared_is_lock
 
     let result = run(&fixture.agent_context, &LINKED_ARCHIVE_ARGS);
     agent.stop()?;
-    let Err(error) = result else {
-        return Err("a locked Global Vault must stop the linked verification".into());
-    };
-    assert!(
-        matches!(
-            &error,
-            CliError::Typed { kind: locket_core::LocketError::UnlockRequired, message }
-                if message.contains("locket unlock --shared") && !message.contains(LINKED_VALUE)
-        ),
-        "{error:?}"
+    // `--json` renders the typed error as a report with its exit code.
+    let (code, output) = result?;
+    assert_eq!(code, locket_core::LocketError::UnlockRequired.exit_code(), "{output}");
+    assert!(!output.contains(LINKED_VALUE));
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["error"]["code"], "UnlockRequired", "{report}");
+    let message = report["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("locket unlock --shared"), "{report}");
+    assert_eq!(
+        fs::read_to_string(fixture.project.path().join(".env"))?,
+        format!("ALIAS={LINKED_VALUE}\n")
     );
-    let source = fixture.project.path().join(".env");
-    assert_eq!(fs::read_to_string(&source)?, format!("ALIAS={LINKED_VALUE}\n"));
     assert_eq!(archived_files(&fixture.project.path().join("backups"))?, 0);
     assert_eq!(env_archive_rows(&fixture.local)?, Vec::<serde_json::Value>::new());
     assert_eq!(profile_secret_names(&fixture.local, "dev")?, Vec::<String>::new());

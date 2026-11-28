@@ -3712,14 +3712,15 @@ mod run_scoring_tests {
             for limit_reached in [false, true] {
                 for interrupted in [false, true] {
                     for interrupt_exit in [false, true] {
-                        let expected = if interrupted {
+                        // Locket's own interrupt wins; a fired deadline wins
+                        // over an interrupt-looking child status.
+                        let deadline_fired = limit_reached && limit.is_some();
+                        let expected = if interrupted || (interrupt_exit && !deadline_fired) {
                             EndedBy::Interrupt
-                        } else if limit_reached && matches!(limit, Some(ChildLimit::Timeout(_))) {
+                        } else if deadline_fired && matches!(limit, Some(ChildLimit::Timeout(_))) {
                             EndedBy::Timeout
-                        } else if limit_reached && matches!(limit, Some(ChildLimit::VerifyFor(_))) {
+                        } else if deadline_fired {
                             EndedBy::Deadline
-                        } else if interrupt_exit {
-                            EndedBy::Interrupt
                         } else {
                             EndedBy::Exit
                         };

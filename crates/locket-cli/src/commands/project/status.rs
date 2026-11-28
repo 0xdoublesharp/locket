@@ -1604,18 +1604,21 @@ mod tests {
     }
 
     /// The readiness table, written out per profile kind.
-    fn expected_ready_by(case: Case) -> Option<&'static str> {
+    const fn expected_ready_by(case: Case) -> Option<&'static str> {
+        // Whether matching names alone make the file ready.
+        let names_alone = match case.kind {
+            ProfileKind::Default => false,
+            ProfileKind::ProdLike => true,
+            ProfileKind::Other => case.attempts == 0,
+        };
         if !case.names_match() {
-            return None;
-        }
-        if case.verified > 0 {
-            return Some("verified_run");
-        }
-        match case.kind {
-            ProfileKind::Default => None,
-            ProfileKind::ProdLike => Some("names_match"),
-            ProfileKind::Other if case.attempts == 0 => Some("names_match"),
-            ProfileKind::Other => None,
+            None
+        } else if case.verified > 0 {
+            Some("verified_run")
+        } else if names_alone {
+            Some("names_match")
+        } else {
+            None
         }
     }
 
