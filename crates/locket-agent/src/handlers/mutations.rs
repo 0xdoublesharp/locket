@@ -5,16 +5,16 @@ mod desktop_crud;
 pub use desktop_crud::handle_desktop_crud;
 #[path = "run_audit.rs"]
 mod run_audit;
+pub use desktop_crud::{
+    CopySecretToSharedResponse, CreateProfileResponse, DeleteSecretResponse, LinkSecretResponse,
+    UnlinkSecretResponse,
+};
 pub use run_audit::{
     RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordRunPolicyRequest, RecordRunPolicyResponse,
     ReserveRunAuditRequest, ReserveRunAuditResponse, RunAuditReservations, RunCommandType,
     RunEndAuditFields, RunEndedBy, RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus,
     RunPolicySecretAudit, RunUserVerificationAudit, handle_record_run_policy,
     handle_reserve_run_audit,
-};
-pub use desktop_crud::{
-    CopySecretToSharedResponse, CreateProfileResponse, DeleteSecretResponse, LinkSecretResponse,
-    UnlinkSecretResponse,
 };
 
 use std::collections::BTreeMap;

@@ -100,10 +100,8 @@ impl VerifyOutcome {
     pub fn exit_code(&self) -> u8 {
         if self.aborted {
             130
-        } else if self.results.iter().all(|result| result.status == "passed") {
-            0
         } else {
-            1
+            u8::from(self.results.iter().any(|result| result.status != "passed"))
         }
     }
 }

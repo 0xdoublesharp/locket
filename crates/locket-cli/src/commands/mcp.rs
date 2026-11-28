@@ -423,8 +423,8 @@ fn call_tool(context: &RuntimeContext, name: &str, mut args: Value) -> Result<Va
             unlink_secret_mcp(context, &args_as::<UnlinkSecretMcpArgs>(args)?)
         }
         "locket_fleet_status" => crate::commands::project::status::fleet_status_json(context, None),
-        "locket_fleet_policy_setup_plan" => fleet_policy_setup_plan(context, args_as(args)?),
-        "locket_fleet_verify_plan" => fleet_verify_plan(context, args_as(args)?),
+        "locket_fleet_policy_setup_plan" => fleet_policy_setup_plan(context, &args_as(args)?),
+        "locket_fleet_verify_plan" => fleet_verify_plan(context, &args_as(args)?),
         "locket_fleet_archive_plan" => fleet_archive_plan(context, args_as(args)?),
         _ => Err(metadata_invalid_error("unknown MCP tool")),
     }
@@ -447,14 +447,14 @@ struct FleetArchivePlanArgs {
 /// Read-only proposal of `policy setup --fleet`; approval stays in the terminal.
 fn fleet_policy_setup_plan(
     context: &RuntimeContext,
-    args: FleetPlanArgs,
+    args: &FleetPlanArgs,
 ) -> Result<Value, CliError> {
     let plan = crate::commands::fleet::setup::plan_policy_setup(context, &args.projects)?;
     Ok(serde_json::to_value(plan)?)
 }
 
 /// Read-only run list of `fleet verify`; nothing is run.
-fn fleet_verify_plan(context: &RuntimeContext, args: FleetPlanArgs) -> Result<Value, CliError> {
+fn fleet_verify_plan(context: &RuntimeContext, args: &FleetPlanArgs) -> Result<Value, CliError> {
     let plan = crate::commands::fleet::verify::plan_fleet_verify(context, &args.projects)?;
     Ok(serde_json::to_value(plan)?)
 }
