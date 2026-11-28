@@ -292,6 +292,23 @@ pub(super) fn test_context_with_key_store_confirmation_and_secret(
     }
 }
 
+/// Runs `locket init` for `name` in a new subdirectory and returns that
+/// project's context.
+pub(super) fn init_project_in(
+    context: &RuntimeContext,
+    name: &str,
+) -> Result<RuntimeContext, Box<dyn std::error::Error>> {
+    let cwd = context.cwd.join(name);
+    fs::create_dir(&cwd)?;
+    let project = RuntimeContext { cwd, ..context.clone() };
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", name, "--no-device", "--no-passkey"])?,
+        &project,
+        &mut Vec::new(),
+    )?;
+    Ok(project)
+}
+
 pub(super) fn context_with_passkey_registrar(
     context: &RuntimeContext,
     registrar: Arc<dyn PlatformPasskeyRegistrar + Send + Sync>,
@@ -481,6 +498,7 @@ mod grants_agent_diag;
 mod history_purge_import;
 mod ide_env_consumer;
 mod init_template_device;
+mod keychain_migration;
 mod leak_canary;
 mod mutation_expired_versions;
 mod parsers;

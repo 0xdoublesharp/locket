@@ -276,7 +276,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             read_wrapped_file(&self.file_path)?
         };
         if doc.entries.is_empty() {
-            return Ok(LegacyKeyPruneReport::default());
+            return Ok(LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() });
         }
         with_cached_root_kek(|| {
             let kek = self.load_root_kek()?;
