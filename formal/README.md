@@ -63,6 +63,8 @@ declarations and placeholders, and treats TLC and Lean warnings as failures.
 | [AgentDaemonLifecycle](tla/AgentDaemonLifecycle.tla) | 24,673 | 5,332 | Concurrent agent startup/shutdown, live PID/socket preservation against racing secondary workers, UID-checked stale-socket cleanup, terminal status-stream error disposal, and bounded-queue cancellation liveness under weak fairness. | [Agent lifecycle CLI](../crates/locket-cli/src/commands/agent.rs) and [desktop agent client](../crates/locket-app/src-tauri/src/agent_client.rs). |
 | [McpAndDesktopBoundary](tla/McpAndDesktopBoundary.tla) | 55,561 | 5,033 | Trusted-root and checked-handle (`O_NOFOLLOW`) reads against concurrent symlink TOCTOU, zero-plaintext MCP/IPC metadata boundary, transactional dangerous-profile overwrite confirmation, and privacy-mode name hiding. | [MCP server](../crates/locket-cli/src/commands/mcp.rs), [dotenv discovery](../crates/locket-cli/src/commands/secrets/env_files.rs), and [dotenv import](../crates/locket-cli/src/commands/secrets/import.rs). |
 | [PolicyLifecycleAndExecution](tla/PolicyLifecycleAndExecution.tla) | 32,309 | 2,488 | Command policy authoring (`argv` vs `shell`), opt-in `allow_extra_args`, `policy remove`/`revoke`, non-interactive approval isolation, full-argv secret ACL gating at execution, and atomic `profile create` preventing keyless orphan profiles. | [Command policy](../crates/locket-core/src/policy/command.rs), [policy CLI](../crates/locket-cli/src/commands/policy.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [profile CLI](../crates/locket-cli/src/commands/trust/profile.rs). |
+| [RunSupervision](tla/RunSupervision.tla) | 154,761 | 101,034 | `locket run` signal supervision: Ctrl-C to the foreground group or to Locket only, forwarded SIGINT/SIGTERM without a TTY, children that exit, die by a signal, exit 0 on SIGINT, or ignore it, the `--verify-for` SIGINT-then-SIGKILL deadline, the asynchronous signal listener, pre-spawn cancellation, the stale-signal window, and the `RUN_POLICY` row and its uptime scoring. A negative canary without signal catching must lose the row. | [Signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [run audit](../crates/locket-cli/src/main.rs). |
+| [FleetBatch](tla/FleetBatch.tla) | 4,963,456 | 1,635,584 | `locket migrate --fleet` chaining `unlock --all`, `policy setup --fleet`, `fleet verify`, and `archive --fleet` over two projects with a dev and a prod file each: human-confirmed approval, non-TTY runs that write nothing, per-profile readiness, value-matched archiving with per-project `--without-verify`, declines that stop the chain, archive moves paired with `ENV_ARCHIVE` rows, and batches that survive item failures. | [Fleet verbs](../crates/locket-cli/src/commands/fleet/), [dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs), and [fleet status](../crates/locket-cli/src/commands/project/status.rs). |
 
 The [agent configuration](tla/AgentUnlockGrantLifecycle.cfg) covers two projects,
 two profiles, two representative actions, two clients, and two single-use
@@ -142,6 +144,41 @@ The review stores link identities, so deleting and recreating the same alias
 makes an earlier review stale. The cascade models the Desktop flow that submits
 the reviewed IDs with `unlink_all`. The linked read abstracts the dual-vault
 gate shared by reveal, run, and Docker resolution.
+
+The [run supervision configuration](tla/RunSupervision.cfg) explores a TTY and a
+non-TTY stdin, plain and `--verify-for` runs, three child signal behaviours,
+up to two user signals, and a four-tick clock. The thresholds and deadline are
+two ticks, the kill grace and stale-signal window are one tick, and every run
+spawns at tick 0, so exits fall before, at, and after the threshold. The clock
+does not advance while a signal awaits the listener, an exited child awaits
+reaping, or a deadline is due. Within one instant, every order of listener
+dispatch, child reaction, and reaping is explored. The audit write is an
+ordered step that succeeds. `scripts/formal-check.sh` also runs the
+[canary](tla/RunSupervisionNoCatch.cfg), which disables signal catching and
+must report `ExactlyOneRow` violated. Four more configurations are kept for the
+findings below and are not run by the script. Each is expected to fail:
+[status-blind classification](tla/RunSupervisionStatusBlind.cfg) (the race
+`is_interrupt_exit` fixed), [graceful exit race](tla/RunSupervisionGracefulRace.cfg),
+[pre-spawn Ctrl-C](tla/RunSupervisionPreSpawn.cfg), and
+[session insert failure](tla/RunSupervisionSessionFault.cfg).
+[RunSupervisionTrace](tla/traces/RunSupervisionTrace.tla) replays the
+interrupt rows from
+[run_supervision.rs](../crates/locket-cli/src/tests/run_supervision.rs).
+TODO: wire it into `scripts/formal-trace-check.sh`. The emitter lives in the
+`locket-cli` unit tests, not in the agent harness.
+
+The [fleet configuration](tla/FleetBatch.cfg) has two projects. Each has a
+dev file, which runs locally, and a prod file, which is ready only by key
+presence (D2). It explores every combination of TTY, `--without-verify`
+projects, value matches, key presence, command detection, and existing
+approvals. Setup, verification, and archive items can each fail. The model
+follows WP7 and D1–D7, and the verbs at `8f5ad1c2` on
+`t3/implement-fleet-release`. `keychain migrate` and `unlock --all` are one
+step that succeeds or is declined. Here, writes are policy files, approvals,
+env-file moves, and `ENV_ARCHIVE` rows. `RUN_POLICY` rows from `fleet verify`
+are not writes, because verification runs unattended. The configuration
+models the specified atomic archive row. The
+[as-built configuration](tla/FleetBatchArchiveRow.cfg) is expected to fail.
 
 ## Lean proofs
 
@@ -265,3 +302,28 @@ for the same rollback guarantee.
   retained head and compares its checkpoint against the local prefix.
   [Receipt verification](../crates/locket-core/src/formats/audit_witness.rs)
   and [receipt persistence](../crates/locket-store/src/auditing/witness.rs)
+- **`locket run` rows and interrupts.** Four interleavings diverge from the
+  documented supervision intent. Each has an expected-failure configuration.
+  (1) A failed `insert_runtime_session` after the spawn kills and reaps the
+  child, but `execute_runtime_child` returns `Err` and `run_policy_status`
+  skips `RUN_POLICY`. (2) The audit write returns `Ok(())` without a row when
+  the project row is missing. It returns an error, again without a row, when
+  the audit key cannot be loaded. On `main`, that key is loaded after the child
+  ends. On `t3/implement-fleet-release`, `RunAuditWriter::acquire` loads it
+  before the spawn. (3) The listener thread records SIGINT
+  asynchronously. A child whose handler exits 0 can be reaped first. That run
+  is recorded as `ended_by=exit` and `SUCCESS` even when it was interrupted
+  before the threshold. The stated row-level scoring invariant still holds.
+  (4) On a terminal, a Ctrl-C that the listener dispatches after the
+  pre-spawn interrupted check never reaches the child, and the run continues.
+  [Run executor](../crates/locket-cli/src/commands/exec/run.rs),
+  [signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs),
+  and [run audit](../crates/locket-cli/src/main.rs)
+- **Archive moves before its audit row.** `finalize_archive_action` moves the
+  env file, then `record_env_archive` discards any failure to append
+  `ENV_ARCHIVE`. An archived file can therefore have no row. The fleet model
+  checks the specified pairing. On `t3/implement-fleet-release`,
+  `policy setup --fleet` also stops at the first failed save, which leaves
+  later confirmed projects unapproved. Verify and archive record a
+  per-item outcome and continue.
+  [Dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs)

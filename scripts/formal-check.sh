@@ -86,6 +86,25 @@ check_model() {
     printf '  %s states, 0 errors, 0 warnings\n' "$counts"
 }
 
+# A negative canary must fail with the named invariant. A clean pass, a parse
+# error, or a different violation does not count.
+check_violation() {
+    local model=$1 config=$2 invariant=$3
+    local log="$work/$config.log"
+    printf 'Checking %s canary with TLC\n' "$config"
+    cp -- "$root/formal/tla/$model.tla" "$root/formal/tla/$config.cfg" "$work/"
+    if (
+        cd -- "$work"
+        "$java_bin" -Xmx512m -XX:+UseParallelGC -Djava.io.tmpdir="$work" \
+            -cp "$jar" tlc2.TLC -deadlock -workers 1 -metadir "$work/$config-states" \
+            -config "$config.cfg" "$model.tla"
+    ) >"$log" 2>&1 || ! grep -Fxq "Error: Invariant $invariant is violated." "$log"; then
+        cat -- "$log" >&2
+        die "$config did not report $invariant violated"
+    fi
+    printf '  %s violated, as expected\n' "$invariant"
+}
+
 check_model AgentUnlockGrantLifecycle
 check_model AgentAuthzProtocol
 check_model AutomationClientAuth
@@ -98,6 +117,9 @@ check_model SharedSecretLinks
 check_model AgentDaemonLifecycle
 check_model McpAndDesktopBoundary
 check_model PolicyLifecycleAndExecution
+check_model RunSupervision
+check_model FleetBatch
+check_violation RunSupervision RunSupervisionNoCatch ExactlyOneRow
 
 # Build the exact sources in the temporary directory to keep Lake's artifacts out of the checkout.
 lean_project="$work/formal/lean"
@@ -108,4 +130,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all twelve TLC models and all thirteen Lean modules.\n'
+printf 'Formal checks passed for all fourteen TLC models, one negative canary, and all thirteen Lean modules.\n'
