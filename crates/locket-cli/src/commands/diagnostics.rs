@@ -38,6 +38,14 @@ enum CheckStatus {
     Skip,
 }
 
+/// Who reads the check details: the local terminal, or a shareable bundle
+/// that must not name local file paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DetailScope {
+    Local,
+    Shareable,
+}
+
 #[derive(Debug)]
 struct DiagnosticCheck {
     name: &'static str,
@@ -173,7 +181,7 @@ pub fn doctor_command(
         prune_runtime_session_secret_names,
         prune_legacy_keychain,
         prune_dry_run,
-        true,
+        DetailScope::Local,
     );
     write_doctor_audit_if_available(context, &report)?;
     write_doctor_report(output, &report)?;
@@ -193,7 +201,7 @@ pub fn debug_bundle_command(
     }
 
     // A bundle is meant to be shared: no local file paths in check details.
-    let diagnostics = collect_diagnostics(context, false, false, false, false);
+    let diagnostics = collect_diagnostics(context, false, false, false, DetailScope::Shareable);
     let project = resolve_project(&context.cwd)?;
     let redact_names = privacy_redact_names_enabled(context, false)?;
     let alias_replacements =
@@ -333,7 +341,7 @@ fn collect_diagnostics(
     prune_runtime_session_secret_names: bool,
     prune_legacy_keychain: bool,
     prune_dry_run: bool,
-    local_paths: bool,
+    scope: DetailScope,
 ) -> DiagnosticReport {
     let mut checks = Vec::new();
 
@@ -395,7 +403,7 @@ fn collect_diagnostics(
                     checks.push(check_stranded_env_archives(
                         &store,
                         project.config.project_id.as_str(),
-                        local_paths,
+                        scope,
                     ));
                     checks.push(
                         match store.get_profile_by_name(
@@ -688,12 +696,12 @@ fn check_bundle_conflict_index(store: &locket_store::Store) -> DiagnosticCheck {
 /// source back) between the move and its `SUCCESS` row, so the source may be
 /// missing from the project.
 ///
-/// `local_paths` names the copies; without it (a shareable debug bundle) the
-/// detail gives only their count.
+/// `DetailScope::Local` names the copies; a shareable debug bundle gets only
+/// their count.
 fn check_stranded_env_archives(
     store: &locket_store::Store,
     project_id: &str,
-    local_paths: bool,
+    scope: DetailScope,
 ) -> DiagnosticCheck {
     const NAME: &str = "stranded_env_archives";
     let stranded = (|| {
@@ -723,7 +731,7 @@ fn check_stranded_env_archives(
             );
             DiagnosticCheck::warn(
                 NAME,
-                if local_paths {
+                if scope == DetailScope::Local {
                     format!(
                         "{count}; if the source is missing from the project, move it back from: {}",
                         paths.join(", ")
