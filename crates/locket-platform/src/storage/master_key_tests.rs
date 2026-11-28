@@ -294,7 +294,21 @@ fn prune_holds_the_cross_process_lock_across_every_legacy_delete() -> TestResult
     assert_eq!(*held, [true, true], "another process could write between verify and delete");
     drop(held);
     // The lock is released once prune returns, and verified entries survive.
-    fs::OpenOptions::new().read(true).write(true).open(&lock_path)?.try_lock()?;
+    // A child process that another test forks while the lock is held shares
+    // the locked file description until it execs (O_CLOEXEC closes it there),
+    // so allow a short window before declaring the lock leaked.
+    let probe = fs::OpenOptions::new().read(true).write(true).open(&lock_path)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match probe.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("lock still held after prune: {error:?}").into()),
+        }
+    }
+    drop(probe);
     assert_eq!(entry_ids(&path)?, ["lk_proj_a", "lk_proj_b"]);
     Ok(())
 }
