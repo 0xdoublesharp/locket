@@ -381,7 +381,7 @@ async fn value_revealing_actions_cannot_share_a_batch_approval() {
         assert_eq!(code, "AccessDenied", "{action}: {message}");
         assert!(message.contains("grant 2 of 2 cannot be batched"), "{action}: {message}");
     }
-    assert!(fixture.verifications().is_empty());
+    assert_eq!(fixture.verifications(), Vec::<LocalUserVerificationRequest>::new());
     assert!(fixture.state.grants.lock().await.is_empty());
     assert_eq!(fixture.grant_rows().len(), 0);
 }
