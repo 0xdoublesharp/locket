@@ -447,7 +447,7 @@ fn collect_diagnostics(
     checks.push(check_degraded_audit_log_perms(context));
     checks.push(check_hardening(agent_snapshot.as_ref()));
     checks.push(check_degraded_audit_log(context));
-    checks.push(check_master_key_wrapping(prune_legacy_keychain, prune_dry_run));
+    checks.extend(check_master_key_wrapping(context, prune_legacy_keychain, prune_dry_run));
     for check in SKIPPED_LOCKED_CHECKS {
         checks.push(DiagnosticCheck::skip(check, "locked-safe metadata-only invocation"));
     }
@@ -455,24 +455,71 @@ fn collect_diagnostics(
     DiagnosticReport::new(checks)
 }
 
-fn check_master_key_wrapping(prune_legacy_keychain: bool, dry_run: bool) -> DiagnosticCheck {
-    if !prune_legacy_keychain {
-        return match locket_platform::wrapped_master_key_count() {
-            Ok(0) => DiagnosticCheck::pass(
-                "master_key_wrapping",
-                "0 wrapped project keys in master-keys.v1.json (keys migrate automatically on unlock)",
+/// Reports wrapped-key state for stores that keep legacy per-project Keychain
+/// items: `master_key_wrapping` (or the prune result) and `legacy_only`, the
+/// number of store vaults with no wrapped key yet. Reads only files unless
+/// `prune_legacy_keychain` is set.
+fn check_master_key_wrapping(
+    context: &RuntimeContext,
+    prune_legacy_keychain: bool,
+    dry_run: bool,
+) -> Vec<DiagnosticCheck> {
+    let Some(migration) = context.key_store.legacy_migration() else {
+        return Vec::new();
+    };
+    let wrapped = match migration.wrapped_project_ids() {
+        Ok(wrapped) => wrapped,
+        Err(error) => return vec![DiagnosticCheck::warn("master_key_wrapping", error.to_string())],
+    };
+    let wrapping = if prune_legacy_keychain {
+        check_legacy_keychain_prune(migration, dry_run)
+    } else if wrapped.is_empty() {
+        DiagnosticCheck::pass(
+            "master_key_wrapping",
+            "0 wrapped project keys in master-keys.v1.json; run `locket keychain migrate` to wrap them under root:local-v1",
+        )
+    } else {
+        DiagnosticCheck::pass(
+            "master_key_wrapping",
+            format!(
+                "{} wrapped project key(s) under root:local-v1; preview with `locket doctor --prune-legacy-keychain --dry-run` or remove legacy entries with `locket doctor --prune-legacy-keychain`",
+                wrapped.len()
             ),
-            Ok(count) => DiagnosticCheck::pass(
-                "master_key_wrapping",
-                format!(
-                    "{count} wrapped project key(s) under root:local-v1; preview with `locket doctor --prune-legacy-keychain --dry-run` or remove legacy entries with `locket doctor --prune-legacy-keychain`"
-                ),
-            ),
-            Err(error) => DiagnosticCheck::warn("master_key_wrapping", error.to_string()),
-        };
-    }
+        )
+    };
+    vec![wrapping, check_legacy_only(context, &wrapped)]
+}
 
-    match locket_platform::prune_verified_legacy_master_keys(dry_run) {
+fn check_legacy_only(
+    context: &RuntimeContext,
+    wrapped: &std::collections::BTreeSet<String>,
+) -> DiagnosticCheck {
+    let projects = match crate::commands::discovery::read_metadata_store(context) {
+        Ok(Some(store)) => match store.list_projects() {
+            Ok(projects) => projects,
+            Err(error) => return DiagnosticCheck::warn("legacy_only", error.to_string()),
+        },
+        Ok(None) => Vec::new(),
+        Err(error) => return DiagnosticCheck::warn("legacy_only", error.to_string()),
+    };
+    let legacy_only = projects.iter().filter(|project| !wrapped.contains(&project.id)).count();
+    if legacy_only == 0 {
+        DiagnosticCheck::pass("legacy_only", "0 (every vault key is wrapped under root:local-v1)")
+    } else {
+        DiagnosticCheck::warn(
+            "legacy_only",
+            format!(
+                "{legacy_only} vault(s) not yet wrapped under root:local-v1; run `locket keychain migrate` once so later unlocks need 1 Keychain dialog"
+            ),
+        )
+    }
+}
+
+fn check_legacy_keychain_prune(
+    migration: &dyn locket_platform::LegacyKeychainMigration,
+    dry_run: bool,
+) -> DiagnosticCheck {
+    match migration.prune_verified_legacy_keys(dry_run) {
         Ok(report) if report.dry_run && report.failed == 0 => DiagnosticCheck::pass(
             "master_key_wrapping",
             format!(
@@ -504,6 +551,20 @@ fn check_master_key_wrapping(prune_legacy_keychain: bool, dry_run: bool) -> Diag
                 report.verified_wrapped, report.pruned_legacy, report.already_absent, report.failed
             ),
         ),
+        Err(locket_platform::PlatformError::KeyringInteractionRequired) => {
+            let command = if dry_run {
+                "locket doctor --prune-legacy-keychain --dry-run"
+            } else {
+                "locket doctor --prune-legacy-keychain"
+            };
+            DiagnosticCheck::fail(
+                "master_key_wrapping",
+                false,
+                format!(
+                    "verifying wrapped keys reads the root:local-v1 OS Keychain item, which needs approval in an interactive terminal (LOCKET_NO_PROMPT is set or the dialog was blocked); run `{command}` from an interactive desktop terminal"
+                ),
+            )
+        }
         Err(error) => DiagnosticCheck::fail("master_key_wrapping", false, error.to_string()),
     }
 }
@@ -1082,7 +1143,12 @@ fn write_doctor_audit_if_available(
         load_project_key(context, &store, project.config.project_id.as_str(), KeyPurpose::Audit)
     }) {
         Ok(key) => key,
-        Err(CliError::Platform(_)) => return Ok(()),
+        // The DOCTOR row is best effort: a key that needs a Keychain dialog
+        // skips it instead of failing doctor with an unrelated vault's unlock hint.
+        Err(
+            CliError::Platform(_)
+            | CliError::Typed { kind: locket_core::LocketError::UnlockRequired, .. },
+        ) => return Ok(()),
         Err(error) => return Err(error),
     };
     let metadata = report.audit_metadata();

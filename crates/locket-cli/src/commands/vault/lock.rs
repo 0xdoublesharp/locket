@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use locket_core::LocketError;
 use locket_crypto::KeyPurpose;
+use locket_platform::{KeychainAccessReport, with_keychain_access_report};
 use locket_store::{AuditWrite, ProfileRecord, Store};
 use serde_json::json;
 
@@ -30,6 +31,7 @@ const DIRECT_CLI_CLIENT_KIND: &str = "direct-cli";
 const LOCK_COMMAND: &str = "lock";
 const UNLOCK_COMMAND: &str = "unlock";
 const MAX_BATCH_PROJECTS: usize = 8;
+const MAX_ALL_PROJECTS: usize = 256;
 
 struct VaultTarget {
     profile: ProfileRecord,
@@ -145,7 +147,44 @@ pub fn unlock_command(
     output: &mut impl Write,
     args: &UnlockArgs,
 ) -> Result<(), CliError> {
+    // Count this process's Keychain calls separately from the agent's, so the
+    // report says which process touched the Keychain.
+    let (agent, cli) = with_keychain_access_report(|| unlock_vaults(context, output, args));
+    write_keychain_report(output, &cli, &agent?)
+}
+
+/// Writes `keychain: reads=N (root=R legacy=L) migrated=M cli=C agent=A`, where
+/// `cli` and `agent` are the Keychain reads each process made.
+pub(crate) fn write_keychain_report(
+    output: &mut impl Write,
+    cli: &KeychainAccessReport,
+    agent: &KeychainAccessReport,
+) -> Result<(), CliError> {
+    let total = cli.combined(agent);
+    writeln!(
+        output,
+        "keychain: reads={} (root={} legacy={}) migrated={} cli={} agent={}",
+        total.reads(),
+        total.root_reads,
+        total.legacy_reads,
+        total.migrated,
+        cli.reads(),
+        agent.reads(),
+    )?;
+    Ok(())
+}
+
+/// Unlocks the selected vaults and returns the Keychain calls the agent
+/// reported for them.
+fn unlock_vaults(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    args: &UnlockArgs,
+) -> Result<KeychainAccessReport, CliError> {
     let mut store = open_store(context)?;
+    if args.all {
+        return unlock_all(context, output, &store, args);
+    }
     let current = current_project(context, &args.project)?;
     let targets = vault_targets(context, &store, current.as_ref(), &args.project, args.shared)?;
     if targets.is_empty() {
@@ -156,14 +195,22 @@ pub fn unlock_command(
     }
     if agent_is_available(context)? {
         let ttl = unlock_ttl(context, args.ttl)?;
+        let mut agent = KeychainAccessReport::default();
         #[cfg(any(unix, windows))]
-        let unlocked_as_batch =
-            targets.len() > 1 && unlock_agent_batch(context, &targets, ttl, args.verify_user)?;
+        let batch = if targets.len() > 1 {
+            unlock_agent_batch(context, &targets, ttl, args.verify_user, false)?
+        } else {
+            None
+        };
         #[cfg(not(any(unix, windows)))]
-        let unlocked_as_batch = false;
-        return run_vault_batch(output, &targets, UNLOCK_COMMAND, "unlocked", |output, profile| {
+        let batch: Option<AgentBatchUnlock> = None;
+        let unlocked_as_batch = batch.is_some();
+        if let Some(batch) = batch {
+            agent = batch.keychain;
+        }
+        run_vault_batch(output, &targets, UNLOCK_COMMAND, "unlocked", |output, profile| {
             if !unlocked_as_batch {
-                unlock_agent(context, profile, ttl, args.verify_user)?;
+                agent.merge(&unlock_agent(context, profile, ttl, args.verify_user)?);
             }
             writeln!(output, "project_id: {}", profile.project_id)?;
             writeln!(output, "active_profile: {} ({})", profile.name, profile.id)?;
@@ -171,7 +218,8 @@ pub fn unlock_command(
             writeln!(output, "cached_keys: yes")?;
             writeln!(output, "ttl_seconds: {ttl}")?;
             Ok(())
-        });
+        })?;
+        return Ok(agent);
     }
 
     if targets.iter().any(|target| target.profile.project_id.starts_with(SHARED_PROJECT_PREFIX)) {
@@ -186,7 +234,69 @@ pub fn unlock_command(
         UNLOCK_COMMAND,
         "unlocked (metadata only)",
         |output, profile| unlock_direct(context, output, &mut store, profile, args.verify_user),
-    )
+    )?;
+    Ok(KeychainAccessReport::default())
+}
+
+/// `locket unlock --all`: every vault in the store, in one agent request so
+/// the agent reads `root:local-v1` once for the whole set.
+fn unlock_all(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    store: &Store,
+    args: &UnlockArgs,
+) -> Result<KeychainAccessReport, CliError> {
+    let mut targets = Vec::new();
+    for project in store.list_projects()? {
+        // A vault without any profile has nothing to unlock.
+        if let Ok(profile) = project_profile(store, &project.id) {
+            targets.push(VaultTarget { profile, explicit: false });
+        }
+    }
+    if targets.is_empty() {
+        return Err(project_not_found_error());
+    }
+    if targets.len() > MAX_ALL_PROJECTS {
+        return Err(metadata_invalid_error(format!(
+            "unlock --all supports up to {MAX_ALL_PROJECTS} vaults; select vaults with --project"
+        )));
+    }
+    if prompts_disabled() {
+        return Err(typed_cli_error(
+            LocketError::UnlockRequired,
+            format!(
+                "unlocking all {} vaults requires interactive verification (LOCKET_NO_PROMPT is set). Run `locket unlock --all` from an interactive desktop terminal",
+                targets.len()
+            ),
+        ));
+    }
+    if !agent_is_available(context)? {
+        return Err(typed_cli_error(
+            LocketError::AgentUnavailable,
+            "start the agent with `locket agent start` to unlock every vault with --all",
+        ));
+    }
+    let ttl = unlock_ttl(context, args.ttl)?;
+    #[cfg(any(unix, windows))]
+    let batch = unlock_agent_batch(context, &targets, ttl, args.verify_user, true)?
+        .ok_or_else(|| typed_cli_error(LocketError::AgentUnavailable, "the running agent does not support unlock --all; restart it with `locket agent restart`"))?;
+    #[cfg(not(any(unix, windows)))]
+    let batch: AgentBatchUnlock = {
+        let _ = (ttl, &targets);
+        return Err(typed_cli_error(LocketError::AgentUnavailable, "unlock --all requires the local agent"));
+    };
+    for target in &targets {
+        let id = &target.profile.project_id;
+        if let Some((_, reason)) = batch.skipped.iter().find(|(skipped, _)| skipped == id) {
+            writeln!(output, "vault {id}: skipped ({reason})")?;
+        } else {
+            writeln!(output, "vault {id}: unlocked")?;
+        }
+    }
+    writeln!(output, "unlocked: {}", targets.len() - batch.skipped.len())?;
+    writeln!(output, "skipped: {}", batch.skipped.len())?;
+    writeln!(output, "ttl_seconds: {ttl}")?;
+    Ok(batch.keychain)
 }
 
 fn noninteractive_unlock_error(
@@ -398,12 +508,12 @@ fn unlock_agent(
     profile: &ProfileRecord,
     ttl: u64,
     verify_user: bool,
-) -> Result<(), CliError> {
+) -> Result<KeychainAccessReport, CliError> {
     let invoke = |passphrase: Option<&str>| {
         let payload = UnlockRequest::new(context, profile, ttl, verify_user, passphrase);
-        let _: serde_json::Value =
+        let response: serde_json::Value =
             agent_invoke(context, locket_agent::AgentMethod::Unlock, &payload, "unlock vault")?;
-        Ok::<_, CliError>(())
+        Ok::<_, CliError>(agent_keychain_report(&response))
     };
     match invoke(None) {
         Err(CliError::Typed { kind: LocketError::UnlockRequired, message })
@@ -417,14 +527,30 @@ fn unlock_agent(
     }
 }
 
-// False means the existing per-vault path should handle this selection.
+/// Keychain calls the agent reported in an `Unlock` or `UnlockBatch` response.
+fn agent_keychain_report(response: &serde_json::Value) -> KeychainAccessReport {
+    response
+        .get("keychain")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Result of one `UnlockBatch` request.
+struct AgentBatchUnlock {
+    keychain: KeychainAccessReport,
+    /// `(project_id, reason)` for vaults `--all` skipped.
+    skipped: Vec<(String, String)>,
+}
+
+// None means the existing per-vault path should handle this selection.
 #[cfg(any(unix, windows))]
 fn unlock_agent_batch(
     context: &RuntimeContext,
     targets: &[VaultTarget],
     ttl: u64,
     verify_user: bool,
-) -> Result<bool, CliError> {
+    all: bool,
+) -> Result<Option<AgentBatchUnlock>, CliError> {
     use locket_agent::{AgentMethod, RequestEnvelope, ResponseEnvelope};
 
     let count = targets.len();
@@ -435,7 +561,7 @@ fn unlock_agent_batch(
     let request = RequestEnvelope::new(
         "run-unlock vault batch",
         AgentMethod::UnlockBatch,
-        json!({ "projects": projects, "verify_user": verify_user }),
+        json!({ "projects": projects, "verify_user": verify_user, "all": all }),
     );
     if !prompts_disabled() {
         let _ = writeln!(
@@ -461,18 +587,43 @@ fn unlock_agent_batch(
             )
         }
     })?;
-    let ResponseEnvelope::Error(error) = response else { return Ok(true) };
+    let error = match response {
+        ResponseEnvelope::Success(success) => {
+            let skipped = success
+                .payload
+                .get("skipped")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            Some((
+                                item.get("project_id")?.as_str()?.to_owned(),
+                                item.get("reason")?.as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(Some(AgentBatchUnlock {
+                keychain: agent_keychain_report(&success.payload),
+                skipped,
+            }));
+        }
+        ResponseEnvelope::Error(error) => error,
+    };
     if matches!(error.error.as_str(), "UnsupportedMethod" | "UnknownMethod")
         || (error.error == "ProtocolError"
             && (error.message.starts_with("unknown agent method")
                 || error.message.starts_with("unknown method")))
     {
-        return Ok(false);
+        return Ok(None);
     }
-    if error.error == "UnlockRequired"
+    if !all
+        && error.error == "UnlockRequired"
         && error.message == "unlock batch requires an interactive passphrase"
     {
-        return Ok(false);
+        return Ok(None);
     }
     let kind = LocketError::from_code_name(&error.error).unwrap_or(LocketError::AgentUnavailable);
     Err(typed_cli_error(kind, format!("{}: {}", error.error, error.message)))

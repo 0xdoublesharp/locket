@@ -272,6 +272,12 @@ enum Command {
     Lock(LockArgs),
     /// Unlock the local vault.
     Unlock(UnlockArgs),
+    /// Manage how project master keys are kept in the OS Keychain.
+    Keychain {
+        /// Keychain command.
+        #[command(subcommand)]
+        command: KeychainCommand,
+    },
     /// Manage profiles.
     Profile {
         /// Profile command.
@@ -942,6 +948,10 @@ struct UnlockArgs {
     /// Require local user verification before unlock.
     #[arg(long)]
     verify_user: bool,
+    /// Unlock every vault in the store through the agent, reading the OS
+    /// Keychain root item once. Vaults without an OS Keychain key are skipped.
+    #[arg(long, conflicts_with_all = ["project", "shared"])]
+    all: bool,
     /// Also unlock the Global Vault. Outside a project, unlock it on its own.
     #[arg(long)]
     shared: bool,
@@ -1314,6 +1324,18 @@ struct DebugBundleArgs {
 enum SecretCommand {
     /// Update the current secret's metadata and expiry policy.
     Meta(SecretMetaArgs),
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum KeychainCommand {
+    /// Wrap every vault's legacy per-project Keychain key under root:local-v1
+    /// once, so later unlocks need a single Keychain dialog. Unlocks nothing,
+    /// leaves legacy items in place, and is safe to rerun.
+    Migrate {
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -2121,6 +2143,9 @@ fn run_with_context(
         Command::Audit { command } => audit::audit_command(context, output, command)?,
         Command::Lock(args) => vault::lock::lock_command(context, output, &args)?,
         Command::Unlock(args) => vault::lock::unlock_command(context, output, &args)?,
+        Command::Keychain { command: KeychainCommand::Migrate { json } } => {
+            return vault::keychain::migrate_command(context, output, json);
+        }
         Command::EmitExample { replace } => {
             project::emit_example::emit_example_command(context, output, replace)?;
         }

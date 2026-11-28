@@ -109,13 +109,14 @@ impl RuntimeContext {
         fs::create_dir_all(data_dir)?;
         crate::set_user_only_dir_permissions(data_dir)?;
         fs::create_dir_all(config_dir)?;
+        let store_path = data_dir.join("store.db");
         Ok(Self {
             cwd,
-            store_path: data_dir.join("store.db"),
+            key_store: Arc::new(KeyringMasterKeyStore::beside_store(&store_path)),
+            store_path,
             config_path: config_dir.join(CONFIG_TOML),
             template_dir: base_dirs.home_dir().join(".locket").join("templates"),
             agent_data_dir: Some(resolve_default_agent_data_dir(base_dirs.home_dir())),
-            key_store: Arc::new(KeyringMasterKeyStore),
             automation_client_key_store: Arc::new(KeyringAutomationClientKeyStore),
             passphrase_store: PassphraseFallbackMasterKeyStore::new(
                 data_dir.join("passphrase-fallback"),

@@ -459,7 +459,10 @@ impl DesktopUnlockRequest {
 async fn agent_unlock(request: DesktopUnlockRequest) -> Result<(), AgentClientError> {
     let payload = request.agent_payload();
     let path = agent_client::resolve_socket_path();
-    agent_client::invoke_method(&path, locket_agent::AgentMethod::Unlock, &payload).await
+    // The payload reports the agent's Keychain counters; the desktop ignores it.
+    let _: serde::de::IgnoredAny =
+        agent_client::invoke_method(&path, locket_agent::AgentMethod::Unlock, &payload).await?;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
