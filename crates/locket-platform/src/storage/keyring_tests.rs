@@ -189,3 +189,45 @@ fn inject_access_denial(entry: &Entry) -> io::Result<()> {
     ))));
     Ok(())
 }
+
+#[test]
+fn concurrent_processes_keep_every_wrapped_entry() -> Result<(), Box<dyn std::error::Error>> {
+    // Each child owns its own process-local mock keyring holding the same
+    // root wrapping key; all children write one shared master-keys.v1.json.
+    const CHILD: &str = "LOCKET_RACE_CHILD";
+    const DIR: &str = "LOCKET_RACE_DIR";
+    const PROCS: usize = 6;
+    const PER: usize = 40;
+    if let Some(index) = std::env::var_os(CHILD) {
+        let index: usize = index.to_string_lossy().parse()?;
+        let dir = std::path::PathBuf::from(std::env::var_os(DIR).ok_or("dir")?);
+        keyring_core::unset_default_store();
+        keyring_core::set_default_store(mock::Store::new()?);
+        let root = Entry::new(LocketInstance::current().keyring_service(), "root:local-v1")?;
+        root.set_secret(crate::storage::master_key::encode_key(&[0x11; KEY_LEN]).as_bytes())?;
+        let store = KeyringMasterKeyStore::in_data_dir(&dir);
+        for n in 0..PER {
+            store.store_master_key(&format!("lk_proj_p{index}_{n}"), &KEY)?;
+        }
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut children = Vec::new();
+    for index in 0..PROCS {
+        children.push(
+            Command::new(std::env::current_exe()?)
+                .args(["concurrent_processes_keep_every_wrapped_entry", "--nocapture"])
+                .env(CHILD, index.to_string())
+                .env(DIR, dir.path())
+                .env_remove("LOCKET_KEYRING_HOST_TEST")
+                .spawn()?,
+        );
+    }
+    for mut child in children {
+        assert!(child.wait()?.success());
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("master-keys.v1.json"))?)?;
+    assert_eq!(doc["entries"].as_object().map_or(0, serde_json::Map::len), PROCS * PER);
+    Ok(())
+}

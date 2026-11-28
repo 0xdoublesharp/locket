@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use data_encoding::BASE64URL_NOPAD;
 use keyring_core::Entry;
@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::LocketInstance;
 use crate::error::PlatformError;
-use crate::storage::fs_helpers::write_user_only_file;
+use crate::storage::fs_helpers::{open_lock_file, write_user_only_file};
 use crate::storage::keychain_access::{
     CountingKeychainStore, KeychainItem, record_keychain_access,
 };
@@ -29,10 +29,46 @@ const ROOT_WRAP_AAD_PREFIX: &[u8] = b"locket-root-master-wrap-v1";
 const ROOT_WRAP_SCHEMA_V1: u16 = 1;
 /// File name of the wrapped project master keys, stored beside `store.db`.
 pub const WRAPPED_MASTER_KEYS_FILE: &str = "master-keys.v1.json";
+/// File name of the advisory lock that serializes every writer of
+/// [`WRAPPED_MASTER_KEYS_FILE`] across processes, stored beside it.
+pub const WRAPPED_MASTER_KEYS_LOCK_FILE: &str = "master-keys.v1.lock";
 /// Name of the single OS Keychain item that wraps every local project master key.
 pub const ROOT_KEK_ITEM: &str = ROOT_KEK_ACCOUNT;
 
-static WRAPPED_KEYS_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Serializes threads of this process before they take the file lock. `flock`
+/// already excludes separate handles in one process, but some filesystems
+/// (NFS) emulate it with per-process `fcntl` locks that do not.
+static WRAPPED_KEYS_THREAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Exclusive hold on a wrapped-key file's sibling lock file, plus the
+/// in-process mutex. Not re-entrant: helpers that need the lock take
+/// `&WrappedKeysLock` as proof instead of acquiring it again.
+struct WrappedKeysLock {
+    // Field order is drop order: close (and unlock) the file, then release
+    // the in-process mutex.
+    _file: fs::File,
+    _thread: MutexGuard<'static, ()>,
+}
+
+impl WrappedKeysLock {
+    /// Blocks until this process holds the lock file at `lock_path`.
+    fn acquire(lock_path: &Path) -> Result<Self, PlatformError> {
+        // The mutex guards no data, so a panic elsewhere leaves nothing to repair.
+        let thread = WRAPPED_KEYS_THREAD_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let file = open_lock_file(lock_path)?;
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(PlatformError::Io(error)),
+            }
+        }
+        Ok(Self { _file: file, _thread: thread })
+    }
+}
 
 enum RootKekScope {
     Inactive,
@@ -179,11 +215,22 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         &self.file_path
     }
 
+    /// Path of the sibling lock file (`master-keys.v1.lock` beside
+    /// `master-keys.v1.json`).
+    fn lock_path(&self) -> PathBuf {
+        self.file_path.with_extension("lock")
+    }
+
+    /// Takes the cross-process lock that every read-modify-write of the
+    /// wrapped key file, and every root creation, holds.
+    fn lock(&self) -> Result<WrappedKeysLock, PlatformError> {
+        WrappedKeysLock::acquire(&self.lock_path())
+    }
+
+    /// Reads the wrapped key file without the lock. Writers replace it
+    /// atomically, so a lockless read sees one whole version; use it only
+    /// for decisions that are re-checked under the lock or are read-only.
     fn read_wrapped_doc(&self) -> Result<WrappedMasterKeyFile, PlatformError> {
-        let _guard = WRAPPED_KEYS_FILE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| PlatformError::MemoryPoisoned)?;
         read_wrapped_file(&self.file_path)
     }
 
@@ -205,83 +252,122 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         Ok(kek)
     }
 
-    fn load_or_create_root_kek(&self) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+    /// Loads the root wrapping key, or `None` when the item does not exist.
+    ///
+    /// This read can raise a Keychain dialog, so callers make it before
+    /// taking the file lock. A lookup that finds no item raises none.
+    fn try_load_root_kek(&self) -> Result<Option<Zeroizing<KeyBytes>>, PlatformError> {
         match self.load_root_kek() {
-            Ok(kek) => Ok(kek),
-            Err(PlatformError::MasterKeyNotFound) => {
-                let fresh = generate_key().map_err(|_| PlatformError::InvalidMasterKey)?;
-                self.root_store.store_master_key(ROOT_KEK_ACCOUNT, &fresh)?;
-                SCOPED_ROOT_KEK.with(|slot| {
-                    let mut guard = slot.borrow_mut();
-                    if !matches!(*guard, RootKekScope::Inactive) {
-                        *guard = RootKekScope::Cached(fresh.clone());
-                    }
-                });
-                Ok(fresh)
-            }
+            Ok(kek) => Ok(Some(kek)),
+            Err(PlatformError::MasterKeyNotFound) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
+    /// Returns `preloaded` or, when the root was absent before the lock was
+    /// taken, creates it under the lock.
+    ///
+    /// Creation re-checks that the root is still absent (another process may
+    /// have created it while this one waited) and that `doc`, read under the
+    /// same lock, holds no wrapped entries. A new root would orphan existing
+    /// entries, so that case is [`PlatformError::RootWrappingKeyMissing`].
+    fn root_kek_locked(
+        &self,
+        _lock: &WrappedKeysLock,
+        preloaded: Option<Zeroizing<KeyBytes>>,
+        doc: &WrappedMasterKeyFile,
+    ) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        if let Some(kek) = preloaded {
+            return Ok(kek);
+        }
+        if let Some(kek) = self.try_load_root_kek()? {
+            return Ok(kek);
+        }
+        if !doc.entries.is_empty() {
+            return Err(PlatformError::RootWrappingKeyMissing);
+        }
+        let fresh = generate_key().map_err(|_| PlatformError::InvalidMasterKey)?;
+        self.root_store.store_master_key(ROOT_KEK_ACCOUNT, &fresh)?;
+        SCOPED_ROOT_KEK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if !matches!(*guard, RootKekScope::Inactive) {
+                *guard = RootKekScope::Cached(fresh.clone());
+            }
+        });
+        Ok(fresh)
+    }
+
+    /// Loads the root wrapping key, creating it only under the lock and only
+    /// while no wrapped entries exist.
+    fn load_or_create_root_kek(&self) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        if let Some(kek) = self.try_load_root_kek()? {
+            return Ok(kek);
+        }
+        let lock = self.lock()?;
+        let doc = read_wrapped_file(&self.file_path)?;
+        self.root_kek_locked(&lock, None, &doc)
+    }
+
+    /// Wraps `master_key` and saves it under the lock. With `only_if_absent`,
+    /// an entry another writer saved first is kept and `Ok(false)` returned.
     fn save_wrapped_entry(
         &self,
         project_id: &str,
         master_key: &KeyBytes,
-    ) -> Result<(), PlatformError> {
-        let kek = self.load_or_create_root_kek()?;
-        let record = wrap_project_key(&kek, project_id, master_key)?;
-        let _guard = WRAPPED_KEYS_FILE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| PlatformError::MemoryPoisoned)?;
+        only_if_absent: bool,
+    ) -> Result<bool, PlatformError> {
+        let preloaded = self.try_load_root_kek()?;
+        let lock = self.lock()?;
         let mut doc = read_wrapped_file(&self.file_path)?;
+        if only_if_absent && doc.entries.contains_key(project_id) {
+            return Ok(false);
+        }
+        let kek = self.root_kek_locked(&lock, preloaded, &doc)?;
+        let record = wrap_project_key(&kek, project_id, master_key)?;
         doc.entries.insert(project_id.to_owned(), record);
-        write_wrapped_file(&self.file_path, &doc)
+        write_wrapped_file(&self.file_path, &doc)?;
+        drop(lock);
+        Ok(true)
     }
 
     /// Wraps one legacy key under `kek`, verifies the unwrap before and after
-    /// the write, and saves it.
+    /// the write, and saves it unless another writer saved an entry for the
+    /// project first (`Ok(false)`).
     fn migrate_one(
         &self,
         kek: &KeyBytes,
         project_id: &str,
         legacy_key: &KeyBytes,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<bool, PlatformError> {
         let record = wrap_project_key(kek, project_id, legacy_key)?;
-        if *unwrap_project_key(kek, project_id, &record)? != *legacy_key {
-            return Err(PlatformError::InvalidMasterKey);
-        }
-        let _guard = WRAPPED_KEYS_FILE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| PlatformError::MemoryPoisoned)?;
+        verify_wrapped_record(kek, project_id, Some(&record), legacy_key)?;
+        let lock = self.lock()?;
         let mut doc = read_wrapped_file(&self.file_path)?;
+        if doc.entries.contains_key(project_id) {
+            return Ok(false);
+        }
         doc.entries.insert(project_id.to_owned(), record);
         write_wrapped_file(&self.file_path, &doc)?;
-        let saved = read_wrapped_file(&self.file_path)?
-            .entries
-            .remove(project_id)
-            .ok_or(PlatformError::InvalidMasterKey)?;
-        if *unwrap_project_key(kek, project_id, &saved)? != *legacy_key {
-            return Err(PlatformError::InvalidMasterKey);
-        }
-        Ok(())
+        let saved = read_wrapped_file(&self.file_path)?.entries.remove(project_id);
+        drop(lock);
+        verify_wrapped_record(kek, project_id, saved.as_ref(), legacy_key)?;
+        Ok(true)
     }
 
     /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly.
+    ///
+    /// The root is read before the lock (it can raise a dialog). The wrapped
+    /// file is then re-read and every verify-and-delete runs under one lock
+    /// hold, so no other writer can change the file between a verification
+    /// and the legacy delete that relies on it.
     fn prune_verified(&self, dry_run: bool) -> Result<LegacyKeyPruneReport, PlatformError> {
-        let doc = {
-            let _guard = WRAPPED_KEYS_FILE_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .map_err(|_| PlatformError::MemoryPoisoned)?;
-            read_wrapped_file(&self.file_path)?
-        };
-        if doc.entries.is_empty() {
+        if self.read_wrapped_doc()?.entries.is_empty() {
             return Ok(LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() });
         }
         with_cached_root_kek(|| {
             let kek = self.load_root_kek()?;
+            let lock = self.lock()?;
+            let doc = read_wrapped_file(&self.file_path)?;
             let mut report = LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() };
             for (project_id, record) in &doc.entries {
                 if unwrap_project_key(&kek, project_id, record).is_err() {
@@ -299,9 +385,24 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
                     Err(_) => report.failed += 1,
                 }
             }
+            drop(lock);
             Ok(report)
         })
     }
+}
+
+/// Checks that `record` exists and unwraps under `kek` to exactly `expected`.
+fn verify_wrapped_record(
+    kek: &KeyBytes,
+    project_id: &str,
+    record: Option<&WrappedMasterKeyRecord>,
+    expected: &KeyBytes,
+) -> Result<(), PlatformError> {
+    let record = record.ok_or(PlatformError::InvalidMasterKey)?;
+    if *unwrap_project_key(kek, project_id, record)? != *expected {
+        return Err(PlatformError::InvalidMasterKey);
+    }
+    Ok(())
 }
 
 /// Summary returned by [`LegacyKeychainMigration::prune_verified_legacy_keys`].
@@ -327,7 +428,8 @@ pub struct LegacyKeyPruneReport {
 pub enum LegacyKeyMigrationStatus {
     /// The legacy key was read once, wrapped, verified and saved.
     Migrated,
-    /// `master-keys.v1.json` already held a wrapped key; the Keychain was not read.
+    /// `master-keys.v1.json` already held a wrapped key. The Keychain was not
+    /// read unless another process saved the entry during this migration.
     AlreadyWrapped,
     /// No legacy `master:<project_id>` item exists (for example, a passphrase-only vault).
     MissingLegacy,
@@ -393,7 +495,9 @@ pub trait LegacyKeychainMigration {
     /// # Errors
     ///
     /// Returns [`PlatformError`] when `master-keys.v1.json` cannot be read or
-    /// `root:local-v1` cannot be read or created. Per-project failures are
+    /// `root:local-v1` cannot be read or created, and
+    /// [`PlatformError::RootWrappingKeyMissing`] when `root:local-v1` is
+    /// missing while wrapped entries exist. Per-project failures are
     /// reported as [`LegacyKeyMigrationStatus::Failed`] instead.
     fn migrate_legacy_keys(
         &self,
@@ -449,22 +553,20 @@ impl<R: MasterKeyStore, L: MasterKeyStore> LegacyKeychainMigration for WrappedMa
             return Ok(report);
         }
         with_cached_root_kek(|| {
-            // One root access before any legacy read. Never mint a new root
-            // while wrapped entries exist: they would no longer unwrap.
-            let kek = if wrapped.is_empty() {
-                self.load_or_create_root_kek()?
-            } else {
-                self.load_root_kek()?
-            };
+            // One root access before any legacy read. A new root is minted
+            // only under the lock and only while no wrapped entries exist.
+            let kek = self.load_or_create_root_kek()?;
             for index in pending {
                 let outcome = &mut report.outcomes[index];
+                // Legacy reads can raise dialogs, so they run outside the lock.
                 match self.legacy_store.load_master_key(&outcome.project_id) {
                     Ok(legacy_key) => {
                         match self.migrate_one(&kek, &outcome.project_id, &legacy_key) {
-                            Ok(()) => {
+                            Ok(true) => {
                                 outcome.status = LegacyKeyMigrationStatus::Migrated;
                                 record_keychain_access(|counts| counts.migrated += 1);
                             }
+                            Ok(false) => outcome.status = LegacyKeyMigrationStatus::AlreadyWrapped,
                             Err(error) => outcome.detail = Some(error.to_string()),
                         }
                     }
@@ -492,25 +594,19 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
         project_id: &str,
         master_key: &KeyBytes,
     ) -> Result<(), PlatformError> {
-        self.save_wrapped_entry(project_id, master_key)
+        self.save_wrapped_entry(project_id, master_key, false).map(|_| ())
     }
 
     fn load_master_key(&self, project_id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
-        let maybe_record = {
-            let _guard = WRAPPED_KEYS_FILE_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .map_err(|_| PlatformError::MemoryPoisoned)?;
-            read_wrapped_file(&self.file_path)?.entries.remove(project_id)
-        };
-        if let Some(record) = maybe_record {
+        if let Some(record) = self.read_wrapped_doc()?.entries.remove(project_id) {
             let kek = self.load_root_kek()?;
             return unwrap_project_key(&kek, project_id, &record);
         }
         // Fallback for legacy pre-0.3.18 per-project Keychain items: load once and
         // auto-migrate a wrapped copy under `root:local-v1` (keeping the legacy item intact).
+        // Never replace an entry another writer saved after the read above.
         let legacy_key = self.legacy_store.load_master_key(project_id)?;
-        if self.save_wrapped_entry(project_id, &legacy_key).is_ok() {
+        if matches!(self.save_wrapped_entry(project_id, &legacy_key, true), Ok(true)) {
             record_keychain_access(|report| report.migrated += 1);
         }
         Ok(legacy_key)
@@ -522,17 +618,18 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
 
     fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
         let mut deleted_any = false;
-        {
-            let _guard = WRAPPED_KEYS_FILE_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .map_err(|_| PlatformError::MemoryPoisoned)?;
+        // Without a data directory there is no wrapped file and nothing to
+        // lock; do not create the directory just to delete from it.
+        if self.file_path.parent().is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir()) {
+            let lock = self.lock()?;
             let mut doc = read_wrapped_file(&self.file_path)?;
             if doc.entries.remove(project_id).is_some() {
                 write_wrapped_file(&self.file_path, &doc)?;
                 deleted_any = true;
             }
+            drop(lock);
         }
+        // Legacy deletes can raise dialogs, so they run outside the lock.
         match self.legacy_store.delete_master_key(project_id) {
             Ok(()) => Ok(()),
             Err(_) if deleted_any => Ok(()),
@@ -953,3 +1050,7 @@ pub fn map_keyring_write_error(
         PlatformError::Keyring(error)
     }
 }
+
+#[cfg(test)]
+#[path = "master_key_tests.rs"]
+mod tests;

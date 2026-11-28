@@ -105,6 +105,7 @@ const fn platform_error_exit_code(error: &locket_platform::PlatformError) -> u8 
         | locket_platform::PlatformError::InvalidRecoveryEnvelope(_)
         | locket_platform::PlatformError::InvalidPassphraseFallback
         | locket_platform::PlatformError::InvalidMasterKey
+        | locket_platform::PlatformError::RootWrappingKeyMissing
         | locket_platform::PlatformError::InvalidProjectId
         | locket_platform::PlatformError::Keyring(_)
         | locket_platform::PlatformError::Io(_)

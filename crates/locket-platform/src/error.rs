@@ -17,6 +17,13 @@ pub enum PlatformError {
     /// No master key exists for the requested project.
     #[error("master key not found")]
     MasterKeyNotFound,
+    /// The `root:local-v1` wrapping key is missing while `master-keys.v1.json`
+    /// still holds wrapped project keys. A new root would orphan every one of
+    /// them, so none is created.
+    #[error(
+        "the OS Keychain item root:local-v1 is missing, but master-keys.v1.json still holds wrapped vault keys that only it can unwrap; restore the original root:local-v1 item, or recover each vault with its recovery code using `locket recover`"
+    )]
+    RootWrappingKeyMissing,
     /// Stored key material was malformed.
     #[error("invalid stored master key")]
     InvalidMasterKey,

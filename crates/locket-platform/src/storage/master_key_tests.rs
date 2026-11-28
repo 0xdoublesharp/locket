@@ -1,0 +1,477 @@
+//! Cross-process locking and root-minting tests for [`WrappedMasterKeyStore`].
+//!
+//! Keychain stand-ins are in-memory maps or, where several processes must see
+//! one shared root item, a plain file. None of these tests reach a real OS
+//! Keychain.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use locket_crypto::{KEY_LEN, KeyBytes};
+use zeroize::Zeroizing;
+
+use super::{
+    LegacyKeychainMigration as _, MasterKeyStore, WRAPPED_MASTER_KEYS_FILE, WrappedMasterKeyStore,
+    decode_key, encode_key,
+};
+use crate::error::PlatformError;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// In-memory Keychain stand-in with optional injected delete failures.
+#[derive(Default)]
+struct MapStore {
+    items: Mutex<BTreeMap<String, Zeroizing<KeyBytes>>>,
+    failing_deletes: Vec<String>,
+}
+
+impl MapStore {
+    fn with(items: &[(&str, KeyBytes)]) -> Self {
+        let store = Self::default();
+        if let Ok(mut map) = store.items.lock() {
+            for (id, key) in items {
+                map.insert((*id).to_owned(), Zeroizing::new(*key));
+            }
+        }
+        store
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.items.lock().is_ok_and(|map| map.contains_key(id))
+    }
+}
+
+impl MasterKeyStore for MapStore {
+    fn store_master_key(&self, id: &str, key: &KeyBytes) -> Result<(), PlatformError> {
+        self.items
+            .lock()
+            .map_err(|_| PlatformError::MemoryPoisoned)?
+            .insert(id.to_owned(), Zeroizing::new(*key));
+        Ok(())
+    }
+
+    fn load_master_key(&self, id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        self.items
+            .lock()
+            .map_err(|_| PlatformError::MemoryPoisoned)?
+            .get(id)
+            .cloned()
+            .ok_or(PlatformError::MasterKeyNotFound)
+    }
+
+    fn delete_master_key(&self, id: &str) -> Result<(), PlatformError> {
+        if self.failing_deletes.iter().any(|failing| failing == id) {
+            return Err(PlatformError::KeyringInteractionRequired);
+        }
+        self.items
+            .lock()
+            .map_err(|_| PlatformError::MemoryPoisoned)?
+            .remove(id)
+            .map(|_| ())
+            .ok_or(PlatformError::MasterKeyNotFound)
+    }
+}
+
+/// One Keychain item shared by several processes, modelled as a file. Like
+/// macOS `set_generic_password`, a store silently replaces an existing item.
+/// A lookup that finds nothing pauses first, which widens the window in which
+/// two processes can both see the item missing.
+struct FileRootStore {
+    path: PathBuf,
+}
+
+impl MasterKeyStore for FileRootStore {
+    fn store_master_key(&self, _id: &str, key: &KeyBytes) -> Result<(), PlatformError> {
+        fs::write(&self.path, encode_key(key).as_bytes())?;
+        Ok(())
+    }
+
+    fn load_master_key(&self, _id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        match fs::read(&self.path) {
+            Ok(bytes) => decode_key(&bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(100));
+                Err(PlatformError::MasterKeyNotFound)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn delete_master_key(&self, _id: &str) -> Result<(), PlatformError> {
+        fs::remove_file(&self.path)?;
+        Ok(())
+    }
+}
+
+fn wrapped_file(dir: &Path) -> PathBuf {
+    dir.join(WRAPPED_MASTER_KEYS_FILE)
+}
+
+fn entry_ids(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(doc["entries"]
+        .as_object()
+        .map(|entries| entries.keys().cloned().collect())
+        .unwrap_or_default())
+}
+
+#[test]
+fn store_refuses_to_mint_a_root_while_wrapped_entries_exist() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let first = WrappedMasterKeyStore::new(path.clone(), MapStore::default(), MapStore::default());
+    first.store_master_key("lk_proj_existing", &[1; KEY_LEN])?;
+    let before = fs::read(&path)?;
+
+    // Same file, but the root item is gone (a fresh, empty Keychain).
+    let orphaned =
+        WrappedMasterKeyStore::new(path.clone(), MapStore::default(), MapStore::default());
+    let error = orphaned.store_master_key("lk_proj_new", &[2; KEY_LEN]);
+    assert!(matches!(error, Err(PlatformError::RootWrappingKeyMissing)), "{error:?}");
+    let message = PlatformError::RootWrappingKeyMissing.to_string();
+    assert!(message.contains("root:local-v1") && message.contains("locket recover"), "{message}");
+    assert!(!orphaned.root_store.inner().contains(super::ROOT_KEK_ACCOUNT));
+    assert_eq!(fs::read(&path)?, before, "the wrapped key file must be unchanged");
+
+    // Lazy migration on load also refuses to mint, but still returns the legacy key.
+    let legacy = MapStore::with(&[("lk_proj_legacy", [3; KEY_LEN])]);
+    let lazy = WrappedMasterKeyStore::new(path.clone(), MapStore::default(), legacy);
+    assert_eq!(*lazy.load_master_key("lk_proj_legacy")?, [3; KEY_LEN]);
+    assert!(!lazy.root_store.inner().contains(super::ROOT_KEK_ACCOUNT));
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn racing_processes_create_one_root_that_unwraps_every_entry() -> TestResult {
+    const CHILD: &str = "LOCKET_ROOT_RACE_CHILD";
+    const DIR: &str = "LOCKET_ROOT_RACE_DIR";
+    const PROCS: usize = 4;
+    const PER: usize = 5;
+    if let Some(index) = std::env::var_os(CHILD) {
+        let index: usize = index.to_string_lossy().parse()?;
+        let dir = PathBuf::from(std::env::var_os(DIR).ok_or("dir")?);
+        let store = WrappedMasterKeyStore::new(
+            wrapped_file(&dir),
+            FileRootStore { path: dir.join("root.item") },
+            MapStore::default(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dir.join("go").exists() {
+            if Instant::now() > deadline {
+                return Err("start gate never opened".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for n in 0..PER {
+            let key = [u8::try_from(index * PER + n)?; KEY_LEN];
+            store.store_master_key(&format!("lk_proj_r{index}_{n}"), &key)?;
+        }
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut children = Vec::new();
+    for index in 0..PROCS {
+        children.push(
+            Command::new(std::env::current_exe()?)
+                .args(["racing_processes_create_one_root_that_unwraps_every_entry", "--nocapture"])
+                .env(CHILD, index.to_string())
+                .env(DIR, dir.path())
+                .env_remove("LOCKET_KEYRING_HOST_TEST")
+                .spawn()?,
+        );
+    }
+    fs::write(dir.path().join("go"), b"")?;
+    for mut child in children {
+        assert!(child.wait()?.success());
+    }
+
+    let store = WrappedMasterKeyStore::new(
+        wrapped_file(dir.path()),
+        FileRootStore { path: dir.path().join("root.item") },
+        MapStore::default(),
+    );
+    assert_eq!(entry_ids(&wrapped_file(dir.path()))?.len(), PROCS * PER);
+    for index in 0..PROCS {
+        for n in 0..PER {
+            let key = [u8::try_from(index * PER + n)?; KEY_LEN];
+            assert_eq!(*store.load_master_key(&format!("lk_proj_r{index}_{n}"))?, key);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prune_keeps_legacy_items_whose_wrapped_copy_fails_and_reports_delete_errors() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let legacy = MapStore {
+        failing_deletes: vec!["lk_proj_refused".to_owned()],
+        ..MapStore::with(&[
+            ("lk_proj_good", [1; KEY_LEN]),
+            ("lk_proj_corrupt", [2; KEY_LEN]),
+            ("lk_proj_refused", [3; KEY_LEN]),
+        ])
+    };
+    let store = WrappedMasterKeyStore::new(path.clone(), MapStore::default(), legacy);
+    for id in ["lk_proj_good", "lk_proj_corrupt", "lk_proj_refused"] {
+        store.load_master_key(id)?;
+    }
+    // Swap in another project's ciphertext: the AAD no longer matches.
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    doc["entries"]["lk_proj_corrupt"] = doc["entries"]["lk_proj_good"].clone();
+    fs::write(&path, serde_json::to_vec(&doc)?)?;
+
+    let dry = store.prune_verified_legacy_keys(true)?;
+    assert_eq!((dry.verified_wrapped, dry.failed, dry.pruned_legacy), (2, 1, 0));
+
+    let report = store.prune_verified_legacy_keys(false)?;
+    assert_eq!(report.verified_wrapped, 2);
+    assert_eq!(report.verified_project_ids, ["lk_proj_good", "lk_proj_refused"]);
+    assert_eq!(report.pruned_legacy, 1);
+    assert_eq!(report.already_absent, 0);
+    assert_eq!(report.failed, 2, "one unwrap failure and one refused legacy delete");
+    let legacy = store.legacy_store.inner();
+    assert!(!legacy.contains("lk_proj_good"));
+    assert!(legacy.contains("lk_proj_corrupt"), "an unverified legacy item must never be deleted");
+    assert!(legacy.contains("lk_proj_refused"));
+    Ok(())
+}
+
+/// Legacy store whose deletes check, from a separate handle, whether the
+/// wrapped-key lock file is held at that moment.
+struct LockProbingLegacy {
+    inner: MapStore,
+    lock_path: PathBuf,
+    held_during_delete: Mutex<Vec<bool>>,
+}
+
+impl MasterKeyStore for LockProbingLegacy {
+    fn store_master_key(&self, id: &str, key: &KeyBytes) -> Result<(), PlatformError> {
+        self.inner.store_master_key(id, key)
+    }
+
+    fn load_master_key(&self, id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        self.inner.load_master_key(id)
+    }
+
+    fn delete_master_key(&self, id: &str) -> Result<(), PlatformError> {
+        let probe = fs::OpenOptions::new().read(true).write(true).open(&self.lock_path)?;
+        let held = match probe.try_lock() {
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        };
+        drop(probe);
+        self.held_during_delete.lock().map_err(|_| PlatformError::MemoryPoisoned)?.push(held);
+        self.inner.delete_master_key(id)
+    }
+}
+
+#[test]
+fn prune_holds_the_cross_process_lock_across_every_legacy_delete() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let lock_path = dir.path().join("master-keys.v1.lock");
+    let legacy = LockProbingLegacy {
+        inner: MapStore::with(&[("lk_proj_a", [1; KEY_LEN]), ("lk_proj_b", [2; KEY_LEN])]),
+        lock_path: lock_path.clone(),
+        held_during_delete: Mutex::new(Vec::new()),
+    };
+    let store = WrappedMasterKeyStore::new(path.clone(), MapStore::default(), legacy);
+    store.load_master_key("lk_proj_a")?;
+    store.load_master_key("lk_proj_b")?;
+    assert!(lock_path.is_file(), "writers create the sibling lock file");
+
+    let report = store.prune_verified_legacy_keys(false)?;
+    assert_eq!(report.pruned_legacy, 2);
+    let held = store.legacy_store.inner().held_during_delete.lock().map_err(|_| "poisoned")?;
+    assert_eq!(*held, [true, true], "another process could write between verify and delete");
+    drop(held);
+    // The lock is released once prune returns, and verified entries survive.
+    fs::OpenOptions::new().read(true).write(true).open(&lock_path)?.try_lock()?;
+    assert_eq!(entry_ids(&path)?, ["lk_proj_a", "lk_proj_b"]);
+    Ok(())
+}
+
+#[test]
+fn wrapped_record_verification_rejects_missing_mismatched_and_rebound_records() -> TestResult {
+    let kek = [7; KEY_LEN];
+    let key = [8; KEY_LEN];
+    let record = super::wrap_project_key(&kek, "lk_proj_a", &key)?;
+    super::verify_wrapped_record(&kek, "lk_proj_a", Some(&record), &key)?;
+    // The saved copy vanished after the write.
+    assert!(matches!(
+        super::verify_wrapped_record(&kek, "lk_proj_a", None, &key),
+        Err(PlatformError::InvalidMasterKey)
+    ));
+    // The saved copy unwraps, but to a different key.
+    assert!(matches!(
+        super::verify_wrapped_record(&kek, "lk_proj_a", Some(&record), &[9; KEY_LEN]),
+        Err(PlatformError::InvalidMasterKey)
+    ));
+    // The saved copy belongs to another project or another root.
+    assert!(matches!(
+        super::verify_wrapped_record(&kek, "lk_proj_b", Some(&record), &key),
+        Err(PlatformError::InvalidMasterKey)
+    ));
+    assert!(matches!(
+        super::verify_wrapped_record(&[6; KEY_LEN], "lk_proj_a", Some(&record), &key),
+        Err(PlatformError::InvalidMasterKey)
+    ));
+    Ok(())
+}
+
+#[test]
+fn migration_never_replaces_an_entry_saved_after_its_snapshot() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let store = WrappedMasterKeyStore::new(
+        path,
+        MapStore::default(),
+        MapStore::with(&[("lk_proj_a", [1; KEY_LEN])]),
+    );
+    store.store_master_key("lk_proj_a", &[2; KEY_LEN])?;
+    let kek = store.load_root_kek()?;
+    assert!(!store.migrate_one(&kek, "lk_proj_a", &[1; KEY_LEN])?);
+    assert!(!store.save_wrapped_entry("lk_proj_a", &[1; KEY_LEN], true)?);
+    assert_eq!(*store.load_master_key("lk_proj_a")?, [2; KEY_LEN]);
+    // An unconditional store does replace it.
+    assert!(store.save_wrapped_entry("lk_proj_a", &[3; KEY_LEN], false)?);
+    assert_eq!(*store.load_master_key("lk_proj_a")?, [3; KEY_LEN]);
+    assert!(store.migrate_one(&kek, "lk_proj_b", &[4; KEY_LEN])?);
+    assert_eq!(*store.load_master_key("lk_proj_b")?, [4; KEY_LEN]);
+    Ok(())
+}
+
+/// Legacy store that, while its item is being read, has another writer save
+/// a newer wrapped key for the same project.
+struct RacingLegacy {
+    inner: MapStore,
+    file_path: PathBuf,
+    root: KeyBytes,
+}
+
+impl MasterKeyStore for RacingLegacy {
+    fn store_master_key(&self, id: &str, key: &KeyBytes) -> Result<(), PlatformError> {
+        self.inner.store_master_key(id, key)
+    }
+
+    fn load_master_key(&self, id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        let writer = WrappedMasterKeyStore::new(
+            self.file_path.clone(),
+            MapStore::with(&[(super::ROOT_KEK_ACCOUNT, self.root)]),
+            MapStore::default(),
+        );
+        writer.store_master_key(id, &[0xee; KEY_LEN])?;
+        self.inner.load_master_key(id)
+    }
+
+    fn delete_master_key(&self, id: &str) -> Result<(), PlatformError> {
+        self.inner.delete_master_key(id)
+    }
+}
+
+#[test]
+fn concurrent_saves_win_over_lazy_and_batch_migration() -> TestResult {
+    use crate::{LegacyKeyMigrationStatus, with_keychain_access_report};
+
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let root = [5; KEY_LEN];
+    let store = WrappedMasterKeyStore::new(
+        path.clone(),
+        MapStore::with(&[(super::ROOT_KEK_ACCOUNT, root)]),
+        RacingLegacy {
+            inner: MapStore::with(&[
+                ("lk_proj_lazy", [1; KEY_LEN]),
+                ("lk_proj_batch", [2; KEY_LEN]),
+            ]),
+            file_path: path,
+            root,
+        },
+    );
+
+    let (loaded, counts) = with_keychain_access_report(|| store.load_master_key("lk_proj_lazy"));
+    assert_eq!(*loaded?, [1; KEY_LEN]);
+    assert_eq!(counts.migrated, 0, "the concurrently saved entry is kept, not replaced");
+    assert_eq!(*store.load_master_key("lk_proj_lazy")?, [0xee; KEY_LEN]);
+
+    let report = store.migrate_legacy_keys(&["lk_proj_batch".to_owned()])?;
+    assert_eq!(report.outcomes[0].status, LegacyKeyMigrationStatus::AlreadyWrapped);
+    assert_eq!(*store.load_master_key("lk_proj_batch")?, [0xee; KEY_LEN]);
+    Ok(())
+}
+
+#[test]
+fn delete_without_a_data_directory_creates_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing");
+    let store = WrappedMasterKeyStore::new(
+        wrapped_file(&missing),
+        MapStore::default(),
+        MapStore::with(&[("lk_proj_a", [1; KEY_LEN])]),
+    );
+    store.delete_master_key("lk_proj_a")?;
+    assert!(!store.legacy_store.inner().contains("lk_proj_a"));
+    assert!(matches!(store.delete_master_key("lk_proj_a"), Err(PlatformError::MasterKeyNotFound)));
+    assert!(!missing.exists());
+    // Reads and prune take no lock and create nothing either.
+    assert!(matches!(store.load_master_key("lk_proj_a"), Err(PlatformError::MasterKeyNotFound)));
+    assert_eq!(store.prune_verified_legacy_keys(false)?.verified_wrapped, 0);
+    assert!(!missing.exists());
+    Ok(())
+}
+
+#[test]
+fn delete_removes_the_wrapped_entry_under_the_lock() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let store = WrappedMasterKeyStore::new(path.clone(), MapStore::default(), MapStore::default());
+    store.store_master_key("lk_proj_a", &[1; KEY_LEN])?;
+    store.store_master_key("lk_proj_b", &[2; KEY_LEN])?;
+    // The legacy item is absent, but the wrapped entry was deleted.
+    store.delete_master_key("lk_proj_a")?;
+    assert_eq!(entry_ids(&path)?, ["lk_proj_b"]);
+    assert!(matches!(store.delete_master_key("lk_proj_a"), Err(PlatformError::MasterKeyNotFound)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_file_is_owner_only_and_never_followed_through_a_symlink() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let dir = tempfile::tempdir()?;
+    let store = WrappedMasterKeyStore::new(
+        wrapped_file(dir.path()),
+        MapStore::default(),
+        MapStore::default(),
+    );
+    store.store_master_key("lk_proj_a", &[1; KEY_LEN])?;
+    let lock_path = dir.path().join(super::WRAPPED_MASTER_KEYS_LOCK_FILE);
+    assert_eq!(store.lock_path(), lock_path);
+    assert_eq!(fs::metadata(&lock_path)?.permissions().mode() & 0o777, 0o600);
+
+    let other = tempfile::tempdir()?;
+    let victim = other.path().join("victim");
+    let linked = WrappedMasterKeyStore::new(
+        wrapped_file(other.path()),
+        MapStore::default(),
+        MapStore::default(),
+    );
+    symlink(&victim, other.path().join(super::WRAPPED_MASTER_KEYS_LOCK_FILE))?;
+    assert!(matches!(
+        linked.store_master_key("lk_proj_a", &[1; KEY_LEN]),
+        Err(PlatformError::Io(_))
+    ));
+    assert!(!victim.exists(), "the symlink target must not be created");
+    assert!(!wrapped_file(other.path()).exists());
+    assert!(!linked.root_store.inner().contains(super::ROOT_KEK_ACCOUNT));
+    Ok(())
+}

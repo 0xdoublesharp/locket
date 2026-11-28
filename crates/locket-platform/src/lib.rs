@@ -56,7 +56,8 @@ pub use master_key::{
     KeyringMasterKeyStore, LegacyKeyMigrationOutcome, LegacyKeyMigrationReport,
     LegacyKeyMigrationStatus, LegacyKeyPruneReport, LegacyKeychainMigration, MasterKeyStore,
     MemoryMasterKeyStore, MockMasterKeyStore, MockMasterKeyStoreFailure, ROOT_KEK_ITEM,
-    WRAPPED_MASTER_KEYS_FILE, WrappedMasterKeyStore, with_cached_root_kek,
+    WRAPPED_MASTER_KEYS_FILE, WRAPPED_MASTER_KEYS_LOCK_FILE, WrappedMasterKeyStore,
+    with_cached_root_kek,
 };
 pub use memory_lock::{
     LockedBytes, MemoryLockHardening, lock_process_memory, memory_lock_hardening_state,

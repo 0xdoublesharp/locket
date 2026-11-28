@@ -1353,7 +1353,7 @@ fn keychain_migrate_reports_missing_and_failed_items_without_writing_them()
         super::WrappedMasterKeyStore::new(path, MapStore::default(), MapStore::default());
     assert!(matches!(
         orphaned.migrate_legacy_keys(&["lk_proj_new".to_owned()]),
-        Err(PlatformError::MasterKeyNotFound)
+        Err(PlatformError::RootWrappingKeyMissing)
     ));
     Ok(())
 }

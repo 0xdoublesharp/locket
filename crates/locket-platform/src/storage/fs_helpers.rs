@@ -130,6 +130,52 @@ pub fn open_regular_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Opens (creating if absent, mode `0600` on Unix) a regular lock file for
+/// read and write without following a final symlink or reparse point.
+///
+/// The file holds no data; callers take an advisory lock on the handle. It is
+/// never removed, so every process locks the same inode.
+///
+/// # Errors
+///
+/// Returns an I/O error if the parent directory is missing, the path is a
+/// symlink or reparse point, or the path is not a regular file.
+pub fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        // Nonblocking keeps a swapped-in FIFO from blocking the metadata
+        // check; it does not affect a blocking advisory lock.
+        fs::File::from(open(
+            path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::RUSR | Mode::WUSR,
+        )?)
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing a reparse point"));
+        }
+        file
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
