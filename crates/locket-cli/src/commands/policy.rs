@@ -309,6 +309,14 @@ fn write_key_suggestions_text(
                 }
             }
         }
+        if !entry.could_also_read_keys.is_empty() {
+            writeln!(
+                output,
+                "    could_also_read_keys ({}): {} (referenced in wrapper script without sourcing .env; not auto-suggested)",
+                entry.could_also_read_keys.len(),
+                entry.could_also_read_keys.join(" ")
+            )?;
+        }
         if !entry.excluded_sensitive_keys.is_empty() {
             writeln!(
                 output,
@@ -1321,7 +1329,7 @@ fn policy_indexes_needing_refresh(
     Ok(names)
 }
 
-fn policy_index_matches_source(
+pub fn policy_index_matches_source(
     index: &locket_store::CommandPolicyIndexRecord,
     resolved: &ResolvedProject,
     source: &toml::Value,

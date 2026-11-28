@@ -325,7 +325,6 @@ const ENV_FILES_FOR_KEY_NAMES: &[&str] = &[
     ".env.staging",
     ".env.staging.local",
     ".env.test",
-    ".env.example",
 ];
 
 const DEFAULT_COMPOSE_FILES: &[&str] = &[
@@ -378,6 +377,7 @@ pub struct PolicyKeySuggestion {
     pub policy: String,
     pub scope: String,
     pub referenced_keys: Vec<String>,
+    pub could_also_read_keys: Vec<String>,
     pub excluded_sensitive_keys: Vec<String>,
     pub key_locations: std::collections::BTreeMap<String, Vec<String>>,
     pub suggested_allow_command: Option<String>,
@@ -401,15 +401,20 @@ pub struct KeySuggestions {
 }
 
 enum CommandScanScope {
-    Compose { files: Vec<std::path::PathBuf>, wrapper_script: Option<std::path::PathBuf> },
+    EnvFile(std::path::PathBuf),
+    Compose {
+        files: Vec<std::path::PathBuf>,
+        wrapper_script: Option<std::path::PathBuf>,
+        wrapper_sources_env: bool,
+    },
     Files(Vec<std::path::PathBuf>),
     Directory(std::path::PathBuf),
     ProjectRoot,
 }
 
-/// Scans only the files each policy command actually runs (e.g. Compose files
-/// for `docker compose` / wrapper scripts, targeted package subdirs, or the
-/// project root excluding nested Locket/dotenv projects) and intersects
+/// Scans only the files each policy command actually runs (e.g. CLI `--env-file`,
+/// Compose files for `docker compose` / wrapper scripts, targeted package subdirs,
+/// or the project root excluding nested Locket/dotenv projects) and intersects
 /// referenced keys with known project key names (metadata-only).
 pub fn suggest_project_keys(
     root: &Path,
@@ -418,6 +423,10 @@ pub fn suggest_project_keys(
 ) -> KeySuggestions {
     let mut known_keys = vault_keys.clone();
     collect_env_file_key_names(root, &mut known_keys);
+    // Only fall back to `.env.example` when neither vault metadata nor real `.env*` files have keys.
+    if known_keys.is_empty() {
+        collect_single_env_file_key_names(&root.join(".env.example"), &mut known_keys);
+    }
 
     let effective_targets: Vec<PolicyCommandTarget> = if targets.is_empty() {
         vec![PolicyCommandTarget { name: "<policy>".to_owned(), argv: Vec::new(), shell: None }]
@@ -437,6 +446,7 @@ pub fn suggest_project_keys(
     for target in &effective_targets {
         let (scope, scope_label) = resolve_command_scope(root, target);
         let mut found = std::collections::BTreeMap::new();
+        let mut secondary_found = std::collections::BTreeMap::new();
         let mut scanned = 0_usize;
         let mut truncated = false;
         scan_scope_for_env_keys(
@@ -444,6 +454,7 @@ pub fn suggest_project_keys(
             &scope,
             &known_keys,
             &mut found,
+            &mut secondary_found,
             &mut scanned,
             &mut truncated,
         );
@@ -452,6 +463,7 @@ pub fn suggest_project_keys(
 
         let caution = is_non_runtime_policy(&target.name);
         let mut referenced_keys = Vec::new();
+        let mut could_also_read_keys = Vec::new();
         let mut excluded_sensitive_keys = Vec::new();
         let mut key_locations = std::collections::BTreeMap::new();
         for key in &known_keys {
@@ -464,6 +476,8 @@ pub fn suggest_project_keys(
                 } else {
                     referenced_keys.push(key.clone());
                 }
+            } else if secondary_found.contains_key(key) {
+                could_also_read_keys.push(key.clone());
             }
         }
         for key in found.keys() {
@@ -480,6 +494,7 @@ pub fn suggest_project_keys(
             policy: target.name.clone(),
             scope: scope_label,
             referenced_keys,
+            could_also_read_keys,
             excluded_sensitive_keys,
             key_locations,
             suggested_allow_command,
@@ -547,6 +562,10 @@ fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandS
             "project source (excluding nested projects)".into(),
         );
     };
+    if let Some(env_file) = extract_cli_env_file_flag(root, &resolved_line) {
+        let rel = display_rel(root, &env_file);
+        return (CommandScanScope::EnvFile(env_file), format!("cli --env-file ({rel})"));
+    }
     if let Some(scope) = try_resolve_compose_scope(root, &resolved_line) {
         return scope;
     }
@@ -556,10 +575,20 @@ fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandS
             && (text.contains("docker compose") || text.contains("docker-compose"))
         {
             let files = find_compose_files_in_text(root, &text);
+            let sources_env = shell_script_sources_env(&text);
             let names = files.iter().map(|p| display_rel(root, p)).collect::<Vec<_>>().join(", ");
+            let label = if sources_env {
+                format!("compose ({names}) + {rel} (sources .env)")
+            } else {
+                format!("compose ({names})")
+            };
             return (
-                CommandScanScope::Compose { files, wrapper_script: Some(script_path) },
-                format!("compose ({names}) + {rel}"),
+                CommandScanScope::Compose {
+                    files,
+                    wrapper_script: Some(script_path),
+                    wrapper_sources_env: sources_env,
+                },
+                label,
             );
         }
         return (CommandScanScope::Files(vec![script_path]), format!("script ({rel})"));
@@ -569,6 +598,39 @@ fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandS
         return (CommandScanScope::Directory(dir), format!("package ({rel})"));
     }
     (CommandScanScope::ProjectRoot, "project source (excluding nested projects)".into())
+}
+
+fn extract_cli_env_file_flag(root: &Path, cmd_line: &str) -> Option<std::path::PathBuf> {
+    let tokens: Vec<&str> = cmd_line.split_whitespace().collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        for flag in ["--env-file-if-exists=", "--env-file="] {
+            if let Some(raw_path) = token.strip_prefix(flag) {
+                let cleaned = raw_path.trim_matches(['"', '\'']);
+                if !cleaned.is_empty() {
+                    return Some(root.join(cleaned));
+                }
+            }
+        }
+        if matches!(*token, "--env-file-if-exists" | "--env-file")
+            && let Some(next) = tokens.get(idx + 1)
+        {
+            let cleaned = next.trim_matches(['"', '\'']);
+            if !cleaned.is_empty() {
+                return Some(root.join(cleaned));
+            }
+        }
+    }
+    None
+}
+
+fn shell_script_sources_env(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        (trimmed.starts_with("source ") || trimmed.starts_with(". ")) && trimmed.contains(".env")
+    })
 }
 
 fn resolve_underlying_command_line(root: &Path, target: &PolicyCommandTarget) -> Option<String> {
@@ -664,7 +726,10 @@ fn try_resolve_compose_scope(root: &Path, cmd_line: &str) -> Option<(CommandScan
         return None;
     }
     let names = files.iter().map(|p| display_rel(root, p)).collect::<Vec<_>>().join(", ");
-    Some((CommandScanScope::Compose { files, wrapper_script: None }, format!("compose ({names})")))
+    Some((
+        CommandScanScope::Compose { files, wrapper_script: None, wrapper_sources_env: false },
+        format!("compose ({names})"),
+    ))
 }
 
 fn default_existing_compose_files(root: &Path) -> Vec<std::path::PathBuf> {
@@ -731,16 +796,29 @@ fn scan_scope_for_env_keys(
     scope: &CommandScanScope,
     known_keys: &std::collections::BTreeSet<String>,
     found: &mut std::collections::BTreeMap<String, Vec<String>>,
+    secondary_found: &mut std::collections::BTreeMap<String, Vec<String>>,
     scanned_files: &mut usize,
     truncated: &mut bool,
 ) {
     match scope {
-        CommandScanScope::Compose { files, wrapper_script } => {
+        CommandScanScope::EnvFile(env_path) => {
+            *scanned_files += 1;
+            let rel = display_rel(root, env_path);
+            let mut env_keys = std::collections::BTreeSet::new();
+            collect_single_env_file_key_names(env_path, &mut env_keys);
+            // If the `.env` file was already archived, all known vault keys were previously delivered by it.
+            let delivered = if env_keys.is_empty() { known_keys } else { &env_keys };
+            for key in delivered {
+                found.entry(key.clone()).or_default().push(rel.clone());
+            }
+        }
+        CommandScanScope::Compose { files, wrapper_script, wrapper_sources_env } => {
             for path in files {
                 scan_single_file(root, path, known_keys, found, scanned_files, true);
             }
             if let Some(script) = wrapper_script {
-                scan_single_file(root, script, known_keys, found, scanned_files, false);
+                let target = if *wrapper_sources_env { found } else { secondary_found };
+                scan_single_file(root, script, known_keys, target, scanned_files, false);
             }
         }
         CommandScanScope::Files(files) => {
@@ -846,23 +924,26 @@ fn extract_compose_env_keys(text: &str) -> std::collections::BTreeSet<String> {
 
 fn collect_env_file_key_names(root: &Path, into: &mut std::collections::BTreeSet<String>) {
     for name in ENV_FILES_FOR_KEY_NAMES {
-        let path = root.join(name);
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if !meta.is_file() || meta.len() > KEY_SCAN_MAX_FILE_BYTES {
+        collect_single_env_file_key_names(&root.join(name), into);
+    }
+}
+
+fn collect_single_env_file_key_names(path: &Path, into: &mut std::collections::BTreeSet<String>) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    if !meta.is_file() || meta.len() > KEY_SCAN_MAX_FILE_BYTES {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(path) else { return };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let line = line.strip_prefix("export ").map_or(line, str::trim_start);
-            let Some((raw_key, _)) = line.split_once('=') else { continue };
-            let key = raw_key.trim();
-            if locket_core::SecretName::new(key).is_ok() {
-                into.insert(key.to_owned());
-            }
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((raw_key, _)) = line.split_once('=') else { continue };
+        let key = raw_key.trim();
+        if locket_core::SecretName::new(key).is_ok() {
+            into.insert(key.to_owned());
         }
     }
 }
@@ -1073,6 +1154,12 @@ fn extract_env_destructuring_and_interpolation(
         }
     }
 
+    // Dynamic prefix reads such as `process.env['ETH_NODE_URI_' + network]` or
+    // `process.env[`ETH_NODE_URI_${network}`]` or `os.getenv(f"PREFIX_{...}")`.
+    if !known_keys.is_empty() {
+        extract_dynamic_env_prefixes(text, known_keys, found);
+    }
+
     if !known_keys.is_empty()
         && (text.contains("env") || text.contains("ENV") || text.contains('$'))
     {
@@ -1087,6 +1174,53 @@ fn extract_env_destructuring_and_interpolation(
             {
                 found.insert(key.clone());
             }
+        }
+    }
+}
+
+fn extract_dynamic_env_prefixes(
+    text: &str,
+    known_keys: &std::collections::BTreeSet<String>,
+    found: &mut std::collections::BTreeSet<String>,
+) {
+    for opener in [
+        "process.env[",
+        "import.meta.env[",
+        "Bun.env[",
+        "os.environ[",
+        "os.getenv(",
+        "Deno.env.get(",
+    ] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(opener) {
+            let after = &rest[idx + opener.len()..];
+            let trimmed = after.trim_start();
+            let trimmed = trimmed.strip_prefix('f').unwrap_or(trimmed);
+            if let Some(&quote) = trimmed.as_bytes().first()
+                && matches!(quote, b'\'' | b'"' | b'`')
+            {
+                let body = &trimmed[1..];
+                let end = body.bytes().take_while(|&b| is_env_ident_byte(b)).count();
+                let prefix = &body[..end];
+                let trailing = &body[end..];
+                let is_dynamic = (quote == b'`' && trailing.starts_with("${"))
+                    || (quote != b'`' && trailing.starts_with('{'))
+                    || trailing
+                        .strip_prefix(char::from(quote))
+                        .is_some_and(|after_q| after_q.trim_start().starts_with('+'));
+                if is_dynamic
+                    && prefix.len() >= 4
+                    && prefix.ends_with('_')
+                    && prefix.as_bytes()[0].is_ascii_uppercase()
+                {
+                    for key in known_keys {
+                        if key.starts_with(prefix) {
+                            found.insert(key.clone());
+                        }
+                    }
+                }
+            }
+            rest = after;
         }
     }
 }
