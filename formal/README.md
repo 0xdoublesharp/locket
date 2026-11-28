@@ -293,13 +293,13 @@ for the same rollback guarantee.
   while root `r1` exists. Process A reads `r1`, then `root:local-v1` is
   deleted. Process B mints `r2` under the lock and saves its vault under it.
   A then takes the lock and saves its vault under `r1`, which no longer
-  exists, so that vault cannot be unlocked. The gated configuration therefore
-  permits root loss only at startup. A candidate fix passes a scratch run with
-  mid-run root loss and up to three root keys: under the lock, use the
-  pre-lock root only if the file has entries and an existing entry unwraps
-  under it. Otherwise, read the root again under the lock. `migrate_one` needs
-  the same check. One entry suffices because `SingleRootFile` keeps every
-  entry under one root. That fix is not part of the gated model.
+  exists, so that vault cannot be unlocked. To reproduce it, set
+  `ExternalRootLoss = TRUE` and `MaxRoots = 3` in
+  [MasterKeyWrapping.cfg](tla/MasterKeyWrapping.cfg). TLC then reports a
+  `KeyRecoverable` violation after 14 states. The gated configuration permits
+  root loss only at startup. Inside a `with_cached_root_kek` scope, the
+  thread-cached root extends this window across the whole batch. The model
+  does not represent that cache.
   [Wrapped master-key store](../crates/locket-platform/src/storage/master_key.rs)
 - **Witness verification needs an independent anchor.** The receipt parser
   compares a nonce with the immediate predecessor. Store insertion checks
