@@ -2099,12 +2099,10 @@ fn write_policy_index_update_for_root(
     policy_name: &str,
     operation: &str,
 ) -> Result<(), CliError> {
-    match PolicyIndexWriter::open(context, source.config.project_id.as_str())? {
-        Some(mut index) => {
+    PolicyIndexWriter::open(context, source.config.project_id.as_str())?
+        .map_or(Ok(()), |mut index| {
             index.upsert(source, raw_document, policy_document, policy_name, operation)
-        }
-        None => Ok(()),
-    }
+        })
 }
 
 /// Writes approved policy index rows for one project with its audit key

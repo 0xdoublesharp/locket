@@ -2523,11 +2523,11 @@ async fn dotenv_import_skips_and_verifies_against_the_effective_value_under_sour
     // machine-local LIVE outranks user-local OLD: OLD in .env must not verify.
     set_link_fixture_value(&state, &scope, "FOO", "machine-local", "live-fixture").await;
     set_link_fixture_value(&state, &scope, "FOO", "user-local", "old-fixture").await;
-    let stale =
+    let outranked =
         success(import_with_fresh_grant(&fixture, &state, &verify("FOO=old-fixture\n")).await);
-    assert_eq!(stale["skipped_names"], json!(["FOO"]));
-    assert_eq!(stale["mismatched_names"], json!(["FOO"]));
-    assert!(stale.get("verified_matching_names").is_none());
+    assert_eq!(outranked["skipped_names"], json!(["FOO"]));
+    assert_eq!(outranked["mismatched_names"], json!(["FOO"]));
+    assert!(outranked.get("verified_matching_names").is_none());
     let live =
         success(import_with_fresh_grant(&fixture, &state, &verify("FOO=live-fixture\n")).await);
     assert_eq!(live["verified_matching_names"], json!(["FOO"]));

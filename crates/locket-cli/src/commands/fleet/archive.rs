@@ -216,17 +216,16 @@ pub fn archive_fleet(
     }
     writeln!(output, "archive_fleet: {}", plural(plan.targets.len(), "file", "files"))?;
     for target in &plan.targets {
-        let mut basis = if target.archive_without_verify {
+        let basis = if target.archive_without_verify {
             "without_verify".to_owned()
         } else {
             format!("ready_by {}", target.ready_by.unwrap_or("-"))
         };
-        if target.new_keys > 0 {
-            basis.push_str(&format!(
-                "; imports {} first",
-                plural(target.new_keys, "new key", "new keys")
-            ));
-        }
+        let basis = if target.new_keys > 0 {
+            format!("{basis}; imports {} first", plural(target.new_keys, "new key", "new keys"))
+        } else {
+            basis
+        };
         writeln!(
             output,
             "  {}/{} [{}] -> {}/ ({basis}; archived only if values match)",
