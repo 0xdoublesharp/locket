@@ -10,12 +10,24 @@ Default local layout:
 ~/.locket/
   config.toml
   store.db
-  master-keys.v1.json  (0600 owner-only; per-project master keys wrapped under root:local-v1)
+  master-keys.v1.json  (0600 owner-only, beside store.db; per-project master keys wrapped under root:local-v1)
   agent.sock           (Unix; on Windows: \\.\pipe\locket-agent-<sid>)
   agent.pid
 ```
 
 Local per-project master keys are wrapped with XChaCha20-Poly1305 (domain-separated AAD bound to `project_id`) in `master-keys.v1.json` under a single OS Keychain wrapping key (`root:local-v1`). **Security tradeoff:** consolidating to one OS Keychain entry avoids per-project Keychain ACL prompts across rebuilds and multi-project unlocks, which means one OS Keychain approval for `root:local-v1` grants local access to unwrap all locally stored project master keys on this machine (appropriate for a single-user workstation; per-command grants and human-presence unlock policies remain enforced per project). Legacy pre-0.3.18 per-project `master:<project_id>` Keychain entries auto-migrate into `master-keys.v1.json` on first load and can be removed once verified with `locket doctor --prune-legacy-keychain`.
+
+`master-keys.v1.json` lives in the same directory as `store.db`, so the CLI and the agent serving that store read and write the same file. An agent started without a store path uses `LOCKET_HOME` when set, then the instance data directory.
+
+### Migrating legacy Keychain items
+
+`locket keychain migrate [--json]` wraps every store vault that has no wrapped key yet, in one pass, without unlocking any vault. Inside one root wrapping-key scope it reads `root:local-v1` once (creating it when no wrapped key exists yet; it never replaces a missing root while wrapped keys exist), then reads each legacy item once, wraps it, verifies the unwrap before and after the write, and saves it. Before the first Keychain access it prints `this will show up to K Keychain dialogs once; later unlocks need 1`, where `K` is the number of unwrapped vaults plus one for `root:local-v1`. It reports each vault as `migrated`, `already_wrapped`, `missing_legacy` (no legacy item, such as a passphrase-only vault), or `failed`, followed by a summary and the Keychain counters. It isn't bound by the eight-vault unlock limit, leaves legacy items in place for `locket doctor --prune-legacy-keychain`, exits `1` when any vault failed, and is idempotent: a rerun reads no Keychain item for vaults already wrapped.
+
+`locket doctor` reports `master_key_wrapping` (the wrapped-key count) and `legacy_only`, the number of store vaults without a wrapped key, from files alone. When `--prune-legacy-keychain` cannot read `root:local-v1` without a dialog, the check names `root:local-v1` and asks for an interactive terminal; the doctor audit row is skipped rather than failing doctor with another vault's unlock hint.
+
+### Keychain access counters
+
+Each process counts the OS Keychain calls its wrapped master-key store makes in a scope: `root_reads` and `root_creates` for `root:local-v1`, `legacy_reads` for `master:<project_id>` items, and `migrated` for keys newly wrapped into `master-keys.v1.json`. A read is a load that reached an existing item, including one the user or OS refused, because each can raise a dialog. Lookups that find no item and root keys served from the scope's cache are not reads. `locket unlock` and `locket keychain migrate` print the counters, and the agent returns its own in `Unlock` and `UnlockBatch` responses, so the output shows which process touched the Keychain.
 
 Use SQLite through `rusqlite`. Encrypted secret blobs live in the SQLite `blobs` table so metadata and ciphertext updates can be transactional. External blob directories are out of scope for this spec.
 

@@ -69,6 +69,8 @@ locket purge <KEY> [--source user-local|machine-local|team-managed] [--version N
 locket list [--all]
 locket lock
 locket unlock [--project <PROJECT>] [--shared] [--ttl <SECONDS>] [--verify-user]
+locket unlock --all [--ttl <SECONDS>] [--verify-user]
+locket keychain migrate [--json]
 locket shared unlock [--ttl <SECONDS>]
 locket passkey register
 locket passkey list [--all]
@@ -87,7 +89,9 @@ locket passkey remove <passkey>
 
 `locket lock` clears agent-held keys and live grants. Without the agent it is a no-op that exits successfully. The `LOCK` audit records key and grant cleanup.
 
-`locket unlock` unlocks the current project in the running agent. Use `--project` to select a registered vault by ID or name, including `@shared`. Inside a project, `--shared` unlocks the project and the Global Vault through independent requests. Outside a project, it unlocks only the Global Vault, as does `locket shared unlock`. The agent caches each vault separately for `--ttl` seconds or the configured `agent.unlock_ttl` (15 minutes by default). `--verify-user` requires fresh local user verification before unlocking.
+`locket unlock` unlocks the current project in the running agent. Use `--project` to select a registered vault by ID or name, including `@shared`. Inside a project, `--shared` unlocks the project and the Global Vault through independent requests. Outside a project, it unlocks only the Global Vault, as does `locket shared unlock`. The agent caches each vault separately for `--ttl` seconds or the configured `agent.unlock_ttl` (15 minutes by default). `--verify-user` requires fresh local user verification before unlocking. `--all` unlocks every vault in the store through the agent with one OS Keychain root read and skips vaults that have no OS Keychain key. Each successful unlock ends with `keychain: reads=N (root=R legacy=L) migrated=M cli=C agent=A`, which counts the OS Keychain reads each process made (see [agent.md](agent.md)).
+
+`locket keychain migrate` wraps every vault's legacy per-project OS Keychain key under `root:local-v1` once, without unlocking any vault, so later unlocks need one Keychain dialog. See [storage.md](storage.md#migrating-legacy-keychain-items).
 
 Without a running agent, project unlock uses the OS keychain or passphrase fallback for the current CLI invocation. Start the agent with `locket agent start` to cache keys and unlock the Global Vault. Setting `LOCKET_NO_PROMPT=1` makes CLI passphrase and confirmation prompts fail with `TtyRequired`, including when stdin is a terminal. The values `true` and `yes` also work, case-insensitively.
 
