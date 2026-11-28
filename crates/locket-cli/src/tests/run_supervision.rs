@@ -362,7 +362,7 @@ mod unix {
         assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
         assert!(stdout.contains("1 passed"), "{stdout}");
         let (status, metadata) = last_run_policy(&root)?;
-        let rows = locket_store::Store::open(root.join("store.db"))?.connection().query_row(
+        let rows: i64 = locket_store::Store::open(root.join("store.db"))?.connection().query_row(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY'",
             [],
             |row| row.get(0),
@@ -502,7 +502,9 @@ mod unix {
                 "{metadata}"
             );
         }
-        emit_run_supervision_trace(&traces[0], &traces[1])?;
+        if let [group, locket_only] = traces.as_slice() {
+            emit_run_supervision_trace(group, locket_only)?;
+        }
         Ok(())
     }
 

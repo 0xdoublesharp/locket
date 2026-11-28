@@ -302,9 +302,10 @@ for the same rollback guarantee.
   retained head and compares its checkpoint against the local prefix.
   [Receipt verification](../crates/locket-core/src/formats/audit_witness.rs)
   and [receipt persistence](../crates/locket-store/src/auditing/witness.rs)
-- **`locket run` rows and interrupts.** Four interleavings diverge from the
-  documented supervision intent. Each has an expected-failure configuration.
-  (1) A failed `insert_runtime_session` after the spawn kills and reaps the
+- **`locket run` rows and interrupts.** Four code paths diverge from the
+  documented supervision intent. Paths (1), (3) and (4) have expected-failure
+  configurations, and (2) is outside the model, whose audit write always
+  succeeds. (1) A failed `insert_runtime_session` after the spawn kills and reaps the
   child, but `execute_runtime_child` returns `Err` and `run_policy_status`
   skips `RUN_POLICY`. (2) The audit write returns `Ok(())` without a row when
   the project row is missing. It returns an error, again without a row, when
@@ -314,6 +315,8 @@ for the same rollback guarantee.
   asynchronously. A child whose handler exits 0 can be reaped first. That run
   is recorded as `ended_by=exit` and `SUCCESS` even when it was interrupted
   before the threshold. The stated row-level scoring invariant still holds.
+  The model passes when the interrupt is recorded as the signal is posted
+  (`SyncInterruptFlag = TRUE`).
   (4) On a terminal, a Ctrl-C that the listener dispatches after the
   pre-spawn interrupted check never reaches the child, and the run continues.
   [Run executor](../crates/locket-cli/src/commands/exec/run.rs),
