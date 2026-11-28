@@ -1940,7 +1940,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&pid_file)?, stale_pid);
         let _connection = UnixStream::connect(&socket)?;
 
+        // `drop` alone can leave the endpoint connectable: a process another
+        // test spawns at this moment holds a copy of the listening socket
+        // until its exec closes close-on-exec descriptors. A socket that was
+        // bound but never listened refuses every connect, whoever holds it.
         drop(listener);
+        fs::remove_file(&socket)?;
+        tokio::net::UnixSocket::new_stream()?.bind(&socket)?;
         agent_stop_command(&context, &mut Vec::new())?;
         assert!(!pid_file.exists());
         assert!(!socket.exists());

@@ -16,12 +16,20 @@ use super::*;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
+type ServeResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+/// Serves `count` connections on a background thread. Returns once the
+/// listener is listening: the socket file appears at `bind`, before `listen`,
+/// so a caller that waits only for the file can connect too early and be
+/// refused.
+#[cfg(unix)]
 pub(super) fn serve_status_requests(
     socket_path: PathBuf,
     version: &'static str,
     count: usize,
-) -> std::thread::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-    std::thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> std::thread::JoinHandle<ServeResult> {
+    let (ready, listening) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || -> ServeResult {
         use locket_agent::{
             AgentSocketConfig, AgentSocketState, bind_socket_listener, handle_connection,
         };
@@ -29,6 +37,7 @@ pub(super) fn serve_status_requests(
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async move {
             let listener = bind_socket_listener(&AgentSocketConfig::new(socket_path, version))?;
+            let _ignored = ready.send(());
             let state = AgentSocketState::locked(version);
             for _ in 0..count {
                 let (stream, _) =
@@ -41,7 +50,10 @@ pub(super) fn serve_status_requests(
             }
             Ok(())
         })
-    })
+    });
+    // A bind failure drops the sender; the caller then sees the error on join.
+    let _ignored = listening.recv();
+    server
 }
 
 #[cfg(unix)]
