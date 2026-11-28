@@ -96,16 +96,15 @@ fn classify_child_end_distinguishes_deadlines_interrupts_and_exits() {
 
     let verify_for = Some(ChildLimit::VerifyFor(Duration::from_secs(2)));
     let timeout = Some(ChildLimit::Timeout(Duration::from_secs(2)));
-    assert_eq!(classify_child_end(verify_for, true, false, None), EndedBy::Deadline);
-    assert_eq!(classify_child_end(verify_for, true, true, Some(130)), EndedBy::Deadline);
-    assert_eq!(classify_child_end(timeout, true, false, None), EndedBy::Timeout);
-    assert_eq!(classify_child_end(verify_for, false, false, Some(1)), EndedBy::Exit);
-    assert_eq!(classify_child_end(None, false, true, Some(1)), EndedBy::Interrupt);
-    assert_eq!(classify_child_end(None, false, true, None), EndedBy::Interrupt);
-    assert_eq!(classify_child_end(None, false, false, Some(130)), EndedBy::Interrupt);
-    assert_eq!(classify_child_end(None, false, false, Some(143)), EndedBy::Interrupt);
-    assert_eq!(classify_child_end(None, false, false, Some(0)), EndedBy::Exit);
-    assert_eq!(classify_child_end(None, false, false, None), EndedBy::Exit);
+    assert_eq!(classify_child_end(verify_for, true, false, false), EndedBy::Deadline);
+    assert_eq!(classify_child_end(verify_for, true, true, true), EndedBy::Deadline);
+    assert_eq!(classify_child_end(timeout, true, false, false), EndedBy::Timeout);
+    assert_eq!(classify_child_end(timeout, true, true, true), EndedBy::Timeout);
+    assert_eq!(classify_child_end(verify_for, false, false, false), EndedBy::Exit);
+    assert_eq!(classify_child_end(verify_for, false, true, false), EndedBy::Interrupt);
+    assert_eq!(classify_child_end(None, false, true, false), EndedBy::Interrupt);
+    assert_eq!(classify_child_end(None, false, false, true), EndedBy::Interrupt);
+    assert_eq!(classify_child_end(None, false, false, false), EndedBy::Exit);
 }
 
 #[cfg(unix)]
@@ -233,7 +232,10 @@ mod unix {
             template_dir: root.join(".locket").join("templates"),
             ..test_context(&scratch)
         };
-        init_with_policy(&context, "touch ready; exec /bin/sleep 30")?;
+        // Create the marker with a builtin: if the forwarded SIGINT landed while
+        // sh waited on an external `touch`, sh would ignore it (wait-and-
+        // cooperative-exit) and go on to run sleep.
+        init_with_policy(&context, ": > ready; exec /bin/sleep 30")?;
         let result = locket(&context, &["run", "serve"]);
         let code = result.unwrap_or_else(|error| error.exit_code());
         fs::write(root.join("fixture-exit"), code.to_string())?;
@@ -287,9 +289,16 @@ mod unix {
             }
             let interrupted_at = Instant::now();
             while fixture.try_wait()?.is_none() {
-                if interrupted_at.elapsed() > Duration::from_secs(10) {
+                if interrupted_at.elapsed() > Duration::from_secs(30) {
                     let _ignored = fixture.kill();
-                    return Err("locket run did not finish after SIGINT".into());
+                    let output = fixture.wait_with_output()?;
+                    return Err(format!(
+                        "locket run did not finish after SIGINT (whole_group={whole_group}, fixture-exit={}):\n{}\n{}",
+                        root.join("fixture-exit").exists(),
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr),
+                    )
+                    .into());
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }

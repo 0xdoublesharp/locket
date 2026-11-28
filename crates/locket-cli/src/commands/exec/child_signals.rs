@@ -201,10 +201,17 @@ impl Drop for ChildSignalWatch {
 mod listener {
     use super::{Arc, AtomicU64, BTreeMap, ChildSignal, Mutex, Ordering, PoisonError, WatchState};
     use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
 
     static RUNNING: OnceLock<bool> = OnceLock::new();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     static WATCHES: Mutex<BTreeMap<u64, Arc<WatchState>>> = Mutex::new(BTreeMap::new());
+    static LAST_RELEASE: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// A signal can reach the listener after the run it interrupted has
+    /// already finished. Signals this soon after the last watch ended belong
+    /// to that run and are dropped instead of terminating Locket.
+    const STALE_SIGNAL_WINDOW: Duration = Duration::from_secs(2);
 
     pub(super) fn ensure_running() -> bool {
         *RUNNING.get_or_init(start)
@@ -217,7 +224,11 @@ mod listener {
     }
 
     pub(super) fn unregister(id: u64) {
-        WATCHES.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        let mut watches = WATCHES.lock().unwrap_or_else(PoisonError::into_inner);
+        watches.remove(&id);
+        if watches.is_empty() {
+            *LAST_RELEASE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        }
     }
 
     fn start() -> bool {
@@ -262,6 +273,10 @@ mod listener {
             .cloned()
             .collect::<Vec<_>>();
         if watches.is_empty() {
+            let released = *LAST_RELEASE.lock().unwrap_or_else(PoisonError::into_inner);
+            if released.is_some_and(|released| released.elapsed() < STALE_SIGNAL_WINDOW) {
+                return;
+            }
             // No supervised child: emulate the default terminating action.
             let code = match signal {
                 ChildSignal::Interrupt => 130,

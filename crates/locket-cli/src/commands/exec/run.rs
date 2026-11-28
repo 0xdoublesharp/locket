@@ -134,7 +134,8 @@ impl RuntimeExecutionOutcome {
 pub enum EndedBy {
     /// The child exited on its own.
     Exit,
-    /// Locket received `SIGINT` or `SIGTERM`, or the child exited with 130 or 143.
+    /// Locket received `SIGINT` or `SIGTERM`, or the child exited with 130 or
+    /// 143 or was killed by one of those signals.
     Interrupt,
     /// Locket stopped the child at its `--verify-for` deadline.
     Deadline,
@@ -181,19 +182,35 @@ pub fn run_verified(
 
 /// Classifies how a child ended. `limit_reached` means Locket's deadline
 /// fired while the child was still running; `interrupted` means Locket
-/// received `SIGINT` or `SIGTERM` before the child ended.
+/// received `SIGINT` or `SIGTERM` before the child ended; `interrupt_exit`
+/// means the child exited with 130 or 143 or was killed by `SIGINT` or
+/// `SIGTERM`. A terminal Ctrl-C can end the child before Locket's own
+/// listener has seen the signal, so the child's status counts as well.
 pub const fn classify_child_end(
     limit: Option<ChildLimit>,
     limit_reached: bool,
     interrupted: bool,
-    exit_code: Option<i32>,
+    interrupt_exit: bool,
 ) -> EndedBy {
     match limit {
         Some(ChildLimit::Timeout(_)) if limit_reached => EndedBy::Timeout,
         Some(ChildLimit::VerifyFor(_)) if limit_reached => EndedBy::Deadline,
-        _ if interrupted || matches!(exit_code, Some(130 | 143)) => EndedBy::Interrupt,
+        _ if interrupted || interrupt_exit => EndedBy::Interrupt,
         _ => EndedBy::Exit,
     }
+}
+
+/// Whether a child status looks like the end of an interrupt: exit code 130
+/// or 143, or death by `SIGINT` or `SIGTERM`.
+fn is_interrupt_exit(status: &ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if matches!(status.signal(), Some(2 | 15)) {
+            return true;
+        }
+    }
+    matches!(status.code(), Some(130 | 143))
 }
 
 /// Deadline applied to a runtime child.
@@ -2546,6 +2563,11 @@ fn execute_runtime_child(
         revoke_run_policy_grant(context, run_policy_grant.as_ref());
         return Err(error);
     }
+    // Ctrl-C before the child exists cancels the run instead of being swallowed.
+    if supervision.signals.is_some_and(ChildSignalWatch::interrupted) {
+        revoke_run_policy_grant(context, run_policy_grant.as_ref());
+        return Err(CliError::ChildExit(130));
+    }
     let mut child = match spawn_runtime_child(&mut command, request) {
         Ok(child) => child,
         Err(error) => {
@@ -2602,8 +2624,9 @@ fn execute_runtime_child(
     });
     revoke_run_policy_grant(context, run_policy_grant.as_ref());
     let exit_code = waited.status.as_ref().ok().and_then(ExitStatus::code);
+    let interrupt_exit = waited.status.as_ref().is_ok_and(is_interrupt_exit);
     let ended_by =
-        classify_child_end(supervision.limit, waited.limit_reached, interrupted, exit_code);
+        classify_child_end(supervision.limit, waited.limit_reached, interrupted, interrupt_exit);
     let completion = now_unix_nanos().and_then(|ended_at| {
         Ok(request.store.mark_runtime_session_completed(&session.id, ended_at, exit_code, None)?)
     });
