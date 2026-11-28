@@ -247,11 +247,14 @@ impl ChildLimit {
 
 /// How `run_policy_status` loads the policy and bounds the child.
 #[derive(Clone, Copy, Debug)]
-struct RunMode {
+struct RunMode<'a> {
     /// Import verification: load an approved policy without prompting and
     /// require the vault to be unlocked already.
     verification: bool,
     limit: Option<ChildLimit>,
+    /// Set once the child process exists, so a caller can tell an error
+    /// before the spawn from one after it.
+    spawned: Option<&'a std::cell::Cell<bool>>,
 }
 
 /// Process supervision for one runtime child.
@@ -548,8 +551,11 @@ pub fn run_command_with_diagnostics(
     run_args: &RunArgs,
 ) -> Result<(), CliError> {
     let resolved = require_project(context)?;
-    let mode =
-        RunMode { verification: false, limit: run_args.verify_for.map(ChildLimit::VerifyFor) };
+    let mode = RunMode {
+        verification: false,
+        limit: run_args.verify_for.map(ChildLimit::VerifyFor),
+        spawned: None,
+    };
     let run =
         run_policy_status(context, output, diagnostics, &resolved, run_args, io::stdout(), mode)?;
     if run.ended_by != EndedBy::Exit {
@@ -608,6 +614,24 @@ pub(in crate::commands) fn run_verification_policy(
     policy_name: &str,
     limit: ChildLimit,
 ) -> Result<VerificationRun, VerificationPolicyError> {
+    run_verification_policy_tracked(
+        context,
+        resolved,
+        policy_name,
+        limit,
+        &std::cell::Cell::new(false),
+    )
+}
+
+/// [`run_verification_policy`] that sets `spawned` once the child process
+/// exists, whatever the result.
+pub(in crate::commands) fn run_verification_policy_tracked(
+    context: &RuntimeContext,
+    resolved: &ResolvedProject,
+    policy_name: &str,
+    limit: ChildLimit,
+    spawned: &std::cell::Cell<bool>,
+) -> Result<VerificationRun, VerificationPolicyError> {
     let args = RunArgs {
         policy: policy_name.to_owned(),
         output_redaction: crate::OutputRedactionArgs { redact_output: true, ..Default::default() },
@@ -620,7 +644,7 @@ pub(in crate::commands) fn run_verification_policy(
         resolved,
         &args,
         io::stderr(),
-        RunMode { verification: true, limit: Some(limit) },
+        RunMode { verification: true, limit: Some(limit), spawned: Some(spawned) },
     )
     .map_err(VerificationPolicyError::Failed)?;
     match run.ended_by {
@@ -653,7 +677,7 @@ fn run_policy_status(
     resolved: &ResolvedProject,
     run_args: &RunArgs,
     child_stdout: impl Write + Send,
-    mode: RunMode,
+    mode: RunMode<'_>,
 ) -> Result<PolicyRun, CliError> {
     let mut store = open_store(context)?;
     ensure_trusted_project_root(&store, resolved)?;
@@ -755,6 +779,10 @@ fn run_policy_status(
         child_stdout,
         ChildSupervision { signals: Some(&signals), ..supervision },
     )?;
+    // `execute_runtime_child` returns `Ok` whenever the child was spawned.
+    if let Some(spawned) = mode.spawned {
+        spawned.set(true);
+    }
     let ready_after = ChildLimit::ready_after(mode.limit);
     let verified = outcome.verified(ready_after);
     let audit_status = if verified {

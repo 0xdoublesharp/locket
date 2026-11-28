@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::{plural, project_context, resolve_row, row_root, select_rows};
 use crate::commands::discovery::require_metadata_store;
 use crate::commands::exec::run::{
-    ChildLimit, EndedBy, VerificationPolicyError, run_verification_policy,
+    ChildLimit, EndedBy, VerificationPolicyError, run_verification_policy_tracked,
 };
 use crate::commands::project::detect::{PolicyCommandTarget, resolve_underlying_command_line};
 use crate::commands::project::status::FleetEnvFile;
@@ -81,6 +81,10 @@ pub struct VerifyRunResult {
     pub ended_by: Option<&'static str>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// The policy's child process was started. A run that errored before the
+    /// spawn (locked vault, missing project) started no containers.
+    #[serde(skip)]
+    pub spawned: bool,
 }
 
 /// Outcome of a `fleet verify` batch.
@@ -289,7 +293,7 @@ pub fn fleet_verify(
                 .unwrap_or_default();
             writeln!(output, "  -> {} {detail}", result.status)?;
         }
-        if run.starts_containers {
+        if run.starts_containers && result.spawned {
             outcome.docker_stacks.push(run.clone());
         }
         outcome.results.push(result);
@@ -331,19 +335,21 @@ fn verify_one(
     } else {
         ChildLimit::VerifyFor(args.verify_for)
     };
+    let spawned = std::cell::Cell::new(false);
     let result = |status, ended_by, exit_code, error| VerifyRunResult {
         run: run.clone(),
         status,
         ended_by,
         exit_code,
         error,
+        spawned: spawned.get(),
     };
     let row_context = project_context(context, std::path::Path::new(&run.root));
     let resolved = match crate::require_project(&row_context) {
         Ok(resolved) => resolved,
         Err(error) => return result("error", None, None, Some(error.to_string())),
     };
-    match run_verification_policy(&row_context, &resolved, &run.policy, limit) {
+    match run_verification_policy_tracked(&row_context, &resolved, &run.policy, limit, &spawned) {
         Ok(verification) => {
             let ended_by = Some(verification.ended_by.as_str());
             let exit_code = verification.status.code();

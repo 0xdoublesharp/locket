@@ -546,6 +546,36 @@ fn without_verify_preview_names_new_keys_and_skips_unreadable_files() -> TestRes
 }
 
 #[test]
+fn a_container_run_that_fails_before_the_spawn_is_not_left_running() -> TestResult {
+    let workspace = tempdir()?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let base = test_context_with_key_store(&workspace, keys.clone());
+    let fleet = Fleet { workspace, base };
+    let alpha = fleet.project("alpha")?;
+    cli(&alpha, &["policy", "add", "up", "--", "docker", "compose", "up"])?;
+    cli(&alpha, &["policy", "allow", "up", "API_KEY"])?;
+    // A run that does start a child is still listed.
+    let beta = fleet.project("beta")?;
+    cli(&beta, &["policy", "add", "up", "--", "sh", "-c", "echo docker compose up"])?;
+    cli(&beta, &["policy", "allow", "up", "API_KEY"])?;
+    let (_, out) = cli(&fleet.base, &["fleet", "verify", "--project", "beta", "--json"])?;
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(verify["results"][0]["status"], "passed", "{verify}");
+    assert_eq!(verify["docker_stacks"][0]["project"], "beta", "{verify}");
+
+    // The vault key cannot be loaded, so the run errors before any child starts.
+    keys.start_refusing();
+    let (_, out) = cli(&fleet.base, &["fleet", "verify", "--project", "alpha", "--json"])?;
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(verify["results"][0]["policy"], "up", "{verify}");
+    assert_eq!(verify["results"][0]["status"], "error", "{verify}");
+    assert_eq!(verify["docker_stacks"], serde_json::json!([]), "{verify}");
+    let (_, out) = cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    assert!(!out.contains("left running"), "{out}");
+    Ok(())
+}
+
+#[test]
 fn without_verify_records_archive_without_verify() -> TestResult {
     let fleet = Fleet::new()?;
     let alpha = ready_project(&fleet, "alpha")?;
