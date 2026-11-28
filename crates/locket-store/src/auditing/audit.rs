@@ -465,6 +465,25 @@ fn verify_audit_rows(
     })
 }
 
+fn run_row_exists(
+    connection: &Connection,
+    project_id: &str,
+    action: &str,
+    run_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM audit_log
+             WHERE project_id = ?1 AND action = ?2
+               AND json_extract(metadata_json, '$.run_id') = ?3
+             LIMIT 1",
+            params![project_id, action, run_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
 pub fn append_audit(
     transaction: &Connection,
     audit_key: &[u8],
@@ -831,6 +850,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "pattern_only",
     "policy",
     "policy_count",
+    "policy_digest",
     "policy_id",
     "policy_name",
     "source_file",
@@ -883,6 +903,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "root_kind",
     "ready_after_ms",
     "rows_verified",
+    "run_id",
     "schema_version",
     "schema_versions",
     "scope",
@@ -960,6 +981,42 @@ impl Store {
         append_audit(&transaction, audit_key, audit)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Whether a row of `action` carrying metadata `run_id` is already recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when `SQLite` cannot query audit rows.
+    pub fn audit_run_recorded(
+        &self,
+        project_id: &str,
+        action: &str,
+        run_id: &str,
+    ) -> Result<bool, StoreError> {
+        run_row_exists(&self.connection, project_id, action, run_id)
+    }
+
+    /// Appends `audit` unless a row of the same action with metadata `run_id`
+    /// already exists, in one transaction, so a retried write never leaves two
+    /// rows for one run. Returns `false` when the row was already recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when validation, HMAC, or `SQLite` writes fail.
+    pub fn append_audit_once(
+        &mut self,
+        audit_key: &[u8],
+        audit: &AuditWrite<'_>,
+        run_id: &str,
+    ) -> Result<bool, StoreError> {
+        let transaction = self.connection.savepoint()?;
+        if run_row_exists(&transaction, audit.project_id, audit.action, run_id)? {
+            return Ok(false);
+        }
+        append_audit(&transaction, audit_key, audit)?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     /// Lists recent metadata-only audit action names for a project.

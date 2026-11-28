@@ -2335,6 +2335,8 @@ async fn record_env_archive_builds_the_audit_row_itself_and_holds_the_grant_for_
 
 fn run_audit_fields(policy: &str) -> RunPolicyAudit {
     RunPolicyAudit {
+        run_id: "lk_run_fixture".into(),
+        policy_digest: None,
         status: RunPolicyAuditStatus::Success,
         policy: policy.into(),
         command_type: RunCommandType::Argv,
@@ -2365,59 +2367,237 @@ fn run_audit_fields(policy: &str) -> RunPolicyAudit {
     }
 }
 
+/// Records the current `locket.toml` revision of `name` as approved, as
+/// `locket policy add` does, and returns the approved digest.
+fn approve_policy(fixture: &Fixture, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let path = fixture.scope.project_root.join("locket.toml");
+    let document: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let digest = locket_core::policy::policy_source_digest(&document, name)?;
+    let policy_json = serde_json::to_value(&document["commands"][name])?;
+    fixture.store().upsert_command_policy_index(
+        &fixture.scope.project_id,
+        name,
+        &policy_json,
+        &json!({"source_path": path.to_str(), "source_digest": digest}),
+        1,
+        None,
+    )?;
+    Ok(digest)
+}
+
+/// Inserts a live `RunPolicy` grant for `policy` under `profile_id`, bound to
+/// this test process and the project root.
+async fn run_policy_grant(
+    state: &crate::AgentSocketState,
+    grant_id: &str,
+    profile_id: &str,
+    policy: &str,
+    binding: &GrantBinding,
+) {
+    let mut record = GrantRecord::new(GrantRecordFields {
+        grant_id: grant_id.into(),
+        project_id: PROJECT.into(),
+        profile_id: profile_id.into(),
+        action: GrantAction::RunPolicy,
+        binding: binding.clone(),
+        issued_at_unix_nanos: 0,
+        ttl_seconds: 30,
+        expires_at_unix_nanos: 30_000_000_000,
+    });
+    record.policy_name = Some(policy.into());
+    state.grants.lock().await.insert(record);
+}
+
+struct RunAuditCalls {
+    peer: Option<crate::peer_cred::PeerIdentity>,
+    process: GrantBinding,
+    root: std::path::PathBuf,
+    fixture_store: std::path::PathBuf,
+}
+
+impl RunAuditCalls {
+    fn new(fixture: &Fixture) -> Result<Self, Box<dyn std::error::Error>> {
+        let process = locket_platform::current_process_binding()?;
+        Ok(Self {
+            peer: Some(crate::peer_cred::PeerIdentity::new(
+                crate::peer_cred::current_process_uid(),
+                Some(process.pid),
+                1,
+            )),
+            process: GrantBinding::new(process.pid, process.process_start_time),
+            root: fixture.scope.project_root.clone(),
+            fixture_store: fixture.scope.store_path.clone(),
+        })
+    }
+
+    fn binding(&self, policy: &str) -> GrantBinding {
+        self.process.clone().with_execution(policy, self.root.clone())
+    }
+
+    fn request(&self, profile_id: &str, policy: &str, grant_id: &str) -> ReserveRunAuditRequest {
+        ReserveRunAuditRequest {
+            store_path: self.fixture_store.clone(),
+            project_root: self.root.clone(),
+            project_id: PROJECT.into(),
+            profile_id: profile_id.into(),
+            policy_name: policy.into(),
+            grant_id: grant_id.into(),
+            run_id: "lk_run_fixture".into(),
+            binding: self.binding(policy),
+        }
+    }
+
+    async fn reserve(
+        &self,
+        state: &crate::AgentSocketState,
+        request: &ReserveRunAuditRequest,
+    ) -> ResponseEnvelope {
+        let envelope = envelope(AgentMethod::ReserveRunAudit, request);
+        handle_reserve_run_audit(&envelope, state, self.peer, NOW).await
+    }
+
+    async fn record(
+        &self,
+        state: &crate::AgentSocketState,
+        request: &RecordRunPolicyRequest,
+    ) -> ResponseEnvelope {
+        let envelope = envelope(AgentMethod::RecordRunPolicy, request);
+        handle_record_run_policy(&envelope, state, self.peer, NOW + 1).await
+    }
+}
+
+fn run_policy_row_count(fixture: &Fixture) -> Result<i64, Box<dyn std::error::Error>> {
+    Ok(fixture.store().connection().query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 #[tokio::test]
-async fn run_audit_reservation_survives_idle_expiry_and_is_single_use_and_process_bound()
+async fn run_audit_reservation_requires_a_live_grant_and_an_approved_policy_for_the_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    const OTHER_PROFILE: &str = "lk_prof_staging";
+    let fixture = Fixture::new()?;
+    fixture.store().insert_profile_if_absent(OTHER_PROFILE, PROJECT, "staging", false, 1)?;
+    let calls = RunAuditCalls::new(&fixture)?;
+    let state = crate::AgentSocketState::locked("test");
+    unlock_fixture(&state, PROJECT, &MASTER).await;
+
+    // An approved policy, but no grant at all.
+    let digest = approve_policy(&fixture, "dev")?;
+    let request = calls.request(PROFILE, "dev", "lk_grant_run");
+    assert_eq!(code(calls.reserve(&state, &request).await), "GrantRequired");
+
+    // A grant for another process binding (no execution scope) does not count.
+    run_policy_grant(&state, "lk_grant_bare", PROFILE, "dev", &calls.process).await;
+    let mut bare = calls.request(PROFILE, "dev", "lk_grant_bare");
+    bare.binding = calls.process.clone();
+    assert_eq!(code(calls.reserve(&state, &bare).await), "AccessDenied");
+    assert_eq!(
+        code(calls.reserve(&state, &calls.request(PROFILE, "dev", "lk_grant_bare")).await),
+        "GrantRequired"
+    );
+
+    // A grant for the policy under another profile: the grant is live, but
+    // the approved `locket.toml` runs `dev` under the `dev` profile only.
+    run_policy_grant(&state, "lk_grant_other", OTHER_PROFILE, "dev", &calls.binding("dev")).await;
+    let other = calls.request(OTHER_PROFILE, "dev", "lk_grant_other");
+    assert_eq!(code(calls.reserve(&state, &other).await), "AccessDenied");
+    // ...nor does it authorize a reservation for the `dev` profile.
+    assert_eq!(
+        code(calls.reserve(&state, &calls.request(PROFILE, "dev", "lk_grant_other")).await),
+        "GrantRequired"
+    );
+
+    // A policy that does not exist in `locket.toml`, with a matching grant.
+    run_policy_grant(&state, "lk_grant_ghost", PROFILE, "ghost", &calls.binding("ghost")).await;
+    let ghost = calls.request(PROFILE, "ghost", "lk_grant_ghost");
+    assert_eq!(code(calls.reserve(&state, &ghost).await), "AccessDenied");
+
+    // The policy changed after approval: not approved until refreshed.
+    run_policy_grant(&state, "lk_grant_run", PROFILE, "dev", &calls.binding("dev")).await;
+    let toml_path = fixture.scope.project_root.join("locket.toml");
+    let original = std::fs::read_to_string(&toml_path)?;
+    std::fs::write(&toml_path, original.replace("require_agent=true", "require_agent=false"))?;
+    assert_eq!(code(calls.reserve(&state, &request).await), "AccessDenied");
+    // Unapproved altogether.
+    fixture.store().delete_command_policy_index(PROJECT, "dev", None)?;
+    assert_eq!(code(calls.reserve(&state, &request).await), "AccessDenied");
+    std::fs::write(&toml_path, original)?;
+    assert_eq!(approve_policy(&fixture, "dev")?, digest);
+    assert!(state.run_audits.lock().await.is_empty());
+
+    // A live grant for the same project, profile, policy and binding, with
+    // the policy approved for that profile: reserved, with its revision.
+    let reserved = success(calls.reserve(&state, &request).await);
+    assert_eq!(reserved["policy_digest"], digest);
+    let reservation_id = reserved["reservation_id"].as_str().ok_or("reservation id")?.to_owned();
+    let mut record = RecordRunPolicyRequest {
+        reservation_id,
+        binding: calls.binding("dev"),
+        audit: run_audit_fields("dev"),
+    };
+    // The client cannot choose the recorded revision.
+    record.audit.policy_digest = Some("0".repeat(64));
+    assert_eq!(success(calls.record(&state, &record).await)["recorded"], true);
+    let metadata: String = fixture.store().connection().query_row(
+        "SELECT metadata_json FROM audit_log WHERE action = 'RUN_POLICY'",
+        [],
+        |row| row.get(0),
+    )?;
+    let metadata: Value = serde_json::from_str(&metadata)?;
+    assert_eq!(metadata["policy_digest"], digest);
+    assert_eq!(metadata["run_id"], "lk_run_fixture");
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_audit_reservation_survives_idle_expiry_and_is_idempotent_and_process_bound()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
-    let process = locket_platform::current_process_binding()?;
-    let binding = GrantBinding::new(process.pid, process.process_start_time);
-    let peer = Some(crate::peer_cred::PeerIdentity::new(
-        crate::peer_cred::current_process_uid(),
-        Some(process.pid),
-        1,
-    ));
-    let reserve = ReserveRunAuditRequest {
-        store_path: fixture.scope.store_path.clone(),
-        project_root: fixture.scope.project_root.clone(),
-        project_id: PROJECT.into(),
-        profile_id: PROFILE.into(),
-        policy_name: "dev".into(),
-        binding: binding.clone(),
-    };
-    let reserve_call = |state: &crate::AgentSocketState| {
-        let envelope = envelope(AgentMethod::ReserveRunAudit, &reserve);
-        let state = state.clone();
-        async move { handle_reserve_run_audit(&envelope, &state, peer, NOW).await }
-    };
-    let record_call = |state: &crate::AgentSocketState, request: &RecordRunPolicyRequest| {
-        let envelope = envelope(AgentMethod::RecordRunPolicy, request);
-        let state = state.clone();
-        async move { handle_record_run_policy(&envelope, &state, peer, NOW + 1).await }
-    };
+    let digest = approve_policy(&fixture, "dev")?;
+    let calls = RunAuditCalls::new(&fixture)?;
+    let reserve = calls.request(PROFILE, "dev", "lk_grant_run");
 
     // A locked vault cannot reserve.
     let locked = crate::AgentSocketState::locked("test");
-    assert_eq!(code(reserve_call(&locked).await), "UnlockRequired");
+    run_policy_grant(&locked, "lk_grant_run", PROFILE, "dev", &calls.binding("dev")).await;
+    assert_eq!(code(calls.reserve(&locked, &reserve).await), "UnlockRequired");
 
     let state = crate::AgentSocketState::locked("test");
     unlock_fixture(&state, PROJECT, &MASTER).await;
-    let reserved = success(reserve_call(&state).await);
+    run_policy_grant(&state, "lk_grant_run", PROFILE, "dev", &calls.binding("dev")).await;
+    let reserved = success(calls.reserve(&state, &reserve).await);
     let reservation_id = reserved["reservation_id"].as_str().ok_or("reservation id")?.to_owned();
 
-    // The unlock expires while the run is still going; the reservation stays.
+    // The unlock expires and the grant is revoked while the run is still
+    // going; the reservation stays and needs neither.
     assert_eq!(state.expire_unlocks(i128::from(i64::MAX)).await?, 1);
+    state.grants.lock().await.revoke("lk_grant_run");
     let mut request = RecordRunPolicyRequest {
         reservation_id: reservation_id.clone(),
-        binding: GrantBinding::new(process.pid, "forged-start"),
+        binding: GrantBinding::new(calls.process.pid, "forged-start")
+            .with_execution("dev", calls.root.clone()),
         audit: run_audit_fields("dev"),
     };
-    assert_eq!(code(record_call(&state, &request).await), "AccessDenied");
-    request.binding = binding.clone();
+    assert_eq!(code(calls.record(&state, &request).await), "AccessDenied");
+    request.binding = calls.binding("dev");
     request.audit.policy = "other".into();
-    assert_eq!(code(record_call(&state, &request).await), "AccessDenied");
+    assert_eq!(code(calls.record(&state, &request).await), "AccessDenied");
     request.audit.policy = "dev".into();
-    assert_eq!(success(record_call(&state, &request).await)["recorded"], true);
-    assert_eq!(code(record_call(&state, &request).await), "GrantRequired", "single use");
+    request.audit.run_id = "lk_run_other".into();
+    assert_eq!(code(calls.record(&state, &request).await), "AccessDenied");
+    request.audit.run_id = "lk_run_fixture".into();
+    assert_eq!(success(calls.record(&state, &request).await)["recorded"], true);
+    // A retry after a lost reply is answered without a second row.
+    assert_eq!(success(calls.record(&state, &request).await)["recorded"], true);
+    assert_eq!(run_policy_row_count(&fixture)?, 1);
+    // A retry under another run id or binding is still refused.
+    request.audit.run_id = "lk_run_other".into();
+    assert_eq!(code(calls.record(&state, &request).await), "GrantRequired");
+    request.audit.run_id = "lk_run_fixture".into();
+    assert!(state.run_audits.lock().await.is_empty(), "a tombstone is not a live reservation");
 
     let store = fixture.store();
     let (profile_id, status, metadata): (String, String, String) = store.connection().query_row(
@@ -2426,16 +2606,22 @@ async fn run_audit_reservation_survives_idle_expiry_and_is_single_use_and_proces
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     assert_eq!((profile_id.as_str(), status.as_str()), (PROFILE, "SUCCESS"));
-    assert_eq!(serde_json::from_str::<Value>(&metadata)?, run_audit_fields("dev").metadata_json());
+    let mut expected = run_audit_fields("dev");
+    expected.policy_digest = Some(digest);
+    assert_eq!(serde_json::from_str::<Value>(&metadata)?, expected.metadata_json());
 
     // An explicit lock discards a pending reservation.
     unlock_fixture(&state, PROJECT, &MASTER).await;
-    let reserved = success(reserve_call(&state).await);
+    run_policy_grant(&state, "lk_grant_run", PROFILE, "dev", &calls.binding("dev")).await;
+    let mut second = reserve.clone();
+    second.run_id = "lk_run_second".into();
+    let reserved = success(calls.reserve(&state, &second).await);
     request.reservation_id = reserved["reservation_id"].as_str().ok_or("id")?.to_owned();
+    request.audit.run_id = "lk_run_second".into();
     let lock = envelope(AgentMethod::Lock, &json!({"project_id": PROJECT}));
     let _ = crate::server::dispatch(&lock, &state).await;
     assert!(state.run_audits.lock().await.is_empty());
-    assert_eq!(code(record_call(&state, &request).await), "GrantRequired");
+    assert_eq!(code(calls.record(&state, &request).await), "GrantRequired");
     Ok(())
 }
 

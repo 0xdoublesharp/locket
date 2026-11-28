@@ -92,10 +92,12 @@ pub struct RunPolicyGrantMetadata {
     pub binding: locket_agent::GrantBinding,
 }
 
+/// Live `RunPolicy` grant for one launch, requested before the audit row is
+/// reserved and revoked once the child has been reaped.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RunPolicyGrant {
-    grant_id: String,
-    metadata: RunPolicyGrantMetadata,
+pub struct RunPolicyGrant {
+    pub grant_id: String,
+    pub metadata: RunPolicyGrantMetadata,
 }
 
 /// Result of a runtime child execution.
@@ -740,17 +742,34 @@ fn run_policy_status(
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
     let protection = RunProtection::configure(run_args, &mut prepared_policy, redaction)?;
+    let grant_request = RunPolicyGrantRequest {
+        resolved,
+        source: &approved.source,
+        ttl_seconds: policy.ttl.as_secs(),
+    };
+    // The launch grant comes first: the agent reserves the audit row only
+    // for a run that holds a live `RunPolicy` grant.
+    let run_policy_grant =
+        request_run_policy_grant(context, &store, &profile, &policy.name, grant_request)?;
     // Acquire the audit capability before the spawn: a run may outlive the
     // agent unlock, and a keychain read after it ends could prompt or fail.
     // A run that could not record its row is refused here, before the spawn.
+    let run_id = locket_core::id::RunId::generate()
+        .map_err(|_| corrupt_db_error("run id generation failed"))?
+        .into_string();
     let audit_writer = super::run_audit::RunAuditWriter::acquire(
         context,
         &store,
         resolved,
         &profile,
-        &policy.name,
+        &super::run_audit::RunAuditScope {
+            policy_name: &policy.name,
+            run_id: &run_id,
+            grant: &run_policy_grant,
+        },
         prepared_policy.agent_unlocked,
-    )?;
+    )
+    .inspect_err(|_| revoke_run_policy_grant(context, Some(&run_policy_grant)))?;
     let supervision = ChildSupervision { limit: mode.limit, signals: None };
     // Catch Ctrl-C only once the child is about to start, so prompts above
     // still end Locket. The watch lives until the audit row is written.
@@ -769,13 +788,10 @@ fn run_policy_status(
             secret_names: &prepared_policy.secret_names,
             prepared: &prepared_policy.prepared,
             current_dir: Some(&context.cwd),
-            run_policy_grant: Some(RunPolicyGrantRequest {
-                resolved,
-                source: &approved.source,
-                ttl_seconds: policy.ttl.as_secs(),
-            }),
+            run_policy_grant: Some(grant_request),
             shared_projects: shared_projects(&prepared_policy.selections),
         },
+        Some(run_policy_grant),
         protection,
         child_stdout,
         ChildSupervision { signals: Some(&signals), ..supervision },
@@ -797,6 +813,8 @@ fn run_policy_status(
         ready_after,
     };
     let fields = runtime_policy_audit_fields(&crate::RuntimePolicyAuditInput {
+        run_id: &run_id,
+        policy_digest: Some(approved.source.digest()),
         policy,
         status: audit_status,
         selections: &prepared_policy.selections,
@@ -2693,6 +2711,7 @@ pub(super) fn execute_exec_child(
         return execute_runtime_child(
             context,
             request,
+            None,
             protection,
             io::stdout(),
             ChildSupervision::default(),
@@ -2718,6 +2737,7 @@ pub(super) fn execute_exec_child(
 fn execute_runtime_child(
     context: &RuntimeContext,
     request: &RuntimeExecutionRequest<'_>,
+    run_policy_grant: Option<RunPolicyGrant>,
     protection: Option<RunProtection>,
     child_stdout: impl Write + Send,
     supervision: ChildSupervision<'_>,
@@ -2746,10 +2766,6 @@ fn execute_runtime_child(
             command.stdin(Stdio::null());
         }
     }
-    let run_policy_grant = request
-        .run_policy_grant
-        .map(|grant| request_run_policy_grant(context, request, grant))
-        .transpose()?;
     if let Err(error) = recheck_execution_vaults(context, request) {
         revoke_run_policy_grant(context, run_policy_grant.as_ref());
         return Err(error);
@@ -3138,14 +3154,14 @@ struct RunPolicyGrantResponse {
 
 fn request_run_policy_grant(
     context: &RuntimeContext,
-    request: &RuntimeExecutionRequest<'_>,
+    store: &Store,
+    profile: &ProfileRecord,
+    policy_name: &str,
     grant: RunPolicyGrantRequest<'_>,
 ) -> Result<RunPolicyGrant, CliError> {
     let ttl_seconds = grant.ttl_seconds;
-    let policy_name =
-        request.policy_name.ok_or_else(|| invalid_policy_error("run grant needs a policy"))?;
-    grant.source.require_current(request.store, grant.resolved, policy_name)?;
-    let cwd = request.current_dir.unwrap_or(&context.cwd).canonicalize()?;
+    grant.source.require_current(store, grant.resolved, policy_name)?;
+    let cwd = context.cwd.canonicalize()?;
     let binding = agent_grant_binding()?.with_execution(policy_name, cwd);
     // Unit fixtures without an agent exercise local child behavior. Fixtures
     // with an explicit endpoint use the same grant exchange as production.
@@ -3158,10 +3174,10 @@ fn request_run_policy_grant(
     }
     let payload = locket_agent::RequestGrantPayload {
         project_id: grant.resolved.config.project_id.to_string(),
-        profile_id: request.profile.id.clone(),
+        profile_id: profile.id.clone(),
         policy_name: Some(policy_name.to_owned()),
         action: locket_agent::GrantAction::RunPolicy,
-        confirm_dangerous: request.profile.dangerous,
+        confirm_dangerous: profile.dangerous,
         ttl_seconds,
         binding: binding.clone(),
     };

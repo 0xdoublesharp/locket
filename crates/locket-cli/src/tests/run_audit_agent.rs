@@ -183,3 +183,110 @@ fn explicit_lock_during_a_run_discards_the_audit_reservation() -> TestResult {
     assert_eq!(run_policy_rows(&fixture.context)?, Vec::new());
     Ok(())
 }
+
+fn run_audit_fields(run_id: &str) -> locket_agent::RunPolicyAudit {
+    locket_agent::RunPolicyAudit {
+        run_id: run_id.to_owned(),
+        policy_digest: None,
+        status: locket_agent::RunPolicyAuditStatus::Success,
+        policy: "dev".to_owned(),
+        command_type: locket_agent::RunCommandType::Argv,
+        env_mode: "minimal".to_owned(),
+        override_behavior: "locket".to_owned(),
+        override_explicit: false,
+        secret_names: Vec::new(),
+        secrets: Vec::new(),
+        allowed_secret_names: Vec::new(),
+        required_secret_names: Vec::new(),
+        external_env_sources: Vec::new(),
+        external_env_names: Vec::new(),
+        confirmation_source: None,
+        user_verification: locket_agent::RunUserVerificationAudit {
+            required: false,
+            satisfied: false,
+            method: None,
+        },
+        child_exit: Some(0),
+        insecure_argv: false,
+        run_end: None,
+        grant: None,
+        failure_reason: None,
+    }
+}
+
+#[test]
+fn a_lost_record_reply_does_not_make_the_fallback_write_a_second_row() -> TestResult {
+    let fixture = fixture()?;
+    let agent = FixtureAgent::start(&fixture.context)?;
+    FixtureAgent::unlock(&fixture.context)?;
+    run(&fixture.context, &["policy", "add", "dev", "--", "/bin/sh", "-c", "exit 0"])?;
+    fixture.keys.start_refusing();
+    let (code, output) = run(&fixture.context, &["run", "dev"])?;
+    assert_eq!(code, 0, "{output}");
+    let rows = run_policy_rows(&fixture.context)?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let run_id = rows[0].1["run_id"].as_str().ok_or("run id")?.to_owned();
+    assert!(rows[0].1["policy_digest"].as_str().is_some_and(|digest| digest.len() == 64));
+
+    // The agent committed the row, but the CLI never saw the reply: its
+    // record call fails and it falls back. The fallback finds the run's row
+    // and writes no second one, without reading the keychain.
+    let resolved = crate::require_project(&fixture.context)?;
+    let mut store = crate::open_store(&fixture.context)?;
+    let profile = store
+        .get_profile_by_name(resolved.config.project_id.as_str(), "dev")?
+        .ok_or("dev profile")?;
+    let process = locket_platform::current_process_binding()?;
+    let writer = crate::commands::exec::run_audit::RunAuditWriter::Agent {
+        reservation_id: "lk_runaudit_lost_reply".to_owned(),
+        binding: locket_agent::GrantBinding::new(process.pid, process.process_start_time),
+    };
+    let loads = fixture.keys.loads();
+    let result =
+        writer.write(&fixture.context, &mut store, &resolved, &profile, &run_audit_fields(&run_id));
+    let fallback_loads = fixture.keys.loads() - loads;
+    agent.stop()?;
+    result?;
+    assert_eq!(fallback_loads, 0, "a recorded run must not reach for the keychain");
+    assert_eq!(run_policy_rows(&fixture.context)?.len(), 1);
+
+    // A run whose row is genuinely missing still falls back to the keychain.
+    let writer = crate::commands::exec::run_audit::RunAuditWriter::Agent {
+        reservation_id: "lk_runaudit_lost_reply".to_owned(),
+        binding: locket_agent::GrantBinding::new(process.pid, "start"),
+    };
+    let missing = writer.write(
+        &fixture.context,
+        &mut store,
+        &resolved,
+        &profile,
+        &run_audit_fields("lk_run_never_recorded"),
+    );
+    assert!(missing.is_err(), "the refusing keychain must surface: {missing:?}");
+    assert_eq!(run_policy_rows(&fixture.context)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn the_local_writer_appends_one_row_per_run_id() -> TestResult {
+    let fixture = fixture()?;
+    let resolved = crate::require_project(&fixture.context)?;
+    let mut store = crate::open_store(&fixture.context)?;
+    let project_id = resolved.config.project_id.to_string();
+    let profile = store.get_profile_by_name(&project_id, "dev")?.ok_or("dev profile")?;
+    let key = || {
+        crate::load_project_key(
+            &fixture.context,
+            &store,
+            &project_id,
+            locket_crypto::KeyPurpose::Audit,
+        )
+    };
+    let first = crate::commands::exec::run_audit::RunAuditWriter::Local(key()?);
+    let second = crate::commands::exec::run_audit::RunAuditWriter::Local(key()?);
+    let fields = run_audit_fields("lk_run_once");
+    first.write(&fixture.context, &mut store, &resolved, &profile, &fields)?;
+    second.write(&fixture.context, &mut store, &resolved, &profile, &fields)?;
+    assert_eq!(run_policy_rows(&fixture.context)?.len(), 1);
+    Ok(())
+}

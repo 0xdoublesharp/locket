@@ -2412,6 +2412,12 @@ impl ApprovedPolicySource {
         verify_policy_source(store, resolved, name, Some(&self.digest))?;
         Ok(())
     }
+
+    /// Approved revision (`source_digest`) of the policy.
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
 }
 
 pub fn require_approved_policy_source(

@@ -986,8 +986,24 @@ fn run_is_refused_before_spawn_when_its_project_row_is_missing()
         dangerous: false,
         created_at: 0,
     };
+    let grant = crate::commands::exec::run::RunPolicyGrant {
+        grant_id: "lk_grant_test".to_owned(),
+        metadata: crate::commands::exec::run::RunPolicyGrantMetadata {
+            ttl_seconds: 60,
+            binding: locket_agent::GrantBinding::new(std::process::id(), "test-start"),
+        },
+    };
     let writer = crate::commands::exec::run_audit::RunAuditWriter::acquire(
-        &context, &store, &resolved, &profile, "touch", false,
+        &context,
+        &store,
+        &resolved,
+        &profile,
+        &crate::commands::exec::run_audit::RunAuditScope {
+            policy_name: "touch",
+            run_id: "lk_run_fixture",
+            grant: &grant,
+        },
+        false,
     );
     assert!(writer.is_err(), "an unregistered project got a RUN_POLICY writer");
     Ok(())

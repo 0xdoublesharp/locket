@@ -2812,30 +2812,15 @@ async fn authorize_run_policy_grant(
     )
     .await
     .map_err(|_| denied())?;
-    let (document, root, default_profile) =
-        crate::resolve::approved_policy_document(&store, &payload.project_id, &scope.policy_name)
-            .map_err(|_| denied())?;
-    if !scope.cwd.starts_with(&root) || scope.cwd.canonicalize().ok().as_ref() != Some(&scope.cwd) {
-        return Err(denied());
-    }
-    let policy =
-        document.effective_command(&scope.policy_name, &root, &scope.cwd).ok_or_else(denied)?;
-    let profile = store
-        .list_profiles(&payload.project_id)
-        .map_err(|_| denied())?
-        .into_iter()
-        .find(|profile| profile.id == payload.profile_id)
-        .ok_or_else(denied)?;
-    let scoped_profile =
-        document.path_scope_for(&root, &scope.cwd).and_then(|scope| scope.profile.as_ref());
-    let expected_profile = scoped_profile
-        .map(locket_core::ProfileName::as_str)
-        .or(default_profile.as_deref())
-        .ok_or_else(denied)?;
-    if profile.name != expected_profile || (profile.dangerous && !payload.confirm_dangerous) {
-        return Err(denied());
-    }
-    let ttl = policy.ttl.as_secs();
+    let ttl = crate::resolve::approved_run_scope(
+        &store,
+        &payload.project_id,
+        &payload.profile_id,
+        scope,
+        payload.confirm_dangerous,
+    )
+    .map_err(|()| denied())?
+    .ttl_seconds;
     if !crate::grant::valid_grant_ttl(ttl) {
         return Err(denied());
     }

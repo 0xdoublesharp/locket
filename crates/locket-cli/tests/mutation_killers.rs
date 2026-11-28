@@ -1356,6 +1356,7 @@ env_mode = "strict"
             AgentMethod::ReserveRunAudit => Ok(json!({
                 "reservation_id": "fixture-run-audit",
                 "expires_at_unix_nanos": "4000000000000000000",
+                "policy_digest": "fixture-policy-digest",
             })),
             AgentMethod::RecordRunPolicy => {
                 fs::write(".fixture-run-policy-record", serde_json::to_vec(&request.payload)?)?;

@@ -1,12 +1,17 @@
 //! Agent-held `RUN_POLICY` audit reservations.
 //!
-//! `locket run` reserves its audit row before it spawns the child. While the
-//! vault is unlocked, the agent unwraps only the project's audit key and keeps
-//! it against a single-use reservation bound to the launching CLI process,
-//! project, profile, and policy. When the child ends, `RecordRunPolicy`
-//! consumes the reservation and the agent builds and appends the row itself,
-//! so the CLI never reads the OS keychain and a run that outlives the unlock
-//! TTL still records its outcome.
+//! `locket run` reserves its audit row before it spawns the child. A
+//! reservation needs the run's live `RunPolicy` grant for the same project,
+//! profile, policy and process binding, and the agent itself checks that the
+//! policy is approved for that profile. While the vault is unlocked, the
+//! agent unwraps only the project's audit key and keeps it against a
+//! single-use reservation bound to the launching CLI process, project,
+//! profile, policy, approved policy revision, and run id. When the child
+//! ends, `RecordRunPolicy` consumes the reservation and the agent builds and
+//! appends the row itself, stamped with the approved revision, so the CLI
+//! never reads the OS keychain and a run that outlives the unlock TTL still
+//! records its outcome. Recording is idempotent on the run id: a retry after
+//! a lost reply returns `recorded` without a second row.
 //!
 //! The reserved key can only append audit rows: it cannot decrypt secrets.
 //! An idle-timeout expiry keeps reservations so long dev servers still record
@@ -26,7 +31,7 @@ use zeroize::Zeroizing;
 
 use super::{MUTATION_LOCK, MutationError, MutationScope, context, failure, metadata, storage};
 use crate::envelope::{RequestEnvelope, ResponseEnvelope};
-use crate::grant::GrantBinding;
+use crate::grant::{GrantAction, GrantBinding, GrantValidation};
 use crate::keys::{StoreFileIdentity, master_key_array, unwrap_audit_key_with_master};
 use crate::peer_cred::PeerIdentity;
 
@@ -51,7 +56,12 @@ pub struct ReserveRunAuditRequest {
     pub profile_id: String,
     /// Saved command policy name.
     pub policy_name: String,
-    /// Launching CLI process; must match the connecting peer.
+    /// Live `RunPolicy` grant the run obtained for this launch.
+    pub grant_id: String,
+    /// Run id chosen before the spawn; the recorded row must carry it.
+    pub run_id: String,
+    /// Binding of the `RunPolicy` grant (launching process and execution
+    /// scope); must match the connecting peer.
     pub binding: GrantBinding,
 }
 
@@ -62,6 +72,8 @@ pub struct ReserveRunAuditResponse {
     pub reservation_id: String,
     /// Unix nanoseconds after which the reservation is discarded.
     pub expires_at_unix_nanos: String,
+    /// Approved policy revision the row will record.
+    pub policy_digest: String,
 }
 
 /// Request to append the reserved `RUN_POLICY` row once the child has ended.
@@ -190,6 +202,12 @@ pub struct RunGrantAudit {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunPolicyAudit {
+    /// Run id chosen before the spawn. One run leaves at most one row.
+    pub run_id: String,
+    /// Approved policy revision (`source_digest`) the run executed. The agent
+    /// writer stamps the revision it checked at reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
     /// Run outcome.
     pub status: RunPolicyAuditStatus,
     /// Saved command policy name.
@@ -241,6 +259,7 @@ impl RunPolicyAudit {
             "action": "RUN_POLICY",
             "status": self.status.as_str(),
             "command": "run",
+            "run_id": self.run_id,
             "policy": self.policy,
             "policy_id": self.policy,
             "command_type": self.command_type,
@@ -272,6 +291,9 @@ impl RunPolicyAudit {
         }
         if let Some(reason) = &self.failure_reason {
             metadata["failure_reason"] = json!(reason);
+        }
+        if let Some(digest) = &self.policy_digest {
+            metadata["policy_digest"] = json!(digest);
         }
         if let Some(grant) = &self.grant
             && let Some(object) = metadata.as_object_mut()
@@ -313,11 +335,11 @@ impl RunPolicyAudit {
             });
         let grant_ok = self.grant.as_ref().is_none_or(|grant| {
             label_ok(&grant.process_start_time)
-                && grant.directory_hash.as_deref().is_none_or(|hash| {
-                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+                && grant.directory_hash.as_deref().is_none_or(valid_digest)
         });
-        if labels.iter().all(|label| label_ok(label))
+        if valid_run_id(&self.run_id)
+            && self.policy_digest.as_deref().is_none_or(valid_digest)
+            && labels.iter().all(|label| label_ok(label))
             && lists.iter().all(|list| list_ok(list))
             && secrets_ok
             && grant_ok
@@ -330,6 +352,19 @@ impl RunPolicyAudit {
             Err(invalid())
         }
     }
+}
+
+/// Whether `value` is a well-formed run id (`lk_run_` and a short suffix).
+fn valid_run_id(value: &str) -> bool {
+    value.strip_prefix(locket_core::id::RunId::PREFIX).is_some_and(|suffix| {
+        (1..=64).contains(&suffix.len())
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+/// Whether `value` is a lowercase or uppercase SHA-256 hex digest.
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn secret_entry_json(entry: &RunPolicySecretAudit) -> Value {
@@ -349,6 +384,8 @@ struct RunAuditReservation {
     project_id: String,
     profile_id: String,
     policy_name: String,
+    run_id: String,
+    policy_digest: String,
     binding: GrantBinding,
     store_path: PathBuf,
     store_identity: StoreFileIdentity,
@@ -356,16 +393,28 @@ struct RunAuditReservation {
     expires_at: i128,
 }
 
+/// A consumed reservation, kept without its key so a retried
+/// `RecordRunPolicy` for the same run answers `recorded` instead of failing.
+struct RecordedRun {
+    project_id: String,
+    run_id: String,
+    binding: GrantBinding,
+    expires_at: i128,
+}
+
 /// Live single-use reservations keyed by id.
 #[derive(Default)]
 pub struct RunAuditReservations {
     entries: BTreeMap<String, RunAuditReservation>,
+    recorded: BTreeMap<String, RecordedRun>,
 }
 
 impl RunAuditReservations {
     fn insert(&mut self, id: String, reservation: RunAuditReservation, now: i128) -> bool {
         // A reservation whose launcher exited without recording is abandoned.
         self.entries
+            .retain(|_, entry| entry.expires_at > now && entry.binding.matches_live_process());
+        self.recorded
             .retain(|_, entry| entry.expires_at > now && entry.binding.matches_live_process());
         if self.entries.len() >= MAX_LIVE_RESERVATIONS {
             return false;
@@ -378,16 +427,47 @@ impl RunAuditReservations {
         self.entries.remove(id)
     }
 
+    /// Remembers a consumed reservation, without its key, for retries.
+    fn mark_recorded(&mut self, id: String, reservation: &RunAuditReservation) {
+        if self.recorded.len() >= MAX_LIVE_RESERVATIONS
+            && let Some(oldest) = self
+                .recorded
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(id, _)| id.clone())
+        {
+            self.recorded.remove(&oldest);
+        }
+        self.recorded.insert(
+            id,
+            RecordedRun {
+                project_id: reservation.project_id.clone(),
+                run_id: reservation.run_id.clone(),
+                binding: reservation.binding.clone(),
+                expires_at: reservation.expires_at,
+            },
+        );
+    }
+
+    /// Whether `id` was already recorded for this binding and run.
+    fn already_recorded(&self, id: &str, binding: &GrantBinding, run_id: &str, now: i128) -> bool {
+        self.recorded.get(id).is_some_and(|entry| {
+            entry.binding == *binding && entry.run_id == run_id && entry.expires_at > now
+        })
+    }
+
     /// Discards one project's reservations (explicit or session lock).
     pub fn revoke_for_project(&mut self, project_id: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.project_id != project_id);
+        self.recorded.retain(|_, entry| entry.project_id != project_id);
         before - self.entries.len()
     }
 
     /// Discards every reservation.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.recorded.clear();
     }
 
     /// Number of live reservations.
@@ -407,6 +487,32 @@ fn peer_matches(peer: Option<PeerIdentity>, binding: &GrantBinding) -> bool {
     peer.is_some_and(|peer| peer.matches_binding(binding))
 }
 
+/// Checks the run's live `RunPolicy` grant for the same project, profile,
+/// policy and binding. Returns whether it confirmed a dangerous profile.
+async fn live_run_grant(
+    state: &crate::AgentSocketState,
+    request: &ReserveRunAuditRequest,
+    now: i128,
+) -> Result<bool, MutationError> {
+    let grants = state.grants.lock().await;
+    let validation = grants.validate_any_for_policy(
+        &request.grant_id,
+        &request.project_id,
+        &request.profile_id,
+        &[GrantAction::RunPolicy],
+        &request.policy_name,
+        now,
+        Some(&request.binding),
+    );
+    if !matches!(validation, GrantValidation::Valid) {
+        return Err(failure(
+            "GrantRequired",
+            "a live RunPolicy grant for this project, profile and policy is required",
+        ));
+    }
+    Ok(grants.get(&request.grant_id).is_some_and(|grant| grant.confirm_dangerous))
+}
+
 /// Reserve a `RUN_POLICY` audit row while the project is unlocked.
 pub async fn handle_reserve_run_audit(
     request: &RequestEnvelope,
@@ -421,6 +527,20 @@ pub async fn handle_reserve_run_audit(
             return Err(failure("AccessDenied", "binding does not match the connecting process"));
         }
         super::archive_policy_name(&typed.policy_name)?;
+        if !valid_run_id(&typed.run_id) {
+            return Err(failure("MetadataInvalid", "run id is invalid"));
+        }
+        // The execution scope (policy and directory) comes from the grant:
+        // `validate_any_for_policy` compares the whole binding.
+        let execution = typed
+            .binding
+            .execution
+            .clone()
+            .filter(|scope| scope.policy_name == typed.policy_name)
+            .ok_or_else(|| {
+                failure("AccessDenied", "run audit binding must carry the policy's execution scope")
+            })?;
+        let confirm_dangerous = live_run_grant(state, &typed, now).await?;
         let cache = state.unlock_cache.lock().await;
         let entry = cache.lookup(&typed.project_id, now).ok_or_else(|| {
             failure("UnlockRequired", "unlock the selected project before retrying")
@@ -442,6 +562,18 @@ pub async fn handle_reserve_run_audit(
             allow_explicit_profile: true,
         };
         context(&store, &scope)?;
+        // A live grant does not prove approval: grants are checked against the
+        // approved `locket.toml` only when daemon user verification is on.
+        let approved = crate::resolve::approved_run_scope(
+            &store,
+            &typed.project_id,
+            &typed.profile_id,
+            &execution,
+            confirm_dangerous,
+        )
+        .map_err(|()| {
+            failure("AccessDenied", "the policy is not approved to run under this profile")
+        })?;
         let audit_key = unwrap_audit_key_with_master(&store, &typed.project_id, &master)
             .map_err(|_| storage())?;
         let reservation_id = locket_core::id::GrantId::generate()
@@ -454,6 +586,8 @@ pub async fn handle_reserve_run_audit(
             project_id: typed.project_id,
             profile_id: typed.profile_id,
             policy_name: typed.policy_name,
+            run_id: typed.run_id,
+            policy_digest: approved.policy_digest.clone(),
             binding: typed.binding,
             store_path: typed.store_path,
             store_identity: identity,
@@ -469,6 +603,7 @@ pub async fn handle_reserve_run_audit(
         Ok(ReserveRunAuditResponse {
             reservation_id,
             expires_at_unix_nanos: expires_at.to_string(),
+            policy_digest: approved.policy_digest,
         })
     }
     .await;
@@ -493,18 +628,38 @@ pub async fn handle_record_run_policy(
         // reservation of the run that owns it.
         let reservation = {
             let mut reservations = state.run_audits.lock().await;
+            // A retry after a lost reply: the row is already committed.
+            if reservations.already_recorded(
+                &typed.reservation_id,
+                &typed.binding,
+                &typed.audit.run_id,
+                now,
+            ) {
+                return Ok(RecordRunPolicyResponse { recorded: true });
+            }
             let entry = reservations
                 .entries
                 .get(&typed.reservation_id)
                 .filter(|entry| entry.binding == typed.binding && entry.expires_at > now)
                 .ok_or_else(missing)?;
             typed.audit.validate(&entry.policy_name)?;
+            if typed.audit.run_id != entry.run_id {
+                return Err(failure("AccessDenied", "run audit run id does not match reservation"));
+            }
             reservations.take(&typed.reservation_id).ok_or_else(missing)?
         };
-        let (mut store, _) = state
+        let mut audit = typed.audit;
+        audit.policy_digest = Some(reservation.policy_digest.clone());
+        let recorded = state
             .open_store(&reservation.store_path, Some(&reservation.store_identity), false)
-            .map_err(|_| failure("AccessDenied", "could not verify run audit store"))?;
-        append_run_policy_row(&mut store, &reservation, &typed.audit, now)
+            .map_err(|_| failure("AccessDenied", "could not verify run audit store"))
+            .and_then(|(mut store, _)| {
+                append_run_policy_row(&mut store, &reservation, &audit, now)
+            });
+        if recorded.is_ok() {
+            state.run_audits.lock().await.mark_recorded(typed.reservation_id, &reservation);
+        }
+        recorded
     }
     .await;
     super::response(request, result)
@@ -535,7 +690,8 @@ fn append_run_policy_row(
         metadata_json: &metadata_json,
         timestamp: i64::try_from(now).map_err(|_| storage())?,
     };
-    store.append_audit(reservation.audit_key.as_ref(), &write)?;
+    // Idempotent on the run id: a row this run already left is not repeated.
+    store.append_audit_once(reservation.audit_key.as_ref(), &write, &audit.run_id)?;
     Ok(RecordRunPolicyResponse { recorded: true })
 }
 
@@ -545,6 +701,8 @@ mod tests {
 
     fn fields(status: RunPolicyAuditStatus, failure_reason: Option<&str>) -> RunPolicyAudit {
         RunPolicyAudit {
+            run_id: "lk_run_test".into(),
+            policy_digest: None,
             status,
             policy: "dev".into(),
             command_type: RunCommandType::Argv,

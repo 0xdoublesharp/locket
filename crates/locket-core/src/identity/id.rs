@@ -105,6 +105,7 @@ opaque_id!(TeamId, "lk_team_");
 opaque_id!(MemberId, "lk_member_");
 opaque_id!(InviteId, "lk_invite_");
 opaque_id!(GrantId, "lk_grant_");
+opaque_id!(RunId, "lk_run_");
 
 /// Error returned when an opaque identifier is invalid.
 #[derive(Debug, Clone, Eq, Error, PartialEq)]

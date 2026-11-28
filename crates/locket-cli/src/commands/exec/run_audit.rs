@@ -1,19 +1,37 @@
 //! Where a `locket run` writes its `RUN_POLICY` audit row.
 //!
-//! The capability is acquired before the child spawns. When the agent holds
-//! the vault unlocked it reserves the row and keeps only the audit key, so the
-//! CLI never reads the OS keychain and a run that outlives the unlock TTL
-//! still records its outcome. Otherwise the audit key is loaded locally before
-//! the spawn, so no keychain dialog appears after a long run ends.
+//! The capability is acquired before the child spawns, after the run's live
+//! `RunPolicy` grant. When the agent holds the vault unlocked it reserves the
+//! row against that grant and keeps only the audit key, so the CLI never
+//! reads the OS keychain and a run that outlives the unlock TTL still records
+//! its outcome. Otherwise the audit key is loaded locally before the spawn,
+//! so no keychain dialog appears after a long run ends.
+//!
+//! Each run carries a run id chosen before the spawn, and every writer
+//! appends at most one row per run id. If the agent committed the row but its
+//! reply was lost, the local fallback finds that row and writes no second one.
+//! If the reservation is gone (an explicit lock) and the keychain refuses,
+//! the run reports that its row could not be written; no row is left behind
+//! and nothing marks the run as pending.
 
 use locket_crypto::{KeyBytes, KeyPurpose};
 use locket_store::{AuditWrite, ProfileRecord, Store};
 use zeroize::Zeroizing;
 
-use crate::commands::exec::run::agent_invoke;
+use crate::commands::exec::run::{RunPolicyGrant, agent_invoke};
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, project_not_found_error};
 use crate::{ResolvedProject, load_project_key, now_unix_nanos};
+
+/// The run a `RUN_POLICY` row describes.
+pub struct RunAuditScope<'a> {
+    /// Saved command policy name.
+    pub policy_name: &'a str,
+    /// Run id chosen before the spawn.
+    pub run_id: &'a str,
+    /// The run's live launch grant.
+    pub grant: &'a RunPolicyGrant,
+}
 
 /// Pre-spawn capability to append one `RUN_POLICY` row.
 pub enum RunAuditWriter {
@@ -24,7 +42,7 @@ pub enum RunAuditWriter {
 }
 
 impl RunAuditWriter {
-    /// Acquires the audit capability for a run of `policy_name` under `profile`.
+    /// Acquires the audit capability for one run under `profile`.
     /// `agent_unlocked` is the run's single agent probe.
     ///
     /// Every spawned child must leave exactly one row, so a run that could not
@@ -35,16 +53,14 @@ impl RunAuditWriter {
         store: &Store,
         resolved: &ResolvedProject,
         profile: &ProfileRecord,
-        policy_name: &str,
+        run: &RunAuditScope<'_>,
         agent_unlocked: bool,
     ) -> Result<Self, CliError> {
         let project_id = resolved.config.project_id.as_str();
         if store.get_project(project_id)?.is_none() {
             return Err(project_not_found_error());
         }
-        if agent_unlocked
-            && let Ok(writer) = reserve_via_agent(context, resolved, profile, policy_name)
-        {
+        if agent_unlocked && let Ok(writer) = reserve_via_agent(context, resolved, profile, run) {
             return Ok(writer);
         }
         Ok(Self::Local(load_project_key(context, store, project_id, KeyPurpose::Audit)?))
@@ -59,6 +75,7 @@ impl RunAuditWriter {
         profile: &ProfileRecord,
         audit: &locket_agent::RunPolicyAudit,
     ) -> Result<(), CliError> {
+        let project_id = resolved.config.project_id.as_str();
         match self {
             Self::Agent { reservation_id, binding } => {
                 let request = locket_agent::RecordRunPolicyRequest {
@@ -72,28 +89,25 @@ impl RunAuditWriter {
                     &request,
                     "record policy run through the agent",
                 );
-                match recorded {
-                    Ok(_) => Ok(()),
-                    // The reservation is gone (explicit lock, agent restart):
-                    // fall back to the local audit key, as before reservations.
-                    Err(error) => {
-                        let key = load_project_key(
-                            context,
-                            store,
-                            resolved.config.project_id.as_str(),
-                            KeyPurpose::Audit,
-                        )
-                        .map_err(|_| error)?;
-                        Self::Local(key).write(context, store, resolved, profile, audit)
-                    }
+                let Err(error) = recorded else { return Ok(()) };
+                // The agent may have committed the row before its reply was
+                // lost. Look before loading the key, so a refusing keychain
+                // cannot turn a recorded run into an error.
+                if store.audit_run_recorded(project_id, "RUN_POLICY", &audit.run_id)? {
+                    return Ok(());
                 }
+                // The reservation is gone (explicit lock, agent restart):
+                // fall back to the local audit key, as before reservations.
+                let key = load_project_key(context, store, project_id, KeyPurpose::Audit)
+                    .map_err(|_| error)?;
+                Self::Local(key).write(context, store, resolved, profile, audit)
             }
             Self::Local(audit_key) => {
                 let metadata = audit.metadata_json();
-                store.append_audit(
+                store.append_audit_once(
                     audit_key.as_ref(),
                     &AuditWrite {
-                        project_id: resolved.config.project_id.as_str(),
+                        project_id,
                         profile_id: Some(&profile.id),
                         action: "RUN_POLICY",
                         status: audit.status.as_str(),
@@ -102,6 +116,7 @@ impl RunAuditWriter {
                         metadata_json: &metadata,
                         timestamp: now_unix_nanos()?,
                     },
+                    &audit.run_id,
                 )?;
                 Ok(())
             }
@@ -113,16 +128,19 @@ fn reserve_via_agent(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
     profile: &ProfileRecord,
-    policy_name: &str,
+    run: &RunAuditScope<'_>,
 ) -> Result<RunAuditWriter, CliError> {
-    let process = locket_platform::current_process_binding()?;
-    let binding = locket_agent::GrantBinding::new(process.pid, process.process_start_time);
+    // The reservation is bound to the grant's binding: this process and the
+    // grant's execution scope.
+    let binding = run.grant.metadata.binding.clone();
     let request = locket_agent::ReserveRunAuditRequest {
         store_path: context.store_path.clone(),
         project_root: resolved.root.clone(),
         project_id: resolved.config.project_id.to_string(),
         profile_id: profile.id.clone(),
-        policy_name: policy_name.to_owned(),
+        policy_name: run.policy_name.to_owned(),
+        grant_id: run.grant.grant_id.clone(),
+        run_id: run.run_id.to_owned(),
         binding: binding.clone(),
     };
     let response: locket_agent::ReserveRunAuditResponse = agent_invoke(
@@ -131,5 +149,6 @@ fn reserve_via_agent(
         &request,
         "reserve policy run audit",
     )?;
+    // The agent stamps the row with the revision it approved itself.
     Ok(RunAuditWriter::Agent { reservation_id: response.reservation_id, binding })
 }

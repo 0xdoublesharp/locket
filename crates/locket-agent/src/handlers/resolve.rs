@@ -603,6 +603,60 @@ pub fn approved_policy_document(
     Ok((parsed, root, default_profile))
 }
 
+/// A policy launch the approved `locket.toml` authorizes for one profile.
+pub struct ApprovedRunScope {
+    /// Live grant TTL from the effective command policy.
+    pub ttl_seconds: u64,
+    /// Approved revision of the policy: the `source_digest` stored at approval.
+    pub policy_digest: String,
+}
+
+/// Checks that `scope` names an approved policy whose effective profile for
+/// `scope.cwd` is `profile_id`, and returns its approved revision.
+///
+/// # Errors
+///
+/// Returns `()` when the policy is missing, unapproved, changed since
+/// approval, outside the project root, or bound to another profile, or when
+/// a dangerous profile lacks explicit confirmation.
+pub fn approved_run_scope(
+    store: &Store,
+    project_id: &str,
+    profile_id: &str,
+    scope: &crate::grant::ExecutionScope,
+    confirm_dangerous: bool,
+) -> Result<ApprovedRunScope, ()> {
+    let (document, root, default_profile) =
+        approved_policy_document(store, project_id, &scope.policy_name).map_err(|_| ())?;
+    if !scope.cwd.starts_with(&root) || scope.cwd.canonicalize().ok().as_ref() != Some(&scope.cwd) {
+        return Err(());
+    }
+    let policy = document.effective_command(&scope.policy_name, &root, &scope.cwd).ok_or(())?;
+    let profile = store
+        .list_profiles(project_id)
+        .map_err(|_| ())?
+        .into_iter()
+        .find(|profile| profile.id == profile_id)
+        .ok_or(())?;
+    let scoped_profile =
+        document.path_scope_for(&root, &scope.cwd).and_then(|scope| scope.profile.as_ref());
+    let expected_profile = scoped_profile
+        .map(locket_core::ProfileName::as_str)
+        .or(default_profile.as_deref())
+        .ok_or(())?;
+    if profile.name != expected_profile || (profile.dangerous && !confirm_dangerous) {
+        return Err(());
+    }
+    let policy_digest = store
+        .get_command_policy_index(project_id, &scope.policy_name)
+        .map_err(|_| ())?
+        .and_then(|index| {
+            index.normalized_json.get("source_digest").and_then(Value::as_str).map(str::to_owned)
+        })
+        .ok_or(())?;
+    Ok(ApprovedRunScope { ttl_seconds: policy.ttl.as_secs(), policy_digest })
+}
+
 const fn reference_access_denied() -> ResolveFailure {
     ResolveFailure::new(
         ERROR_ACCESS_DENIED,

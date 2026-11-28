@@ -3475,6 +3475,10 @@ pub(crate) struct RunEndAudit {
 
 /// Inputs of a `RUN_POLICY` row known once the child has ended.
 pub(crate) struct RuntimePolicyAuditInput<'a> {
+    /// Run id chosen before the spawn.
+    pub run_id: &'a str,
+    /// Approved policy revision the run executed.
+    pub policy_digest: Option<&'a str>,
     pub policy: &'a CommandPolicy,
     pub status: locket_agent::RunPolicyAuditStatus,
     pub selections: &'a [PolicySecretSelection],
@@ -3524,6 +3528,8 @@ pub(crate) fn runtime_policy_audit_fields(
         _ => locket_agent::RunEndedBy::Exit,
     };
     locket_agent::RunPolicyAudit {
+        run_id: input.run_id.to_owned(),
+        policy_digest: input.policy_digest.map(str::to_owned),
         status: input.status,
         policy: policy.name.clone(),
         command_type,
