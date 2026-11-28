@@ -133,8 +133,9 @@ fn selected_test_count(stdout: &str) -> Option<usize> {
     })
 }
 
-/// Lists every path under `root` whose file name contains `locket`
-/// (case-insensitive), without following symlinks. Every instance data,
+/// Lists every path under `root` whose file name contains `locket`.
+///
+/// Matching is case-insensitive and never follows symlinks. Every instance data,
 /// config, and agent directory name matches: `dev.0xdoublesharp.Locket-Dev`,
 /// `locketdev`, `locket-dev`, `.locket-dev`, and `.locket`.
 ///
