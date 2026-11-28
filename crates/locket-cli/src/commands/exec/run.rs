@@ -163,6 +163,10 @@ impl EndedBy {
 /// verified run (D1 uptime rule).
 pub const DEFAULT_READY_AFTER: Duration = Duration::from_secs(15);
 
+/// How far below the uptime threshold an interrupt with no listener time is
+/// placed, so the recorded `uptime_ms` reads as short of `ready_after_ms`.
+const UNRECORDED_INTERRUPT_MARGIN: Duration = Duration::from_millis(1);
+
 /// Grace period between the `--verify-for` interrupt and `SIGKILL`.
 const VERIFY_FOR_KILL_GRACE: Duration = Duration::from_secs(5);
 
@@ -2823,7 +2827,7 @@ fn execute_runtime_child(
         // Scored like any reaped child: an early Ctrl-C still reads as an
         // interrupt, even though Locket's SIGKILL ended the child.
         let (ended_by, ended_at) =
-            classify_reaped_child(supervision, limit, false, &status, Instant::now());
+            classify_reaped_child(supervision, limit, false, &status, (spawned_at, Instant::now()));
         if let Some(signals) = supervision.signals {
             signals.finish();
         }
@@ -2845,7 +2849,7 @@ fn execute_runtime_child(
         limit,
         waited.limit_reached,
         &waited.status,
-        waited.exited_at,
+        (spawned_at, waited.exited_at),
     );
     if let Some(signals) = supervision.signals {
         signals.finish();
@@ -2891,23 +2895,32 @@ fn execute_runtime_child(
 /// Call it before [`ChildSignalWatch::finish`].
 ///
 /// Only an interrupt that arrived before the child was reaped, and before any
-/// deadline fired, decides the outcome. The handler-time flag covers an
-/// interrupt the listener has not recorded yet; then the child's exit is the
-/// latest instant it could have arrived, which is how a graceful child is
-/// scored. Shutdown time after Ctrl-C does not count toward the uptime rule.
+/// deadline fired, decides the outcome. Shutdown time after Ctrl-C does not
+/// count toward the uptime rule.
+///
+/// The handler-time flag covers an interrupt the listener has not recorded
+/// yet. Recording the handler's own instant would need `unsafe` code, so
+/// when the listener's time is missing the interrupt could have arrived at
+/// any point of the run: it is timed at the child's exit, but never later
+/// than just under the uptime threshold (and so before any `--verify-for`
+/// deadline). Such a run is never verified by its uptime, so a slow shutdown
+/// after an early Ctrl-C cannot pass.
 fn classify_reaped_child(
     supervision: ChildSupervision<'_>,
     limit: Option<(ChildLimit, Instant)>,
     limit_reached: bool,
     status: &io::Result<ExitStatus>,
-    exited_at: Instant,
+    (spawned_at, exited_at): (Instant, Instant),
 ) -> (EndedBy, Instant) {
     let interrupt_posted = supervision.signals.is_some_and(ChildSignalWatch::interrupted);
+    let unrecorded_at = ChildLimit::ready_after(supervision.limit).map_or(exited_at, |ready| {
+        exited_at.min(spawned_at + ready.saturating_sub(UNRECORDED_INTERRUPT_MARGIN))
+    });
     let interrupted_at = supervision
         .signals
         .and_then(ChildSignalWatch::interrupted_at)
         .filter(|at| *at <= exited_at)
-        .or_else(|| interrupt_posted.then_some(exited_at))
+        .or_else(|| interrupt_posted.then_some(unrecorded_at))
         .filter(|at| limit.is_none_or(|(_, deadline)| *at < deadline));
     let interrupt_exit = status.as_ref().is_ok_and(|status| is_interrupt_exit(*status));
     let ended_by = classify_child_end(

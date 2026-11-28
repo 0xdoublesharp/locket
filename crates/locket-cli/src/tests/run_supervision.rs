@@ -249,7 +249,12 @@ mod unix {
                      BEGIN SELECT RAISE(ABORT, 'fixture session failure'); END;",
                 )?;
             }
-            locket(&context, &["run", "serve"])
+            let verify_for = std::env::var(SIGNAL_FIXTURE_VERIFY_FOR).ok();
+            let mut args = vec!["run", "serve"];
+            if let Some(verify_for) = verify_for.as_deref() {
+                args.extend(["--verify-for", verify_for]);
+            }
+            locket(&context, &args)
         } else if let Some(verify_for) = std::env::var_os(SIGNAL_FIXTURE_VERIFY_FOR) {
             // A server that ignores SIGINT keeps running past the deadline.
             init_with_policy(&context, "trap '' INT; : > ready; exec /bin/sleep 30")?;
@@ -453,6 +458,31 @@ mod unix {
         assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
         assert_eq!(metadata["child_exit"], 0, "{metadata}");
         assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 15_000), "{metadata}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_early_interrupt_the_listener_misses_is_never_verified_by_a_slow_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::commands::exec::child_signals::test_seams::DISPATCH_DELAY_MS;
+        // Locket is interrupted well before the 2 s deadline, but its listener
+        // records the interrupt only after the child has exited. The deadline
+        // interrupt then makes the server shut down slowly past the deadline.
+        // Timing the interrupt at the child's exit would score a deadline
+        // success; with no listener time the run is capped below the threshold.
+        let result = run_signal_fixture_with(&FixtureOptions {
+            verify_for: Some("2s"),
+            script: Some(
+                "trap '/bin/sleep 3; exit 0' INT; : > ready; while :; do /bin/sleep 1; done",
+            ),
+            env: &[(DISPATCH_DELAY_MS, "7000")],
+            ..Default::default()
+        })?;
+        let metadata = &result.metadata;
+        assert_eq!(result.status, "FAILED", "{metadata}");
+        assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
+        assert_eq!(metadata["ready_after_ms"], 2000, "{metadata}");
+        assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 2000), "{metadata}");
         Ok(())
     }
 
