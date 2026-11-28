@@ -1936,6 +1936,90 @@ async fn automation_client_authentication() {
     trace.emit("AutomationClientAuth");
 }
 
+fn tla_labels<'a>(projects: impl IntoIterator<Item = &'a Project>) -> String {
+    let labels: Vec<_> =
+        projects.into_iter().map(|project| format!("{:?}", project.label)).collect();
+    format!("{{{}}}", labels.join(", "))
+}
+
+/// Drives the real wrapped master-key store over mock Keychain items through
+/// first-root creation, lazy migration, prune and delete. One process makes
+/// every call, so the replay checks each operation's steps and effects; the
+/// cross-process interleavings are checked by the model alone.
+#[test]
+fn master_key_wrapping() {
+    use locket_platform::{
+        LegacyKeychainMigration as _, MasterKeyStore as _, MockMasterKeyStore, ROOT_KEK_ITEM,
+        WRAPPED_MASTER_KEYS_FILE, WrappedMasterKeyStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(WRAPPED_MASTER_KEYS_FILE);
+    let root = Arc::new(MockMasterKeyStore::default());
+    let legacy = Arc::new(MockMasterKeyStore::default());
+    // ProjB predates wrapping: its key is only in a legacy Keychain item. The
+    // mock holds one key, so it is the only legacy vault.
+    legacy.store_master_key(B.id, &B.master()).unwrap();
+    let store = WrappedMasterKeyStore::new(file.clone(), Arc::clone(&root), Arc::clone(&legacy));
+
+    let mut first_root = None;
+    let mut observe = |live: &[Project]| {
+        let root_id = root
+            .load_master_key(ROOT_KEK_ITEM)
+            .ok()
+            .map_or(0, |key| if *first_root.get_or_insert(*key) == *key { 1 } else { 2 });
+        let ids: Vec<String> = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap()["entries"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("could not read the wrapped key file: {error}"),
+        };
+        let wrapped: Vec<Project> =
+            [A, B].into_iter().filter(|p| ids.iter().any(|id| id == p.id)).collect();
+        assert_eq!(wrapped.len(), ids.len(), "unexpected wrapped entries {ids:?}");
+        // These projects already have entries, so loading them never migrates.
+        let unwraps = wrapped
+            .iter()
+            .filter(|p| store.load_master_key(p.id).is_ok_and(|key| *key == p.master()));
+        let legacy_items = [A, B].into_iter().filter(|p| legacy.load_master_key(p.id).is_ok());
+        format!(
+            "[root |-> {root_id}, legacy |-> {}, wrapped |-> {}, unwraps |-> {}, live |-> {}]",
+            tla_labels(&legacy_items.collect::<Vec<_>>()),
+            tla_labels(&wrapped),
+            tla_labels(unwraps),
+            tla_labels(live),
+        )
+    };
+    let input = |project: Project| format!("<<{:?}>>", project.label);
+
+    let mut trace = Trace::default();
+    let mut live = vec![B];
+    trace.record("init", "<<>>", &observe(&live));
+
+    // A new vault on a fresh install creates root:local-v1 and a wrapped entry.
+    store.store_master_key(A.id, &A.master()).unwrap();
+    live.push(A);
+    trace.record("store", input(A), &observe(&live));
+
+    // Loading the legacy vault returns its key and saves a wrapped copy.
+    assert_eq!(*store.load_master_key(B.id).unwrap(), B.master());
+    trace.record("load", input(B), &observe(&live));
+
+    let report = store.prune_verified_legacy_keys(false).unwrap();
+    assert_eq!((report.verified_wrapped, report.failed), (2, 0));
+    trace.record("prune", "<<>>", &observe(&live));
+
+    store.delete_master_key(A.id).unwrap();
+    live.retain(|p| p.id != A.id);
+    trace.record("delete", input(A), &observe(&live));
+    assert_eq!(*store.load_master_key(B.id).unwrap(), B.master());
+    trace.emit("MasterKeyWrapping");
+}
+
 #[cfg(unix)]
 mod cli_traces {
     use super::{AgentMethod, RequestEnvelope, Store, Trace, fs, json, success, tla_bool};
