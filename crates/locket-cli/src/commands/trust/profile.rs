@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::runtime::user_verification::{UserVerificationAudit, configured_user_verification};
 use crate::{
-    CliError, LOCKET_TOML, ProfileCommand, ProfileNameArgs, RuntimeContext,
+    CliError, LOCKET_TOML, ProfileCommand, ProfileCreateArgs, ProfileNameArgs, RuntimeContext,
     confirmation_failed_error, format_hex, initialize_profile_keys_with_master,
     invalid_profile_name_error, load_master_key_verified_by_project_key, load_project_key,
     now_unix_nanos, open_store, profile_not_found_error, require_project, root_hash,
@@ -22,17 +22,35 @@ pub fn profile_command(
     command: ProfileCommand,
 ) -> Result<(), CliError> {
     match command {
-        ProfileCommand::List => list_profiles(context, output),
+        ProfileCommand::List { project } => list_profiles(context, output, project.as_deref()),
         ProfileCommand::Create(args) => create_profile(context, output, args),
         ProfileCommand::MarkDangerous(args) => set_profile_dangerous(context, output, args, true),
         ProfileCommand::ClearDangerous(args) => set_profile_dangerous(context, output, args, false),
     }
 }
 
-fn list_profiles(context: &RuntimeContext, output: &mut impl Write) -> Result<(), CliError> {
-    let resolved = require_project(context)?;
+fn list_profiles(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    project_selector: Option<&str>,
+) -> Result<(), CliError> {
     let store = open_store(context)?;
-    let profiles = store.list_profiles(resolved.config.project_id.as_str())?;
+    let (project_id, default_profile_name) = if let Some(selector) = project_selector {
+        let project = crate::commands::discovery::select_project(&store, &context.cwd, selector)?;
+        let default_name = crate::commands::discovery::trusted_project_config(&store, &project.id)?
+            .map_or_else(
+                || "dev".to_owned(),
+                |resolved| resolved.config.default_profile.to_string(),
+            );
+        (project.id, default_name)
+    } else {
+        let resolved = require_project(context)?;
+        (
+            resolved.config.project_id.as_str().to_owned(),
+            resolved.config.default_profile.as_str().to_owned(),
+        )
+    };
+    let profiles = store.list_profiles(&project_id)?;
 
     if profiles.is_empty() {
         writeln!(output, "no profiles")?;
@@ -40,10 +58,31 @@ fn list_profiles(context: &RuntimeContext, output: &mut impl Write) -> Result<()
     }
 
     for profile in profiles {
-        let marker =
-            if profile.name == resolved.config.default_profile.as_str() { "*" } else { " " };
+        let marker = if profile.name == default_profile_name { "*" } else { " " };
         let dangerous = if profile.dangerous { " dangerous" } else { "" };
-        writeln!(output, "{marker} {} ({}){dangerous}", profile.name, profile.id)?;
+        let has_secret_key = store
+            .get_key_by_scope(&project_id, Some(&profile.id), KeyPurpose::ProfileSecret.as_str())?
+            .is_some();
+        let has_fp_key = store
+            .get_key_by_scope(
+                &project_id,
+                Some(&profile.id),
+                KeyPurpose::ProfileFingerprint.as_str(),
+            )?
+            .is_some();
+        let repair_hint = if !has_secret_key || !has_fp_key {
+            if let Some(selector) = project_selector {
+                format!(
+                    " [missing keys; run `locket profile create {} --project {selector}` to repair]",
+                    profile.name
+                )
+            } else {
+                format!(" [missing keys; run `locket profile create {}` to repair]", profile.name)
+            }
+        } else {
+            String::new()
+        };
+        writeln!(output, "{marker} {} ({}){dangerous}{repair_hint}", profile.name, profile.id)?;
     }
 
     Ok(())
@@ -52,13 +91,26 @@ fn list_profiles(context: &RuntimeContext, output: &mut impl Write) -> Result<()
 fn create_profile(
     context: &RuntimeContext,
     output: &mut impl Write,
-    args: ProfileNameArgs,
+    args: ProfileCreateArgs,
 ) -> Result<(), CliError> {
-    let resolved = require_project(context)?;
     let profile_name = ProfileName::new(args.profile)
         .map_err(|_| invalid_profile_name_error("invalid profile name"))?;
     let mut store = open_store(context)?;
-    let project_id = resolved.config.project_id.as_str();
+    let (project_id, project_config) = if let Some(selector) = args.project.as_deref() {
+        let project = crate::commands::discovery::select_project(&store, &context.cwd, selector)?;
+        let config = locket_core::ProjectConfig::new(
+            locket_core::ProjectId::new(project.id.clone())
+                .map_err(|_| crate::metadata_invalid_error("invalid stored project id"))?,
+            project.name,
+            ProfileName::new("dev")
+                .map_err(|_| invalid_profile_name_error("invalid profile name"))?,
+        );
+        (project.id, config)
+    } else {
+        let resolved = require_project(context)?;
+        (resolved.config.project_id.as_str().to_owned(), resolved.config)
+    };
+    let project_id = project_id.as_str();
 
     let existing = store.get_profile_by_name(project_id, profile_name.as_str())?;
     let repair_profile_id = if let Some(existing) = existing {
@@ -91,6 +143,7 @@ fn create_profile(
     let audit_key = load_project_key(context, &store, project_id, KeyPurpose::Audit)?;
 
     let timestamp = now_unix_nanos()?;
+    let repaired = repair_profile_id.is_some();
     let profile_id = if let Some(existing_id) = repair_profile_id {
         existing_id
     } else {
@@ -109,7 +162,7 @@ fn create_profile(
     };
     initialize_profile_keys_with_master(
         &store,
-        &resolved.config,
+        &project_config,
         &profile_id,
         &master_key,
         timestamp,
@@ -127,7 +180,11 @@ fn create_profile(
     };
     store.append_audit(audit_key.as_ref(), &audit)?;
 
-    writeln!(output, "created profile {profile_name} ({profile_id})")?;
+    if repaired {
+        writeln!(output, "repaired profile keys for {profile_name} ({profile_id})")?;
+    } else {
+        writeln!(output, "created profile {profile_name} ({profile_id})")?;
+    }
     Ok(())
 }
 

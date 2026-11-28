@@ -922,14 +922,27 @@ struct UnlockArgs {
 
 #[derive(Debug, Subcommand)]
 enum ProfileCommand {
-    /// Create a profile.
-    Create(ProfileNameArgs),
+    /// Create a profile (or repair missing keys on an existing profile).
+    Create(ProfileCreateArgs),
     /// List profiles.
-    List,
+    List {
+        /// Project name, id, or path (defaults to current directory's project).
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Mark a profile as dangerous.
     MarkDangerous(ProfileNameArgs),
     /// Clear dangerous-profile marking.
     ClearDangerous(ProfileNameArgs),
+}
+
+#[derive(Debug, Args)]
+struct ProfileCreateArgs {
+    /// Profile name.
+    profile: String,
+    /// Project name, id, or path (defaults to current directory's project).
+    #[arg(long)]
+    project: Option<String>,
 }
 
 #[derive(Debug, Args)]
