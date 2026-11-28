@@ -668,7 +668,10 @@ pub async fn handle_record_env_archive(
             &master,
             i64::try_from(now).map_err(|_| storage())?,
         )?;
-        drop(cache_guard);
+        // Keep the unlock cache locked through the grant update, in the
+        // cache -> grants order every other handler takes, so a lock or a
+        // second archive request cannot interleave between the row and the
+        // grant it holds.
         if let Some(grant) = typed.scope.grant_id.as_deref() {
             let mut grants = state.grants.lock().await;
             let held = typed.outcome == EnvArchiveOutcome::Pending
@@ -685,6 +688,7 @@ pub async fn handle_record_env_archive(
                 grants.revoke(grant);
             }
         }
+        drop(cache_guard);
         Ok(recorded)
     }
     .await;
