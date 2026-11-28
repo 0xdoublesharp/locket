@@ -265,13 +265,14 @@ struct LiveGrant {
     record: GrantRecord,
     // A PrepareExec handoff permits the issuing parent to revoke the child's grant.
     delegated_by: Option<GrantBinding>,
-    // Set once the grant has recorded an `ENV_ARCHIVE` row: from then on it
-    // authorizes only the one rollback row for that same archive.
+    // Set once the grant has recorded an archive's `ENV_ARCHIVE` PENDING row:
+    // from then on it authorizes only that archive's one terminal row.
     archive_rollback: Option<ArchiveRowFields>,
 }
 
-/// Typed fields of one `ENV_ARCHIVE` row, kept on the grant that wrote it so
-/// a rollback row repeats them instead of trusting the client to resend them.
+/// Typed fields of an archive's `ENV_ARCHIVE` PENDING row, kept on the grant
+/// that wrote it so the terminal row repeats them instead of trusting the
+/// client to resend them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArchiveRowFields {
     /// Bare file name of the archived dotenv source.
@@ -280,6 +281,8 @@ pub struct ArchiveRowFields {
     pub verified_policy: Option<String>,
     /// Whether the archive ran without a verification policy.
     pub archive_without_verify: bool,
+    /// Archive operation id shared by the archive's rows.
+    pub operation_id: String,
 }
 
 impl GrantTable {
@@ -499,8 +502,9 @@ impl GrantTable {
         Ok(record)
     }
 
-    /// Narrows a live `ImportDotenv` grant that just recorded an `ENV_ARCHIVE`
-    /// row so it authorizes only one rollback row for the same archive.
+    /// Narrows a live `ImportDotenv` grant that just recorded an archive's
+    /// `ENV_ARCHIVE` PENDING row so it authorizes only that archive's one
+    /// terminal row (`SUCCESS` or a rollback).
     ///
     /// Returns `false` when the grant is gone.
     pub fn hold_for_archive_rollback(&mut self, grant_id: &str, fields: ArchiveRowFields) -> bool {

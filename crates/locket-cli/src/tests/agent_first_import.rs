@@ -148,7 +148,7 @@ fn agent_routed_archive_if_matching_archives_and_audits_like_the_local_path()
     assert_eq!(code, 0, "{output}");
     assert!(!source.exists());
     let local_rows = env_archive_rows(&fixture.local)?;
-    assert_eq!(local_rows.len(), 1);
+    assert_eq!(local_rows.len(), 2, "{local_rows:?}");
 
     fs::write(&source, PRODUCTION_ENV)?;
     let agent = FixtureAgent::start(&fixture.agent_context)?;
@@ -166,12 +166,28 @@ fn agent_routed_archive_if_matching_archives_and_audits_like_the_local_path()
     assert_eq!(archived_files(&backups)?, 2);
 
     let rows = env_archive_rows(&fixture.local)?;
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[1], local_rows[0], "agent-written ENV_ARCHIVE row differs from local");
-    assert_eq!(rows[1]["source_file"], ".env.production");
-    assert_eq!(rows[1]["profile_name"], "prod");
-    assert_eq!(rows[1]["verified_policy"], serde_json::Value::Null);
-    assert_eq!(rows[1]["archive_without_verify"], false);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    // Each writer leaves PENDING then SUCCESS; only the operation id differs.
+    let without_operation = |row: &serde_json::Value| {
+        let mut row = row.clone();
+        row.as_object_mut().map(|object| object.remove("operation_id"));
+        row
+    };
+    for (agent, local) in rows[2..].iter().zip(&local_rows) {
+        assert_eq!(
+            without_operation(agent),
+            without_operation(local),
+            "agent-written ENV_ARCHIVE row differs from local"
+        );
+    }
+    assert_eq!(rows[2]["status"], "PENDING");
+    assert_eq!(rows[2]["operation_id"], rows[3]["operation_id"]);
+    assert_ne!(rows[2]["operation_id"], local_rows[0]["operation_id"]);
+    assert_eq!(rows[3]["status"], "SUCCESS");
+    assert_eq!(rows[3]["source_file"], ".env.production");
+    assert_eq!(rows[3]["profile_name"], "prod");
+    assert_eq!(rows[3]["verified_policy"], serde_json::Value::Null);
+    assert_eq!(rows[3]["archive_without_verify"], false);
     Ok(())
 }
 
@@ -528,7 +544,7 @@ fn agent_routed_archive_if_matching_verifies_linked_values_without_the_keychain(
     assert!(!output.contains(LINKED_VALUE));
     assert!(!source.exists());
     assert_eq!(archived_files(&backups)?, 1);
-    assert_eq!(env_archive_rows(&fixture.local)?.len(), 1);
+    assert_eq!(env_archive_rows(&fixture.local)?.len(), 2);
     assert_eq!(api_token_state(&fixture)?, (false, true));
     Ok(())
 }

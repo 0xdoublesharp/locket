@@ -22,9 +22,9 @@ pub(crate) use database::{row, schema};
 pub(crate) use records::{command_policy, device, keys, passkey, profile, project, roots, team};
 
 pub use audit::{
-    AUDIT_METADATA_JSON_LIMIT, AuditChainVerification, AuditContext, AuditListFilter,
-    AuditLogRecord, AuditWrite, ExportableAuditRow, ImportedAuditChainRow,
-    ImportedAuditChainVerification, verify_imported_audit_chain_structure,
+    AUDIT_METADATA_JSON_LIMIT, AUDIT_STATUS_PENDING, AuditChainVerification, AuditContext,
+    AuditListFilter, AuditLogRecord, AuditOperationState, AuditWrite, ExportableAuditRow,
+    ImportedAuditChainRow, ImportedAuditChainVerification, verify_imported_audit_chain_structure,
 };
 pub use auditing::witness::AuditWitnessReceiptRecord;
 pub use command_policy::CommandPolicyIndexRecord;

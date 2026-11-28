@@ -131,26 +131,36 @@ pub struct RecordEnvArchiveRequest {
     /// Whether the user archived without running a verification policy.
     #[serde(default)]
     pub archive_without_verify: bool,
-    /// Whether this row records the archive or the rollback of one.
+    /// Which step of the archive this row records.
     #[serde(default)]
     pub outcome: EnvArchiveOutcome,
+    /// Archive operation id (`lk_archive_…`) shared by the operation's
+    /// `PENDING` row and its terminal row.
+    pub operation_id: String,
 }
 
 /// What an `ENV_ARCHIVE` row records.
 ///
-/// The CLI appends the `Archived` row before it removes the dotenv source.
-/// If the source then changed or could not be removed, the CLI keeps it,
-/// deletes the archive copy, and appends a `FAILED` row with
-/// `rolled_back: true`, so the pair reads as no archive.
+/// An archive writes two rows sharing one operation id. The CLI appends the
+/// `Pending` row before it copies or removes anything, and the `Archived`
+/// (`SUCCESS`) row only once the dotenv source is gone. If the copy fails, or
+/// the source changed or could not be removed, the CLI keeps the source,
+/// deletes any archive copy, and appends a `FAILED` row with
+/// `rolled_back: true` instead. A `PENDING` row with no later row (the
+/// process stopped between the steps) records no archive.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvArchiveOutcome {
-    /// The file is being moved into the archive.
+    /// The archive is starting; nothing has moved yet.
     #[default]
+    Pending,
+    /// The source is in the archive and the original is removed.
     Archived,
-    /// Rolled back: the source changed after the `Archived` row.
+    /// Rolled back: the source could not be copied into the archive.
+    RolledBackCopyFailed,
+    /// Rolled back: the source changed after it was copied.
     RolledBackSourceChanged,
-    /// Rolled back: the source could not be removed after the `Archived` row.
+    /// Rolled back: the source could not be removed after it was copied.
     RolledBackUnlinkFailed,
 }
 
@@ -159,8 +169,11 @@ impl EnvArchiveOutcome {
     #[must_use]
     pub const fn status(self) -> &'static str {
         match self {
+            Self::Pending => locket_store::AUDIT_STATUS_PENDING,
             Self::Archived => "SUCCESS",
-            Self::RolledBackSourceChanged | Self::RolledBackUnlinkFailed => "FAILED",
+            Self::RolledBackCopyFailed
+            | Self::RolledBackSourceChanged
+            | Self::RolledBackUnlinkFailed => "FAILED",
         }
     }
 
@@ -168,11 +181,21 @@ impl EnvArchiveOutcome {
     #[must_use]
     pub const fn failure_reason(self) -> Option<&'static str> {
         match self {
-            Self::Archived => None,
+            Self::Pending | Self::Archived => None,
+            Self::RolledBackCopyFailed => Some("copy_failed"),
             Self::RolledBackSourceChanged => Some("source_changed"),
             Self::RolledBackUnlinkFailed => Some("unlink_failed"),
         }
     }
+}
+
+/// Whether `value` is a well-formed archive operation id.
+#[must_use]
+pub fn valid_archive_operation_id(value: &str) -> bool {
+    value.strip_prefix(locket_core::id::ArchiveOperationId::PREFIX).is_some_and(|suffix| {
+        (1..=64).contains(&suffix.len())
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
 }
 
 /// Fields of one `ENV_ARCHIVE` row, rendered identically by the CLI's local
@@ -188,8 +211,10 @@ pub struct EnvArchiveFields<'a> {
     pub verified_policy: Option<&'a str>,
     /// Whether the archive ran without a verification policy.
     pub archive_without_verify: bool,
-    /// Archive or rollback.
+    /// Which step of the archive the row records.
     pub outcome: EnvArchiveOutcome,
+    /// Archive operation id shared by the operation's rows.
+    pub operation_id: &'a str,
 }
 
 impl EnvArchiveFields<'_> {
@@ -206,6 +231,7 @@ impl EnvArchiveFields<'_> {
             "source_file": self.source_file,
             "verified_policy": self.verified_policy,
             "archive_without_verify": self.archive_without_verify,
+            "operation_id": self.operation_id,
         });
         if let Some(reason) = self.outcome.failure_reason() {
             metadata["rolled_back"] = json!(true);
@@ -616,9 +642,10 @@ pub async fn handle_record_env_archive(
     let result = async {
         let mut typed: RecordEnvArchiveRequest =
             serde_json::from_value(request.payload.clone()).map_err(|_| metadata())?;
-        // The grant that writes an archive row is then held for at most one
-        // rollback row of that archive, rebuilt from the fields it recorded.
-        let (cache_guard, master) = if typed.outcome == EnvArchiveOutcome::Archived {
+        // The grant that writes an archive's PENDING row is then held for
+        // exactly one terminal row (SUCCESS or a rollback) of that archive,
+        // rebuilt from the fields the PENDING row recorded.
+        let (cache_guard, master) = if typed.outcome == EnvArchiveOutcome::Pending {
             authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?
         } else {
             let (cache_guard, master, row) =
@@ -626,6 +653,7 @@ pub async fn handle_record_env_archive(
             typed.source_file = row.source_file;
             typed.verified_policy = row.verified_policy;
             typed.archive_without_verify = row.archive_without_verify;
+            typed.operation_id = row.operation_id;
             (cache_guard, master)
         };
         let pin = cache_guard
@@ -643,13 +671,14 @@ pub async fn handle_record_env_archive(
         drop(cache_guard);
         if let Some(grant) = typed.scope.grant_id.as_deref() {
             let mut grants = state.grants.lock().await;
-            let held = typed.outcome == EnvArchiveOutcome::Archived
+            let held = typed.outcome == EnvArchiveOutcome::Pending
                 && grants.hold_for_archive_rollback(
                     grant,
                     crate::grant::ArchiveRowFields {
                         source_file: typed.source_file.clone(),
                         verified_policy: typed.verified_policy.clone(),
                         archive_without_verify: typed.archive_without_verify,
+                        operation_id: typed.operation_id.clone(),
                     },
                 );
             if !held {
@@ -662,8 +691,8 @@ pub async fn handle_record_env_archive(
     response(request, result)
 }
 
-/// Consumes the grant held for an archive's rollback row and returns the
-/// fields of the archive row it rolls back.
+/// Consumes the grant held for an archive's terminal row and returns the
+/// fields of the archive's `PENDING` row.
 async fn authorize_archive_rollback(
     scope: &MutationScope,
     state: &crate::AgentSocketState,
@@ -676,7 +705,8 @@ async fn authorize_archive_rollback(
     ),
     MutationError,
 > {
-    let required = || failure("GrantRequired", "a rollback row needs the grant of its archive row");
+    let required =
+        || failure("GrantRequired", "a terminal archive row needs the grant of its PENDING row");
     let grant = scope.grant_id.as_deref().ok_or_else(required)?;
     let cache = state.unlock_cache.clone().lock_owned().await;
     let row = state
@@ -730,6 +760,9 @@ fn record_env_archive_in_store(
     let source_file = archive_source_file_name(&request.source_file)?;
     let verified_policy =
         request.verified_policy.as_deref().map(archive_policy_name).transpose()?;
+    if !valid_archive_operation_id(&request.operation_id) {
+        return Err(failure("MetadataInvalid", "archive operation id is invalid"));
+    }
     let audit_key = unwrap_audit_key_with_master(store, &request.scope.project_id, master)
         .map_err(|_| storage())?;
     let metadata_json = EnvArchiveFields {
@@ -739,6 +772,7 @@ fn record_env_archive_in_store(
         verified_policy,
         archive_without_verify: request.archive_without_verify,
         outcome: request.outcome,
+        operation_id: &request.operation_id,
     }
     .metadata_json();
     let audit = AuditWrite {
@@ -751,7 +785,8 @@ fn record_env_archive_in_store(
         metadata_json: &metadata_json,
         timestamp,
     };
-    store.append_audit(audit_key.as_ref(), &audit)?;
+    // A terminal row needs this operation's PENDING row, and nothing after it.
+    store.append_audit_phase(audit_key.as_ref(), &audit, &request.operation_id)?;
     Ok(RecordEnvArchiveResponse { recorded: true })
 }
 

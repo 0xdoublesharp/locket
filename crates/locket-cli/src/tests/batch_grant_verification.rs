@@ -148,7 +148,10 @@ fn archive_fleet_over_two_projects_and_four_files_verifies_once() -> TestResult 
         assert!(!ctx.cwd.join(".env").exists());
         assert!(!ctx.cwd.join(".env.production").exists());
     }
-    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 4);
+    // Each archive writes a PENDING row and its SUCCESS row.
+    let archives = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_eq!(archives.len(), 8, "{archives:?}");
+    assert_eq!(archives.iter().filter(|(status, _)| status == "SUCCESS").count(), 4);
     // Two grants per file: the import, and the archive row with its rollback.
     let grants = enforced.grant_rows()?;
     assert_eq!(grants.len(), 8, "{grants:?}");

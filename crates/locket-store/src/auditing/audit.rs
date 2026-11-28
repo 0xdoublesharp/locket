@@ -140,6 +140,23 @@ pub struct AuditChainVerification {
     pub rows_verified: u64,
 }
 
+/// Status of the first row of a two-phase audited operation.
+pub const AUDIT_STATUS_PENDING: &str = "PENDING";
+
+/// How a two-phase audited operation ended, from its rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditOperationState {
+    /// No row names the operation.
+    Unknown,
+    /// Only the `PENDING` row exists: the operation did not complete and must
+    /// be read as not having happened.
+    Incomplete,
+    /// `PENDING` followed by `SUCCESS`.
+    Succeeded,
+    /// `PENDING` followed by a failure or rollback row, or rows out of order.
+    Failed,
+}
+
 /// Audit key plus row payload for transaction-scoped appends.
 #[derive(Clone, Copy, Debug)]
 pub struct AuditContext<'a> {
@@ -463,6 +480,25 @@ fn verify_audit_rows(
         first_break_reason: None,
         rows_verified,
     })
+}
+
+/// Statuses of the rows of `action` that carry metadata `operation_id`, in order.
+fn operation_statuses(
+    connection: &Connection,
+    project_id: &str,
+    action: &str,
+    operation_id: &str,
+) -> Result<Vec<String>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT status FROM audit_log
+         WHERE project_id = ?1 AND action = ?2
+           AND json_extract(metadata_json, '$.operation_id') = ?3
+         ORDER BY sequence",
+    )?;
+    let statuses = statement
+        .query_map(params![project_id, action, operation_id], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(statuses)
 }
 
 fn run_row_exists(
@@ -836,6 +872,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "new_profile_name",
     "nonce_freshness",
     "operation",
+    "operation_id",
     "output_destinations",
     "output_path_kind",
     "override",
@@ -995,6 +1032,64 @@ impl Store {
         run_id: &str,
     ) -> Result<bool, StoreError> {
         run_row_exists(&self.connection, project_id, action, run_id)
+    }
+
+    /// Appends one row of a two-phase operation keyed by metadata
+    /// `operation_id`, such as a dotenv archive. A `PENDING` row must be the
+    /// operation's first; any other status must follow exactly one `PENDING`
+    /// row and end the operation. Checked and appended in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AuditMetadataInvalid`] when the row is out of
+    /// phase, or [`StoreError`] when validation, HMAC, or `SQLite` fail.
+    pub fn append_audit_phase(
+        &mut self,
+        audit_key: &[u8],
+        audit: &AuditWrite<'_>,
+        operation_id: &str,
+    ) -> Result<(), StoreError> {
+        let transaction = self.connection.savepoint()?;
+        let statuses =
+            operation_statuses(&transaction, audit.project_id, audit.action, operation_id)?;
+        let in_phase = if audit.status == AUDIT_STATUS_PENDING {
+            statuses.is_empty()
+        } else {
+            statuses.len() == 1 && statuses[0] == AUDIT_STATUS_PENDING
+        };
+        if !in_phase {
+            return audit_metadata_invalid(
+                audit.action,
+                format!("operation is not ready for a {} row", audit.status),
+            );
+        }
+        append_audit(&transaction, audit_key, audit)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// How a two-phase operation keyed by metadata `operation_id` ended.
+    /// A `PENDING` row without a later row means the operation never
+    /// completed (the process stopped between its steps): it did not happen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when `SQLite` cannot query audit rows.
+    pub fn audit_operation_state(
+        &self,
+        project_id: &str,
+        action: &str,
+        operation_id: &str,
+    ) -> Result<AuditOperationState, StoreError> {
+        let statuses = operation_statuses(&self.connection, project_id, action, operation_id)?;
+        Ok(match statuses.as_slice() {
+            [] => AuditOperationState::Unknown,
+            [pending] if pending == AUDIT_STATUS_PENDING => AuditOperationState::Incomplete,
+            [pending, done] if pending == AUDIT_STATUS_PENDING && done == "SUCCESS" => {
+                AuditOperationState::Succeeded
+            }
+            _ => AuditOperationState::Failed,
+        })
     }
 
     /// Appends `audit` unless a row of the same action with metadata `run_id`

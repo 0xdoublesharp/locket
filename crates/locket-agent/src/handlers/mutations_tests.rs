@@ -2242,7 +2242,7 @@ async fn explicit_profile_import_verify_skipped_and_orphan_profile_repair_work_i
 }
 
 #[tokio::test]
-async fn record_env_archive_builds_the_audit_row_itself_and_holds_the_grant_for_one_rollback()
+async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_terminal_row()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
     let mut request = RecordEnvArchiveRequest {
@@ -2250,12 +2250,26 @@ async fn record_env_archive_builds_the_audit_row_itself_and_holds_the_grant_for_
         source_file: ".env.production".into(),
         verified_policy: Some("check".into()),
         archive_without_verify: false,
-        outcome: EnvArchiveOutcome::Archived,
+        outcome: EnvArchiveOutcome::Pending,
+        operation_id: "lk_archive_fixture".into(),
     };
     let call = |state: &crate::AgentSocketState, request: &RecordEnvArchiveRequest| {
         let envelope = envelope(AgentMethod::RecordEnvArchive, request);
         let state = state.clone();
         async move { handle_record_env_archive(&envelope, &state, NOW).await }
+    };
+    let rows = |store: &Store| -> Result<Vec<(String, Value)>, Box<dyn std::error::Error>> {
+        let mut statement = store.connection().prepare(
+            "SELECT status, metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'
+             ORDER BY sequence",
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(status, metadata)| Ok((status, serde_json::from_str(&metadata)?)))
+            .collect::<Result<_, serde_json::Error>>()?)
     };
     let state = fixture.state(GrantAction::ApplyPolicy).await;
     assert_eq!(code(call(&state, &request).await), "GrantRequired");
@@ -2269,66 +2283,123 @@ async fn record_env_archive_builds_the_audit_row_itself_and_holds_the_grant_for_
     request.verified_policy = Some("check\u{1b}[2J".into());
     assert_eq!(code(call(&state, &request).await), "MetadataInvalid");
     request.verified_policy = Some("check".into());
+    for bad in ["", "lk_archive_", "archive_x", "lk_archive_a/b", "lk_archive_a\nb"] {
+        request.operation_id = bad.into();
+        assert_eq!(code(call(&state, &request).await), "MetadataInvalid", "{bad:?}");
+    }
+    request.operation_id = "lk_archive_fixture".into();
 
+    // A terminal row before the operation's PENDING row is refused.
+    request.outcome = EnvArchiveOutcome::Archived;
+    assert_eq!(code(call(&state, &request).await), "GrantRequired");
+    request.outcome = EnvArchiveOutcome::Pending;
     let ResponseEnvelope::Success(success) = call(&state, &request).await else {
-        panic!("record failed")
+        panic!("pending record failed")
     };
     assert_eq!(success.payload["recorded"], true);
+    // The grant is now held for the terminal row: no second PENDING row.
     assert_eq!(code(call(&state, &request).await), "GrantRequired", "grant must be single-use");
+    // A second PENDING row for the same operation is refused by the store.
+    let second = fixture.state(GrantAction::ImportDotenv).await;
+    assert!(matches!(call(&second, &request).await, ResponseEnvelope::Error(_)));
 
     let store = fixture.store();
-    let metadata: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'",
-        [],
-        |row| row.get(0),
-    )?;
-    let metadata: Value = serde_json::from_str(&metadata)?;
+    let pending = rows(&store)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, "PENDING");
     assert_eq!(
-        metadata,
+        pending[0].1,
         json!({
             "schema_version": 1,
             "action": "ENV_ARCHIVE",
-            "status": "SUCCESS",
+            "status": "PENDING",
             "command": "import",
             "profile_id": PROFILE,
             "profile_name": "dev",
             "source_file": ".env.production",
             "verified_policy": "check",
             "archive_without_verify": false,
+            "operation_id": "lk_archive_fixture",
         })
     );
+    assert_eq!(
+        store.audit_operation_state(PROJECT, "ENV_ARCHIVE", "lk_archive_fixture")?,
+        locket_store::AuditOperationState::Incomplete,
+        "a PENDING row alone records no archive"
+    );
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
-    // A fresh grant cannot roll back an archive it did not record.
-    request.outcome = EnvArchiveOutcome::RolledBackUnlinkFailed;
+
+    // A fresh grant cannot end an archive it did not start.
+    request.outcome = EnvArchiveOutcome::Archived;
     let fresh = fixture.state(GrantAction::ImportDotenv).await;
     assert_eq!(code(call(&fresh, &request).await), "GrantRequired");
-    // The archive row's grant records one FAILED rollback row, rebuilt from
-    // the fields it recorded rather than the ones the client resends.
-    let state = fixture.state(GrantAction::ImportDotenv).await;
-    request.outcome = EnvArchiveOutcome::Archived;
-    let ResponseEnvelope::Success(_) = call(&state, &request).await else {
-        panic!("second archive record failed")
-    };
-    request.outcome = EnvArchiveOutcome::RolledBackUnlinkFailed;
+    // The PENDING row's grant records one terminal row, rebuilt from the
+    // fields and operation id the PENDING row recorded, not the ones resent.
     request.source_file = ".env.spoofed".into();
     request.archive_without_verify = true;
+    request.operation_id = "lk_archive_spoofed".into();
     let ResponseEnvelope::Success(_) = call(&state, &request).await else {
-        panic!("rollback record failed")
+        panic!("archive record failed")
     };
-    assert_eq!(code(call(&state, &request).await), "GrantRequired", "one rollback per archive");
-    let (status, metadata): (String, String) = store.connection().query_row(
-        "SELECT status, metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'
-         ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let metadata: Value = serde_json::from_str(&metadata)?;
+    assert_eq!(code(call(&state, &request).await), "GrantRequired", "one terminal row per archive");
+    let done = rows(&store)?;
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[1].0, "SUCCESS");
+    assert_eq!(done[1].1["operation_id"], "lk_archive_fixture");
+    assert_eq!(done[1].1["source_file"], ".env.production");
+    assert_eq!(done[1].1["archive_without_verify"], false);
+    assert_eq!(done[1].1.get("rolled_back"), None);
+    assert_eq!(
+        store.audit_operation_state(PROJECT, "ENV_ARCHIVE", "lk_archive_fixture")?,
+        locket_store::AuditOperationState::Succeeded
+    );
+    // The store refuses any row after a terminal row.
+    let late = EnvArchiveFields {
+        profile_id: PROFILE,
+        profile_name: "dev",
+        source_file: ".env.production",
+        verified_policy: Some("check"),
+        archive_without_verify: false,
+        outcome: EnvArchiveOutcome::RolledBackUnlinkFailed,
+        operation_id: "lk_archive_fixture",
+    }
+    .metadata_json();
+    let late_row = AuditWrite {
+        project_id: PROJECT,
+        profile_id: Some(PROFILE),
+        action: "ENV_ARCHIVE",
+        status: "FAILED",
+        secret_name: None,
+        command: Some("import"),
+        metadata_json: &late,
+        timestamp: 2,
+    };
+    assert!(fixture.store().append_audit_phase(&AUDIT, &late_row, "lk_archive_fixture").is_err());
+    assert_eq!(rows(&store)?.len(), 2);
+    assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+
+    // A rollback is a typed terminal outcome, recorded as FAILED.
+    request.source_file = ".env.production".into();
+    request.archive_without_verify = false;
+    request.operation_id = "lk_archive_rollback".into();
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    for outcome in [EnvArchiveOutcome::Pending, EnvArchiveOutcome::RolledBackCopyFailed] {
+        request.outcome = outcome;
+        let ResponseEnvelope::Success(_) = call(&state, &request).await else {
+            panic!("{outcome:?} record failed")
+        };
+    }
+    let all = rows(&store)?;
+    let (status, metadata) = &all[3];
     assert_eq!(status, "FAILED");
     assert_eq!(metadata["status"], "FAILED");
     assert_eq!(metadata["rolled_back"], true);
-    assert_eq!(metadata["failure_reason"], "unlink_failed");
-    assert_eq!(metadata["source_file"], ".env.production");
-    assert_eq!(metadata["archive_without_verify"], false);
+    assert_eq!(metadata["failure_reason"], "copy_failed");
+    assert_eq!(metadata["operation_id"], "lk_archive_rollback");
+    assert_eq!(
+        store.audit_operation_state(PROJECT, "ENV_ARCHIVE", "lk_archive_rollback")?,
+        locket_store::AuditOperationState::Failed
+    );
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
     Ok(())
 }

@@ -290,7 +290,7 @@ struct PlannedImport<'a> {
 }
 
 /// Every grant an archiving agent import of `target` requests: the import,
-/// the `ENV_ARCHIVE` row (which also covers its rollback row), and the
+/// the `ENV_ARCHIVE` rows (one grant covers the PENDING and terminal rows), and the
 /// verification run's reference grant when `--verify-policy` is set.
 fn archive_grant_requests(
     context: &RuntimeContext,
@@ -1075,64 +1075,118 @@ fn finalize_archive_action(
             }
         }
     }
-    // The move and its ENV_ARCHIVE row are all-or-nothing. The row's writer
-    // is acquired first, then the source is copied into the archive, then the
-    // row is appended, and only then is the source removed. A failed append
-    // deletes the copy and leaves the source in place, so a moved file never
-    // lacks its row. If the source then changed or cannot be removed, the
-    // copy is deleted, the source stays, and a FAILED rollback row follows
-    // the SUCCESS row, so the pair reads as no archive.
+    // An archive is two ENV_ARCHIVE rows sharing one operation id. The rows'
+    // writer is acquired first, then a PENDING row is appended before
+    // anything moves. The source is then copied into the archive and removed,
+    // and only then is the SUCCESS row appended. A copy that fails, or a
+    // source that changed or cannot be removed, keeps the source, deletes the
+    // copy, and ends the operation with a FAILED rollback row instead. A
+    // PENDING row without a later row (Locket stopped in between) records no
+    // archive, so a SUCCESS row never stands while the source remains.
     let mut audit =
         EnvArchiveAudit::prepare(context, store, target, root).map_err(archive_failure)?;
-    let staged = match stage_env_archive(path, file, &original, &directory, &prefix, &suffix) {
-        Ok(staged) => staged,
-        Err(error) => {
-            audit.release(context);
-            return Err(archive_failure(error));
-        }
-    };
+    let operation_id = locket_core::id::ArchiveOperationId::generate()
+        .map_err(|_| archive_failure(metadata_invalid_error("archive id generation failed")))?
+        .into_string();
     let archive = EnvArchiveRecord {
         source_file: path.file_name().and_then(OsStr::to_str).unwrap_or(".env"),
         verified_policy: verified_policy_name.as_deref(),
         archive_without_verify,
+        operation_id: &operation_id,
     };
     if let Err(error) =
-        audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Archived)
+        audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Pending)
     {
-        let _ignored = fs::remove_file(&staged);
         audit.release(context);
         return Err(archive_failure(metadata_invalid_error(format!(
             "the ENV_ARCHIVE audit row could not be written, so the file was not moved: {error}"
         ))));
     }
     #[cfg(test)]
-    archive_test_seam::after_row(path);
-    // The append may have taken an agent round trip: re-check the source so
-    // an edit made meanwhile is never deleted with only the old copy kept.
-    let removed = remove_archived_source(path, &original);
-    let Err((outcome, error)) = removed else {
+    if archive_test_seam::stop_after_pending(path) {
+        // Simulates Locket stopping right after the PENDING row.
+        return Err(archive_failure(metadata_invalid_error("stopped after the PENDING row")));
+    }
+    let rolled_back = |audit: &mut EnvArchiveAudit, store: &mut Store, outcome, error: CliError| {
+        let rollback = audit.record(context, store, target, &archive, outcome);
         audit.release(context);
-        report.delete_env = "archived";
-        report.archived_to = Some(staged.display().to_string());
-        return Ok(());
+        let recorded = match rollback {
+            Ok(()) => "a FAILED rollback row ends its ENV_ARCHIVE operation".to_owned(),
+            Err(rollback) => format!(
+                "its ENV_ARCHIVE operation stays PENDING, which records no archive, because the FAILED rollback row could not be written: {rollback}"
+            ),
+        };
+        archive_failure(metadata_invalid_error(format!(
+            "{} was not archived and is still in place ({error}); {recorded}",
+            path.display()
+        )))
     };
-    let _ignored = fs::remove_file(&staged);
-    let rollback = audit.record(context, store, target, &archive, outcome);
+    let staged = match stage_env_archive(path, file, &original, &directory, &prefix, &suffix) {
+        Ok(staged) => staged,
+        Err(error) => {
+            return Err(rolled_back(
+                &mut audit,
+                store,
+                locket_agent::EnvArchiveOutcome::RolledBackCopyFailed,
+                error,
+            ));
+        }
+    };
+    #[cfg(test)]
+    archive_test_seam::after_row(path);
+    // The PENDING append may have taken an agent round trip: re-check the
+    // source so an edit made meanwhile is never deleted with only the old
+    // copy kept.
+    if let Err((outcome, error)) = remove_archived_source(path, &original) {
+        let _ignored = fs::remove_file(&staged);
+        return Err(rolled_back(&mut audit, store, outcome, error));
+    }
+    let recorded =
+        audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Archived);
     audit.release(context);
-    let recorded = match rollback {
-        Ok(()) => "a FAILED rollback row follows its ENV_ARCHIVE row".to_owned(),
-        Err(rollback) => format!(
-            "its ENV_ARCHIVE row stands because the FAILED rollback row could not be written: {rollback}"
-        ),
-    };
-    Err(archive_failure(metadata_invalid_error(format!(
-        "{} was not archived and is still in place ({error}); {recorded}",
-        path.display()
-    ))))
+    if let Err(error) = recorded {
+        // The operation stays PENDING, which records no archive: put the
+        // source back so the file system agrees.
+        let restored = restore_archived_source(&staged, path, &original);
+        return Err(archive_failure(metadata_invalid_error(match restored {
+            Ok(()) => {
+                let _ignored = fs::remove_file(&staged);
+                format!(
+                    "{} was not archived and is back in place: the ENV_ARCHIVE SUCCESS row could not be written ({error}); its operation stays PENDING, which records no archive",
+                    path.display()
+                )
+            }
+            Err(restore) => format!(
+                "{} was moved to {} but the ENV_ARCHIVE SUCCESS row could not be written ({error}) and the file could not be put back ({restore}); its operation stays PENDING, which records no archive",
+                path.display(),
+                staged.display()
+            ),
+        })));
+    }
+    report.delete_env = "archived";
+    report.archived_to = Some(staged.display().to_string());
+    Ok(())
 }
 
-/// Removes the dotenv source once its `ENV_ARCHIVE` row is written, unless it
-/// changed since it was copied. On failure, names the rollback outcome.
+/// Puts an archived source back after its `SUCCESS` row failed, without
+/// replacing a file created at `path` meanwhile.
+fn restore_archived_source(staged: &Path, path: &Path, original: &fs::Metadata) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        options.mode(original.permissions().mode() & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = original;
+    let mut restored = options.open(path)?;
+    io::copy(&mut fs::File::open(staged)?, &mut restored)?;
+    restored.sync_all()
+}
+
+/// Removes the copied dotenv source, unless it changed since it was copied.
+/// On failure, names the rollback outcome.
 fn remove_archived_source(
     path: &Path,
     original: &fs::Metadata,
@@ -1150,22 +1204,30 @@ fn remove_archived_source(
     fs::remove_file(path).map_err(|error| (RolledBackUnlinkFailed, CliError::from(error)))
 }
 
-/// Test hook that runs between the `ENV_ARCHIVE` append and the removal of
-/// the source, on the archiving thread.
+/// Test hooks on the archiving thread: one between the copy into the
+/// archive and the removal of the source, and one that stops the archive
+/// right after its `PENDING` row, as a crash would.
 #[cfg(test)]
 pub mod archive_test_seam {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
 
     type Hook = Box<dyn FnOnce(&Path)>;
 
     thread_local! {
         static AFTER_ROW: RefCell<Option<Hook>> = RefCell::new(None);
+        static STOP_AFTER_PENDING: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Runs `hook` with the source path after the next archive row.
+    /// Runs `hook` with the source path after the next archive copy, before
+    /// the source is removed.
     pub fn set_after_row(hook: impl FnOnce(&Path) + 'static) {
         AFTER_ROW.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Stops the next archive right after its `PENDING` row.
+    pub fn set_stop_after_pending() {
+        STOP_AFTER_PENDING.with(|stop| stop.set(true));
     }
 
     pub(super) fn after_row(path: &Path) {
@@ -1173,12 +1235,17 @@ pub mod archive_test_seam {
             hook(path);
         }
     }
+
+    pub(super) fn stop_after_pending(_path: &Path) -> bool {
+        STOP_AFTER_PENDING.with(|stop| stop.replace(false))
+    }
 }
 
 struct EnvArchiveRecord<'a> {
     source_file: &'a str,
     verified_policy: Option<&'a str>,
     archive_without_verify: bool,
+    operation_id: &'a str,
 }
 
 /// Writer for the `ENV_ARCHIVE` rows of one archive, acquired before the
@@ -1186,10 +1253,10 @@ struct EnvArchiveRecord<'a> {
 ///
 /// When the agent holds the vault unlocked, the agent builds and appends each
 /// row under one import grant taken up front, so the OS keychain is never
-/// read. After the archive row the agent holds that grant for at most one
-/// rollback row of the same archive; [`Self::release`] revokes whatever is
-/// left. Otherwise the audit key is loaded locally. Failing to acquire either
-/// refuses the archive.
+/// read. After the `PENDING` row the agent holds that grant for exactly one
+/// terminal row (`SUCCESS` or a rollback) of the same archive;
+/// [`Self::release`] revokes whatever is left. Otherwise the audit key is
+/// loaded locally. Failing to acquire either refuses the archive.
 enum EnvArchiveAudit {
     Agent { project_root: PathBuf, grant: Option<(String, locket_agent::GrantBinding)> },
     Local(Zeroizing<KeyBytes>),
@@ -1229,8 +1296,8 @@ impl EnvArchiveAudit {
                 let Some((grant_id, binding)) = grant.clone() else {
                     return Err(metadata_invalid_error("no import grant left for the archive row"));
                 };
-                // The rollback row spends the grant; the archive row leaves it held.
-                if outcome != locket_agent::EnvArchiveOutcome::Archived {
+                // The terminal row spends the grant; the PENDING row leaves it held.
+                if outcome != locket_agent::EnvArchiveOutcome::Pending {
                     *grant = None;
                 }
                 let request = locket_agent::RecordEnvArchiveRequest {
@@ -1247,6 +1314,7 @@ impl EnvArchiveAudit {
                     verified_policy: archive.verified_policy.map(str::to_owned),
                     archive_without_verify: archive.archive_without_verify,
                     outcome,
+                    operation_id: archive.operation_id.to_owned(),
                 };
                 let _: locket_agent::RecordEnvArchiveResponse =
                     crate::commands::exec::run::agent_invoke(
@@ -1264,6 +1332,7 @@ impl EnvArchiveAudit {
                     verified_policy: archive.verified_policy,
                     archive_without_verify: archive.archive_without_verify,
                     outcome,
+                    operation_id: archive.operation_id,
                 }
                 .metadata_json();
                 let audit = AuditWrite {
@@ -1276,7 +1345,7 @@ impl EnvArchiveAudit {
                     metadata_json: &metadata,
                     timestamp: now_unix_nanos()?,
                 };
-                store.append_audit(audit_key.as_ref(), &audit)?;
+                store.append_audit_phase(audit_key.as_ref(), &audit, archive.operation_id)?;
             }
         }
         Ok(())

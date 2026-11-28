@@ -218,9 +218,28 @@ fn fixture_fleet_goes_from_needs_policy_to_archived_through_the_batch_verbs() ->
     assert_eq!(fleet.state("alpha")?, "archived");
     assert_eq!(fleet.state("beta")?, "archived");
     let archives = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
-    assert_eq!(archives.len(), 2);
+    assert_completed_archives(&archives, 2);
     assert!(archives.iter().all(|(_, row)| row["archive_without_verify"] == false));
     Ok(())
+}
+
+/// Checks `rows` are `count` archives, each a `PENDING` row followed by the
+/// `SUCCESS` row of the same operation.
+fn assert_completed_archives(rows: &[(String, serde_json::Value)], count: usize) {
+    // Rows of different projects interleave; group them by operation.
+    let mut operations: std::collections::BTreeMap<&str, Vec<&(String, serde_json::Value)>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let id = row.1["operation_id"].as_str().unwrap_or_default();
+        assert!(id.starts_with("lk_archive_"), "{rows:?}");
+        operations.entry(id).or_default().push(row);
+    }
+    assert_eq!(operations.len(), count, "{rows:?}");
+    for pair in operations.values() {
+        let statuses = pair.iter().map(|(status, _)| status.as_str()).collect::<Vec<_>>();
+        assert_eq!(statuses, ["PENDING", "SUCCESS"], "{rows:?}");
+        assert_eq!(pair[1].1.get("rolled_back"), None, "{rows:?}");
+    }
 }
 
 #[test]
@@ -694,8 +713,8 @@ fn without_verify_records_archive_without_verify() -> TestResult {
     assert_eq!(code, 0, "{out}");
     assert!(!alpha.cwd.join(".env").exists(), "{out}");
     let archives = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
-    assert_eq!(archives.len(), 1);
-    assert_eq!(archives[0].1["archive_without_verify"], true, "{:?}", archives[0]);
+    assert_completed_archives(&archives, 1);
+    assert_eq!(archives[1].1["archive_without_verify"], true, "{:?}", archives[1]);
     Ok(())
 }
 
@@ -739,7 +758,7 @@ fn agent_unlocked_fleet_verifies_and_archives_without_keychain_reads() -> TestRe
         assert!(out.contains("archived: 2, skipped: 0, failed: 0"), "{out}");
         assert_eq!(fleet.state("alpha")?, "archived");
         assert_eq!(fleet.state("beta")?, "archived");
-        assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 2);
+        assert_completed_archives(&audit_rows(&fleet.base, "ENV_ARCHIVE")?, 2);
         assert_eq!(audit_rows(&fleet.base, "RUN_POLICY")?.len(), 2);
         Ok(keys.loads())
     };
@@ -828,7 +847,7 @@ fn a_failed_agent_archive_row_leaves_the_file_in_place() -> TestResult {
     Ok(())
 }
 
-/// What goes wrong between the `ENV_ARCHIVE` row and the unlink.
+/// What goes wrong between the archive copy and the unlink.
 #[derive(Clone, Copy)]
 enum AfterRow {
     /// The source is edited, so it no longer matches the copy.
@@ -848,7 +867,7 @@ impl Drop for WritableAgain {
 }
 
 /// Archives alpha's `.env` with `--without-verify` while `after_row` strikes
-/// after its row, and checks for a SUCCESS row followed by a FAILED
+/// after the copy, and checks for a PENDING row followed by a FAILED
 /// rollback row, the file kept, no archive copy, and a reported failure.
 fn assert_archive_rolled_back(
     fleet: &Fleet,
@@ -901,7 +920,7 @@ fn assert_archive_rolled_back(
     assert_eq!(fs::read_dir(archive_root.join("alpha"))?.count(), 0, "copy left: {out}");
     let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
     assert_eq!(rows.len(), 2, "{rows:?} {out}");
-    assert_eq!(rows[0].0, "SUCCESS");
+    assert_eq!(rows[0].0, "PENDING");
     assert_eq!(rows[0].1.get("rolled_back"), None, "{rows:?}");
     assert_eq!(rows[1].0, "FAILED");
     let rollback = &rows[1].1;
@@ -911,7 +930,9 @@ fn assert_archive_rolled_back(
         AfterRow::UnlinkFails => "unlink_failed",
     };
     assert_eq!(rollback["failure_reason"], reason, "{rollback}");
-    for field in ["source_file", "profile_id", "profile_name", "archive_without_verify"] {
+    for field in
+        ["source_file", "profile_id", "profile_name", "archive_without_verify", "operation_id"]
+    {
         assert_eq!(rollback[field], rows[0].1[field], "{field}: {rows:?}");
     }
     assert!(!out.contains("fixture-value"), "{out}");
@@ -959,6 +980,135 @@ fn agent_archive_rows_are_rolled_back_after_a_source_change_or_unlink_failure() 
         agent.stop()?;
         assert_eq!(loads?, 0, "the agent path must not read the keychain");
     }
+    Ok(())
+}
+
+/// Runs `archive --fleet --without-verify alpha` and returns its exit code
+/// and output.
+fn archive_alpha_without_verify(fleet: &Fleet) -> TestResult<(u8, String)> {
+    let archive_root = fleet.root().join("archive");
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    cli(
+        &fleet.with_reader(&reader),
+        &[
+            "archive",
+            "--fleet",
+            "--archive-root",
+            archive_root.to_str().ok_or("path")?,
+            "--without-verify",
+            "alpha",
+        ],
+    )
+}
+
+fn archive_operation_state(
+    ctx: &RuntimeContext,
+    row: &serde_json::Value,
+) -> TestResult<locket_store::AuditOperationState> {
+    let project_id = crate::require_project(ctx)?.config.project_id.to_string();
+    let operation_id = row["operation_id"].as_str().ok_or("operation id")?;
+    Ok(locket_store::Store::open(&ctx.store_path)?.audit_operation_state(
+        &project_id,
+        "ENV_ARCHIVE",
+        operation_id,
+    )?)
+}
+
+#[test]
+fn an_archive_stopped_after_its_pending_row_records_no_archive() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let before = fs::read(alpha.cwd.join(".env"))?;
+    crate::commands::secrets::import::archive_test_seam::set_stop_after_pending();
+    let (code, out) = archive_alpha_without_verify(&fleet)?;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("archived: 0, skipped: 0, failed: 1"), "{out}");
+    assert_eq!(fs::read(alpha.cwd.join(".env"))?, before, "the source was moved: {out}");
+    assert_eq!(fs::read_dir(fleet.root().join("archive").join("alpha"))?.count(), 0);
+    let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "PENDING");
+    assert_eq!(
+        archive_operation_state(&alpha, &rows[0].1)?,
+        locket_store::AuditOperationState::Incomplete
+    );
+    assert_ne!(fleet.state("alpha")?, "archived");
+
+    // The normal path leaves PENDING then SUCCESS, and the file is gone.
+    let (code, out) = archive_alpha_without_verify(&fleet)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(!alpha.cwd.join(".env").exists(), "{out}");
+    let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_completed_archives(&rows[1..], 1);
+    assert_eq!(
+        archive_operation_state(&alpha, &rows[2].1)?,
+        locket_store::AuditOperationState::Succeeded
+    );
+    assert_eq!(fleet.state("alpha")?, "archived");
+    Ok(())
+}
+
+#[test]
+fn a_failed_success_row_after_the_unlink_puts_the_file_back() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let source = alpha.cwd.join(".env");
+    let before = fs::read(&source)?;
+    locket_store::Store::open(&fleet.base.store_path)?.connection().execute_batch(
+        "CREATE TRIGGER fail_env_archive_success BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'ENV_ARCHIVE' AND NEW.status = 'SUCCESS'
+         BEGIN SELECT RAISE(ABORT, 'fixture archive success failure'); END;",
+    )?;
+    let (code, out) = archive_alpha_without_verify(&fleet)?;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("back in place"), "{out}");
+    assert_eq!(fs::read(&source)?, before, "the source was not restored: {out}");
+    assert_eq!(fs::read_dir(fleet.root().join("archive").join("alpha"))?.count(), 0);
+    let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "PENDING");
+    assert_eq!(
+        archive_operation_state(&alpha, &rows[0].1)?,
+        locket_store::AuditOperationState::Incomplete
+    );
+    assert!(!out.contains("fixture-value"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn agent_archive_rows_are_two_phase_and_a_stop_after_pending_records_no_archive() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempdir()?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let agent_dir = tempfile::Builder::new().prefix("f").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let base = RuntimeContext {
+        agent_data_dir: Some(agent_dir.path().into()),
+        ..test_context_with_key_store(&workspace, keys.clone())
+    };
+    let fleet = Fleet { workspace, base };
+    let agent = FixtureAgent::start(&fleet.base)?;
+    let flow = || -> TestResult<usize> {
+        let alpha = ready_project(&fleet, "alpha")?;
+        FixtureAgent::unlock(&alpha)?;
+        keys.start_refusing();
+        crate::commands::secrets::import::archive_test_seam::set_stop_after_pending();
+        let (code, out) = archive_alpha_without_verify(&fleet)?;
+        assert_eq!(code, 1, "{out}");
+        assert!(alpha.cwd.join(".env").is_file(), "{out}");
+        let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "PENDING");
+        let (code, out) = archive_alpha_without_verify(&fleet)?;
+        assert_eq!(code, 0, "{out}");
+        assert!(!alpha.cwd.join(".env").exists(), "{out}");
+        assert_completed_archives(&audit_rows(&fleet.base, "ENV_ARCHIVE")?[1..], 1);
+        Ok(keys.loads())
+    };
+    let loads = flow();
+    agent.stop()?;
+    assert_eq!(loads?, 0, "the agent path must not read the keychain");
     Ok(())
 }
 
