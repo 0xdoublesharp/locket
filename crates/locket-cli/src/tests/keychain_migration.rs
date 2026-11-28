@@ -176,8 +176,10 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
     assert!(text.contains("vault lk_proj_legacy_00 (legacy-00): migrated"), "{text}");
     assert!(text.contains("vault lk_proj_keyless (keyless): missing_legacy"), "{text}");
     assert!(text.contains("summary: migrated=2 already_wrapped=0 missing_legacy=1 failed=0"));
+    // The new root is re-read once under the wrapped-key lock by the first
+    // write into the empty file; the total stays within the dialog budget.
     assert!(
-        text.contains("keychain: reads=2 (root=0 legacy=2) migrated=2 cli=2 agent=0"),
+        text.contains("keychain: reads=3 (root=1 legacy=2) migrated=2 cli=3 agent=0"),
         "{text}"
     );
 
