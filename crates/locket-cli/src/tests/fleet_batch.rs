@@ -291,6 +291,26 @@ fn a_failed_project_save_reports_it_and_approves_the_rest() -> TestResult {
 }
 
 #[test]
+fn an_unloadable_audit_key_leaves_locket_toml_untouched() -> TestResult {
+    let workspace = tempdir()?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let base = test_context_with_key_store(&workspace, keys.clone());
+    let fleet = Fleet { workspace, base };
+    let alpha = fleet.project("alpha")?;
+    let config = alpha.cwd.join("locket.toml");
+    let before = fs::read(&config)?;
+
+    keys.start_refusing();
+    let reader = ScriptedReader::new(&["", "approve 2 policies"], true);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("failed: alpha:"), "{out}");
+    assert!(fs::read(&config)? == before, "locket.toml changed: {out}");
+    assert_eq!(policy_index_count(&alpha)?, 0);
+    Ok(())
+}
+
+#[test]
 fn non_interactive_policy_setup_prints_the_proposal_and_writes_nothing() -> TestResult {
     let fleet = Fleet::new()?;
     let alpha = fleet.project("alpha")?;

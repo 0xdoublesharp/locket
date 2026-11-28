@@ -884,9 +884,14 @@ pub fn save_and_approve_policies(
     names: &[String],
 ) -> Result<(), CliError> {
     let path = resolved.root.join(LOCKET_TOML);
+    // Load the audit key before writing, so a project whose key cannot be
+    // read keeps its locket.toml unchanged instead of holding unapproved edits.
+    let mut index = PolicyIndexWriter::open(context, resolved.config.project_id.as_str())?;
     let parsed = write_validated_locket_toml(&path, document)?;
-    for name in names {
-        write_policy_index_update_for_root(context, resolved, document, &parsed, name, "add")?;
+    if let Some(index) = index.as_mut() {
+        for name in names {
+            index.upsert(resolved, document, &parsed, name, "add")?;
+        }
     }
     pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
     Ok(())
@@ -2094,41 +2099,74 @@ fn write_policy_index_update_for_root(
     policy_name: &str,
     operation: &str,
 ) -> Result<(), CliError> {
-    let project_id = source.config.project_id.as_str();
-    let mut store = open_store(context)?;
-    if store.get_project(project_id)?.is_none() {
-        return Ok(());
+    match PolicyIndexWriter::open(context, source.config.project_id.as_str())? {
+        Some(mut index) => {
+            index.upsert(source, raw_document, policy_document, policy_name, operation)
+        }
+        None => Ok(()),
     }
-    let raw_policy_json = policy_json(raw_document, policy_name)?;
-    let policy = policy_document.commands.get(policy_name).ok_or_else(|| {
-        metadata_invalid_error(format!("command policy missing after validation: {policy_name}"))
-    })?;
-    let mut normalized_json = normalized_policy_json(policy);
-    normalized_json["source_path"] = json!(source.root.join(LOCKET_TOML));
-    normalized_json["source_digest"] =
-        json!(locket_core::policy::policy_source_digest(raw_document, policy_name)?);
-    let audit_key = load_project_key(context, &store, project_id, KeyPurpose::Audit)?;
-    let timestamp = now_unix_nanos()?;
-    let metadata = policy_update_metadata(operation, policy_name);
-    let audit = AuditWrite {
-        project_id,
-        profile_id: None,
-        action: "POLICY_UPDATE",
-        status: "SUCCESS",
-        secret_name: None,
-        command: Some("policy"),
-        metadata_json: &metadata,
-        timestamp,
-    };
-    store.upsert_command_policy_index(
-        project_id,
-        policy_name,
-        &raw_policy_json,
-        &normalized_json,
-        timestamp,
-        Some(AuditContext { key: audit_key.as_ref(), write: &audit }),
-    )?;
-    Ok(())
+}
+
+/// Writes approved policy index rows for one project with its audit key
+/// already loaded.
+struct PolicyIndexWriter {
+    store: Store,
+    audit_key: zeroize::Zeroizing<locket_crypto::KeyBytes>,
+}
+
+impl PolicyIndexWriter {
+    /// Opens the store and loads the audit key, or returns `None` when the
+    /// project is not registered in this store.
+    fn open(context: &RuntimeContext, project_id: &str) -> Result<Option<Self>, CliError> {
+        let store = open_store(context)?;
+        if store.get_project(project_id)?.is_none() {
+            return Ok(None);
+        }
+        let audit_key = load_project_key(context, &store, project_id, KeyPurpose::Audit)?;
+        Ok(Some(Self { store, audit_key }))
+    }
+
+    fn upsert(
+        &mut self,
+        source: &ResolvedProject,
+        raw_document: &toml::Value,
+        policy_document: &PolicyDocument,
+        policy_name: &str,
+        operation: &str,
+    ) -> Result<(), CliError> {
+        let project_id = source.config.project_id.as_str();
+        let raw_policy_json = policy_json(raw_document, policy_name)?;
+        let policy = policy_document.commands.get(policy_name).ok_or_else(|| {
+            metadata_invalid_error(format!(
+                "command policy missing after validation: {policy_name}"
+            ))
+        })?;
+        let mut normalized_json = normalized_policy_json(policy);
+        normalized_json["source_path"] = json!(source.root.join(LOCKET_TOML));
+        normalized_json["source_digest"] =
+            json!(locket_core::policy::policy_source_digest(raw_document, policy_name)?);
+        let timestamp = now_unix_nanos()?;
+        let metadata = policy_update_metadata(operation, policy_name);
+        let audit = AuditWrite {
+            project_id,
+            profile_id: None,
+            action: "POLICY_UPDATE",
+            status: "SUCCESS",
+            secret_name: None,
+            command: Some("policy"),
+            metadata_json: &metadata,
+            timestamp,
+        };
+        self.store.upsert_command_policy_index(
+            project_id,
+            policy_name,
+            &raw_policy_json,
+            &normalized_json,
+            timestamp,
+            Some(AuditContext { key: self.audit_key.as_ref(), write: &audit }),
+        )?;
+        Ok(())
+    }
 }
 
 fn write_policy_index_delete_if_available(
