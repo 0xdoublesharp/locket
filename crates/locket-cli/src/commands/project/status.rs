@@ -290,6 +290,12 @@ const fn status_next_action(
     }
 }
 
+struct FleetEnvFile {
+    rel_path: String,
+    world_or_group_readable_mode: Option<u32>,
+    missing_keys_in_vault: usize,
+}
+
 struct FleetProjectRow {
     name: String,
     project_id: String,
@@ -297,62 +303,107 @@ struct FleetProjectRow {
     state: &'static str,
     active_secrets: usize,
     policies_total: usize,
+    policy_runs: usize,
     pending_policies: Vec<String>,
     broken_profiles: Vec<String>,
-    env_files_on_disk: Vec<String>,
+    env_files_on_disk: Vec<FleetEnvFile>,
+}
+
+struct UnmanagedEnvDir {
+    path: String,
+    env_files: Vec<String>,
 }
 
 struct FleetSummary {
     rows: Vec<FleetProjectRow>,
+    unmanaged: Vec<UnmanagedEnvDir>,
     archived: usize,
     ready_to_archive: usize,
+    staged: usize,
     pending_approval: usize,
     broken_profiles: usize,
     needs_policy: usize,
     missing_root: usize,
 }
 
-fn collect_fleet_summary(context: &RuntimeContext) -> Result<FleetSummary, CliError> {
-    let Some(store) = read_metadata_store(context)? else {
-        return Ok(FleetSummary {
-            rows: Vec::new(),
-            archived: 0,
-            ready_to_archive: 0,
-            pending_approval: 0,
-            broken_profiles: 0,
-            needs_policy: 0,
-            missing_root: 0,
-        });
-    };
-    let mut projects = store.list_projects()?;
-    projects.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
-
+fn collect_fleet_summary(
+    context: &RuntimeContext,
+    scan_unmanaged: Option<&Path>,
+) -> Result<FleetSummary, CliError> {
     let mut summary = FleetSummary {
         rows: Vec::new(),
+        unmanaged: Vec::new(),
         archived: 0,
         ready_to_archive: 0,
+        staged: 0,
         pending_approval: 0,
         broken_profiles: 0,
         needs_policy: 0,
         missing_root: 0,
     };
+    let mut registered_roots = std::collections::BTreeSet::new();
+    if let Some(store) = read_metadata_store(context)? {
+        let mut projects = store.list_projects()?;
+        projects.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
 
-    for project in projects {
-        if project.id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
-            continue;
+        for project in projects {
+            if project.id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
+                continue;
+            }
+            let row = inspect_fleet_project(&store, &project)?;
+            if let Some(root) = &row.root {
+                registered_roots.insert(std::path::PathBuf::from(root));
+            }
+            match row.state {
+                "archived" => summary.archived += 1,
+                "ready_to_archive" => summary.ready_to_archive += 1,
+                "staged" => summary.staged += 1,
+                "pending_approval" => summary.pending_approval += 1,
+                "broken_profiles" => summary.broken_profiles += 1,
+                "needs_policy" => summary.needs_policy += 1,
+                _ => summary.missing_root += 1,
+            }
+            summary.rows.push(row);
         }
-        let row = inspect_fleet_project(&store, &project)?;
-        match row.state {
-            "archived" => summary.archived += 1,
-            "ready_to_archive" => summary.ready_to_archive += 1,
-            "pending_approval" => summary.pending_approval += 1,
-            "broken_profiles" => summary.broken_profiles += 1,
-            "needs_policy" => summary.needs_policy += 1,
-            _ => summary.missing_root += 1,
-        }
-        summary.rows.push(row);
+    }
+    if let Some(dir) = scan_unmanaged {
+        let abs = crate::absolutize(&context.cwd, dir);
+        let root = abs.canonicalize().unwrap_or(abs);
+        summary.unmanaged = find_unmanaged_env_dirs(&root, &registered_roots);
     }
     Ok(summary)
+}
+
+fn inspect_project_policies(
+    store: &locket_store::Store,
+    project_id: &str,
+    resolved: &ResolvedProject,
+) -> (usize, Vec<String>) {
+    let toml_path = resolved.root.join(LOCKET_TOML);
+    let mut policies_total = 0_usize;
+    let mut pending_policies = Vec::new();
+    if let Ok(raw) = crate::commands::policy::read_locket_toml(&toml_path)
+        && let Ok(parsed) = locket_core::PolicyDocument::from_toml_value(&raw)
+    {
+        policies_total = parsed.commands.len();
+        for name in parsed.commands.keys() {
+            let approved = locket_core::policy::policy_source_digest(&raw, name)
+                .ok()
+                .and_then(|digest| {
+                    store.get_command_policy_index(project_id, name).ok().flatten().map(|idx| {
+                        crate::commands::policy::policy_index_matches_source(
+                            &idx, resolved, &raw, name, &digest,
+                        )
+                        .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !approved {
+                pending_policies.push(name.clone());
+            }
+        }
+    }
+    (policies_total, pending_policies)
 }
 
 fn inspect_fleet_project(
@@ -361,9 +412,12 @@ fn inspect_fleet_project(
 ) -> Result<FleetProjectRow, CliError> {
     let profiles = store.list_profiles(&project.id)?;
     let mut active_secrets = 0_usize;
+    let mut all_vault_key_names = std::collections::BTreeSet::new();
     let mut broken_profiles = Vec::new();
     for profile in &profiles {
-        active_secrets += active_secrets_by_name(store, &project.id, &profile.id)?.len();
+        let names = active_secrets_by_name(store, &project.id, &profile.id)?;
+        active_secrets += names.len();
+        all_vault_key_names.extend(names.into_keys());
         let has_secret_key = store
             .get_key_by_scope(
                 &project.id,
@@ -382,6 +436,16 @@ fn inspect_fleet_project(
             broken_profiles.push(profile.name.clone());
         }
     }
+    let policy_runs: usize = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE project_id = ?1 AND action IN ('EXEC', 'PREPARE_EXEC') AND status = 'SUCCESS'",
+            rusqlite::params![&project.id],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(0);
 
     let resolved = crate::commands::discovery::trusted_project_config(store, &project.id)?;
     let Some(resolved) = resolved else {
@@ -393,38 +457,18 @@ fn inspect_fleet_project(
             state,
             active_secrets,
             policies_total: 0,
+            policy_runs,
             pending_policies: Vec::new(),
             broken_profiles,
             env_files_on_disk: Vec::new(),
         });
     };
 
-    let env_files_on_disk = list_live_env_files_in_dir(&resolved.root);
-    let toml_path = resolved.root.join(LOCKET_TOML);
-    let mut policies_total = 0_usize;
-    let mut pending_policies = Vec::new();
-    if let Ok(raw) = crate::commands::policy::read_locket_toml(&toml_path)
-        && let Ok(parsed) = locket_core::PolicyDocument::from_toml_value(&raw)
-    {
-        policies_total = parsed.commands.len();
-        for name in parsed.commands.keys() {
-            let approved = locket_core::policy::policy_source_digest(&raw, name)
-                .ok()
-                .and_then(|digest| {
-                    store.get_command_policy_index(&project.id, name).ok().flatten().map(|idx| {
-                        crate::commands::policy::policy_index_matches_source(
-                            &idx, &resolved, &raw, name, &digest,
-                        )
-                        .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if !approved {
-                pending_policies.push(name.clone());
-            }
-        }
-    }
+    let env_files_on_disk = list_live_env_files_recursive(&resolved.root, &all_vault_key_names);
+    let (policies_total, pending_policies) =
+        inspect_project_policies(store, &project.id, &resolved);
 
+    let any_missing_keys = env_files_on_disk.iter().any(|file| file.missing_keys_in_vault > 0);
     let state = if !broken_profiles.is_empty() {
         "broken_profiles"
     } else if !pending_policies.is_empty() {
@@ -433,6 +477,8 @@ fn inspect_fleet_project(
         "needs_policy"
     } else if env_files_on_disk.is_empty() {
         "archived"
+    } else if any_missing_keys || policy_runs == 0 {
+        "staged"
     } else {
         "ready_to_archive"
     };
@@ -444,36 +490,179 @@ fn inspect_fleet_project(
         state,
         active_secrets,
         policies_total,
+        policy_runs,
         pending_policies,
         broken_profiles,
         env_files_on_disk,
     })
 }
 
-fn list_live_env_files_in_dir(root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut found = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let Ok(meta) = entry.file_type() else { continue };
-        if !meta.is_file() {
+fn is_live_env_filename(name: &str) -> bool {
+    if name == ".env" {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix(".env.") else { return false };
+    let lower = suffix.to_ascii_lowercase();
+    !lower.is_empty()
+        && !matches!(lower.as_str(), "example" | "sample" | "template" | "schema" | "dist")
+        && !lower.starts_with("locket-backup")
+        && !lower.ends_with(".example")
+        && !lower.ends_with(".sample")
+}
+
+fn count_missing_env_keys(path: &Path, vault_keys: &std::collections::BTreeSet<String>) -> usize {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return 0;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return 0 };
+    let mut missing = 0_usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        if name == ".env" {
-            found.push(name);
-        } else if let Some(suffix) = name.strip_prefix(".env.") {
-            let lower = suffix.to_ascii_lowercase();
-            if !lower.is_empty()
-                && !matches!(lower.as_str(), "example" | "sample" | "template" | "schema" | "dist")
-                && !lower.starts_with("locket-backup")
-                && !lower.ends_with(".example")
-                && !lower.ends_with(".sample")
-            {
-                found.push(name);
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((raw_key, _)) = line.split_once('=') else { continue };
+        let key = raw_key.trim();
+        if locket_core::SecretName::new(key).is_ok() && !vault_keys.contains(key) {
+            missing += 1;
+        }
+    }
+    missing
+}
+
+#[cfg(unix)]
+fn world_or_group_readable_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::symlink_metadata(path).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then_some(mode)
+}
+
+#[cfg(not(unix))]
+fn world_or_group_readable_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+fn list_live_env_files_recursive(
+    root: &Path,
+    vault_keys: &std::collections::BTreeSet<String>,
+) -> Vec<FleetEnvFile> {
+    const MAX_DEPTH: usize = 4;
+    const MAX_DIRS: usize = 128;
+    const SKIP: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "out",
+        ".next",
+        ".nuxt",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".turbo",
+        ".cache",
+        "vendor",
+        "coverage",
+    ];
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0_usize)];
+    let mut visited = 0_usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut children: Vec<std::path::PathBuf> =
+            entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        children.sort_unstable();
+        for path in children {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if meta.is_dir() {
+                if name.starts_with('.') || SKIP.contains(&name) {
+                    continue;
+                }
+                if depth + 1 >= MAX_DEPTH || visited >= MAX_DIRS {
+                    continue;
+                }
+                // Stop at nested Locket projects: they track their own env files.
+                if path != root && path.join(LOCKET_TOML).is_file() {
+                    continue;
+                }
+                visited += 1;
+                stack.push((path, depth + 1));
+            } else if meta.is_file() && is_live_env_filename(name) {
+                let rel_path = path
+                    .strip_prefix(root)
+                    .map_or_else(|_| name.to_owned(), |p| p.display().to_string());
+                found.push(FleetEnvFile {
+                    rel_path,
+                    world_or_group_readable_mode: world_or_group_readable_mode(&path),
+                    missing_keys_in_vault: count_missing_env_keys(&path, vault_keys),
+                });
             }
         }
     }
-    found.sort_unstable();
+    found.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+    found
+}
+
+fn find_unmanaged_env_dirs(
+    scan_root: &Path,
+    registered_roots: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> Vec<UnmanagedEnvDir> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_DIRS: usize = 256;
+    const SKIP: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".venv",
+        "venv",
+        "vendor",
+        ".turbo",
+        ".cache",
+    ];
+    let mut found = Vec::new();
+    let mut stack = vec![(scan_root.to_path_buf(), 0_usize)];
+    let mut visited = 0_usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let is_registered = registered_roots.contains(&dir) || dir.join(LOCKET_TOML).is_file();
+        if is_registered {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut env_files = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if meta.is_file() && is_live_env_filename(name) {
+                env_files.push(name.to_owned());
+            } else if meta.is_dir() && !name.starts_with('.') && !SKIP.contains(&name) {
+                subdirs.push(path);
+            }
+        }
+        if !env_files.is_empty() {
+            env_files.sort_unstable();
+            found.push(UnmanagedEnvDir { path: dir.display().to_string(), env_files });
+        }
+        if depth + 1 < MAX_DEPTH {
+            subdirs.sort_unstable();
+            for sub in subdirs {
+                if visited >= MAX_DIRS {
+                    break;
+                }
+                visited += 1;
+                stack.push((sub, depth + 1));
+            }
+        }
+    }
+    found.sort_by(|left, right| left.path.cmp(&right.path));
     found
 }
 
@@ -494,13 +683,27 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> (Vec<String>, Option<Str
     (repairs, refresh_cmd)
 }
 
-pub fn fleet_status_json(context: &RuntimeContext) -> Result<Value, CliError> {
-    let summary = collect_fleet_summary(context)?;
+pub fn fleet_status_json(
+    context: &RuntimeContext,
+    scan_unmanaged: Option<&Path>,
+) -> Result<Value, CliError> {
+    let summary = collect_fleet_summary(context, scan_unmanaged)?;
     let (repairs, refresh_cmd) = build_fleet_next_commands(&summary);
     let projects: Vec<Value> = summary
         .rows
         .iter()
         .map(|row| {
+            let env_files: Vec<Value> = row
+                .env_files_on_disk
+                .iter()
+                .map(|file| {
+                    json!({
+                        "path": file.rel_path,
+                        "missing_keys_in_vault": file.missing_keys_in_vault,
+                        "world_or_group_readable_mode": file.world_or_group_readable_mode.map(|m| format!("{m:04o}")),
+                    })
+                })
+                .collect();
             json!({
                 "name": row.name,
                 "project_id": row.project_id,
@@ -508,11 +711,17 @@ pub fn fleet_status_json(context: &RuntimeContext) -> Result<Value, CliError> {
                 "state": row.state,
                 "active_secrets": row.active_secrets,
                 "policies_total": row.policies_total,
+                "policy_runs": row.policy_runs,
                 "pending_policies": row.pending_policies,
                 "broken_profiles": row.broken_profiles,
-                "env_files_on_disk": row.env_files_on_disk,
+                "env_files_on_disk": env_files,
             })
         })
+        .collect();
+    let unmanaged: Vec<Value> = summary
+        .unmanaged
+        .iter()
+        .map(|entry| json!({ "path": entry.path, "env_files": entry.env_files }))
         .collect();
     Ok(json!({
         "metadata_only": true,
@@ -520,12 +729,15 @@ pub fn fleet_status_json(context: &RuntimeContext) -> Result<Value, CliError> {
             "total": summary.rows.len(),
             "archived": summary.archived,
             "ready_to_archive": summary.ready_to_archive,
+            "staged": summary.staged,
             "pending_approval": summary.pending_approval,
             "broken_profiles": summary.broken_profiles,
             "needs_policy": summary.needs_policy,
             "missing_root": summary.missing_root,
+            "unmanaged_dirs": summary.unmanaged.len(),
         },
         "projects": projects,
+        "unmanaged": unmanaged,
         "next_commands": {
             "repair_profiles": repairs,
             "refresh_policies": refresh_cmd,
@@ -533,17 +745,40 @@ pub fn fleet_status_json(context: &RuntimeContext) -> Result<Value, CliError> {
     }))
 }
 
+fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
+    files
+        .iter()
+        .map(|file| {
+            let mut tags = Vec::new();
+            if file.missing_keys_in_vault > 0 {
+                tags.push(format!("{} not in vault", file.missing_keys_in_vault));
+            }
+            if let Some(mode) = file.world_or_group_readable_mode {
+                tags.push(format!("mode {mode:04o}"));
+            }
+            if tags.is_empty() {
+                file.rel_path.clone()
+            } else {
+                format!("{} [{}]", file.rel_path, tags.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn fleet_status_text(
     context: &RuntimeContext,
     output: &mut impl Write,
+    scan_unmanaged: Option<&Path>,
 ) -> Result<(), CliError> {
-    let summary = collect_fleet_summary(context)?;
+    let summary = collect_fleet_summary(context, scan_unmanaged)?;
     writeln!(
         output,
-        "fleet: {} projects — {} archived, {} ready to archive, {} waiting on approval, {} broken profiles, {} need policy{}",
+        "fleet: {} projects — {} archived, {} ready to archive, {} staged, {} waiting on approval, {} broken profiles, {} need policy{}",
         summary.rows.len(),
         summary.archived,
         summary.ready_to_archive,
+        summary.staged,
         summary.pending_approval,
         summary.broken_profiles,
         summary.needs_policy,
@@ -557,12 +792,19 @@ pub fn fleet_status_text(
         let detail = match row.state {
             "broken_profiles" => format!("missing keys on: {}", row.broken_profiles.join(", ")),
             "pending_approval" => format!("pending policies: {}", row.pending_policies.join(", ")),
-            "ready_to_archive" => format!("env files: {}", row.env_files_on_disk.join(", ")),
+            "ready_to_archive" | "staged" => format!(
+                "{} policy runs; env files: {}",
+                row.policy_runs,
+                format_env_file_summary(&row.env_files_on_disk)
+            ),
             "needs_policy" => {
                 if row.env_files_on_disk.is_empty() {
                     "no policies configured (no .env on disk)".to_owned()
                 } else {
-                    format!("no policies configured ({})", row.env_files_on_disk.join(", "))
+                    format!(
+                        "no policies configured ({})",
+                        format_env_file_summary(&row.env_files_on_disk)
+                    )
                 }
             }
             "archived" => format!("{} policies approved, 0 .env on disk", row.policies_total),
@@ -573,6 +815,12 @@ pub fn fleet_status_text(
             "  [{:16}] {} ({} secrets) — {detail}",
             row.state, row.name, row.active_secrets
         )?;
+    }
+    if !summary.unmanaged.is_empty() {
+        writeln!(output, "unmanaged plaintext ({} directories):", summary.unmanaged.len())?;
+        for entry in &summary.unmanaged {
+            writeln!(output, "  {} — {}", entry.path, entry.env_files.join(", "))?;
+        }
     }
     let (repairs, refresh_cmd) = build_fleet_next_commands(&summary);
     for cmd in repairs {

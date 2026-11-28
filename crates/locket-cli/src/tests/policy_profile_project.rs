@@ -2968,9 +2968,12 @@ fn policy_detect_suggest_keys_scopes_compose_excludes_hardcoded_nested_and_sensi
         serde_json::json!("locket policy allow dev JWT_SECRET RESEND_API_KEY")
     );
     let test_pol = policies.iter().find(|p| p["policy"] == "test").ok_or("test policy")?;
-    // Non-runtime `test` policy excludes PRIVATE_KEY into excluded_sensitive_keys and ignores nested apps/api.
-    assert_eq!(test_pol["referenced_keys"], serde_json::json!(["JWT_SECRET", "RESEND_API_KEY"]));
-    assert_eq!(test_pol["excluded_sensitive_keys"], serde_json::json!(["PRIVATE_KEY"]));
+    // Non-runtime `test` policy excludes JWT_SECRET and PRIVATE_KEY into excluded_sensitive_keys and ignores nested apps/api.
+    assert_eq!(test_pol["referenced_keys"], serde_json::json!(["RESEND_API_KEY"]));
+    assert_eq!(
+        test_pol["excluded_sensitive_keys"],
+        serde_json::json!(["JWT_SECRET", "PRIVATE_KEY"])
+    );
     assert_eq!(parsed["key_suggestions"]["scan_truncated"], serde_json::json!(false));
     Ok(())
 }
@@ -3089,6 +3092,7 @@ fn policy_detect_suggest_keys_handles_cli_env_file_unsourced_wrapper_dynamic_pre
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn status_fleet_and_import_ignore_warnings_preserve_policy_approval()
 -> Result<(), Box<dyn std::error::Error>> {
     let workspace = tempdir()?;
@@ -3169,7 +3173,7 @@ fn status_fleet_and_import_ignore_warnings_preserve_policy_approval()
     )?;
     let text = String::from_utf8(text_out)?;
     assert!(
-        text.contains("fleet: 4 projects — 1 archived, 1 ready to archive, 1 waiting on approval, 1 broken profiles, 0 need policy"),
+        text.contains("fleet: 4 projects — 1 archived, 0 ready to archive, 1 staged, 1 waiting on approval, 1 broken profiles, 0 need policy"),
         "{text}"
     );
     assert!(text.contains("next_repair: locket profile create prod --project delta"), "{text}");
@@ -3183,8 +3187,34 @@ fn status_fleet_and_import_ignore_warnings_preserve_policy_approval()
     )?;
     let parsed: serde_json::Value = serde_json::from_str(&String::from_utf8(json_out)?)?;
     assert_eq!(parsed["summary"]["archived"], serde_json::json!(1));
-    assert_eq!(parsed["summary"]["ready_to_archive"], serde_json::json!(1));
+    assert_eq!(parsed["summary"]["staged"], serde_json::json!(1));
     assert_eq!(parsed["summary"]["pending_approval"], serde_json::json!(1));
     assert_eq!(parsed["summary"]["broken_profiles"], serde_json::json!(1));
+
+    // Nested .env.production under alpha/infrastructure/docker/ must move alpha out of `archived`!
+    fs::create_dir_all(alpha_dir.join("infrastructure/docker"))?;
+    fs::write(alpha_dir.join("infrastructure/docker/.env.production"), "PROD_KEY=val\n")?;
+    // Unmanaged folder outside registered projects must appear under --scan-unmanaged.
+    let unmanaged_dir = workspace.path().join("unmanaged-repo");
+    fs::create_dir_all(&unmanaged_dir)?;
+    fs::write(unmanaged_dir.join(".env"), "RAW_KEY=val\n")?;
+
+    let mut nested_out = Vec::new();
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "status",
+            "--fleet",
+            "--scan-unmanaged",
+            &workspace.path().display().to_string(),
+            "--json",
+        ])?,
+        &base_ctx,
+        &mut nested_out,
+    )?;
+    let nested_json: serde_json::Value = serde_json::from_str(&String::from_utf8(nested_out)?)?;
+    assert_eq!(nested_json["summary"]["archived"], serde_json::json!(0));
+    assert_eq!(nested_json["summary"]["staged"], serde_json::json!(2));
+    assert_eq!(nested_json["summary"]["unmanaged_dirs"], serde_json::json!(1));
     Ok(())
 }

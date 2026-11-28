@@ -437,6 +437,9 @@ struct StatusArgs {
     /// Summarize migration and approval readiness across all registered projects (metadata-only).
     #[arg(long, conflicts_with = "scan")]
     fleet: bool,
+    /// Also scan a directory tree for unmanaged folders with plaintext .env files (requires --fleet).
+    #[arg(long, value_name = "DIR", requires = "fleet")]
+    scan_unmanaged: Option<PathBuf>,
     /// Print metadata as JSON.
     #[arg(long)]
     json: bool,
@@ -1961,10 +1964,14 @@ fn run_with_context(
                 if args.json {
                     return commands::discovery::write_json_result(
                         output,
-                        project::status::fleet_status_json(context),
+                        project::status::fleet_status_json(context, args.scan_unmanaged.as_deref()),
                     );
                 }
-                project::status::fleet_status_text(context, output)?;
+                project::status::fleet_status_text(
+                    context,
+                    output,
+                    args.scan_unmanaged.as_deref(),
+                )?;
             } else if args.json {
                 return commands::discovery::write_json_result(
                     output,
