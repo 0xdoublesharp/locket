@@ -1456,7 +1456,10 @@ pub fn fleet_status_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{glob_segment_matches, parse_fleet_ignore_path, profile_runnable_locally};
+    use super::{
+        FleetEnvFile, NON_RUNNABLE_PROFILE_NAMES, ReadyBy, file_ready_by, glob_segment_matches,
+        parse_fleet_ignore_path, profile_runnable_locally,
+    };
     use std::path::Path;
 
     #[test]
@@ -1503,5 +1506,241 @@ mod tests {
         assert!(profile_runnable_locally("dev", "dev", 0));
         assert!(!profile_runnable_locally("admin", "dev", 0));
         assert!(profile_runnable_locally("admin", "dev", 1));
+    }
+
+    const DEFAULT_PROFILE: &str = "dev";
+
+    /// The three ways a target profile is treated by readiness.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ProfileKind {
+        /// The project's default profile, always runnable locally.
+        Default,
+        /// Named like a deployed environment, never runnable locally.
+        ProdLike,
+        /// Any other profile: runnable once a policy has run under it.
+        Other,
+    }
+
+    /// Target profile names per kind, including case variants.
+    const PROFILES: &[(&str, ProfileKind)] = &[
+        ("dev", ProfileKind::Default),
+        ("DEV", ProfileKind::Default),
+        ("prod", ProfileKind::ProdLike),
+        ("Production", ProfileKind::ProdLike),
+        ("staging", ProfileKind::ProdLike),
+        ("STAGE", ProfileKind::ProdLike),
+        ("admin", ProfileKind::Other),
+        ("preview", ProfileKind::Other),
+    ];
+    const ATTEMPTS: [usize; 2] = [0, 3];
+    const VERIFIED: [usize; 2] = [0, 2];
+    const MISSING_KEYS: [Option<usize>; 3] = [Some(0), Some(2), None];
+
+    /// One point of the readiness input space.
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        profile: &'static str,
+        kind: ProfileKind,
+        attempts: usize,
+        verified: usize,
+        missing_keys: Option<usize>,
+        is_non_dotenv: bool,
+        target_profile_missing: bool,
+    }
+
+    impl Case {
+        /// The file is a dotenv file whose every key name exists in an existing
+        /// target profile.
+        const fn names_match(&self) -> bool {
+            !self.is_non_dotenv
+                && !self.target_profile_missing
+                && matches!(self.missing_keys, Some(0))
+        }
+    }
+
+    fn all_cases() -> Vec<Case> {
+        let mut cases = Vec::new();
+        for &(profile, kind) in PROFILES {
+            for attempts in ATTEMPTS {
+                for verified in VERIFIED {
+                    for missing_keys in MISSING_KEYS {
+                        for is_non_dotenv in [false, true] {
+                            for target_profile_missing in [false, true] {
+                                cases.push(Case {
+                                    profile,
+                                    kind,
+                                    attempts,
+                                    verified,
+                                    missing_keys,
+                                    is_non_dotenv,
+                                    target_profile_missing,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// Builds the file the way `classify_env_file` does and scores it.
+    fn classify(case: Case) -> (bool, Option<&'static str>) {
+        let runnable_locally =
+            profile_runnable_locally(case.profile, DEFAULT_PROFILE, case.attempts);
+        let file = FleetEnvFile {
+            rel_path: format!(".env.{}", case.profile),
+            target_profile: case.profile.to_owned(),
+            target_profile_missing: case.target_profile_missing,
+            target_profile_verified_runs: case.verified,
+            runnable_locally,
+            world_or_group_readable_mode: None,
+            missing_keys_in_profile: case.missing_keys,
+            is_non_dotenv: case.is_non_dotenv,
+            template_like: false,
+            ready_by: None,
+        };
+        (runnable_locally, file_ready_by(&file).map(ReadyBy::as_str))
+    }
+
+    /// The readiness table, written out per profile kind.
+    fn expected_ready_by(case: Case) -> Option<&'static str> {
+        if !case.names_match() {
+            return None;
+        }
+        if case.verified > 0 {
+            return Some("verified_run");
+        }
+        match case.kind {
+            ProfileKind::Default => None,
+            ProfileKind::ProdLike => Some("names_match"),
+            ProfileKind::Other if case.attempts == 0 => Some("names_match"),
+            ProfileKind::Other => None,
+        }
+    }
+
+    #[test]
+    fn profile_runnable_locally_table_covers_every_kind_and_attempt_count() {
+        for &(profile, kind) in PROFILES {
+            for attempts in [0, 1, 7] {
+                let expected = match kind {
+                    ProfileKind::Default => true,
+                    ProfileKind::ProdLike => false,
+                    ProfileKind::Other => attempts > 0,
+                };
+                assert_eq!(
+                    profile_runnable_locally(profile, DEFAULT_PROFILE, attempts),
+                    expected,
+                    "{profile} ({kind:?}) attempts={attempts}"
+                );
+            }
+        }
+        // Every deployed-environment name is covered, in any case.
+        for name in NON_RUNNABLE_PROFILE_NAMES {
+            for variant in [(*name).to_owned(), name.to_ascii_uppercase()] {
+                assert!(!profile_runnable_locally(&variant, DEFAULT_PROFILE, 0), "{variant}");
+                assert!(!profile_runnable_locally(&variant, DEFAULT_PROFILE, 9), "{variant}");
+            }
+        }
+        // A deployed-environment substring is not a deployed-environment name.
+        for name in ["prod-replica", "preprod", "staging2", "dev-prod"] {
+            assert!(!profile_runnable_locally(name, DEFAULT_PROFILE, 0), "{name}");
+            assert!(profile_runnable_locally(name, DEFAULT_PROFILE, 1), "{name}");
+        }
+    }
+
+    #[test]
+    fn file_ready_by_table_is_exhaustive() {
+        let cases = all_cases();
+        assert_eq!(cases.len(), PROFILES.len() * 2 * 2 * 3 * 2 * 2);
+        for case in cases {
+            let (_, ready_by) = classify(case);
+            assert_eq!(ready_by, expected_ready_by(case), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn ready_files_always_exist_in_their_profile_with_matching_dotenv_names() {
+        for case in all_cases() {
+            let (_, ready_by) = classify(case);
+            if ready_by.is_some() {
+                assert!(!case.target_profile_missing, "{case:?}");
+                assert_eq!(case.missing_keys, Some(0), "{case:?}");
+                assert!(!case.is_non_dotenv, "{case:?}");
+            }
+            // An unreadable file never counts as matching, even after a verified run.
+            if case.missing_keys.is_none() {
+                assert_eq!(ready_by, None, "{case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_profile_files_are_ready_only_through_a_verified_run() {
+        for case in all_cases().into_iter().filter(|case| case.kind == ProfileKind::Default) {
+            let (runnable_locally, ready_by) = classify(case);
+            assert!(runnable_locally, "{case:?}");
+            assert!(matches!(ready_by, None | Some("verified_run")), "{case:?}: {ready_by:?}");
+            if case.names_match() {
+                assert_eq!(ready_by.is_some(), case.verified > 0, "{case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn deployed_profile_files_are_never_gated_on_a_verified_run() {
+        for case in all_cases().into_iter().filter(|case| case.kind == ProfileKind::ProdLike) {
+            let (runnable_locally, ready_by) = classify(case);
+            assert!(!runnable_locally, "{case:?}");
+            // Matching names alone make the file ready, whatever the run history.
+            assert_eq!(ready_by.is_some(), case.names_match(), "{case:?}");
+            if case.names_match() && case.verified == 0 {
+                assert_eq!(ready_by, Some("names_match"), "{case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_profile_files_need_a_verified_run_once_a_policy_has_run_under_them() {
+        for case in all_cases().into_iter().filter(|case| case.kind == ProfileKind::Other) {
+            let (runnable_locally, ready_by) = classify(case);
+            assert_eq!(runnable_locally, case.attempts > 0, "{case:?}");
+            if case.names_match() && case.attempts > 0 && case.verified == 0 {
+                assert_eq!(ready_by, None, "a failed run must not count: {case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_verified_run_takes_precedence_over_a_names_match() {
+        for case in all_cases().into_iter().filter(|case| case.names_match() && case.verified > 0)
+        {
+            assert_eq!(classify(case).1, Some("verified_run"), "{case:?}");
+        }
+    }
+
+    /// Pins current behaviour: a default profile named like a deployed
+    /// environment is treated as deployed, so its files become ready on a
+    /// key-name match without any run. This contradicts "a default-profile file
+    /// is ready only through a verified run"; it is reported, not fixed here.
+    #[test]
+    fn default_profile_named_like_a_deployment_is_ready_by_names_today() {
+        for default in ["prod", "staging"] {
+            assert!(!profile_runnable_locally(default, default, 0), "{default}");
+            assert!(!profile_runnable_locally(default, default, 4), "{default}");
+            let file = FleetEnvFile {
+                rel_path: ".env".to_owned(),
+                target_profile: default.to_owned(),
+                target_profile_missing: false,
+                target_profile_verified_runs: 0,
+                runnable_locally: profile_runnable_locally(default, default, 0),
+                world_or_group_readable_mode: None,
+                missing_keys_in_profile: Some(0),
+                is_non_dotenv: false,
+                template_like: false,
+                ready_by: None,
+            };
+            assert_eq!(file_ready_by(&file).map(ReadyBy::as_str), Some("names_match"), "{default}");
+        }
     }
 }

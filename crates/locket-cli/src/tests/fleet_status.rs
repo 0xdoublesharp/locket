@@ -467,3 +467,156 @@ fn fleet_template_file_with_missing_profile_prints_ignore_line() -> TestResult {
     );
     Ok(())
 }
+
+/// Env files on disk for one state-order project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnDisk {
+    None,
+    /// `.env.staging` whose names all exist in `staging`: ready by names.
+    Ready,
+    /// `.env` with a name the default profile lacks: not ready.
+    NotReady,
+}
+
+/// Policies in `locket.toml` for one state-order project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policies {
+    None,
+    Approved,
+    PendingOnly,
+    ApprovedAndPending,
+}
+
+impl Policies {
+    const fn approved(self) -> bool {
+        matches!(self, Self::Approved | Self::ApprovedAndPending)
+    }
+
+    const fn pending(self) -> bool {
+        matches!(self, Self::PendingOnly | Self::ApprovedAndPending)
+    }
+
+    const fn total(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Approved | Self::PendingOnly => 1,
+            Self::ApprovedAndPending => 2,
+        }
+    }
+}
+
+/// The documented state order: broken profiles, then pending approval, then
+/// archived (no files), then needs policy, then staged or ready to archive.
+fn expected_fleet_state(broken: bool, policies: Policies, on_disk: OnDisk) -> &'static str {
+    if broken {
+        "broken_profiles"
+    } else if policies.pending() {
+        "pending_approval"
+    } else if on_disk == OnDisk::None {
+        "archived"
+    } else if policies.total() == 0 {
+        "needs_policy"
+    } else if on_disk == OnDisk::NotReady {
+        "staged"
+    } else {
+        "ready_to_archive"
+    }
+}
+
+#[test]
+fn fleet_state_order_holds_for_every_combination_of_conditions() -> TestResult {
+    let fleet = Fleet::new()?;
+    let mut cases = Vec::new();
+    for broken in [false, true] {
+        for policies in [
+            Policies::None,
+            Policies::Approved,
+            Policies::PendingOnly,
+            Policies::ApprovedAndPending,
+        ] {
+            for on_disk in [OnDisk::None, OnDisk::Ready, OnDisk::NotReady] {
+                cases.push((broken, policies, on_disk));
+            }
+        }
+    }
+    assert_eq!(cases.len(), 24);
+
+    for (index, &(broken, policies, on_disk)) in cases.iter().enumerate() {
+        let name = format!("order-{index:02}");
+        let ctx = fleet.project(&name)?;
+        if policies.approved() {
+            cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+        }
+        match on_disk {
+            OnDisk::None => {}
+            OnDisk::Ready => {
+                cli(&ctx, &["profile", "create", "staging"])?;
+                fs::write(ctx.cwd.join(".env.staging"), "STAGE_KEY=value\n")?;
+                cli(&ctx, &["import", ".env.staging", "--profile", "staging", "--keep"])?;
+            }
+            OnDisk::NotReady => {
+                fs::write(ctx.cwd.join(".env"), "NOT_IN_VAULT=value\n")?;
+            }
+        }
+        if policies.pending() {
+            // A new table name: a duplicate `[commands.dev]` would make the
+            // TOML unparseable and hide every policy instead.
+            let toml = ctx.cwd.join("locket.toml");
+            let existing = fs::read_to_string(&toml)?;
+            fs::write(
+                &toml,
+                format!("{existing}\n[commands.pending_check]\nargv = [\"/usr/bin/true\"]\n"),
+            )?;
+        }
+        if broken {
+            // Last, so no setup command trips over the keyless profile.
+            let project_id = crate::require_project(&ctx)?.config.project_id;
+            let store = crate::open_store(&ctx)?;
+            store.insert_profile_if_absent(
+                &format!("lk_prof_orphan_order_{index:02}"),
+                project_id.as_str(),
+                "orphan",
+                false,
+                1,
+            )?;
+        }
+    }
+
+    let fleet_json = fleet.json(&[])?;
+    let mut expected_counts = std::collections::BTreeMap::<&str, usize>::new();
+    for (index, &(broken, policies, on_disk)) in cases.iter().enumerate() {
+        let name = format!("order-{index:02}");
+        let row = project_row(&fleet_json, &name)?;
+        let expected = expected_fleet_state(broken, policies, on_disk);
+        *expected_counts.entry(expected).or_default() += 1;
+        assert_eq!(
+            row["state"], expected,
+            "broken={broken} policies={policies:?} on_disk={on_disk:?}: {row}"
+        );
+        // Guard against a vacuous setup: each condition must show in the row.
+        assert_eq!(row["policies_total"], policies.total(), "{row}");
+        let pending = row["pending_policies"].as_array().ok_or("pending_policies")?;
+        assert_eq!(!pending.is_empty(), policies.pending(), "{row}");
+        let files = row["env_files_on_disk"].as_array().ok_or("env_files_on_disk")?;
+        assert_eq!(files.is_empty(), on_disk == OnDisk::None, "{row}");
+        if on_disk != OnDisk::None {
+            let ready = files.iter().all(|file| file["ready"] == true);
+            assert_eq!(ready, on_disk == OnDisk::Ready, "{row}");
+        }
+        let broken_profiles = row["broken_profiles"].as_array().ok_or("broken_profiles")?;
+        assert_eq!(!broken_profiles.is_empty(), broken, "{row}");
+    }
+    for state in [
+        "archived",
+        "ready_to_archive",
+        "staged",
+        "pending_approval",
+        "broken_profiles",
+        "needs_policy",
+    ] {
+        let expected = expected_counts.get(state).copied().unwrap_or(0);
+        assert!(expected > 0, "the table never reaches {state}");
+        assert_eq!(fleet_json["summary"][state], expected, "{state}: {}", fleet_json["summary"]);
+    }
+    Ok(())
+}
