@@ -831,6 +831,7 @@ fn try_import_via_unlocked_agent(
         .map(|name| name.trim_end().to_owned());
     let source = source_arg_to_str(options.source);
     let verify_skipped = matches!(options.archive, Some(ArchivePolicy::VerifySkipped));
+    let verify_written = options.archive.is_some();
     let request = locket_agent::ImportDotenvRequest {
         scope: locket_agent::MutationScope {
             store_path: context.store_path.clone(),
@@ -854,6 +855,7 @@ fn try_import_via_unlocked_agent(
         exclude: exclude.into_iter().collect(),
         source: Some(source.to_owned()),
         verify_skipped,
+        verify_written,
     };
     let response: locket_agent::ImportDotenvResponse = crate::commands::exec::run::agent_invoke(
         context,
@@ -875,7 +877,9 @@ fn try_import_via_unlocked_agent(
     let skipped_names: BTreeSet<String> = response.skipped_names.into_iter().collect();
     let verified_matching_names: BTreeSet<String> =
         response.verified_matching_names.into_iter().collect();
-    let mismatched_names: BTreeSet<String> = response.mismatched_names.into_iter().collect();
+    let unserved_names: BTreeSet<String> = response.unserved_names.into_iter().collect();
+    let mut mismatched_names: BTreeSet<String> = response.mismatched_names.into_iter().collect();
+    mismatched_names.extend(unserved_names.iter().cloned());
     let filtered_out_names: BTreeSet<String> = response.filtered_out_names.into_iter().collect();
     let mut env_names = BTreeSet::new();
     env_names.extend(imported_names.iter().cloned());
@@ -923,6 +927,7 @@ fn try_import_via_unlocked_agent(
         verified_matching: verified_matching_names.len(),
         verified_matching_names,
         mismatched_names,
+        unserved_names,
         linked_names: BTreeSet::new(),
         promoted_names: BTreeSet::new(),
         filtered_out_names,
@@ -1026,16 +1031,15 @@ fn finalize_archive_action(
         if let Some((name, limit)) = verify_policy {
             let verification = ArchiveVerification { context, store, name, limit };
             report.verify_policy = Some(name.to_owned());
-            report.verify_policy_status =
-                Some(match verification.preview(root, target) {
-                    Ok(()) => "would-run",
-                    Err(error) => {
-                        report.verify_policy_blocked_reason =
-                            Some(classify_verify_policy_blocked_reason(&error));
-                        report.block_archive(&error);
-                        "blocked"
-                    }
-                });
+            report.verify_policy_status = Some(match verification.preview(root, target) {
+                Ok(()) => "would-run",
+                Err(error) => {
+                    report.verify_policy_blocked_reason =
+                        Some(classify_verify_policy_blocked_reason(&error));
+                    report.block_archive(&error);
+                    "blocked"
+                }
+            });
         }
         if report.archive_blocked_reason.is_none() {
             report.delete_env = "would-archive";
@@ -1462,12 +1466,10 @@ impl ArchiveVerification<'_> {
         target: &WriteTarget,
     ) -> Result<(), CliError> {
         match self.policy_profile(root, &target.project.id) {
-            Ok(profile) if profile.id != target.profile.id => {
-                Err(metadata_invalid_error(format!(
-                    "--verify-policy {} runs under profile '{}', not the import's target profile '{}'; verify with a policy that runs under '{}'",
-                    self.name, profile.name, target.profile.name, target.profile.name
-                )))
-            }
+            Ok(profile) if profile.id != target.profile.id => Err(metadata_invalid_error(format!(
+                "--verify-policy {} runs under profile '{}', not the import's target profile '{}'; verify with a policy that runs under '{}'",
+                self.name, profile.name, target.profile.name, target.profile.name
+            ))),
             // Other failures are reported where the policy is previewed or run.
             _ => Ok(()),
         }
@@ -1639,6 +1641,11 @@ struct ImportReport {
     verified_matching_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     mismatched_names: BTreeSet<String>,
+    /// Imported or overwritten names whose value runtime would not serve: a
+    /// higher-precedence source shadows it, or the row has expired. They are
+    /// also in `mismatched_names`.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    unserved_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     linked_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -1698,6 +1705,13 @@ impl ImportReport {
         }
         if self.env_names.is_empty() {
             return Some("no keys to import".to_owned());
+        }
+        // Every name must resolve at runtime to the file's value, written or not.
+        if !self.unserved_names.is_empty() {
+            return Some(format!(
+                "imported keys would not resolve to the file's values at runtime (a higher-precedence source shadows them, or they have expired): {}",
+                self.unserved_names.iter().map(String::as_str).collect::<Vec<_>>().join(", "),
+            ));
         }
         if self.skipped == 0 {
             return None;
@@ -1769,12 +1783,14 @@ fn run_import(
         let mut plan = planner.plan(store, &values)?;
         let verify_skipped = matches!(options.archive, Some(ArchivePolicy::VerifySkipped))
             && filtered_out_names.is_empty();
+        let verify_written = options.archive.is_some() && filtered_out_names.is_empty();
         let counts = planner.summarize(
             context,
             store,
             &values,
             &plan.actions,
             verify_skipped,
+            verify_written,
             agent_vault,
         )?;
         planner.collect_passive_duplicate_matches(context, store, &values, &mut plan)?;
@@ -1813,6 +1829,7 @@ fn run_import(
         verified_matching: counts.verified_matching.len(),
         verified_matching_names: counts.verified_matching,
         mismatched_names: counts.mismatched,
+        unserved_names: counts.unserved,
         linked_names: counts.linked,
         promoted_names: counts.promoted,
         filtered_out_names,
@@ -1855,6 +1872,8 @@ struct ImportNames {
     skipped: BTreeSet<String>,
     verified_matching: BTreeSet<String>,
     mismatched: BTreeSet<String>,
+    /// Written names runtime would not serve as written (also in `mismatched`).
+    unserved: BTreeSet<String>,
     linked: BTreeSet<String>,
     promoted: BTreeSet<String>,
 }
@@ -2057,6 +2076,13 @@ impl<'a> ImportPlanner<'a> {
         }))
     }
 
+    /// Names each action and, for an archive, checks what runtime will serve:
+    /// with `verify_skipped`, each skipped name's effective value; with
+    /// `verify_written`, each written name's value after the write, which a
+    /// higher-precedence source may shadow and an expiry kept by a rotation
+    /// may refuse. It reads the pre-write snapshot, so a dry run and the real
+    /// import reach the same verdict.
+    #[allow(clippy::too_many_arguments)]
     fn summarize(
         &self,
         context: &RuntimeContext,
@@ -2064,59 +2090,39 @@ impl<'a> ImportPlanner<'a> {
         values: &[(String, Zeroizing<String>)],
         actions: &[ImportAction],
         verify_skipped: bool,
+        verify_written: bool,
         agent_vault: Option<AgentVaultState>,
     ) -> Result<ImportNames, CliError> {
         let mut names = ImportNames::default();
-        let mut consumer_unlock_verified = None;
-        let mut checked_shared_projects = BTreeSet::new();
+        let mut check = EffectiveValueCheck {
+            context,
+            consumer: &self.target.profile,
+            agent_vault,
+            unlock_verified: None,
+            checked_shared_projects: BTreeSet::new(),
+        };
         for ((name, value), action) in values.iter().zip(actions) {
             match action {
-                ImportAction::Import => &mut names.imported,
-                ImportAction::Overwrite(_) => &mut names.overwritten,
+                ImportAction::Import | ImportAction::Overwrite(_) => {
+                    if verify_written
+                        && !self.written_value_served(store, &mut check, name, value, action)?
+                    {
+                        names.mismatched.insert(name.clone());
+                        names.unserved.insert(name.clone());
+                    }
+                    if matches!(action, ImportAction::Import) {
+                        &mut names.imported
+                    } else {
+                        &mut names.overwritten
+                    }
+                }
                 ImportAction::Skip => {
                     if verify_skipped {
-                        let consumer = &self.target.profile;
-                        let unlock_verified = if let Some(verified) = consumer_unlock_verified {
-                            verified
-                        } else {
-                            let state = match agent_vault {
-                                Some(state) => state,
-                                None => probe_current_agent_vault(
-                                    context,
-                                    &consumer.project_id,
-                                    IMPORT_ACTION,
-                                )?,
-                            };
-                            let verified = verify_import_vault_unlock(state)?;
-                            consumer_unlock_verified = Some(verified);
-                            verified
-                        };
                         let secret_name = SecretName::new(name.as_str())
                             .map_err(|_| invalid_secret_name_error("invalid key in import plan"))?;
                         let secret =
-                            resolve_active_secret_in_profile(store, consumer, &secret_name)?;
-                        if secret.project_id != consumer.project_id
-                            && checked_shared_projects.insert(secret.project_id.clone())
-                        {
-                            require_linked_secret_access(
-                                context,
-                                store,
-                                consumer,
-                                &secret,
-                                unlock_verified,
-                            )
-                            .map_err(import_verification_key_error)?;
-                        }
-                        let vault_value = decrypt_secret_version(
-                            context,
-                            store,
-                            &secret.project_id,
-                            &secret.profile_id,
-                            &secret,
-                            secret.current_version,
-                        )
-                        .map_err(import_verification_key_error)?;
-                        if equal_value_bytes(value.as_bytes(), vault_value.as_bytes()) {
+                            resolve_active_secret_in_profile(store, check.consumer, &secret_name)?;
+                        if check.matches(store, &secret, value)? {
                             names.verified_matching.insert(name.clone());
                         } else {
                             names.mismatched.insert(name.clone());
@@ -2130,6 +2136,89 @@ impl<'a> ImportPlanner<'a> {
             .insert(name.clone());
         }
         Ok(names)
+    }
+
+    /// Whether runtime will serve `value` for a name this import writes: a
+    /// higher-precedence source or link must hold the same unexpired value,
+    /// and otherwise the written row must not carry a past expiry.
+    fn written_value_served(
+        &self,
+        store: &Store,
+        check: &mut EffectiveValueCheck<'_>,
+        name: &str,
+        value: &str,
+        action: &ImportAction,
+    ) -> Result<bool, CliError> {
+        let project_id = &self.target.project.id;
+        let profile_id = &self.target.profile.id;
+        if let Some(shadow) = store.shadowing_secret(project_id, profile_id, name, self.source)? {
+            return check.matches(store, &shadow.secret, value);
+        }
+        match action {
+            ImportAction::Overwrite(secret) => {
+                Ok(!crate::commands::secrets::expiry::secret_has_expired(store, &secret.id)?)
+            }
+            _ => Ok(true),
+        }
+    }
+}
+
+/// Compares import values with the vault for an archive, metadata only.
+struct EffectiveValueCheck<'a> {
+    context: &'a RuntimeContext,
+    consumer: &'a ProfileRecord,
+    agent_vault: Option<AgentVaultState>,
+    unlock_verified: Option<bool>,
+    checked_shared_projects: BTreeSet<String>,
+}
+
+impl EffectiveValueCheck<'_> {
+    /// Whether `secret`, as runtime would serve it, holds exactly `value`. An
+    /// expired secret never matches: `locket run` refuses it.
+    fn matches(
+        &mut self,
+        store: &Store,
+        secret: &SecretRecord,
+        value: &str,
+    ) -> Result<bool, CliError> {
+        let unlock_verified = if let Some(verified) = self.unlock_verified {
+            verified
+        } else {
+            let state = match self.agent_vault {
+                Some(state) => state,
+                None => probe_current_agent_vault(
+                    self.context,
+                    &self.consumer.project_id,
+                    IMPORT_ACTION,
+                )?,
+            };
+            *self.unlock_verified.insert(verify_import_vault_unlock(state)?)
+        };
+        if secret.project_id != self.consumer.project_id
+            && self.checked_shared_projects.insert(secret.project_id.clone())
+        {
+            require_linked_secret_access(
+                self.context,
+                store,
+                self.consumer,
+                secret,
+                unlock_verified,
+            )
+            .map_err(import_verification_key_error)?;
+        }
+        if crate::commands::secrets::expiry::secret_has_expired(store, &secret.id)? {
+            return Ok(false);
+        }
+        let vault_value = decrypt_secret_version(
+            self.context,
+            store,
+            &secret.project_id,
+            &secret.profile_id,
+            secret,
+            secret.current_version,
+        )
+        .map_err(import_verification_key_error)?;
+        Ok(equal_value_bytes(value.as_bytes(), vault_value.as_bytes()))
     }
 }
 

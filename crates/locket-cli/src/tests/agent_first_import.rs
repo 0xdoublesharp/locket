@@ -772,3 +772,89 @@ fn import_layers_into_a_higher_source_and_skips_a_shadowed_or_existing_one()
     }
     Ok(())
 }
+
+/// Stores `value` for `name` in `dev` under `source`.
+fn set_dev_value(
+    fixture: &Fixture,
+    name: &str,
+    source: crate::SecretSourceArg,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    crate::set_secret_value(
+        &fixture.local,
+        &test_secret_write_args_for_source(name, source),
+        value,
+        "manual",
+        1000,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn an_overwrite_archive_is_blocked_when_a_higher_source_shadows_the_written_value()
+-> Result<(), Box<dyn std::error::Error>> {
+    for through_agent in [false, true] {
+        let fixture = fixture()?;
+        set_dev_value(&fixture, "TOKEN", crate::SecretSourceArg::MachineLocal, "shadow-live")?;
+        let source = fixture.project.path().join(".env");
+        fs::write(&source, "TOKEN=shadow-written\nOTHER=shadow-other\n")?;
+        with_route(&fixture, through_agent, |context| {
+            for extra in [&["--dry-run"][..], &[][..]] {
+                let args = [
+                    &["import", ".env", "--overwrite", "--archive", "backups", "--json"][..],
+                    extra,
+                ]
+                .concat();
+                let report = run_json(context, &args)?;
+                assert_eq!(report["delete_env"], "kept", "{report}");
+                assert_eq!(report["mismatched_names"], serde_json::json!(["TOKEN"]), "{report}");
+                let reason = report["archive_blocked_reason"].as_str().unwrap_or_default();
+                assert!(reason.contains("TOKEN") && !reason.contains("OTHER"), "{report}");
+                assert!(!report.to_string().contains("shadow-"), "{report}");
+            }
+            Ok(())
+        })?;
+        assert!(source.is_file());
+        assert_eq!(archived_files(&fixture.project.path().join("backups"))?, 0);
+        // The overwrite still wrote the import source.
+        assert!(dev_has_source_row(&fixture, "TOKEN", "user-local")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_expired_effective_secret_never_matches_for_an_archive()
+-> Result<(), Box<dyn std::error::Error>> {
+    for through_agent in [false, true] {
+        let fixture = fixture()?;
+        set_dev_value(&fixture, "TOKEN", crate::SecretSourceArg::UserLocal, "expired-value")?;
+        {
+            let store = crate::open_store(&fixture.local)?;
+            let project_id = crate::require_project(&fixture.local)?.config.project_id;
+            let dev = store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("dev")?;
+            let secret = store
+                .get_active_secret(project_id.as_str(), &dev.id, "TOKEN", "user-local")?
+                .ok_or("secret")?;
+            let policy =
+                locket_store::SecretExpiryPolicy { expires_at: Some(1), rotate_after_days: None };
+            assert!(store.set_secret_expiry_policy(&secret.id, policy, 2)?);
+        }
+        let source = fixture.project.path().join(".env");
+        fs::write(&source, "TOKEN=expired-value\n")?;
+        with_route(&fixture, through_agent, |context| {
+            let skipped = ["import", ".env", "--archive", "backups", "--archive-if-matching"];
+            let report = run_json(context, &[&skipped[..], &["--json"][..]].concat())?;
+            assert_eq!(report["delete_env"], "kept", "{report}");
+            assert_eq!(report["mismatched_names"], serde_json::json!(["TOKEN"]), "{report}");
+            // Overwriting keeps the expiry, so runtime would still refuse it.
+            let overwrite = ["import", ".env", "--overwrite", "--archive", "backups", "--json"];
+            let report = run_json(context, &overwrite)?;
+            assert_eq!(report["delete_env"], "kept", "{report}");
+            assert_eq!(report["mismatched_names"], serde_json::json!(["TOKEN"]), "{report}");
+            Ok(())
+        })?;
+        assert!(source.is_file());
+        assert_eq!(archived_files(&fixture.project.path().join("backups"))?, 0);
+    }
+    Ok(())
+}

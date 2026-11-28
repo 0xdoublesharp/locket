@@ -93,6 +93,7 @@ impl Fixture {
             exclude: Vec::new(),
             source: None,
             verify_skipped: false,
+            verify_written: false,
         }
     }
     fn policy(&self) -> ApplyPolicyRequest {
@@ -2218,6 +2219,7 @@ async fn explicit_profile_import_verify_skipped_and_orphan_profile_repair_work_i
         exclude: vec!["SKIP_ME".into()],
         source: Some("user-local".into()),
         verify_skipped: false,
+        verify_written: false,
     };
     let first = success(
         handle_import_dotenv(&envelope(AgentMethod::ImportDotenv, &req), &state, NOW).await,

@@ -112,6 +112,12 @@ pub struct ImportDotenvRequest {
     /// return metadata-only matching/mismatched key names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_skipped: bool,
+    /// When `true` (an archiving import), check before each write that runtime
+    /// will serve the written value: a higher-precedence source holding
+    /// another value, or an expiry the rotation keeps, lists the name in
+    /// `unserved_names`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_written: bool,
 }
 
 /// Request to record that the CLI archived an imported dotenv source.
@@ -317,6 +323,10 @@ pub struct ImportDotenvResponse {
     /// Metadata-only list of skipped secret names that differ from vault values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mismatched_names: Vec<String>,
+    /// Metadata-only list of written names runtime would not serve as written
+    /// (`verify_written`): shadowed by another value, or expired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unserved_names: Vec<String>,
     /// Metadata-only list of secret names filtered out by `only`/`exclude`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filtered_out_names: Vec<String>,
@@ -901,6 +911,7 @@ fn import_dotenv_in_store(
     document.entries = active_entries;
     // Like the local path, verify skipped values only when the whole file is in scope.
     let verify_skipped = request.verify_skipped && filtered_out_names.is_empty();
+    let verify_written = request.verify_written && filtered_out_names.is_empty();
     let verify = SkipVerification { request, master, shared_ctx, timestamp };
     let shared_fp = shared_ctx.and_then(|(cache, identity)| {
         crate::shared_links::shared_fingerprint_key_from_cache(
@@ -922,6 +933,7 @@ fn import_dotenv_in_store(
         skipped_linked_names: Vec::new(),
         verified_matching_names: Vec::new(),
         mismatched_names: Vec::new(),
+        unserved_names: Vec::new(),
         filtered_out_names,
         duplicate_matches: Vec::new(),
         diagnostics: document
@@ -976,13 +988,25 @@ fn import_dotenv_in_store(
                             verify.check(&store, &entry.key, &entry.value, &mut result)?;
                         }
                     }
-                    ImportEntryAction::Write { rotate: true } => {
-                        result.overwritten += 1;
-                        result.overwritten_names.push(entry.key.clone());
-                    }
-                    ImportEntryAction::Write { rotate: false } => {
-                        result.imported += 1;
-                        result.imported_names.push(entry.key.clone());
+                    ImportEntryAction::Write { rotate } => {
+                        if verify_written
+                            && !verify.served(
+                                &store,
+                                source_name,
+                                &entry.key,
+                                &entry.value,
+                                rotate,
+                            )?
+                        {
+                            result.unserved_names.push(entry.key.clone());
+                        }
+                        if rotate {
+                            result.overwritten += 1;
+                            result.overwritten_names.push(entry.key.clone());
+                        } else {
+                            result.imported += 1;
+                            result.imported_names.push(entry.key.clone());
+                        }
                     }
                 }
             }
@@ -1226,6 +1250,10 @@ fn import_dotenv_in_store(
                 }
                 continue;
             };
+            // Judge the write against the pre-write rows, as the dry run does.
+            if verify_written && !verify.served(store, source_name, &entry.key, &value, rotate)? {
+                result.unserved_names.push(entry.key.clone());
+            }
             let operation = SetSecretOperation {
                 project_id: &request.scope.project_id,
                 profile_id: &request.scope.profile_id,
@@ -1315,17 +1343,68 @@ impl SkipVerification<'_> {
         let profile_id = &self.request.scope.profile_id;
         // Compare with the value runtime serves, never the import source's row:
         // a higher-precedence source may shadow it.
-        let decrypted = match store.resolve_effective_secret(project_id, profile_id, name)? {
-            None => return Ok(()),
-            Some(effective) if effective.linked => self.decrypt_linked(store, &effective.secret)?,
-            Some(effective) => self.decrypt_local(store, &effective.secret)?,
+        let Some(effective) = store.resolve_effective_secret(project_id, profile_id, name)? else {
+            return Ok(());
         };
-        if constant_time_equal(candidate.as_bytes(), decrypted.as_bytes()) {
+        if self.matches(store, &effective, candidate)? {
             result.verified_matching_names.push(name.to_owned());
         } else {
             result.mismatched_names.push(name.to_owned());
         }
         Ok(())
+    }
+
+    /// Whether runtime will serve `candidate` once it is written to `source`:
+    /// a higher-precedence source or link must hold the same unexpired value,
+    /// and otherwise a rotated row must not carry a past expiry. The CLI's
+    /// local import applies the same rule.
+    fn served(
+        &self,
+        store: &Store,
+        source: &str,
+        name: &str,
+        candidate: &str,
+        rotate: bool,
+    ) -> Result<bool, MutationError> {
+        let project_id = &self.request.scope.project_id;
+        let profile_id = &self.request.scope.profile_id;
+        if let Some(shadow) = store.shadowing_secret(project_id, profile_id, name, source)? {
+            return self.matches(store, &shadow, candidate);
+        }
+        if rotate
+            && let Some(existing) =
+                store.get_secret_by_source(project_id, profile_id, name, source)?
+        {
+            return Ok(!super::secrets::secret_has_expired(
+                store,
+                &existing.id,
+                i128::from(self.timestamp),
+            )?);
+        }
+        Ok(true)
+    }
+
+    /// Whether `effective` holds exactly `candidate`. An expired secret never
+    /// matches: runtime refuses it.
+    fn matches(
+        &self,
+        store: &Store,
+        effective: &locket_store::EffectiveSecret,
+        candidate: &str,
+    ) -> Result<bool, MutationError> {
+        let decrypted = if effective.linked {
+            self.decrypt_linked(store, &effective.secret)?
+        } else {
+            self.decrypt_local(store, &effective.secret)?
+        };
+        if super::secrets::secret_has_expired(
+            store,
+            &effective.secret.id,
+            i128::from(self.timestamp),
+        )? {
+            return Ok(false);
+        }
+        Ok(constant_time_equal(candidate.as_bytes(), decrypted.as_bytes()))
     }
 
     fn decrypt_local(

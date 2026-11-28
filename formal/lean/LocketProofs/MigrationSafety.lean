@@ -355,8 +355,11 @@ moves the dotenv source into the archive directory, and when a dry run reports
 
 * the destination check (`checkArchiveDestination` above: `validate_archive_directory` and
   `require_archive_git_ignore`, which the live path also runs inside `archive_env_source`);
-* the value check, `ImportReport::archive_blocker` (`archiveBlocker`): every key was imported,
-  and with `--archive-if-matching` every skipped key was compared with the vault and matched;
+* the value check, `ImportReport::archive_blocker` (`archiveBlocker`): every key resolves at
+  runtime to the file's value. A written key must not be shadowed by a higher-precedence source
+  holding another value, nor carry an expiry its rotation kept (`unserved_names`, under any
+  archive policy); with `--archive-if-matching` every skipped key's effective value was compared
+  with the file and matched. An expired effective value never matches;
 * the verification policy, when `--verify-policy` is given. The dry run only previews it
   (exists, approved, vault unlocked); the live run must also pass (`verifyPolicyAllowsArchive`).
 
@@ -365,12 +368,14 @@ The value check never reads it, so a value mismatch blocks the move with or with
 The flag is copied into the `ENV_ARCHIVE` record, which is written best-effort after a
 successful move. The planned `locket archive --fleet` runs this per-file import path.
 
-`KeyOutcome` makes every mismatched or verified-matching name a skipped name. Both import
-paths fill the report that way: the local path records the comparison only inside its
-`ImportAction::Skip` branch, and the agent's `verify_skipped_value`
-(`crates/locket-agent/src/handlers/mutations.rs`) runs only after the name is pushed to
-`skipped_names`. `archive_blocker` relies on this, since it returns early when nothing was
-skipped.
+`KeyOutcome` splits the comparison by action. A written name that runtime would not serve
+as written is `writtenMismatched`; both import paths judge it from the pre-write rows (the
+local planner's `written_value_served`, the agent's `SkipVerification::served`), so a dry run
+and the real import agree. Every other mismatched or verified-matching name is a skipped name:
+the local path records that comparison only inside its `ImportAction::Skip` branch, and the
+agent's `SkipVerification::check` (`crates/locket-agent/src/handlers/mutations.rs`) runs only
+after the name is pushed to `skipped_names`. `archive_blocker` checks written mismatches first
+and then relies on this, since it returns early when nothing was skipped.
 -/
 
 /-- `--archive` alone, or with `--archive-if-matching`. Mirrors `ArchivePolicy`. -/
@@ -381,8 +386,11 @@ inductive ImportArchivePolicy where
 
 /-- Result of importing one key of the dotenv file. -/
 inductive KeyOutcome where
-  /-- Imported, overwritten, linked, or promoted: the vault now holds the file's value. -/
+  /-- Imported, overwritten, linked, or promoted: runtime now serves the file's value. -/
   | written
+  /-- Written, but runtime would serve another value (a higher-precedence source shadows it)
+  or refuse it as expired (`unserved_names`). -/
+  | writtenMismatched
   /-- Skipped as a duplicate; its value matched the vault. -/
   | skippedMatching
   /-- Skipped as a duplicate; its value differs from the vault (`mismatched_names`). -/
@@ -395,7 +403,7 @@ inductive KeyOutcome where
 
 def KeyOutcome.isSkipped : KeyOutcome → Bool
   | .skippedMatching | .skippedMismatched | .skippedUnverified => true
-  | .written | .filtered => false
+  | .written | .writtenMismatched | .filtered => false
 
 inductive ArchiveBlock where
   | filteredKeys | noKeys | skippedKeys | valuesDiffer | valuesUnverified
@@ -412,6 +420,7 @@ def archiveBlocker (policy : ImportArchivePolicy) (keys : List KeyOutcome) :
     Option ArchiveBlock :=
   if outcomeCount .filtered keys > 0 then some .filteredKeys
   else if keys.isEmpty then some .noKeys
+  else if outcomeCount .writtenMismatched keys > 0 then some .valuesDiffer
   else if skippedCount keys == 0 then none
   else
     match policy with
@@ -457,9 +466,15 @@ theorem archiveBlocker_none_sound (policy : ImportArchivePolicy) (keys : List Ke
   by_cases empty : keys.isEmpty = true
   · simp [filtered, empty] at clear
   have nonempty : keys ≠ [] := by simpa using empty
+  by_cases unserved : outcomeCount .writtenMismatched keys > 0
+  · simp [filtered, empty, unserved] at clear
+  have noUnserved := count_zero (Nat.eq_zero_of_not_pos unserved)
   have notSkippedWritten : ∀ key ∈ keys, key.isSkipped = false → key = .written := by
     intro key mem notSkipped
-    cases key <;> simp_all [KeyOutcome.isSkipped]
+    cases key with
+    | writtenMismatched => exact absurd mem noUnserved
+    | filtered => exact absurd mem noFiltered
+    | _ => simp_all [KeyOutcome.isSkipped]
   by_cases noSkipped : skippedCount keys = 0
   · have allWritten : ∀ key ∈ keys, key = .written := by
       intro key mem
@@ -468,10 +483,10 @@ theorem archiveBlocker_none_sound (policy : ImportArchivePolicy) (keys : List Ke
       simpa using this
     exact ⟨nonempty, fun key mem => Or.inl (allWritten key mem), fun _ => allWritten⟩
   · cases policy with
-    | completeImport => simp [filtered, empty, noSkipped] at clear
+    | completeImport => simp [filtered, empty, unserved, noSkipped] at clear
     | verifySkipped =>
       by_cases differ : outcomeCount .skippedMismatched keys > 0
-      · simp [filtered, empty, noSkipped, differ] at clear
+      · simp [filtered, empty, unserved, noSkipped, differ] at clear
       by_cases unverified : outcomeCount .skippedMatching keys = skippedCount keys
       · have noMismatch := count_zero (Nat.eq_zero_of_not_pos differ)
         have noUnverified : KeyOutcome.skippedUnverified ∉ keys :=
@@ -480,17 +495,26 @@ theorem archiveBlocker_none_sound (policy : ImportArchivePolicy) (keys : List Ke
         intro key mem
         cases key with
         | written => exact Or.inl rfl
+        | writtenMismatched => exact absurd mem noUnserved
         | skippedMatching => exact Or.inr rfl
         | skippedMismatched => exact absurd mem noMismatch
         | skippedUnverified => exact absurd mem noUnverified
         | filtered => exact absurd mem noFiltered
-      · simp [filtered, empty, noSkipped, differ, unverified] at clear
+      · simp [filtered, empty, unserved, noSkipped, differ, unverified] at clear
 
 theorem value_mismatch_blocks (policy : ImportArchivePolicy) (keys : List KeyOutcome)
     (mismatch : KeyOutcome.skippedMismatched ∈ keys) : archiveBlocker policy keys ≠ none := by
   intro clear
   have ⟨_, allMatch, _⟩ := archiveBlocker_none_sound policy keys clear
   rcases allMatch _ mismatch with h | h <;> cases h
+
+/-- A written value runtime would not serve blocks the archive under either policy, so
+`--overwrite --archive` never drops a file whose value a higher source shadows. -/
+theorem unserved_write_blocks (policy : ImportArchivePolicy) (keys : List KeyOutcome)
+    (unserved : KeyOutcome.writtenMismatched ∈ keys) : archiveBlocker policy keys ≠ none := by
+  intro clear
+  have ⟨_, allMatch, _⟩ := archiveBlocker_none_sound policy keys clear
+  rcases allMatch _ unserved with h | h <;> cases h
 
 /-- One archive request: the observations the gate reads plus the recorded flag. -/
 structure ArchiveRequest where

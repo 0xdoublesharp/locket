@@ -509,7 +509,9 @@ impl Store {
             {
                 Some(EffectiveSecret { secret: link.target_secret, linked: true })
             }
-            (None, Some(link)) => Some(EffectiveSecret { secret: link.target_secret, linked: true }),
+            (None, Some(link)) => {
+                Some(EffectiveSecret { secret: link.target_secret, linked: true })
+            }
             (local, _) => local.map(|secret| EffectiveSecret { secret, linked: false }),
         })
     }
