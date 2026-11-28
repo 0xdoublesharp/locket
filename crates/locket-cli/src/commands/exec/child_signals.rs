@@ -709,7 +709,7 @@ mod tests {
         // always forwarded so `kill <locket-pid>` can stop the run.
         let state = watch_state(false);
         state.receive(ChildSignal::Interrupt);
-        assert!(pending(&state).is_empty());
+        assert_eq!(pending(&state), Vec::<ChildSignal>::new());
         assert!(state.interrupted.load(Ordering::SeqCst));
         assert!(interrupted_at(&state).is_some());
         state.receive(ChildSignal::Terminate);
@@ -742,10 +742,13 @@ mod tests {
         let watch = watch(&state);
         watch.finish();
         reap(child);
-        let slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(slot.finished);
-        assert!(slot.target.is_none());
-        assert!(slot.pending.is_empty());
+        let (finished, target_cleared, pending) = {
+            let slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            (slot.finished, slot.target.is_none(), slot.pending.clone())
+        };
+        assert!(finished);
+        assert!(target_cleared);
+        assert_eq!(pending, Vec::<ChildSignal>::new());
         Ok(())
     }
 
@@ -774,7 +777,7 @@ mod tests {
         let watch = watch(&state);
         watch.attach(target(&child));
         state.receive(ChildSignal::Interrupt);
-        assert!(pending(&state).is_empty());
+        assert_eq!(pending(&state), Vec::<ChildSignal>::new());
         let status = wait_for_exit(&mut child, Duration::from_secs(10))?;
         assert_eq!(status.signal(), Some(2), "{status}");
         watch.finish();

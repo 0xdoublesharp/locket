@@ -91,7 +91,7 @@ fn classify_child_end_matches_lean_vector() -> Result<(), String> {
 #[test]
 fn ready_after_matches_lean_values() {
     let [none, timeout, verify_for] = LIMITS;
-    assert_eq!(ChildLimit::ready_after(none), Some(Duration::from_millis(15_000)));
+    assert_eq!(ChildLimit::ready_after(none), Some(Duration::from_secs(15)));
     assert_eq!(ChildLimit::ready_after(timeout), None);
-    assert_eq!(ChildLimit::ready_after(verify_for), Some(Duration::from_millis(20_000)));
+    assert_eq!(ChildLimit::ready_after(verify_for), Some(Duration::from_secs(20)));
 }

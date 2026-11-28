@@ -178,7 +178,7 @@ mod tests {
         let support = root.path().join("home/Library/Application Support");
         std::fs::create_dir_all(support.join("unrelated"))?;
         std::fs::write(support.join("unrelated/notes.txt"), "kept")?;
-        assert!(locket_paths_under(root.path())?.is_empty());
+        assert_eq!(locket_paths_under(root.path())?, Vec::<std::path::PathBuf>::new());
 
         let data = support.join("dev.0xdoublesharp.Locket-Dev");
         std::fs::create_dir_all(&data)?;
