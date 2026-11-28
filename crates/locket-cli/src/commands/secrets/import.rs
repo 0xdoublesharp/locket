@@ -850,16 +850,16 @@ fn finalize_archive_action(
     };
     if let Err(error) = audit.record(context, store, target, &archive) {
         let _ignored = fs::remove_file(&staged);
-        return Err(archive_failure(CliError::from(metadata_invalid_error(format!(
+        return Err(archive_failure(metadata_invalid_error(format!(
             "the ENV_ARCHIVE audit row could not be written, so the file was not moved: {error}"
-        )))));
+        ))));
     }
     if let Err(error) = fs::remove_file(path) {
         let _ignored = fs::remove_file(&staged);
-        return Err(archive_failure(CliError::from(metadata_invalid_error(format!(
+        return Err(archive_failure(metadata_invalid_error(format!(
             "the ENV_ARCHIVE audit row was written but {} could not be removed and is still in place: {error}",
             path.display()
-        )))));
+        ))));
     }
     report.delete_env = "archived";
     report.archived_to = Some(staged.display().to_string());
@@ -933,7 +933,6 @@ impl EnvArchiveAudit {
                         &request,
                         "record dotenv archive through unlocked agent",
                     )?;
-                Ok(())
             }
             Self::Local(audit_key) => {
                 let metadata = serde_json::json!({
@@ -958,9 +957,9 @@ impl EnvArchiveAudit {
                     timestamp: now_unix_nanos()?,
                 };
                 store.append_audit(audit_key.as_ref(), &audit)?;
-                Ok(())
             }
         }
+        Ok(())
     }
 }
 

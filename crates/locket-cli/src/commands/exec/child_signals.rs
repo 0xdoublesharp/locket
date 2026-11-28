@@ -17,6 +17,12 @@
 //! Handlers are caught rather than ignored, so the exec'd child starts with
 //! default dispositions.
 //!
+//! The listener thread learns of a signal some time after it is posted. A
+//! child that handles `SIGINT` can exit and be reaped in that gap, so the
+//! signal handler itself also sets an atomic flag (`signal_hook::flag`, which
+//! is async-signal-safe). Scoring and the pre-spawn check read that flag, so
+//! an interrupt posted before the child was reaped always counts.
+//!
 //! Windows has no supervision: the console delivers Ctrl-C to every attached
 //! process and Locket keeps its default handling there.
 
@@ -146,6 +152,8 @@ impl ChildSignalWatch {
         #[cfg(unix)]
         {
             if ENABLED.load(Ordering::SeqCst) && listener::ensure_running() {
+                // A signal posted before this run belongs to an earlier one.
+                listener::clear_posted_interrupt();
                 let state = Arc::new(WatchState {
                     interrupted: AtomicBool::new(false),
                     forward_interrupt,
@@ -165,6 +173,11 @@ impl ChildSignalWatch {
 
     /// Records the spawned child and delivers signals that arrived before it
     /// existed.
+    ///
+    /// On a terminal Locket does not forward Ctrl-C, because the terminal
+    /// sends it to the child as well. A Ctrl-C that arrived after the
+    /// pre-spawn check but before the child existed reached Locket alone, so
+    /// the child gets `SIGINT` here instead of running on unsignalled.
     pub fn attach(&self, target: SignalTarget) {
         let Some(state) = &self.state else { return };
         let pending = {
@@ -172,8 +185,12 @@ impl ChildSignalWatch {
             slot.target = Some(target);
             std::mem::take(&mut slot.pending)
         };
+        let missed = !state.forward_interrupt && pending.is_empty() && self.interrupted();
         for signal in pending {
             send_signal(target, signal);
+        }
+        if missed {
+            send_signal(target, ChildSignal::Interrupt);
         }
     }
 
@@ -187,10 +204,14 @@ impl ChildSignalWatch {
         slot.finished = true;
     }
 
-    /// Whether Locket received `SIGINT` or `SIGTERM` while the child ran.
+    /// Whether `SIGINT` or `SIGTERM` reached Locket during the run. This
+    /// includes a signal the handler has seen but the listener has not yet
+    /// dispatched.
     #[must_use]
     pub fn interrupted(&self) -> bool {
-        self.state.as_ref().is_some_and(|state| state.interrupted.load(Ordering::SeqCst))
+        self.state.as_ref().is_some_and(|state| {
+            state.interrupted.load(Ordering::SeqCst) || listener::interrupt_posted()
+        })
     }
 
     /// When Locket first received `SIGINT` or `SIGTERM` during the run. An
@@ -212,13 +233,37 @@ impl Drop for ChildSignalWatch {
     }
 }
 
+#[cfg(not(unix))]
+mod listener {
+    pub(super) const fn interrupt_posted() -> bool {
+        false
+    }
+}
+
 #[cfg(unix)]
 mod listener {
-    use super::{Arc, AtomicU64, BTreeMap, ChildSignal, Mutex, Ordering, PoisonError, WatchState};
+    use super::{
+        Arc, AtomicBool, AtomicU64, BTreeMap, ChildSignal, Mutex, Ordering, PoisonError, WatchState,
+    };
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
     static RUNNING: OnceLock<bool> = OnceLock::new();
+    /// Set by the signal handler itself when `SIGINT` or `SIGTERM` is posted.
+    static POSTED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+    fn posted() -> &'static Arc<AtomicBool> {
+        POSTED.get_or_init(|| Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Whether the handler has seen `SIGINT` or `SIGTERM` since the last clear.
+    pub(super) fn interrupt_posted() -> bool {
+        RUNNING.get().copied().unwrap_or(false) && posted().load(Ordering::SeqCst)
+    }
+
+    pub(super) fn clear_posted_interrupt() {
+        posted().store(false, Ordering::SeqCst);
+    }
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     static WATCHES: Mutex<BTreeMap<u64, Arc<WatchState>>> = Mutex::new(BTreeMap::new());
     static LAST_RELEASE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -247,6 +292,13 @@ mod listener {
     }
 
     fn start() -> bool {
+        use signal_hook::consts::{SIGINT, SIGTERM};
+        // Registered next to the listener's own handlers; both only record.
+        for signal in [SIGINT, SIGTERM] {
+            if signal_hook::flag::register(signal, Arc::clone(posted())).is_err() {
+                return false;
+            }
+        }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let spawned =
             std::thread::Builder::new().name("locket-run-signals".to_owned()).spawn(move || {
@@ -276,6 +328,8 @@ mod listener {
                 Some(()) = terminate.recv() => ChildSignal::Terminate,
                 else => return,
             };
+            #[cfg(test)]
+            super::test_seams::delay_dispatch();
             dispatch(received);
         }
     }
@@ -303,5 +357,43 @@ mod listener {
         for watch in watches {
             watch.receive(signal);
         }
+    }
+}
+
+/// Test-only timing seams, set by the signal fixture in
+/// `tests/run_supervision.rs` through the environment of a child test process.
+#[cfg(test)]
+pub mod test_seams {
+    use std::time::Duration;
+
+    /// Delays the listener's dispatch of each signal, so a child can exit and
+    /// be reaped before the listener records the interrupt.
+    pub const DISPATCH_DELAY_MS: &str = "LOCKET_TEST_SIGNAL_DISPATCH_DELAY_MS";
+    /// Creates this file between the pre-spawn interrupt check and the spawn,
+    /// then pauses there.
+    pub const PRE_SPAWN_MARKER: &str = "LOCKET_TEST_PRE_SPAWN_MARKER";
+    /// Treats stdin as a terminal, so Locket does not forward Ctrl-C.
+    pub const ASSUME_TERMINAL: &str = "LOCKET_TEST_ASSUME_TERMINAL";
+
+    fn millis(name: &str) -> Option<Duration> {
+        std::env::var(name).ok()?.parse().ok().map(Duration::from_millis)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn delay_dispatch() {
+        if let Some(delay) = millis(DISPATCH_DELAY_MS) {
+            std::thread::sleep(delay);
+        }
+    }
+
+    pub fn pause_before_spawn() {
+        if let Some(marker) = std::env::var_os(PRE_SPAWN_MARKER) {
+            let _ignored = std::fs::write(marker, b"");
+            std::thread::sleep(Duration::from_millis(750));
+        }
+    }
+
+    pub fn assume_terminal() -> bool {
+        std::env::var_os(ASSUME_TERMINAL).is_some()
     }
 }

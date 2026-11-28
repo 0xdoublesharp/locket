@@ -967,8 +967,11 @@ fn run_is_refused_before_spawn_when_its_project_row_is_missing()
     crate::open_store(&context)?
         .connection()
         .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM projects;")?;
-    let result =
-        run_with_context(Cli::try_parse_from(["locket", "run", "touch"])?, &context, &mut Vec::new());
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "run", "touch"])?,
+        &context,
+        &mut Vec::new(),
+    );
     assert!(result.is_err(), "a run with no project row to audit was launched");
     assert!(!marker.exists(), "the child was spawned without a project row to audit");
     // Earlier project lookups refuse this run too, so check the audit
@@ -1004,8 +1007,11 @@ fn run_is_refused_before_spawn_when_its_audit_key_will_not_load()
         run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())?;
     }
     keys.start_refusing();
-    let result =
-        run_with_context(Cli::try_parse_from(["locket", "run", "touch"])?, &context, &mut Vec::new());
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "run", "touch"])?,
+        &context,
+        &mut Vec::new(),
+    );
     assert!(result.is_err(), "a run that cannot write its audit row was launched");
     assert!(!marker.exists(), "the child was spawned before the audit key was checked");
     let rows: i64 = crate::open_store(&context)?.connection().query_row(

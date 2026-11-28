@@ -122,8 +122,8 @@ impl RuntimeExecutionOutcome {
     fn verified(&self, ready_after: Option<Duration>) -> bool {
         self.failure_reason.is_none()
             && self.status.as_ref().is_ok_and(|status| {
-            run_verified(self.ended_by, status.success(), self.uptime, ready_after)
-        })
+                run_verified(self.ended_by, status.success(), self.uptime, ready_after)
+            })
     }
 
     fn into_status(self) -> Result<ExitStatus, CliError> {
@@ -729,7 +729,11 @@ fn run_policy_status(
     let supervision = ChildSupervision { limit: mode.limit, signals: None };
     // Catch Ctrl-C only once the child is about to start, so prompts above
     // still end Locket. The watch lives until the audit row is written.
-    let forward_interrupt = supervision.own_process_group() || !io::stdin().is_terminal();
+    let stdin_is_terminal = io::stdin().is_terminal();
+    #[cfg(test)]
+    let stdin_is_terminal =
+        stdin_is_terminal || super::child_signals::test_seams::assume_terminal();
+    let forward_interrupt = supervision.own_process_group() || !stdin_is_terminal;
     let signals = ChildSignalWatch::begin(forward_interrupt);
     let outcome = execute_runtime_child(
         context,
@@ -2624,10 +2628,15 @@ fn execute_runtime_child(
         return Err(error);
     }
     // Ctrl-C before the child exists cancels the run instead of being swallowed.
+    // The check reads the handler-time flag, so it sees a signal the listener
+    // has not dispatched yet. One that lands after this check and before the
+    // spawn is delivered to the child by `attach`.
     if supervision.signals.is_some_and(ChildSignalWatch::interrupted) {
         revoke_run_policy_grant(context, run_policy_grant.as_ref());
         return Err(CliError::ChildExit(130));
     }
+    #[cfg(test)]
+    super::child_signals::test_seams::pause_before_spawn();
     let mut child = match spawn_runtime_child(&mut command, request) {
         Ok(child) => child,
         Err(error) => {
@@ -2681,6 +2690,9 @@ fn execute_runtime_child(
     let (redactor, broker) = protection
         .map_or((None, None), |protection| (Some(protection.redactor), protection.broker));
     let waited = wait_for_runtime_child(&mut child, child_stdout, redactor, limit, target);
+    // Read once the child is reaped: the handler-time flag covers an
+    // interrupt the listener has not recorded yet.
+    let interrupt_posted = supervision.signals.is_some_and(ChildSignalWatch::interrupted);
     let interrupted_at = supervision.signals.and_then(ChildSignalWatch::interrupted_at);
     if let Some(signals) = supervision.signals {
         signals.finish();
@@ -2695,10 +2707,14 @@ fn execute_runtime_child(
     revoke_run_policy_grant(context, run_policy_grant.as_ref());
     let exit_code = waited.status.as_ref().ok().and_then(ExitStatus::code);
     let interrupt_exit = waited.status.as_ref().is_ok_and(|status| is_interrupt_exit(*status));
-    // Only an interrupt that arrived while the child ran, and before any
-    // deadline fired, decides the outcome.
+    // Only an interrupt that arrived before the child was reaped, and before
+    // any deadline fired, decides the outcome. When the listener recorded it
+    // too late (or not yet), the child's exit is the latest instant it could
+    // have arrived, which is how a graceful child is scored.
     let interrupted_at = interrupted_at
-        .filter(|at| *at <= waited.exited_at && limit.is_none_or(|(_, deadline)| *at < deadline));
+        .filter(|at| *at <= waited.exited_at)
+        .or_else(|| interrupt_posted.then_some(waited.exited_at))
+        .filter(|at| limit.is_none_or(|(_, deadline)| *at < deadline));
     let ended_by = classify_child_end(
         supervision.limit,
         waited.limit_reached,

@@ -219,6 +219,7 @@ mod unix {
 
     const SIGNAL_FIXTURE_ROOT: &str = "LOCKET_RUN_SIGNAL_FIXTURE_ROOT";
     const SIGNAL_FIXTURE_VERIFY_FOR: &str = "LOCKET_RUN_SIGNAL_FIXTURE_VERIFY_FOR";
+    const SIGNAL_FIXTURE_SCRIPT: &str = "LOCKET_RUN_SIGNAL_FIXTURE_SCRIPT";
 
     /// Runs `locket run serve` in a child test process with supervision
     /// enabled, as the real binary does. The parent test signals it.
@@ -239,7 +240,10 @@ mod unix {
         // Create the marker with a builtin: if the forwarded SIGINT landed while
         // sh waited on an external `touch`, sh would ignore it (wait-and-
         // cooperative-exit) and go on to run sleep.
-        let result = if let Some(verify_for) = std::env::var_os(SIGNAL_FIXTURE_VERIFY_FOR) {
+        let result = if let Ok(script) = std::env::var(SIGNAL_FIXTURE_SCRIPT) {
+            init_with_policy(&context, &script)?;
+            locket(&context, &["run", "serve"])
+        } else if let Some(verify_for) = std::env::var_os(SIGNAL_FIXTURE_VERIFY_FOR) {
             // A server that ignores SIGINT keeps running past the deadline.
             init_with_policy(&context, "trap '' INT; : > ready; exec /bin/sleep 30")?;
             let verify_for = verify_for.to_str().ok_or("non-UTF-8 duration")?;
@@ -257,6 +261,23 @@ mod unix {
         exit: String,
         status: String,
         metadata: serde_json::Value,
+        /// Time from the SIGINT until the fixture exited.
+        finished_after: Duration,
+    }
+
+    /// How the fixture runs and when the parent signals it.
+    #[derive(Default)]
+    struct FixtureOptions<'a> {
+        /// Signal the whole process group, like a terminal Ctrl-C.
+        whole_group: bool,
+        verify_for: Option<&'a str>,
+        /// Policy script instead of the default server.
+        script: Option<&'a str>,
+        /// Extra environment, such as test seams.
+        env: &'a [(&'a str, &'a str)],
+        /// File in the project root whose creation triggers the SIGINT;
+        /// `ready` (written by the child) by default.
+        signal_when: Option<&'a str>,
     }
 
     /// Starts the fixture, waits for its child, sends SIGINT to the fixture
@@ -266,9 +287,16 @@ mod unix {
         whole_group: bool,
         verify_for: Option<&str>,
     ) -> Result<SignalFixtureResult, Box<dyn std::error::Error>> {
+        run_signal_fixture_with(&FixtureOptions { whole_group, verify_for, ..Default::default() })
+    }
+
+    fn run_signal_fixture_with(
+        options: &FixtureOptions<'_>,
+    ) -> Result<SignalFixtureResult, Box<dyn std::error::Error>> {
         use rustix::process::{Pid, Signal, kill_process, kill_process_group};
         use std::os::unix::process::CommandExt as _;
 
+        let FixtureOptions { whole_group, verify_for, script, env, signal_when } = *options;
         let project = tempdir()?;
         let root = project.path().canonicalize()?;
         let mut fixture = TestCommand::new(std::env::current_exe()?);
@@ -281,12 +309,19 @@ mod unix {
         if let Some(verify_for) = verify_for {
             fixture.env(SIGNAL_FIXTURE_VERIFY_FOR, verify_for);
         }
+        if let Some(script) = script {
+            fixture.env(SIGNAL_FIXTURE_SCRIPT, script);
+        }
+        for (name, value) in env {
+            let value = value.replace("@root@", &root.display().to_string());
+            fixture.env(name, value);
+        }
         if whole_group {
             fixture.process_group(0);
         }
         let mut fixture = fixture.spawn()?;
         let start = Instant::now();
-        while !root.join("ready").is_file() {
+        while !root.join(signal_when.unwrap_or("ready")).is_file() {
             if fixture.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(30) {
                 let _ignored = fixture.kill();
                 let output = fixture.wait_with_output()?;
@@ -319,6 +354,7 @@ mod unix {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let finished_after = interrupted_at.elapsed();
         let output = fixture.wait_with_output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
@@ -328,7 +364,53 @@ mod unix {
             exit: fs::read_to_string(root.join("fixture-exit"))?,
             status,
             metadata,
+            finished_after,
         })
+    }
+
+    #[test]
+    fn graceful_exit_on_an_early_ctrl_c_fails_even_when_the_listener_lags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::commands::exec::child_signals::test_seams::DISPATCH_DELAY_MS;
+        // The child exits 0 on SIGINT, and the listener records the interrupt
+        // only after the child has been reaped. The handler-time flag still
+        // scores the run as an early interrupt.
+        let result = run_signal_fixture_with(&FixtureOptions {
+            whole_group: true,
+            script: Some("trap 'exit 0' INT; : > ready; while :; do /bin/sleep 1; done"),
+            env: &[(DISPATCH_DELAY_MS, "600")],
+            ..Default::default()
+        })?;
+        let metadata = &result.metadata;
+        assert_eq!(result.status, "FAILED", "{metadata}");
+        assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
+        assert_eq!(metadata["child_exit"], 0, "{metadata}");
+        assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 15_000), "{metadata}");
+        Ok(())
+    }
+
+    #[test]
+    fn ctrl_c_between_the_pre_spawn_check_and_the_spawn_reaches_the_child()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::commands::exec::child_signals::test_seams::{ASSUME_TERMINAL, PRE_SPAWN_MARKER};
+        // On a terminal Locket does not forward Ctrl-C. This one lands after
+        // the pre-spawn check, before the child exists, so only Locket sees it.
+        let result = run_signal_fixture_with(&FixtureOptions {
+            script: Some("exec /bin/sleep 30"),
+            env: &[(PRE_SPAWN_MARKER, "@root@/armed"), (ASSUME_TERMINAL, "1")],
+            signal_when: Some("armed"),
+            ..Default::default()
+        })?;
+        let metadata = &result.metadata;
+        assert!(
+            result.finished_after < Duration::from_secs(10),
+            "the child ran on unsignalled for {:?}: {metadata}",
+            result.finished_after
+        );
+        assert_eq!(result.status, "FAILED", "{metadata}");
+        assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
+        assert_eq!(result.exit, "130");
+        Ok(())
     }
 
     #[test]

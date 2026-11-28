@@ -525,7 +525,7 @@ fn assert_failed_archive_row_moves_nothing(
     assert_eq!(fs::read(alpha.cwd.join(".env"))?, before, "the source was moved: {out}");
     let leftovers = fs::read_dir(archive_root.join("alpha"))?.count();
     assert_eq!(leftovers, 0, "the archive copy was left behind: {out}");
-    assert!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.is_empty());
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
     assert!(!out.contains("fixture-value"), "{out}");
     Ok(out)
 }

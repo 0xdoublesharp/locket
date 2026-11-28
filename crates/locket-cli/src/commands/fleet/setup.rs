@@ -243,6 +243,7 @@ pub fn policy_setup_command(
 
 /// Reviews the proposal, lets the user skip projects, and approves the rest
 /// after one typed confirmation. Writes nothing without that confirmation.
+#[allow(clippy::too_many_lines)]
 pub fn policy_setup_fleet(
     context: &RuntimeContext,
     output: &mut impl Write,
