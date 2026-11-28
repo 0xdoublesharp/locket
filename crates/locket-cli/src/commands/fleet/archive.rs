@@ -2,7 +2,7 @@
 //! confirmation, through the same import path as `locket import --archive
 //! --archive-if-matching`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,9 @@ use super::{
     confirm_phrase, interactive, plural, project_context, row_root, select_project_ids, select_rows,
 };
 use crate::commands::project::status::ReadyBy;
-use crate::commands::secrets::import::{archive_name_fragment, import_and_archive_if_matching};
+use crate::commands::secrets::import::{
+    archive_consumer_warnings, archive_name_fragment, import_and_archive_if_matching,
+};
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, confirmation_failed_error, tty_required_error};
 
@@ -48,6 +50,8 @@ pub struct ArchiveTarget {
     pub profile: String,
     pub ready_by: Option<&'static str>,
     pub archive_without_verify: bool,
+    /// Key names not in the profile yet, imported before the archive.
+    pub new_keys: usize,
     pub destination: String,
 }
 
@@ -149,6 +153,10 @@ pub fn plan_fleet_archive(
                     "profile '{}' does not exist; create it first",
                     file.target_profile
                 )));
+            } else if file.missing_keys_in_profile.is_none() {
+                plan.skipped.push(skip("its key names could not be read".to_owned()));
+            } else if let Some(reason) = consumer_skip_reason(&root, &file.rel_path) {
+                plan.skipped.push(skip(reason));
             } else {
                 plan.targets.push(ArchiveTarget {
                     project: row.name.clone(),
@@ -159,12 +167,25 @@ pub fn plan_fleet_archive(
                     ready_by: file.ready_by.map(ReadyBy::as_str),
                     archive_without_verify: skip_unverified
                         && file.ready_by != Some(ReadyBy::VerifiedRun),
+                    new_keys: file.missing_keys_in_profile.unwrap_or(0),
                     destination: destination.clone(),
                 });
             }
         }
     }
     Ok(plan)
+}
+
+/// Why a file stays because a Makefile, Compose file, script, or loader may
+/// still read it after the move, or `None` when nothing unignored does.
+fn consumer_skip_reason(root: &Path, rel_path: &str) -> Option<String> {
+    let warnings = archive_consumer_warnings(root, &root.join(rel_path));
+    (!warnings.is_empty()).then(|| {
+        format!(
+            "archive warnings: {}; fix them, or list each reviewed file under `[import] ignore_warnings` in locket.toml",
+            warnings.join("; ")
+        )
+    })
 }
 
 /// `locket archive --fleet`.
@@ -195,11 +216,17 @@ pub fn archive_fleet(
     }
     writeln!(output, "archive_fleet: {}", plural(plan.targets.len(), "file", "files"))?;
     for target in &plan.targets {
-        let basis = if target.archive_without_verify {
+        let mut basis = if target.archive_without_verify {
             "without_verify".to_owned()
         } else {
             format!("ready_by {}", target.ready_by.unwrap_or("-"))
         };
+        if target.new_keys > 0 {
+            basis.push_str(&format!(
+                "; imports {} first",
+                plural(target.new_keys, "new key", "new keys")
+            ));
+        }
         writeln!(
             output,
             "  {}/{} [{}] -> {}/ ({basis}; archived only if values match)",
@@ -227,12 +254,11 @@ pub fn archive_fleet(
         ));
     }
 
-    let mut created = BTreeSet::new();
     let results = locket_platform::with_cached_root_kek(|| {
         plan.targets
             .iter()
             .map(|target| {
-                let result = archive_one(context, target, &mut created);
+                let result = archive_one(context, target);
                 let line = match (&result.archived_to, &result.reason) {
                     (Some(path), _) if result.imported > 0 => {
                         format!(
@@ -260,11 +286,7 @@ pub fn archive_fleet(
     Ok(Some(ArchiveOutcome { results, skipped: plan.skipped }))
 }
 
-fn archive_one(
-    context: &RuntimeContext,
-    target: &ArchiveTarget,
-    created: &mut BTreeSet<String>,
-) -> ArchiveResult {
+fn archive_one(context: &RuntimeContext, target: &ArchiveTarget) -> ArchiveResult {
     let result = |status, archived_to, reason, mismatched_names| ArchiveResult {
         target: target.clone(),
         status,
@@ -273,26 +295,16 @@ fn archive_one(
         mismatched_names,
         imported: 0,
     };
-    let destination = Path::new(&target.destination);
-    if created.insert(target.destination.clone())
-        && let Err(error) = create_private_directory(destination)
-    {
-        return result(
-            "failed",
-            None,
-            Some(format!("could not create {}: {error}", target.destination)),
-            Vec::new(),
-        );
-    }
-    // The import refuses symbolic links in the destination path, so pass the
-    // resolved directory (temporary and home directories may sit behind one).
-    let destination = match std::fs::canonicalize(destination) {
+    // The import refuses symbolic links anywhere in the destination path, so
+    // pass a path whose prefix is resolved (temporary and home directories may
+    // sit behind one) and whose archive root and project directory are not links.
+    let destination = match prepare_archive_directory(Path::new(&target.destination)) {
         Ok(path) => path,
         Err(error) => {
             return result(
                 "failed",
                 None,
-                Some(format!("could not open {}: {error}", target.destination)),
+                Some(format!("could not create {}: {error}", target.destination)),
                 Vec::new(),
             );
         }
@@ -335,17 +347,77 @@ fn archive_one(
     }
 }
 
+/// Creates `<archive root>/<project>` as 0700 directories and returns the path
+/// with the archive root's parent resolved. Symbolic links in that parent,
+/// such as `/var` -> `/private/var`, are followed; an archive root or project
+/// directory that is itself a symbolic link is refused.
+fn prepare_archive_directory(destination: &Path) -> std::io::Result<PathBuf> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid archive path");
+    let project = destination.file_name().ok_or_else(invalid)?;
+    let archive_root = destination.parent().ok_or_else(invalid)?;
+    let root_name = archive_root.file_name().ok_or_else(invalid)?;
+    let prefix = archive_root.parent().ok_or_else(invalid)?;
+    create_prefix(prefix)?;
+    let archive_root = std::fs::canonicalize(prefix)?.join(root_name);
+    create_private_directory(&archive_root, false)?;
+    let destination = archive_root.join(project);
+    create_private_directory(&destination, true)?;
+    Ok(destination)
+}
+
 #[cfg(unix)]
-fn create_private_directory(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if let Some(parent) = path.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-    }
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+fn create_prefix(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
 #[cfg(not(unix))]
-fn create_private_directory(path: &Path) -> std::io::Result<()> {
+fn create_prefix(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
+}
+
+/// Creates one directory without following a symbolic link at `path`, and
+/// with `restrict` sets an existing one to 0700 through a no-follow handle.
+#[cfg(unix)]
+fn create_private_directory(path: &Path, restrict: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} must be a directory, not a symbolic link",
+            path.display()
+        )));
+    }
+    if restrict {
+        use rustix::fs::{Mode, OFlags};
+        let directory = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rustix::fs::fchmod(&directory, Mode::from_raw_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_directory(path: &Path, _restrict: bool) -> std::io::Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} must be a directory, not a symbolic link",
+            path.display()
+        )));
+    }
+    Ok(())
 }

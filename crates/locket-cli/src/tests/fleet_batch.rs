@@ -437,6 +437,114 @@ fn a_linked_only_key_counts_toward_readiness_and_archives_on_a_value_match() -> 
     Ok(())
 }
 
+fn archive_without_verify(fleet: &Fleet, archive_root: &Path) -> TestResult<(u8, String)> {
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let root_arg = archive_root.to_str().ok_or("path")?;
+    let args = ["archive", "--fleet", "--archive-root", root_arg, "--without-verify", "alpha"];
+    cli(&fleet.with_reader(&reader), &args)
+}
+
+#[test]
+fn a_makefile_that_includes_the_env_file_keeps_it_until_the_warning_is_ignored() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    fs::write(alpha.cwd.join("Makefile"), format!("include .env\n{MAKEFILE}"))?;
+    let archive_root = fleet.root().join("archive");
+    let (code, out) = archive_without_verify(&fleet, &archive_root)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("stays: alpha/.env (archive warnings: "), "{out}");
+    assert!(out.contains("includes .env in Makefile"), "{out}");
+    assert!(out.contains("`[import] ignore_warnings`"), "{out}");
+    assert!(out.contains("archive_fleet: 0 files"), "{out}");
+    assert!(alpha.cwd.join(".env").exists());
+    assert!(!archive_root.exists());
+
+    let config = alpha.cwd.join("locket.toml");
+    let mut document: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
+    let table = document.as_table_mut().ok_or("table")?;
+    let import = table
+        .entry("import")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+        .as_table_mut()
+        .ok_or("import table")?;
+    import.insert("ignore_warnings".into(), toml::Value::Array(vec!["Makefile".into()]));
+    fs::write(&config, toml::to_string(&document)?)?;
+    let (code, out) = archive_without_verify(&fleet, &archive_root)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
+    assert!(!alpha.cwd.join(".env").exists());
+    Ok(())
+}
+
+#[test]
+fn a_symlinked_archive_root_or_project_directory_is_refused() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let real = fleet.root().join("real");
+    let outside = fleet.root().join("outside");
+    fs::create_dir(&real)?;
+    fs::create_dir(&outside)?;
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))?;
+    let alias = fleet.root().join("alias");
+    symlink(&real, &alias)?;
+
+    // The archive root itself is a symbolic link.
+    let (code, out) = archive_without_verify(&fleet, &alias)?;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("alpha/.env: failed: could not create"), "{out}");
+    assert!(alpha.cwd.join(".env").exists());
+    assert_eq!(fs::read_dir(&real)?.count(), 0);
+
+    // The project directory is a symbolic link.
+    fs::create_dir(real.join("archive"))?;
+    symlink(&outside, real.join("archive").join("alpha"))?;
+    let (code, out) = archive_without_verify(&fleet, &real.join("archive"))?;
+    assert_eq!(code, 1, "{out}");
+    assert!(alpha.cwd.join(".env").exists());
+    assert_eq!(fs::read_dir(&outside)?.count(), 0);
+    assert_eq!(mode(&outside)?, 0o755);
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+
+    // A symbolic link above the archive root, like /var -> /private/var, is allowed.
+    let (code, out) = archive_without_verify(&fleet, &alias.join("fresh"))?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
+    assert!(!alpha.cwd.join(".env").exists());
+    assert_eq!(mode(&real.join("fresh").join("alpha"))?, 0o700);
+    assert_eq!(fs::read_dir(real.join("fresh").join("alpha"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn without_verify_preview_names_new_keys_and_skips_unreadable_files() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    fs::write(alpha.cwd.join(".env"), "API_KEY=alpha-fixture-value\nNEW_KEY=new-fixture\n")?;
+    let archive_root = fleet.root().join("archive");
+    let root_arg = archive_root.to_str().ok_or("path")?;
+    let args = ["archive", "--fleet", "--archive-root", root_arg, "--without-verify", "alpha"];
+    let (_, out) = cli(&fleet.base, &[args.as_slice(), &["--json"]].concat())?;
+    let plan: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(plan["targets"][0]["new_keys"], 1, "{plan}");
+    let reader = ScriptedReader::new(&["no"], true);
+    let (_, out) = cli_result(&fleet.with_reader(&reader), &args)?;
+    assert!(out.contains("without_verify; imports 1 new key first; archived only if"), "{out}");
+
+    fs::set_permissions(alpha.cwd.join(".env"), fs::Permissions::from_mode(0o000))?;
+    if fs::read(alpha.cwd.join(".env")).is_err() {
+        let (code, out) = cli(&fleet.base, &args)?;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("stays: alpha/.env (its key names could not be read)"), "{out}");
+        assert!(out.contains("archive_fleet: 0 files"), "{out}");
+    }
+    fs::set_permissions(alpha.cwd.join(".env"), fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
 #[test]
 fn without_verify_records_archive_without_verify() -> TestResult {
     let fleet = Fleet::new()?;

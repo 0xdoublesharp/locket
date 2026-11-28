@@ -212,6 +212,17 @@ pub fn import_and_archive_if_matching(
     })
 }
 
+/// Archive consumer warnings for the dotenv file at `path` in the project at
+/// `root`, after `[import] ignore_warnings`. Reads key names only.
+pub fn archive_consumer_warnings(root: &Path, path: &Path) -> Vec<String> {
+    let names =
+        open_env_file(path).and_then(|file| env_file_names(&file, true)).unwrap_or_default();
+    consumers::filter_ignored_archive_warnings(
+        Some(root),
+        detect_archive_consumers(path, Some(root), &names),
+    )
+}
+
 fn build_import_options(
     args: &ImportArgs,
     selection: &ImportSelectionArgs,
