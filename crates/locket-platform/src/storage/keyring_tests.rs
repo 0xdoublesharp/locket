@@ -102,8 +102,8 @@ fn exercise_master_adapter(data_dir: &std::path::Path) -> Result<(), Box<dyn std
 }
 
 #[test]
-fn wrapped_keys_follow_locket_home_and_the_store_directory() -> Result<(), Box<dyn std::error::Error>>
-{
+fn wrapped_keys_follow_locket_home_and_the_store_directory()
+-> Result<(), Box<dyn std::error::Error>> {
     // A store under LOCKET_HOME must never write wrapped keys into the default
     // instance data directory. The child owns the process-global mock store and
     // its environment.
@@ -127,9 +127,11 @@ fn wrapped_keys_follow_locket_home_and_the_store_directory() -> Result<(), Box<d
     let home = std::path::PathBuf::from(
         std::env::var_os("LOCKET_HOME").ok_or_else(|| io::Error::other("LOCKET_HOME unset"))?,
     );
-    let default_dir = LocketInstance::current().project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    let default_dir =
+        LocketInstance::current().project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
     let default_file = default_dir.map(|dir| dir.join("master-keys.v1.json"));
-    let default_before = default_file.as_ref().map(|file| std::fs::metadata(file).ok().map(|m| m.len()));
+    let default_before =
+        default_file.as_ref().map(|file| std::fs::metadata(file).ok().map(|m| m.len()));
 
     let store = KeyringMasterKeyStore::default_location()
         .ok_or_else(|| io::Error::other("no default data directory"))?;
@@ -144,7 +146,8 @@ fn wrapped_keys_follow_locket_home_and_the_store_directory() -> Result<(), Box<d
     beside.store_master_key("lk_proj_beside_store", &KEY)?;
     assert!(other.path().join("master-keys.v1.json").is_file());
 
-    let default_after = default_file.as_ref().map(|file| std::fs::metadata(file).ok().map(|m| m.len()));
+    let default_after =
+        default_file.as_ref().map(|file| std::fs::metadata(file).ok().map(|m| m.len()));
     assert_eq!(default_before, default_after, "default instance data directory was written");
     Ok(())
 }

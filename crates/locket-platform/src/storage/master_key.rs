@@ -19,7 +19,9 @@ use zeroize::Zeroizing;
 use crate::LocketInstance;
 use crate::error::PlatformError;
 use crate::storage::fs_helpers::write_user_only_file;
-use crate::storage::keychain_access::{CountingKeychainStore, KeychainItem, record_keychain_access};
+use crate::storage::keychain_access::{
+    CountingKeychainStore, KeychainItem, record_keychain_access,
+};
 
 const MASTER_KEY_ACCOUNT_PREFIX: &str = "master:";
 const ROOT_KEK_ACCOUNT: &str = "root:local-v1";
@@ -449,8 +451,11 @@ impl<R: MasterKeyStore, L: MasterKeyStore> LegacyKeychainMigration for WrappedMa
         with_cached_root_kek(|| {
             // One root access before any legacy read. Never mint a new root
             // while wrapped entries exist: they would no longer unwrap.
-            let kek =
-                if wrapped.is_empty() { self.load_or_create_root_kek()? } else { self.load_root_kek()? };
+            let kek = if wrapped.is_empty() {
+                self.load_or_create_root_kek()?
+            } else {
+                self.load_root_kek()?
+            };
             for index in pending {
                 let outcome = &mut report.outcomes[index];
                 match self.legacy_store.load_master_key(&outcome.project_id) {

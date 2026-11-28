@@ -86,7 +86,8 @@ pub fn with_keychain_access_report<T>(operation: impl FnOnce() -> T) -> (T, Keyc
     (value, report)
 }
 
-pub(crate) fn record_keychain_access(update: impl FnOnce(&mut KeychainAccessReport)) {
+/// Applies `update` to the active scope's report, if any.
+pub fn record_keychain_access(update: impl FnOnce(&mut KeychainAccessReport)) {
     ACTIVE_REPORT.with(|slot| {
         if let Some(report) = slot.borrow_mut().as_mut() {
             update(report);

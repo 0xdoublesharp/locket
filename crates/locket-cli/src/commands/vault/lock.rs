@@ -155,7 +155,7 @@ pub fn unlock_command(
 
 /// Writes `keychain: reads=N (root=R legacy=L) migrated=M cli=C agent=A`, where
 /// `cli` and `agent` are the Keychain reads each process made.
-pub(crate) fn write_keychain_report(
+pub fn write_keychain_report(
     output: &mut impl Write,
     cli: &KeychainAccessReport,
     agent: &KeychainAccessReport,
@@ -283,7 +283,10 @@ fn unlock_all(
     #[cfg(not(any(unix, windows)))]
     let batch: AgentBatchUnlock = {
         let _ = (ttl, &targets);
-        return Err(typed_cli_error(LocketError::AgentUnavailable, "unlock --all requires the local agent"));
+        return Err(typed_cli_error(
+            LocketError::AgentUnavailable,
+            "unlock --all requires the local agent",
+        ));
     };
     for target in &targets {
         let id = &target.profile.project_id;

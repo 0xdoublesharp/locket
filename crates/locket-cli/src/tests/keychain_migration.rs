@@ -86,7 +86,10 @@ impl Keychain {
     }
 }
 
-fn run(context: &RuntimeContext, args: &[&str]) -> Result<(u8, String), Box<dyn std::error::Error>> {
+fn run(
+    context: &RuntimeContext,
+    args: &[&str],
+) -> Result<(u8, String), Box<dyn std::error::Error>> {
     let cli = Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?;
     let mut output = Vec::new();
     let code = run_with_context(cli, context, &mut output)?;
@@ -141,7 +144,10 @@ fn keychain_migrate_wraps_39_legacy_vaults_once_and_reruns_without_legacy_reads(
     assert_eq!(code, 0, "{text}");
     assert!(!text.contains("Keychain dialogs"), "nothing pending, no dialog notice: {text}");
     assert!(text.contains("summary: migrated=0 already_wrapped=39 missing_legacy=0 failed=0"));
-    assert!(text.contains("keychain: reads=0 (root=0 legacy=0) migrated=0 cli=0 agent=0"), "{text}");
+    assert!(
+        text.contains("keychain: reads=0 (root=0 legacy=0) migrated=0 cli=0 agent=0"),
+        "{text}"
+    );
     assert_eq!(keychain.legacy.loads() + keychain.root.loads(), 0);
 
     // Legacy items stay intact; every vault now loads from the wrapped file.
@@ -170,7 +176,10 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
     assert!(text.contains("vault lk_proj_legacy_00 (legacy-00): migrated"), "{text}");
     assert!(text.contains("vault lk_proj_keyless (keyless): missing_legacy"), "{text}");
     assert!(text.contains("summary: migrated=2 already_wrapped=0 missing_legacy=1 failed=0"));
-    assert!(text.contains("keychain: reads=2 (root=0 legacy=2) migrated=2 cli=2 agent=0"), "{text}");
+    assert!(
+        text.contains("keychain: reads=2 (root=0 legacy=2) migrated=2 cli=2 agent=0"),
+        "{text}"
+    );
 
     // A refused legacy item fails that vault only and exits 1.
     crate::open_store(&context)?.insert_project_if_absent("lk_proj_refused", "refused", 1)?;
@@ -316,7 +325,8 @@ mod fixture_agent {
         let _agent = FixtureAgent::start(&context)?;
         keychain.reset();
 
-        let (_, text) = run(&context, &["unlock", "--project", "v0", "--project", "v1", "--project", "v2"])?;
+        let (_, text) =
+            run(&context, &["unlock", "--project", "v0", "--project", "v1", "--project", "v2"])?;
         for id in &ids {
             assert!(text.contains(&format!("vault {id}: unlocked")), "{text}");
         }
@@ -332,7 +342,10 @@ mod fixture_agent {
         keychain.reset();
         let (_, text) = run(&fresh(&context), &["unlock", "--project", "v0"])?;
         assert_eq!(keychain.root.loads(), 1);
-        assert!(text.contains("keychain: reads=1 (root=1 legacy=0) migrated=0 cli=0 agent=1"), "{text}");
+        assert!(
+            text.contains("keychain: reads=1 (root=1 legacy=0) migrated=0 cli=0 agent=1"),
+            "{text}"
+        );
         Ok(())
     }
 
@@ -361,16 +374,18 @@ mod fixture_agent {
         assert_eq!(keychain.legacy.loads(), 0, "{text}");
 
         // Explicit selections keep the eight-vault limit.
-        let many: Vec<String> = (0..9).flat_map(|i| ["--project".to_owned(), format!("v{i}")]).collect();
-        let args: Vec<&str> = std::iter::once("unlock").chain(many.iter().map(String::as_str)).collect();
+        let many: Vec<String> =
+            (0..9).flat_map(|i| ["--project".to_owned(), format!("v{i}")]).collect();
+        let args: Vec<&str> =
+            std::iter::once("unlock").chain(many.iter().map(String::as_str)).collect();
         assert!(run(&context, &args).is_err());
         assert!(Cli::try_parse_from(["locket", "unlock", "--all", "--project", "v0"]).is_err());
         Ok(())
     }
 
     #[test]
-    fn unlock_all_migrates_legacy_vaults_and_reports_them()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn unlock_all_migrates_legacy_vaults_and_reports_them() -> Result<(), Box<dyn std::error::Error>>
+    {
         let directory = tempdir()?;
         let (keychain, context, ids) = agent_context(&directory, 2)?;
         // Make v1 legacy-only: move its key from the wrapped file to a legacy item.
@@ -387,7 +402,10 @@ mod fixture_agent {
         );
         keychain.reset();
         let (_, text) = run(&fresh(&context), &["unlock", "--all"])?;
-        assert!(text.ends_with("keychain: reads=1 (root=1 legacy=0) migrated=0 cli=0 agent=1\n"), "{text}");
+        assert!(
+            text.ends_with("keychain: reads=1 (root=1 legacy=0) migrated=0 cli=0 agent=1\n"),
+            "{text}"
+        );
         assert_eq!(keychain.legacy.loads(), 0);
         Ok(())
     }

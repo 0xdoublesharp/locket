@@ -18,8 +18,8 @@ use locket_crypto::KeyBytes;
 #[cfg(not(test))]
 use locket_platform::KeyringMasterKeyStore;
 use locket_platform::{
-    KeychainAccessReport, LocalUserVerificationMethod, LocalUserVerificationRequest, LocalUserVerifier, MasterKeyStore,
-    PassphraseFallbackMasterKeyStore, PlatformError,
+    KeychainAccessReport, LocalUserVerificationMethod, LocalUserVerificationRequest,
+    LocalUserVerifier, MasterKeyStore, PassphraseFallbackMasterKeyStore, PlatformError,
 };
 use locket_store::{Store, StoreError};
 #[cfg(unix)]
@@ -1889,49 +1889,11 @@ async fn prepare_unlock_batch(
         let required = required || payload.verify_user;
         pending_items.push((payload, opened.context, passphrase, label, required));
     }
-    // Every key resolves inside one root wrapping-key scope: one `root:local-v1`
-    // read for the whole request, however many vaults it names.
     let (prepared, keychain) = locket_platform::with_keychain_access_report(|| {
-        locket_platform::with_cached_root_kek(|| {
-            let mut resolved = Vec::with_capacity(pending_items.len());
-            let mut skipped = Vec::new();
-            let mut labels = Vec::with_capacity(pending_items.len());
-            let mut verification_required = request.verify_user;
-            for (payload, context, passphrase, label, required) in pending_items {
-                let key = if request.all {
-                    match state.master_key_store.load_master_key(&payload.project_id) {
-                        Ok(bytes) => ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain },
-                        Err(PlatformError::MasterKeyNotFound) => {
-                            skipped.push(serde_json::json!({
-                                "project_id": payload.project_id,
-                                "reason": "no master key in the OS keychain; unlock it on its own with its passphrase",
-                            }));
-                            continue;
-                        }
-                        Err(error) => {
-                            return Err(error_response(
-                                envelope,
-                                classify_platform_error(&error),
-                                "master key store unavailable",
-                            ));
-                        }
-                    }
-                } else {
-                    resolve_master_key(
-                        envelope,
-                        state,
-                        passphrase.as_ref().map(|value| value.as_str()),
-                        &payload.project_id,
-                    )?
-                };
-                verification_required |= required;
-                labels.push(label);
-                resolved.push(PreparedBatchUnlock { payload, context, key });
-            }
-            Ok((resolved, skipped, labels, verification_required))
-        })
+        resolve_batch_keys(envelope, state, request.all, pending_items)
     });
-    let (projects, skipped, labels, verification_required) = prepared?;
+    let ResolvedBatchKeys { projects, skipped, labels, verification_required } = prepared?;
+    let verification_required = verification_required || request.verify_user;
     let Some((store, identity)) = batch_store else {
         return Err(error_response(
             envelope,
@@ -1947,6 +1909,69 @@ async fn prepare_unlock_batch(
         store,
         identity,
         verification_reason: verification_required.then(|| batch_unlock_reason(&labels)),
+    })
+}
+
+/// A batch vault awaiting key resolution: payload, audit context, passphrase,
+/// verification label, and whether its policy requires verification.
+type PendingBatchUnlock =
+    (UnlockPayload, UnlockAuditContext, Option<Zeroizing<String>>, String, bool);
+
+struct ResolvedBatchKeys {
+    projects: Vec<PreparedBatchUnlock>,
+    skipped: Vec<serde_json::Value>,
+    labels: Vec<String>,
+    verification_required: bool,
+}
+
+/// Resolves every batch key inside one root wrapping-key scope, so a request
+/// reads `root:local-v1` at most once however many vaults it names. In `all`
+/// mode a vault without an OS Keychain key is skipped instead of failing.
+fn resolve_batch_keys(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    all: bool,
+    pending_items: Vec<PendingBatchUnlock>,
+) -> Result<ResolvedBatchKeys, ResponseEnvelope> {
+    locket_platform::with_cached_root_kek(|| {
+        let mut resolved = ResolvedBatchKeys {
+            projects: Vec::with_capacity(pending_items.len()),
+            skipped: Vec::new(),
+            labels: Vec::with_capacity(pending_items.len()),
+            verification_required: false,
+        };
+        for (payload, context, passphrase, label, required) in pending_items {
+            let key = if all {
+                match state.master_key_store.load_master_key(&payload.project_id) {
+                    Ok(bytes) => ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain },
+                    Err(PlatformError::MasterKeyNotFound) => {
+                        resolved.skipped.push(serde_json::json!({
+                            "project_id": payload.project_id,
+                            "reason": "no master key in the OS keychain; unlock it on its own with its passphrase",
+                        }));
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error_response(
+                            envelope,
+                            classify_platform_error(&error),
+                            "master key store unavailable",
+                        ));
+                    }
+                }
+            } else {
+                resolve_master_key(
+                    envelope,
+                    state,
+                    passphrase.as_ref().map(|value| value.as_str()),
+                    &payload.project_id,
+                )?
+            };
+            resolved.verification_required |= required;
+            resolved.labels.push(label);
+            resolved.projects.push(PreparedBatchUnlock { payload, context, key });
+        }
+        Ok(resolved)
     })
 }
 

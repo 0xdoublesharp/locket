@@ -127,7 +127,7 @@ pub fn migrate_command(
 }
 
 /// JSON form of the `keychain:` report line.
-pub(crate) fn keychain_json(
+fn keychain_json(
     cli: &KeychainAccessReport,
     agent: &KeychainAccessReport,
 ) -> serde_json::Value {

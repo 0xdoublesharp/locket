@@ -16,8 +16,7 @@ pub(crate) use hardening::{core_dumps, memory_lock};
 pub(crate) use ipc::{agent_pipe, process};
 pub(crate) use storage::{
     automation_client_key, device_private_key, fs_helpers, keychain_access, locked_vault_audit,
-    master_key,
-    passphrase, recovery,
+    master_key, passphrase, recovery,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use verification::{linux_local_authentication, linux_user_verifier};
@@ -45,13 +44,13 @@ pub use device_private_key::{
 pub use error::PlatformError;
 pub use fs_helpers::{secure_directory, write_user_only_file};
 pub use instance::{INSTANCE_ENV, LocketInstance};
+pub use keychain_access::{
+    CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
+};
 pub use locked_vault_audit::{
     DEGRADED_AUDIT_LOG_FILENAME, DEGRADED_AUDIT_LOG_MAX_ROTATIONS, DEGRADED_AUDIT_LOG_ROTATE_BYTES,
     DEGRADED_AUDIT_LOG_SCHEMA_VERSION, LockedVaultAuditLogger, LockedVaultDenialRow,
     permission_mode as locked_vault_audit_permission_mode,
-};
-pub use keychain_access::{
-    CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
 };
 pub use master_key::{
     KeyringMasterKeyStore, LegacyKeyMigrationOutcome, LegacyKeyMigrationReport,
