@@ -186,6 +186,25 @@ pub fn import_and_archive_if_matching(
     archive_dir: &Path,
     archive_without_verify: bool,
 ) -> Result<ArchiveImportOutcome, CliError> {
+    let (args, selection) =
+        archive_if_matching_args(file, profile, archive_dir, archive_without_verify);
+    let (report, archive_error) = import_cli(context, &mut io::sink(), &args, &selection)?;
+    Ok(ArchiveImportOutcome {
+        delete_env: report.delete_env,
+        archived_to: report.archived_to,
+        archive_blocked_reason: report.archive_blocked_reason,
+        mismatched_names: report.mismatched_names.into_iter().collect(),
+        imported: report.imported,
+        archive_error: archive_error.map(|error| error.to_string()),
+    })
+}
+
+fn archive_if_matching_args(
+    file: &Path,
+    profile: &str,
+    archive_dir: &Path,
+    archive_without_verify: bool,
+) -> (ImportArgs, ImportSelectionArgs) {
     let args = ImportArgs {
         file: file.display().to_string(),
         profile: Some(profile.to_owned()),
@@ -201,15 +220,84 @@ pub fn import_and_archive_if_matching(
         json: true,
         ..ImportSelectionArgs::default()
     };
-    let (report, archive_error) = import_cli(context, &mut io::sink(), &args, &selection)?;
-    Ok(ArchiveImportOutcome {
-        delete_env: report.delete_env,
-        archived_to: report.archived_to,
-        archive_blocked_reason: report.archive_blocked_reason,
-        mismatched_names: report.mismatched_names.into_iter().collect(),
-        imported: report.imported,
-        archive_error: archive_error.map(|error| error.to_string()),
-    })
+    (args, selection)
+}
+
+/// The agent grants [`import_and_archive_if_matching`] will request for
+/// `file`, built by the same code as the import itself, so a fleet can have
+/// them approved together. Empty when the import will not go through the agent.
+///
+/// # Errors
+///
+/// Fails when the import target cannot be resolved; the import itself would
+/// then fail the same way.
+pub fn archive_if_matching_grant_requests(
+    context: &RuntimeContext,
+    file: &Path,
+    profile: &str,
+    archive_dir: &Path,
+    archive_without_verify: bool,
+) -> Result<Vec<locket_agent::RequestGrantPayload>, CliError> {
+    let (args, selection) =
+        archive_if_matching_args(file, profile, archive_dir, archive_without_verify);
+    let resolved = require_import_project(context, &selection)?;
+    let store = require_metadata_store(context)?;
+    let target = resolve_import_target(context, &store, resolved.as_ref(), &args, &selection)?;
+    let root = resolve_import_root(context, &store, &target, resolved, &selection)?;
+    let options = build_import_options(&args, &selection, selection.confirm_dangerous.clone());
+    let agent_vault = probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?;
+    let planned =
+        PlannedImport { store: &store, target: &target, root: root.as_deref(), agent_vault };
+    archive_grant_requests(context, &planned, &options, &selection)
+}
+
+/// A resolved import target and what the agent holds for it.
+struct PlannedImport<'a> {
+    store: &'a Store,
+    target: &'a WriteTarget,
+    root: Option<&'a Path>,
+    agent_vault: AgentVaultState,
+}
+
+/// Every grant an archiving agent import of `target` requests: the import,
+/// the `ENV_ARCHIVE` row (which also covers its rollback row), and the
+/// verification run's reference grant when `--verify-policy` is set.
+fn archive_grant_requests(
+    context: &RuntimeContext,
+    planned: &PlannedImport<'_>,
+    options: &EnvImportOptions,
+    selection: &ImportSelectionArgs,
+) -> Result<Vec<locket_agent::RequestGrantPayload>, CliError> {
+    let PlannedImport { store, target, root, agent_vault } = *planned;
+    if options.dry_run
+        || options.archive.is_none()
+        || options.link_shared
+        || options.promote_duplicates
+        || agent_vault != AgentVaultState::Unlocked
+        || agent_project_root(&target.project.id, root).is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let dangerous_confirmed = !target.profile.dangerous
+        || !options.overwrite
+        || profile_is_confirmed(&options.confirmed_profiles, &target.profile);
+    let mut requests = vec![
+        import_grant_request(target, dangerous_confirmed)?,
+        import_grant_request(target, true)?,
+    ];
+    if let Some(name) = selection.verify_policy.as_deref() {
+        let verification =
+            ArchiveVerification { context, store, name, limit: verification_limit(selection) };
+        if let Ok((project, cwd)) = verification.resolve(root, &target.project.id) {
+            let run_context = RuntimeContext { cwd, ..context.clone() };
+            if let Ok(Some(request)) =
+                crate::commands::exec::run::verification_grant_request(&run_context, &project, name)
+            {
+                requests.push(request);
+            }
+        }
+    }
+    Ok(requests)
 }
 
 /// Archive consumer warnings for the dotenv file at `path` in the project at
@@ -369,20 +457,7 @@ fn import_cli(
     let resolved = require_import_project(context, selection)?;
     let mut store =
         if selection.dry_run { require_metadata_store(context)? } else { open_store(context)? };
-    let target = if let Some(resolved) = &resolved {
-        ensure_trusted_project_root(&store, resolved)?;
-        let profile = import_target_profile(&store, resolved, args.profile.as_deref())?;
-        let project = store
-            .get_project(resolved.config.project_id.as_str())?
-            .ok_or_else(project_not_found_error)?;
-        WriteTarget { project, profile }
-    } else {
-        if let Some(profile) = &args.profile {
-            ProfileName::new(profile.clone())
-                .map_err(|_| invalid_profile_name_error("invalid profile name"))?;
-        }
-        select_target(context, &store, selection.project.as_deref(), args.profile.as_deref())?
-    };
+    let target = resolve_import_target(context, &store, resolved.as_ref(), args, selection)?;
     let path = absolutize(&context.cwd, Path::new(&args.file));
     check_env_file_profile_alignment(&store, &target, &path, args.profile.as_deref())?;
     let mut confirmed_profiles = selection.confirm_dangerous.clone();
@@ -406,14 +481,26 @@ fn import_cli(
             confirmed_profiles.push(target.profile.name.clone());
         }
     }
-    let root = if target.project.id.starts_with("lk_proj_shared_") {
-        None
-    } else if let Some(resolved) = resolved {
-        Some(resolved.root)
-    } else {
-        import_project_root(context, &store, &target, selection.project.as_deref())?
-    };
+    let root = resolve_import_root(context, &store, &target, resolved, selection)?;
     let options = build_import_options(args, selection, confirmed_profiles);
+    // An archiving agent import asks for all of its grants at once, so it
+    // costs one approval; a fleet archive has already asked for them.
+    // One status probe routes both the grant plan and the import. An agent
+    // from another version would apply its own import rules (an older one
+    // lacks the link-aware skip and shadows linked names).
+    let agent_vault = probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?;
+    let planned =
+        PlannedImport { store: &store, target: &target, root: root.as_deref(), agent_vault };
+    let requests = archive_grant_requests(context, &planned, &options, selection)?;
+    let verify_seconds = selection
+        .verify_policy
+        .as_ref()
+        .map_or(0, |_| verification_limit(selection).duration().as_secs());
+    let _grants = crate::commands::grant_batch::request_grant_batch(
+        context,
+        requests,
+        crate::commands::grant_batch::batch_ttl_seconds(120, verify_seconds, 1),
+    )?;
     let file = open_env_file(&path)?;
     let archive_source = options
         .archive
@@ -429,6 +516,7 @@ fn import_cli(
         file,
         &options,
         selection,
+        agent_vault,
         output,
     )?;
     if !selection.dry_run {
@@ -468,6 +556,44 @@ fn import_cli(
 /// What a refused import names in the agent restart hint.
 const IMPORT_ACTION: &str = "import an env file";
 
+fn resolve_import_target(
+    context: &RuntimeContext,
+    store: &Store,
+    resolved: Option<&ResolvedProject>,
+    args: &ImportArgs,
+    selection: &ImportSelectionArgs,
+) -> Result<WriteTarget, CliError> {
+    if let Some(resolved) = resolved {
+        ensure_trusted_project_root(store, resolved)?;
+        let profile = import_target_profile(store, resolved, args.profile.as_deref())?;
+        let project = store
+            .get_project(resolved.config.project_id.as_str())?
+            .ok_or_else(project_not_found_error)?;
+        return Ok(WriteTarget { project, profile });
+    }
+    if let Some(profile) = &args.profile {
+        ProfileName::new(profile.clone())
+            .map_err(|_| invalid_profile_name_error("invalid profile name"))?;
+    }
+    select_target(context, store, selection.project.as_deref(), args.profile.as_deref())
+}
+
+fn resolve_import_root(
+    context: &RuntimeContext,
+    store: &Store,
+    target: &WriteTarget,
+    resolved: Option<ResolvedProject>,
+    selection: &ImportSelectionArgs,
+) -> Result<Option<PathBuf>, CliError> {
+    if target.project.id.starts_with("lk_proj_shared_") {
+        Ok(None)
+    } else if let Some(resolved) = resolved {
+        Ok(Some(resolved.root))
+    } else {
+        import_project_root(context, store, target, selection.project.as_deref())
+    }
+}
+
 /// Imports through the running agent when it already holds the target vault
 /// unlocked, and only otherwise loads keys from the OS keychain.
 ///
@@ -486,12 +612,10 @@ fn import_agent_first(
     file: fs::File,
     options: &EnvImportOptions,
     selection: &ImportSelectionArgs,
+    agent_vault: AgentVaultState,
     output: &mut impl Write,
 ) -> Result<ImportReport, CliError> {
     let agent_eligible = !options.link_shared && !options.promote_duplicates;
-    // An agent from another version would apply its own import rules (an
-    // older one lacks the link-aware skip and shadows linked names).
-    let agent_vault = probe_current_agent_vault(context, &target.project.id, IMPORT_ACTION)?;
     // A file with syntax errors takes the local path, which reports per-line
     // diagnostics and fails before any key is loaded.
     if agent_eligible
@@ -611,24 +735,35 @@ fn agent_project_root(project_id: &str, root: Option<&Path>) -> Option<PathBuf> 
     }
 }
 
-/// Requests a short live `ImportDotenv` grant bound to this process.
-fn request_import_grant(
-    context: &RuntimeContext,
+/// The live `ImportDotenv` grant request for `target`, bound to this process.
+fn import_grant_request(
     target: &WriteTarget,
     confirm_dangerous: bool,
-) -> Result<Option<(String, locket_agent::GrantBinding)>, CliError> {
+) -> Result<locket_agent::RequestGrantPayload, CliError> {
     let proc_binding = locket_platform::current_process_binding()?;
-    let binding =
-        locket_agent::GrantBinding::new(proc_binding.pid, proc_binding.process_start_time);
-    let grant_payload = locket_agent::RequestGrantPayload {
+    Ok(locket_agent::RequestGrantPayload {
         project_id: target.project.id.clone(),
         profile_id: target.profile.id.clone(),
         policy_name: None,
         action: locket_agent::GrantAction::ImportDotenv,
         confirm_dangerous,
         ttl_seconds: 60,
-        binding: binding.clone(),
-    };
+        binding: locket_agent::GrantBinding::new(proc_binding.pid, proc_binding.process_start_time),
+    })
+}
+
+/// Takes a batch-approved `ImportDotenv` grant for `target`, or requests a
+/// short live one bound to this process.
+fn request_import_grant(
+    context: &RuntimeContext,
+    target: &WriteTarget,
+    confirm_dangerous: bool,
+) -> Result<Option<(String, locket_agent::GrantBinding)>, CliError> {
+    let grant_payload = import_grant_request(target, confirm_dangerous)?;
+    let binding = grant_payload.binding.clone();
+    if let Some(grant_id) = crate::commands::grant_batch::take_preissued(context, &grant_payload) {
+        return Ok(Some((grant_id, binding)));
+    }
     let grant: Value = crate::commands::exec::run::agent_invoke(
         context,
         locket_agent::AgentMethod::RequestGrant,

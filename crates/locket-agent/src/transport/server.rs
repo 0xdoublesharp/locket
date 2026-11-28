@@ -2678,18 +2678,18 @@ async fn handle_request_grant(
 }
 
 /// A `RequestGrant` payload that passed every check but user verification.
-pub(crate) struct AuthorizedGrant {
+pub struct AuthorizedGrant {
     /// Payload with the TTL the agent will grant.
-    pub(crate) payload: crate::grant::RequestGrantPayload,
+    pub payload: crate::grant::RequestGrantPayload,
     /// Connecting process the grant is bound to.
-    pub(crate) peer: PeerIdentity,
+    pub peer: PeerIdentity,
     /// Vault checks for secret-bearing actions.
-    pub(crate) secret: Option<SecretGrantCheck>,
+    pub secret: Option<SecretGrantCheck>,
 }
 
 impl AuthorizedGrant {
     /// Whether issuing this grant needs a fresh local user verification.
-    pub(crate) fn requires_verification(&self) -> bool {
+    pub fn requires_verification(&self) -> bool {
         self.secret.as_ref().is_some_and(|check| check.required)
     }
 }
@@ -2697,7 +2697,7 @@ impl AuthorizedGrant {
 /// Authorizes one `RequestGrant` payload, taken from `envelope`, up to but
 /// not including user verification. The caller holds the session gate.
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn authorize_grant_request(
+pub async fn authorize_grant_request(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     peer: Option<PeerIdentity>,
@@ -2883,21 +2883,21 @@ const fn secret_grant_verification_actions(
 
 /// Vault state captured while authorizing a secret-bearing grant, before
 /// any user verification.
-pub(crate) struct SecretGrantCheck {
+pub struct SecretGrantCheck {
     store: Option<Store>,
     master: Option<Zeroizing<KeyBytes>>,
     /// Whether this grant needs a fresh local user verification.
-    pub(crate) required: bool,
+    pub required: bool,
 }
 
 impl SecretGrantCheck {
     /// Opened grant store, when the request named one.
-    pub(crate) const fn store(&self) -> Option<&Store> {
+    pub const fn store(&self) -> Option<&Store> {
         self.store.as_ref()
     }
 
     /// Releases the store handle once another item of the same project holds one.
-    pub(crate) fn release_store(&mut self) {
+    pub fn release_store(&mut self) {
         self.store = None;
     }
 }
@@ -2932,7 +2932,7 @@ pub async fn authorize_secret_grant(
 
 /// Checks the unlock, profile, dangerous-profile confirmation, and
 /// verification policy of a secret-bearing grant, without verifying the user.
-pub(crate) async fn check_secret_grant(
+pub async fn check_secret_grant(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     payload: &crate::grant::RequestGrantPayload,
@@ -3004,7 +3004,7 @@ pub(crate) async fn check_secret_grant(
 
 /// Completes a checked secret-bearing grant after the user verification it
 /// required: re-checks the unlock and loads the key for its audit row.
-pub(crate) async fn finish_secret_grant(
+pub async fn finish_secret_grant(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     payload: &crate::grant::RequestGrantPayload,
@@ -3036,7 +3036,7 @@ pub fn append_grant_verification_audit(
 
 /// Appends the `AGENT_GRANT` row for one verified grant. `batch_size` marks a
 /// grant issued by `RequestGrantBatch` under one shared verification.
-pub(crate) fn append_grant_audit_row(
+pub fn append_grant_audit_row(
     audit: &mut GrantVerificationAudit,
     record: &crate::grant::GrantRecord,
     now: i128,

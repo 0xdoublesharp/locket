@@ -229,7 +229,8 @@ pub enum ChildLimit {
 }
 
 impl ChildLimit {
-    const fn duration(self) -> Duration {
+    /// The deadline or required uptime.
+    pub(in crate::commands) const fn duration(self) -> Duration {
         match self {
             Self::Timeout(duration) | Self::VerifyFor(duration) => duration,
         }
@@ -2100,10 +2101,7 @@ fn prepare_agent_policy_access(
     unlock_agent_for_policy(context, resolved, policy)?;
     source.require_current(store, resolved, &policy.name)?;
     let binding = agent_grant_binding()?.with_execution(&policy.name, context.cwd.canonicalize()?);
-    let needs_reference_grant = policy_command_has_lk_references(policy)
-        || selections.iter().any(|s| !s.shared && s.selected.is_some())
-        || policy_has_ide_source(policy);
-    let resolve_grant_id = if needs_reference_grant {
+    let resolve_grant_id = if needs_reference_grant(policy, selections) {
         Some(
             request_agent_grant(
                 context,
@@ -2119,6 +2117,52 @@ fn prepare_agent_policy_access(
         None
     };
     Ok(AgentPolicyAccess { resolve_grant_id, binding })
+}
+
+/// Whether an agent-backed run resolves values or references under a
+/// `ResolveReference` grant.
+fn needs_reference_grant(policy: &CommandPolicy, selections: &[PolicySecretSelection]) -> bool {
+    policy_command_has_lk_references(policy)
+        || selections.iter().any(|s| !s.shared && s.selected.is_some())
+        || policy_has_ide_source(policy)
+}
+
+/// The `ResolveReference` grant a verification run of `policy_name` from
+/// `context.cwd` will request, when it will take values from an agent that
+/// already holds the vault unlocked. Batched commands request it up front.
+pub(in crate::commands) fn verification_grant_request(
+    context: &RuntimeContext,
+    resolved: &ResolvedProject,
+    policy_name: &str,
+) -> Result<Option<locket_agent::RequestGrantPayload>, CliError> {
+    let store = crate::commands::discovery::require_metadata_store(context)?;
+    ensure_trusted_project_root(&store, resolved)?;
+    let source = require_approved_policy_source(&store, resolved, policy_name)?;
+    let effective = effective_command_policy_with_extra_args(
+        &source.document,
+        resolved,
+        policy_name,
+        &[],
+        &context.cwd,
+    )?;
+    let policy = &effective.policy;
+    let profile = effective_policy_profile(&store, resolved, &effective)?;
+    let selections = policy_secret_selections(&store, resolved, &profile, policy)?;
+    if selections.iter().any(|selection| selection.shared)
+        || !needs_reference_grant(policy, &selections)
+        || crate::commands::agent::probe_agent_vault(context, &profile.project_id)
+            != crate::commands::agent::AgentVaultState::Unlocked
+    {
+        return Ok(None);
+    }
+    let binding = agent_grant_binding()?.with_execution(&policy.name, context.cwd.canonicalize()?);
+    Ok(Some(agent_grant_request(
+        resolved,
+        &profile,
+        policy,
+        locket_agent::GrantAction::ResolveReference,
+        &binding,
+    )))
 }
 
 fn unlock_agent_for_policy(
@@ -2166,6 +2210,24 @@ fn unlock_agent_for_policy(
     Ok(())
 }
 
+fn agent_grant_request(
+    resolved: &ResolvedProject,
+    profile: &ProfileRecord,
+    policy: &CommandPolicy,
+    action: locket_agent::GrantAction,
+    binding: &locket_agent::GrantBinding,
+) -> locket_agent::RequestGrantPayload {
+    locket_agent::RequestGrantPayload {
+        project_id: resolved.config.project_id.to_string(),
+        profile_id: profile.id.clone(),
+        policy_name: None,
+        action,
+        confirm_dangerous: profile.dangerous,
+        ttl_seconds: policy.ttl.as_secs(),
+        binding: binding.clone(),
+    }
+}
+
 fn request_agent_grant(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
@@ -2174,15 +2236,10 @@ fn request_agent_grant(
     action: locket_agent::GrantAction,
     binding: &locket_agent::GrantBinding,
 ) -> Result<AgentGrantResponse, CliError> {
-    let payload = locket_agent::RequestGrantPayload {
-        project_id: resolved.config.project_id.to_string(),
-        profile_id: profile.id.clone(),
-        policy_name: None,
-        action,
-        confirm_dangerous: profile.dangerous,
-        ttl_seconds: policy.ttl.as_secs(),
-        binding: binding.clone(),
-    };
+    let payload = agent_grant_request(resolved, profile, policy, action, binding);
+    if let Some(grant_id) = crate::commands::grant_batch::take_preissued(context, &payload) {
+        return Ok(AgentGrantResponse { grant_id });
+    }
     agent_invoke(context, locket_agent::AgentMethod::RequestGrant, &payload, "request agent grant")
 }
 
@@ -2347,18 +2404,11 @@ fn agent_invoke_endpoint_value(
 ) -> Result<serde_json::Value, CliError> {
     use locket_agent::{RequestEnvelope, ResponseEnvelope};
 
-    let timeout = if method == locket_agent::AgentMethod::Unlock {
-        if !crate::runtime::prompts::prompts_disabled() {
-            let _ = writeln!(
-                io::stderr(),
-                "locket: waiting for vault unlock (Touch ID or password)..."
-            );
-        }
-        // Allow the agent to report a typed error after LocalAuthentication's 120-second deadline.
-        std::time::Duration::from_secs(135)
-    } else {
-        std::time::Duration::from_secs(15)
-    };
+    if method == locket_agent::AgentMethod::Unlock && !crate::runtime::prompts::prompts_disabled() {
+        let _ =
+            writeln!(io::stderr(), "locket: waiting for vault unlock (Touch ID or password)...");
+    }
+    let timeout = agent_rpc_deadline(method);
     let request = RequestEnvelope::new(format!("run-{operation}"), method, payload);
     match crate::commands::agent::exchange_agent_request(socket_path, request, Some(timeout))
         .map_err(|error| agent_exchange_error(method, operation, &error))?
@@ -2366,6 +2416,46 @@ fn agent_invoke_endpoint_value(
         ResponseEnvelope::Success(success) => Ok(success.payload),
         ResponseEnvelope::Error(error) => Err(agent_error_to_cli(&error)),
     }
+}
+
+/// How long the CLI waits for an agent's answer to `method`.
+///
+/// A call that can wait on a Touch ID or password prompt outlasts the
+/// verifier's 120-second deadline, so the agent can still report a typed
+/// error; every other call keeps the short deadline.
+#[allow(clippy::missing_const_for_fn, reason = "tests scale the short deadline at run time")]
+pub fn agent_rpc_deadline(method: locket_agent::AgentMethod) -> std::time::Duration {
+    use locket_agent::AgentMethod;
+    match method {
+        AgentMethod::Unlock
+        | AgentMethod::UnlockBatch
+        | AgentMethod::RequestGrant
+        | AgentMethod::RequestGrantBatch
+        | AgentMethod::PrepareExec
+        | AgentMethod::RegisterClient => USER_VERIFICATION_RPC_DEADLINE,
+        _ => default_rpc_deadline(),
+    }
+}
+
+/// Verifier deadline (120 s) plus margin for the agent's reply.
+pub const USER_VERIFICATION_RPC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(150);
+
+#[cfg(not(test))]
+const fn default_rpc_deadline() -> std::time::Duration {
+    std::time::Duration::from_secs(15)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scales the short deadline down so tests can prove a slow verification
+    /// outlasts it without waiting 15 seconds.
+    pub(crate) static DEFAULT_RPC_DEADLINE: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::from_secs(15)) };
+}
+
+#[cfg(test)]
+fn default_rpc_deadline() -> std::time::Duration {
+    DEFAULT_RPC_DEADLINE.with(std::cell::Cell::get)
 }
 
 #[cfg(any(unix, windows))]
@@ -2380,6 +2470,15 @@ fn agent_exchange_error(
         return typed_cli_error(
             LocketError::UnlockRequired,
             "vault unlock timed out waiting for Touch ID or password verification; run `locket unlock` from a desktop terminal or unlock in Locket Desktop",
+        );
+    }
+    if matches!(
+        method,
+        locket_agent::AgentMethod::RequestGrant | locket_agent::AgentMethod::RequestGrantBatch
+    ) && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+    {
+        return user_verification_failed_error(
+            "approval timed out waiting for Touch ID or password verification; nothing was changed",
         );
     }
     agent_unavailable(operation, error)

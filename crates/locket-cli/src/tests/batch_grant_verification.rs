@@ -1,0 +1,292 @@
+//! Fleet and archiving commands cost at most one daemon user verification,
+//! on an agent that requires one for every grant, as the installed daemon does.
+#![cfg(unix)]
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use super::agent_fixture::FixtureAgent;
+use super::fleet_batch::{Fleet, ScriptedReader, audit_rows, cli, cli_result, ready_project};
+use super::policy_profile_project::MultiProjectTestKeyStore;
+#[allow(unused_imports)]
+use super::*;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// Counts verifications, and can decline them or take a while to answer.
+#[derive(Default)]
+struct CountingVerifier {
+    calls: AtomicUsize,
+    decline: AtomicBool,
+    delay: Mutex<Duration>,
+}
+
+impl CountingVerifier {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn reset(&self) {
+        self.calls.store(0, Ordering::SeqCst);
+    }
+}
+
+impl locket_platform::LocalUserVerifier for CountingVerifier {
+    fn verify_user(
+        &self,
+        request: &locket_platform::LocalUserVerificationRequest,
+    ) -> Result<locket_platform::LocalUserVerification, PlatformError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.delay.lock().map_err(|_| PlatformError::MemoryPoisoned)?;
+        std::thread::sleep(delay);
+        if self.decline.load(Ordering::SeqCst) {
+            return Err(PlatformError::LocalUserVerificationFailed);
+        }
+        locket_platform::MemoryLocalUserVerifier::allowing().verify_user(request)
+    }
+}
+
+/// A fleet whose agent requires a fresh verification for every grant.
+struct Enforced {
+    fleet: Fleet,
+    agent: Option<FixtureAgent>,
+    verifier: Arc<CountingVerifier>,
+    _agent_dir: tempfile::TempDir,
+}
+
+impl Enforced {
+    fn new() -> TestResult<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempdir()?;
+        let keys: Arc<dyn MasterKeyStore + Send + Sync> =
+            Arc::new(MultiProjectTestKeyStore::default());
+        let agent_dir = tempfile::Builder::new().prefix("g").rand_bytes(4).tempdir()?;
+        fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+        let base = RuntimeContext {
+            agent_data_dir: Some(agent_dir.path().into()),
+            ..test_context_with_key_store(&workspace, keys)
+        };
+        let fleet = Fleet { workspace, base };
+        let verifier = Arc::new(CountingVerifier::default());
+        let agent_verifier = verifier.clone();
+        let agent = FixtureAgent::start_with(&fleet.base, move |state| {
+            state.with_user_verifier(agent_verifier).with_daemon_user_verification(true)
+        })?;
+        Ok(Self { fleet, agent: Some(agent), verifier, _agent_dir: agent_dir })
+    }
+
+    /// Unlocks each project in the agent (one verification each), then
+    /// starts counting from zero.
+    fn unlock(&self, projects: &[&RuntimeContext]) -> TestResult {
+        for project in projects {
+            FixtureAgent::unlock(project)?;
+        }
+        self.verifier.reset();
+        Ok(())
+    }
+
+    fn grant_rows(&self) -> TestResult<Vec<serde_json::Value>> {
+        Ok(audit_rows(&self.fleet.base, "AGENT_GRANT")?.into_iter().map(|(_, row)| row).collect())
+    }
+}
+
+impl Drop for Enforced {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            let _ignored = agent.stop();
+        }
+    }
+}
+
+/// A project with a ready dev `.env` and a prod `.env.production` already imported.
+fn project_with_prod_file(fleet: &Fleet, name: &str) -> TestResult<RuntimeContext> {
+    let ctx = fleet.project(name)?;
+    cli(&ctx, &["profile", "create", "prod"])?;
+    fs::write(ctx.cwd.join(".env.production"), format!("PROD_TOKEN={name}-prod-value\n"))?;
+    cli(&ctx, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+    Ok(ctx)
+}
+
+fn archive_root_arg(fleet: &Fleet) -> TestResult<String> {
+    Ok(fleet.root().join("archive").to_str().ok_or("archive path")?.to_owned())
+}
+
+#[test]
+fn archive_fleet_over_two_projects_and_four_files_verifies_once() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    let alpha = project_with_prod_file(fleet, "alpha")?;
+    let beta = project_with_prod_file(fleet, "beta")?;
+    enforced.unlock(&[&alpha, &beta])?;
+
+    let reader = ScriptedReader::new(&["archive 4 files"], true);
+    let root = archive_root_arg(fleet)?;
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &[
+            "archive",
+            "--fleet",
+            "--archive-root",
+            &root,
+            "--without-verify",
+            "alpha",
+            "--without-verify",
+            "beta",
+        ],
+    )?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archived: 4, skipped: 0, failed: 0"), "{out}");
+    assert_eq!(enforced.verifier.calls(), 1, "one approval for the whole fleet: {out}");
+    for ctx in [&alpha, &beta] {
+        assert!(!ctx.cwd.join(".env").exists());
+        assert!(!ctx.cwd.join(".env.production").exists());
+    }
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 4);
+    // Two grants per file: the import, and the archive row with its rollback.
+    let grants = enforced.grant_rows()?;
+    assert_eq!(grants.len(), 8, "{grants:?}");
+    assert!(grants.iter().all(|row| row["batch_size"] == 8), "{grants:?}");
+    Ok(())
+}
+
+#[test]
+fn fleet_verify_over_three_runs_verifies_once() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    let projects = ["alpha", "beta", "gamma"]
+        .into_iter()
+        .map(|name| ready_project(fleet, name))
+        .collect::<TestResult<Vec<_>>>()?;
+    enforced.unlock(&projects.iter().collect::<Vec<_>>())?;
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(enforced.verifier.calls(), 1, "one approval for every run: {out}");
+    assert_eq!(audit_rows(&fleet.base, "RUN_POLICY")?.len(), 3);
+    for name in ["alpha", "beta", "gamma"] {
+        assert_eq!(fleet.state(name)?, "ready_to_archive");
+    }
+    Ok(())
+}
+
+#[test]
+fn import_archive_if_matching_verifies_once() -> TestResult {
+    let enforced = Enforced::new()?;
+    let alpha = enforced.fleet.project("alpha")?;
+    enforced.unlock(&[&alpha])?;
+
+    let args = ["import", ".env", "--archive", "backups", "--archive-if-matching"];
+    let (code, out) = cli(&alpha, &args)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("delete_env: archived"), "{out}");
+    assert!(!alpha.cwd.join(".env").exists());
+    assert_eq!(enforced.verifier.calls(), 1, "{out}");
+    assert_eq!(enforced.grant_rows()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_declined_approval_archives_and_runs_nothing() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    let alpha = ready_project(fleet, "alpha")?;
+    let beta = ready_project(fleet, "beta")?;
+    enforced.unlock(&[&alpha, &beta])?;
+    enforced.verifier.decline.store(true, Ordering::SeqCst);
+
+    let (result, out) = cli_result(&fleet.base, &["fleet", "verify"])?;
+    assert!(result.is_err(), "{out}");
+    assert_eq!(enforced.verifier.calls(), 1);
+    assert_eq!(audit_rows(&fleet.base, "RUN_POLICY")?.len(), 0, "nothing may run: {out}");
+
+    let reader = ScriptedReader::new(&["archive 2 files"], true);
+    let root = archive_root_arg(fleet)?;
+    let args = [
+        "archive",
+        "--fleet",
+        "--archive-root",
+        root.as_str(),
+        "--without-verify",
+        "alpha",
+        "--without-verify",
+        "beta",
+    ];
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &args)?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("nothing was moved"), "{out}");
+    assert_eq!(enforced.verifier.calls(), 2);
+    assert!(alpha.cwd.join(".env").exists() && beta.cwd.join(".env").exists());
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    assert_eq!(enforced.grant_rows()?.len(), 0, "a declined batch issues no grant");
+
+    let (result, out) =
+        cli_result(&alpha, &["import", ".env", "--archive", "backups", "--archive-if-matching"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(alpha.cwd.join(".env").exists());
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_slow_approval_outlasts_the_short_rpc_deadline() -> TestResult {
+    let enforced = Enforced::new()?;
+    let alpha = enforced.fleet.project("alpha")?;
+    enforced.unlock(&[&alpha])?;
+    // Scaled: answering takes twice the deadline every other call gets.
+    *enforced.verifier.delay.lock().map_err(|_| "poisoned")? = Duration::from_secs(2);
+    crate::commands::exec::run::DEFAULT_RPC_DEADLINE.with(|deadline| {
+        deadline.set(Duration::from_secs(1));
+    });
+    let result =
+        cli_result(&alpha, &["import", ".env", "--archive", "backups", "--archive-if-matching"]);
+    crate::commands::exec::run::DEFAULT_RPC_DEADLINE.with(|deadline| {
+        deadline.set(Duration::from_secs(15));
+    });
+    let (result, out) = result?;
+    assert_eq!(result, Ok(0), "{out}");
+    assert!(!alpha.cwd.join(".env").exists(), "{out}");
+    assert_eq!(enforced.verifier.calls(), 1);
+    Ok(())
+}
+
+#[test]
+fn verification_rpcs_wait_past_the_verifier_deadline() {
+    use crate::commands::exec::run::{USER_VERIFICATION_RPC_DEADLINE, agent_rpc_deadline};
+    use locket_agent::AgentMethod;
+
+    assert!(USER_VERIFICATION_RPC_DEADLINE >= Duration::from_secs(150));
+    for method in [
+        AgentMethod::Unlock,
+        AgentMethod::UnlockBatch,
+        AgentMethod::RequestGrant,
+        AgentMethod::RequestGrantBatch,
+    ] {
+        assert_eq!(agent_rpc_deadline(method), USER_VERIFICATION_RPC_DEADLINE, "{method:?}");
+    }
+    for method in [AgentMethod::Status, AgentMethod::ImportDotenv, AgentMethod::RevokeGrant] {
+        assert_eq!(agent_rpc_deadline(method), Duration::from_secs(15), "{method:?}");
+    }
+}
+
+#[test]
+fn migrate_fleet_asks_once_per_approving_step() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    fleet.project("alpha")?;
+    fleet.project("beta")?;
+    enforced.verifier.reset();
+
+    let reader = ScriptedReader::new(&["", "approve 4 policies", "archive 2 files"], true);
+    let root = archive_root_arg(fleet)?;
+    let (code, out) =
+        cli_result(&fleet.with_reader(&reader), &["migrate", "--fleet", "--archive-root", &root])?;
+    assert_eq!(code, Ok(0), "{out}");
+    assert!(out.contains("migrate_fleet: completed"), "{out}");
+    assert_eq!(fleet.state("alpha")?, "archived", "{out}");
+    assert_eq!(fleet.state("beta")?, "archived", "{out}");
+    // `unlock --all`, the `fleet verify` batch, and the `archive --fleet` batch.
+    assert_eq!(enforced.verifier.calls(), 3, "{out}");
+    Ok(())
+}

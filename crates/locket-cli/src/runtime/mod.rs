@@ -4,6 +4,7 @@ pub mod context;
 pub mod dangerous_profile;
 pub mod degraded_audit;
 pub mod error;
+pub mod grant_pool;
 pub mod key_access;
 pub mod prompts;
 pub mod user_verification;

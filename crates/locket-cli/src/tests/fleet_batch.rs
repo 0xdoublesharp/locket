@@ -13,14 +13,14 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Answers prompts from a script, in order, and records each prompt label.
 #[derive(Debug)]
-struct ScriptedReader {
+pub(super) struct ScriptedReader {
     answers: Mutex<VecDeque<String>>,
     prompts: Mutex<Vec<String>>,
     interactive: bool,
 }
 
 impl ScriptedReader {
-    fn new(answers: &[&str], interactive: bool) -> Arc<Self> {
+    pub(super) fn new(answers: &[&str], interactive: bool) -> Arc<Self> {
         Arc::new(Self {
             answers: Mutex::new(answers.iter().map(|answer| (*answer).to_owned()).collect()),
             prompts: Mutex::new(Vec::new()),
@@ -50,9 +50,9 @@ impl crate::runtime::prompts::ConfirmationReader for ScriptedReader {
     }
 }
 
-struct Fleet {
-    workspace: tempfile::TempDir,
-    base: RuntimeContext,
+pub(super) struct Fleet {
+    pub(super) workspace: tempfile::TempDir,
+    pub(super) base: RuntimeContext,
 }
 
 const MAKEFILE: &str = "dev:\n\t@sleep 60\n\ntest:\n\t@sh ./check.sh\n";
@@ -67,13 +67,13 @@ impl Fleet {
         Ok(Self { workspace, base })
     }
 
-    fn root(&self) -> PathBuf {
+    pub(super) fn root(&self) -> PathBuf {
         self.workspace.path().to_path_buf()
     }
 
     /// A `needs_policy` project: a Makefile with `dev` and `test`, and an
     /// imported `.env` kept on disk.
-    fn project(&self, name: &str) -> TestResult<RuntimeContext> {
+    pub(super) fn project(&self, name: &str) -> TestResult<RuntimeContext> {
         let dir = self.root().join(name);
         fs::create_dir_all(&dir)?;
         let ctx = RuntimeContext { cwd: dir.canonicalize()?, ..self.base.clone() };
@@ -85,7 +85,7 @@ impl Fleet {
         Ok(ctx)
     }
 
-    fn with_reader(&self, reader: &Arc<ScriptedReader>) -> RuntimeContext {
+    pub(super) fn with_reader(&self, reader: &Arc<ScriptedReader>) -> RuntimeContext {
         RuntimeContext { confirmation_reader: reader.clone(), ..self.base.clone() }
     }
 
@@ -94,7 +94,7 @@ impl Fleet {
         Ok(serde_json::from_str(&out)?)
     }
 
-    fn state(&self, name: &str) -> TestResult<String> {
+    pub(super) fn state(&self, name: &str) -> TestResult<String> {
         let status = self.status()?;
         let row = status["projects"]
             .as_array()
@@ -106,7 +106,7 @@ impl Fleet {
     }
 }
 
-fn cli(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(u8, String)> {
+pub(super) fn cli(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(u8, String)> {
     let mut output = Vec::new();
     let code = run_with_context(
         Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?,
@@ -117,7 +117,10 @@ fn cli(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(u8, String)> {
 }
 
 /// Runs a command that may fail, returning its output either way.
-fn cli_result(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(Result<u8, String>, String)> {
+pub(super) fn cli_result(
+    ctx: &RuntimeContext,
+    args: &[&str],
+) -> TestResult<(Result<u8, String>, String)> {
     let mut output = Vec::new();
     let result = run_with_context(
         Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?,
@@ -128,7 +131,10 @@ fn cli_result(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(Result<u8, Str
     Ok((result, String::from_utf8(output)?))
 }
 
-fn audit_rows(ctx: &RuntimeContext, action: &str) -> TestResult<Vec<(String, serde_json::Value)>> {
+pub(super) fn audit_rows(
+    ctx: &RuntimeContext,
+    action: &str,
+) -> TestResult<Vec<(String, serde_json::Value)>> {
     let store = locket_store::Store::open(&ctx.store_path)?;
     let mut statement = store.connection().prepare(
         "SELECT status, metadata_json FROM audit_log WHERE action = ?1 ORDER BY sequence",
@@ -337,7 +343,7 @@ fn non_interactive_policy_setup_prints_the_proposal_and_writes_nothing() -> Test
 }
 
 /// A staged project whose `dev` file has a verified `test` run.
-fn ready_project(fleet: &Fleet, name: &str) -> TestResult<RuntimeContext> {
+pub(super) fn ready_project(fleet: &Fleet, name: &str) -> TestResult<RuntimeContext> {
     let ctx = fleet.project(name)?;
     cli(&ctx, &["policy", "add", "test", "--", "make", "test"])?;
     cli(&ctx, &["policy", "allow", "test", "API_KEY"])?;

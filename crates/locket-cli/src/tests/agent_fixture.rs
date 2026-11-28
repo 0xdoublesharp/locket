@@ -59,17 +59,28 @@ pub(super) struct FixtureAgent {
 
 impl FixtureAgent {
     pub(super) fn start(context: &RuntimeContext) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with(context, |state| state)
+    }
+
+    /// Starts the agent after `configure` adjusts its state, such as to
+    /// require daemon user verification through a test verifier.
+    pub(super) fn start_with(
+        context: &RuntimeContext,
+        configure: impl FnOnce(locket_agent::AgentSocketState) -> locket_agent::AgentSocketState,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let config = locket_agent::AgentSocketConfig::new(
             crate::agent_socket_path(context),
             env!("CARGO_PKG_VERSION").to_owned(),
         );
-        let state = locket_agent::AgentSocketState::with_stores(
-            env!("CARGO_PKG_VERSION"),
-            locket_agent::current_process_uid(),
-            context.key_store.clone(),
-            Arc::new(context.passphrase_store.clone()),
-        )
-        .with_canonical_store_path(context.store_path.clone());
+        let state = configure(
+            locket_agent::AgentSocketState::with_stores(
+                env!("CARGO_PKG_VERSION"),
+                locket_agent::current_process_uid(),
+                context.key_store.clone(),
+                Arc::new(context.passphrase_store.clone()),
+            )
+            .with_canonical_store_path(context.store_path.clone()),
+        );
         let handle_state = state.clone();
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let shutdown_signal = shutdown.clone();

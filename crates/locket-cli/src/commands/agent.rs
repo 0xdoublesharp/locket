@@ -1866,6 +1866,7 @@ mod tests {
             user_verifier: Arc::new(UnavailableLocalUserVerifier),
             passkey_registrar: Arc::new(UnavailablePlatformPasskeyRegistrar),
             master_key_cache: crate::runtime::context::MasterKeyCache::new(),
+            preissued_grants: crate::runtime::grant_pool::PreissuedGrants::default(),
         }
     }
 

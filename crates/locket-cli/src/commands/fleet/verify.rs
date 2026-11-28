@@ -13,7 +13,9 @@ use super::{plural, project_context, resolve_row, row_root, select_rows};
 use crate::commands::discovery::require_metadata_store;
 use crate::commands::exec::run::{
     ChildLimit, EndedBy, VerificationPolicyError, run_verification_policy_tracked,
+    verification_grant_request,
 };
+use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
 use crate::commands::project::detect::{PolicyCommandTarget, resolve_underlying_command_line};
 use crate::commands::project::status::FleetEnvFile;
 use crate::runtime::RuntimeContext;
@@ -273,6 +275,8 @@ pub fn fleet_verify(
         not_started: Vec::new(),
         docker_stacks: Vec::new(),
     };
+    // One approval covers every run's agent grants.
+    let grants = request_verify_grants(context, &plan.runs, args)?;
     let mut runs = plan.runs.into_iter();
     for run in runs.by_ref() {
         if text {
@@ -284,6 +288,9 @@ pub fn fleet_verify(
             output.flush()?;
         }
         let result = verify_one(context, &run, args);
+        if let Some(grants) = &grants {
+            grants.revoke_used();
+        }
         let interrupted = result.status == "interrupted";
         if text {
             let detail = result
@@ -323,6 +330,25 @@ pub fn fleet_verify(
         writeln!(output, "next: locket status --fleet, then locket archive --fleet")?;
     }
     Ok(outcome)
+}
+
+/// Requests the reference grant of every run that will take values from the
+/// agent, in one batch. A run whose grant cannot be planned requests its own.
+fn request_verify_grants(
+    context: &RuntimeContext,
+    runs: &[VerifyRunPlan],
+    args: &FleetVerifyArgs,
+) -> Result<Option<GrantBatch>, CliError> {
+    let requests = runs
+        .iter()
+        .filter_map(|run| {
+            let row_context = project_context(context, std::path::Path::new(&run.root));
+            let resolved = crate::require_project(&row_context).ok()?;
+            verification_grant_request(&row_context, &resolved, &run.policy).ok().flatten()
+        })
+        .collect();
+    let per_run = args.verify_timeout.max(args.verify_for.as_secs()).saturating_add(60);
+    request_grant_batch(context, requests, batch_ttl_seconds(60, per_run, runs.len()))
 }
 
 fn verify_one(

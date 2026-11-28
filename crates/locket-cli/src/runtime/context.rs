@@ -56,6 +56,9 @@ pub struct RuntimeContext {
     /// every key-derivation call in the same invocation, avoiding repeated
     /// passphrase prompts when the OS key store is unavailable.
     pub master_key_cache: MasterKeyCache,
+    /// Agent grants approved together by one `RequestGrantBatch`, shared by
+    /// every clone of this context and taken by the per-item operations.
+    pub preissued_grants: super::grant_pool::PreissuedGrants,
 }
 
 type MasterKeyEntry = (Zeroizing<KeyBytes>, MasterKeySource);
@@ -128,6 +131,7 @@ impl RuntimeContext {
             user_verifier: default_local_user_verifier(),
             passkey_registrar: Arc::new(default_platform_passkey_registrar()),
             master_key_cache: MasterKeyCache::new(),
+            preissued_grants: super::grant_pool::PreissuedGrants::default(),
         })
     }
 }

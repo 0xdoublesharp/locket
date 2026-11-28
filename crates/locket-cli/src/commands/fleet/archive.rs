@@ -12,9 +12,11 @@ use serde::Serialize;
 use super::{
     confirm_phrase, interactive, plural, project_context, row_root, select_project_ids, select_rows,
 };
+use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
 use crate::commands::project::status::ReadyBy;
 use crate::commands::secrets::import::{
-    archive_consumer_warnings, archive_name_fragment, import_and_archive_if_matching,
+    archive_consumer_warnings, archive_if_matching_grant_requests, archive_name_fragment,
+    import_and_archive_if_matching,
 };
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, confirmation_failed_error, tty_required_error};
@@ -253,11 +255,22 @@ pub fn archive_fleet(
         ));
     }
 
+    // One approval covers every file's agent grants.
+    let grants = match request_archive_grants(context, &plan.targets) {
+        Ok(grants) => grants,
+        Err(error) => {
+            writeln!(output, "nothing was moved")?;
+            return Err(error);
+        }
+    };
     let results = locket_platform::with_cached_root_kek(|| {
         plan.targets
             .iter()
             .map(|target| {
                 let result = archive_one(context, target);
+                if let Some(grants) = &grants {
+                    grants.revoke_used();
+                }
                 let line = match (&result.archived_to, &result.reason) {
                     (Some(path), _) if result.imported > 0 => {
                         format!(
@@ -283,6 +296,30 @@ pub fn archive_fleet(
         count("failed")
     )?;
     Ok(Some(ArchiveOutcome { results, skipped: plan.skipped }))
+}
+
+/// Requests every grant the archive imports will take, in one batch. A file
+/// whose grants cannot be planned requests its own, as it would alone.
+fn request_archive_grants(
+    context: &RuntimeContext,
+    targets: &[ArchiveTarget],
+) -> Result<Option<GrantBatch>, CliError> {
+    let requests = targets
+        .iter()
+        .filter_map(|target| {
+            let root = Path::new(&target.root);
+            archive_if_matching_grant_requests(
+                &project_context(context, root),
+                &root.join(&target.file),
+                &target.profile,
+                Path::new(&target.destination),
+                target.archive_without_verify,
+            )
+            .ok()
+        })
+        .flatten()
+        .collect();
+    request_grant_batch(context, requests, batch_ttl_seconds(120, 30, targets.len()))
 }
 
 fn archive_one(context: &RuntimeContext, target: &ArchiveTarget) -> ArchiveResult {

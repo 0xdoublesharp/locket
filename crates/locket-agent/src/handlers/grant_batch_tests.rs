@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::future_not_send)]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -223,7 +223,7 @@ async fn a_declined_verification_issues_nothing() {
         assert_eq!(code, "UserVerificationFailed");
         assert_eq!(fixture.verifications().len(), 1);
         assert!(fixture.state.grants.lock().await.is_empty());
-        assert!(fixture.grant_rows().is_empty());
+        assert_eq!(fixture.grant_rows().len(), 0);
     }
 }
 
@@ -250,9 +250,9 @@ async fn one_unauthorized_item_refuses_the_batch_before_verifying() {
         assert_eq!(code, expected, "{message}");
         assert!(message.starts_with(position), "{message}");
     }
-    assert!(fixture.verifications().is_empty(), "no item may prompt when one is refused");
+    assert_eq!(fixture.verifications().len(), 0, "no item may prompt when one is refused");
     assert!(fixture.state.grants.lock().await.is_empty());
-    assert!(fixture.grant_rows().is_empty());
+    assert_eq!(fixture.grant_rows().len(), 0);
 }
 
 #[tokio::test]
@@ -269,7 +269,7 @@ async fn empty_oversized_and_automation_batches_are_refused() {
     let response =
         crate::dispatch_with_peer(&request, &fixture.state, Some(test_peer(&fixture.state))).await;
     assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
-    assert!(fixture.verifications().is_empty());
+    assert_eq!(fixture.verifications().len(), 0);
     assert!(fixture.state.grants.lock().await.is_empty());
 }
 
@@ -316,8 +316,8 @@ async fn an_unverified_agent_issues_a_batch_without_prompting() {
     fixture.state = fixture.state.clone().with_daemon_user_verification(false);
     let response = fixture.batch(vec![item("one", "ResolveReference")]).await;
     assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
-    assert!(fixture.verifications().is_empty());
-    assert!(fixture.grant_rows().is_empty());
+    assert_eq!(fixture.verifications().len(), 0);
+    assert_eq!(fixture.grant_rows().len(), 0);
 }
 
 #[test]

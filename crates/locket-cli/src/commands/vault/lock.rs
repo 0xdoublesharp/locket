@@ -626,7 +626,7 @@ fn unlock_agent_batch(
     let response = crate::commands::agent::exchange_agent_request(
         &crate::agent_socket_path(context),
         request,
-        Some(std::time::Duration::from_secs(135)),
+        Some(crate::commands::exec::run::agent_rpc_deadline(AgentMethod::UnlockBatch)),
     ).map_err(|error| {
         if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
             typed_cli_error(

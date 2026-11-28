@@ -100,6 +100,7 @@ fn run(
 fn fresh(context: &RuntimeContext) -> RuntimeContext {
     RuntimeContext {
         master_key_cache: crate::runtime::context::MasterKeyCache::new(),
+        preissued_grants: crate::runtime::grant_pool::PreissuedGrants::default(),
         ..context.clone()
     }
 }

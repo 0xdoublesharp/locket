@@ -191,10 +191,7 @@ fn item_error(
 
 /// Verification prompt built only from the typed grant fields and the
 /// agent's own project names, never from client text.
-pub(crate) fn batch_reason(
-    authorized: &[AuthorizedGrant],
-    names: &BTreeMap<String, String>,
-) -> String {
+pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BTreeMap<String, String>) -> String {
     let total = authorized.len();
     let mut actions: BTreeMap<String, usize> = BTreeMap::new();
     let mut projects: Vec<&str> = Vec::new();
