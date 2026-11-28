@@ -1109,14 +1109,34 @@ fn finalize_archive_action(
     // archive, so a SUCCESS row never stands while the source remains.
     let mut audit =
         EnvArchiveAudit::prepare(context, store, target, root).map_err(archive_failure)?;
-    let operation_id = locket_core::id::ArchiveOperationId::generate()
-        .map_err(|_| archive_failure(metadata_invalid_error("archive id generation failed")))?
-        .into_string();
+    let operation_id = match locket_core::id::ArchiveOperationId::generate() {
+        Ok(id) => id.into_string(),
+        Err(_) => {
+            audit.release(context);
+            return Err(archive_failure(metadata_invalid_error("archive id generation failed")));
+        }
+    };
+    // The copy's name is fixed, from the operation id, before anything moves,
+    // so the PENDING row can say where a moved source is.
+    let token = operation_id
+        .strip_prefix(locket_core::id::ArchiveOperationId::PREFIX)
+        .unwrap_or(&operation_id);
+    let staged = match archive_destination(&directory, &format!("{prefix}{token}{suffix}")) {
+        Ok(staged) => staged,
+        Err(error) => {
+            audit.release(context);
+            return Err(archive_failure(metadata_invalid_error(format!(
+                "the archive destination could not be prepared, so the file was not moved: {error}"
+            ))));
+        }
+    };
+    let staged_path = staged.display().to_string();
     let archive = EnvArchiveRecord {
         source_file: path.file_name().and_then(OsStr::to_str).unwrap_or(".env"),
         verified_policy: verified_policy_name.as_deref(),
         archive_without_verify,
         operation_id: &operation_id,
+        archive_path: &staged_path,
     };
     if let Err(error) =
         audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Pending)
@@ -1145,17 +1165,14 @@ fn finalize_archive_action(
             path.display()
         )))
     };
-    let staged = match stage_env_archive(path, file, &original, &directory, &prefix, &suffix) {
-        Ok(staged) => staged,
-        Err(error) => {
-            return Err(rolled_back(
-                &mut audit,
-                store,
-                locket_agent::EnvArchiveOutcome::RolledBackCopyFailed,
-                error,
-            ));
-        }
-    };
+    if let Err(error) = stage_env_archive(path, file, &original, &staged) {
+        return Err(rolled_back(
+            &mut audit,
+            store,
+            locket_agent::EnvArchiveOutcome::RolledBackCopyFailed,
+            error,
+        ));
+    }
     #[cfg(test)]
     archive_test_seam::after_row(path);
     // The PENDING append may have taken an agent round trip: re-check the
@@ -1168,6 +1185,22 @@ fn finalize_archive_action(
     let recorded =
         audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Archived);
     audit.release(context);
+    #[cfg(test)]
+    let recorded = recorded.and_then(|()| {
+        if archive_test_seam::lose_terminal_reply() {
+            // Simulates a reply lost after the SUCCESS row was committed.
+            return Err(metadata_invalid_error("fixture lost reply"));
+        }
+        Ok(())
+    });
+    // An error may be a lost reply after the row was committed: the audit log
+    // decides, as it does for a run's audit row.
+    let recorded = recorded.or_else(|error| {
+        match store.audit_operation_state(&target.project.id, "ENV_ARCHIVE", &operation_id) {
+            Ok(locket_store::AuditOperationState::Succeeded) => Ok(()),
+            _ => Err(error),
+        }
+    });
     if let Err(error) = recorded {
         // The operation stays PENDING, which records no archive: put the
         // source back so the file system agrees.
@@ -1181,9 +1214,11 @@ fn finalize_archive_action(
                 )
             }
             Err(restore) => format!(
-                "{} was moved to {} but the ENV_ARCHIVE SUCCESS row could not be written ({error}) and the file could not be put back ({restore}); its operation stays PENDING, which records no archive",
+                "{} was moved to {} but the ENV_ARCHIVE SUCCESS row could not be written ({error}) and the file could not be put back ({restore}); its operation stays PENDING, which records no archive. Move {} back to {} by hand; `locket doctor` lists archives left PENDING",
                 path.display(),
-                staged.display()
+                staged.display(),
+                staged.display(),
+                path.display()
             ),
         })));
     }
@@ -1256,6 +1291,17 @@ pub mod archive_test_seam {
         static AFTER_ROW: RefCell<Option<Hook>> = RefCell::new(None);
         static STOP_AFTER_PENDING: Cell<bool> = const { Cell::new(false) };
         static FAIL_RESTORE: Cell<bool> = const { Cell::new(false) };
+        static LOSE_TERMINAL_REPLY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Turns the next committed `SUCCESS` row's reply into an error, as a
+    /// reply lost after the commit would.
+    pub fn set_lose_terminal_reply() {
+        LOSE_TERMINAL_REPLY.with(|lose| lose.set(true));
+    }
+
+    pub(super) fn lose_terminal_reply() -> bool {
+        LOSE_TERMINAL_REPLY.with(|lose| lose.replace(false))
     }
 
     /// Fails the next restore of an archived source after its copy.
@@ -1294,6 +1340,8 @@ struct EnvArchiveRecord<'a> {
     verified_policy: Option<&'a str>,
     archive_without_verify: bool,
     operation_id: &'a str,
+    /// Where the source is copied, recorded before it moves.
+    archive_path: &'a str,
 }
 
 /// Writer for the `ENV_ARCHIVE` rows of one archive, acquired before the
@@ -1363,6 +1411,7 @@ impl EnvArchiveAudit {
                     archive_without_verify: archive.archive_without_verify,
                     outcome,
                     operation_id: archive.operation_id.to_owned(),
+                    archive_path: Some(archive.archive_path.to_owned()),
                 };
                 let _: locket_agent::RecordEnvArchiveResponse =
                     crate::commands::exec::run::agent_invoke(
@@ -1381,6 +1430,7 @@ impl EnvArchiveAudit {
                     archive_without_verify: archive.archive_without_verify,
                     outcome,
                     operation_id: archive.operation_id,
+                    archive_path: Some(archive.archive_path),
                 }
                 .metadata_json();
                 let audit = AuditWrite {
@@ -2551,17 +2601,9 @@ fn format_name_set(names: &BTreeSet<String>) -> String {
     }
 }
 
-/// Copies the dotenv source into the archive directory and returns the copy.
-/// The source stays in place; the caller removes it once the `ENV_ARCHIVE`
-/// row is written.
-fn stage_env_archive(
-    path: &Path,
-    mut source: fs::File,
-    original: &fs::Metadata,
-    directory: &Path,
-    prefix: &str,
-    suffix: &str,
-) -> Result<PathBuf, CliError> {
+/// Creates the archive directory and returns the path of the copy named
+/// `name` in it, checked like the copy itself. Nothing is written yet.
+fn archive_destination(directory: &Path, name: &str) -> Result<PathBuf, CliError> {
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
     #[cfg(unix)]
@@ -2570,38 +2612,50 @@ fn stage_env_archive(
         directories.mode(0o700);
     }
     directories.create(directory)?;
-    let directory = validate_archive_directory(directory)?.canonicalize()?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(prefix).suffix(suffix).rand_bytes(12);
+    let archived = validate_archive_directory(directory)?.canonicalize()?.join(name);
+    require_archive_git_ignore(&archived)?;
+    Ok(archived)
+}
+
+/// Copies the dotenv source to `archived`, which must not exist yet. The
+/// source stays in place; the caller removes it once the copy is durable.
+fn stage_env_archive(
+    path: &Path,
+    mut source: fs::File,
+    original: &fs::Metadata,
+    archived: &Path,
+) -> Result<(), CliError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `create_new` (O_EXCL) also refuses a symbolic link at `archived`.
+        options.mode(0o600);
     }
-    let mut backup = builder.tempfile_in(&directory)?;
-    require_archive_git_ignore(backup.path())?;
-
-    source.rewind()?;
-    let copied =
-        io::copy(&mut source.take(original.len().saturating_add(1)), backup.as_file_mut())?;
-    if copied != original.len() || !same_archive_source(original, &fs::symlink_metadata(path)?)? {
-        return Err(metadata_invalid_error("dotenv source changed during import"));
-    }
-    backup.as_file().sync_all()?;
-    let (_, archived) = backup.keep().map_err(|error| error.error)?;
-    let settled = (|| {
+    let mut backup = options.open(archived)?;
+    let copied = (|| {
+        source.rewind()?;
+        let copied = io::copy(&mut source.take(original.len().saturating_add(1)), &mut backup)?;
+        if copied != original.len() || !same_archive_source(original, &fs::symlink_metadata(path)?)?
+        {
+            return Err(metadata_invalid_error("dotenv source changed during import"));
+        }
+        backup.sync_all()?;
         #[cfg(unix)]
-        fs::File::open(&directory)?.sync_all()?;
+        if let Some(directory) = archived.parent() {
+            fs::File::open(directory)?.sync_all()?;
+        }
         if !same_archive_source(original, &fs::symlink_metadata(path)?)? {
             return Err(metadata_invalid_error("dotenv source changed during import"));
         }
         Ok::<_, CliError>(())
     })();
-    if let Err(error) = settled {
-        let _ignored = fs::remove_file(&archived);
+    if let Err(error) = copied {
+        let _ignored = fs::remove_file(archived);
         return Err(error);
     }
-    Ok(archived)
+    Ok(())
 }
 
 fn validate_archive_directory(path: &Path) -> Result<PathBuf, CliError> {

@@ -143,6 +143,11 @@ pub struct RecordEnvArchiveRequest {
     /// Archive operation id (`lk_archive_…`) shared by the operation's
     /// `PENDING` row and its terminal row.
     pub operation_id: String,
+    /// Absolute path the source is copied to (metadata only, never its
+    /// contents). The `PENDING` row records it, so a source moved before
+    /// Locket stopped can be found and put back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<String>,
 }
 
 /// What an `ENV_ARCHIVE` row records.
@@ -221,6 +226,8 @@ pub struct EnvArchiveFields<'a> {
     pub outcome: EnvArchiveOutcome,
     /// Archive operation id shared by the operation's rows.
     pub operation_id: &'a str,
+    /// Absolute path the source is copied to, if known.
+    pub archive_path: Option<&'a str>,
 }
 
 impl EnvArchiveFields<'_> {
@@ -239,6 +246,9 @@ impl EnvArchiveFields<'_> {
             "archive_without_verify": self.archive_without_verify,
             "operation_id": self.operation_id,
         });
+        if let Some(path) = self.archive_path {
+            metadata["archive_path"] = json!(path);
+        }
         if let Some(reason) = self.outcome.failure_reason() {
             metadata["rolled_back"] = json!(true);
             metadata["failure_reason"] = json!(reason);
@@ -252,6 +262,10 @@ impl EnvArchiveFields<'_> {
 pub struct RecordEnvArchiveResponse {
     /// `true` once the audit row is committed.
     pub recorded: bool,
+    /// The terminal row was already committed by an earlier request of the
+    /// same operation (its reply was lost); nothing new was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_recorded: bool,
 }
 
 /// Safe parser diagnostic.
@@ -659,11 +673,19 @@ pub async fn handle_record_env_archive(
             authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?
         } else {
             let (cache_guard, master, row) =
-                authorize_archive_rollback(&typed.scope, state, now).await?;
+                match authorize_archive_rollback(&typed.scope, state, now).await {
+                    Ok(authorized) => authorized,
+                    // A repeat after a lost reply finds its grant spent and
+                    // returns the outcome the first request committed.
+                    Err(error) => {
+                        return already_recorded_terminal(&typed, state, now).await.ok_or(error);
+                    }
+                };
             typed.source_file = row.source_file;
             typed.verified_policy = row.verified_policy;
             typed.archive_without_verify = row.archive_without_verify;
             typed.operation_id = row.operation_id;
+            typed.archive_path = row.archive_path;
             (cache_guard, master)
         };
         let pin = cache_guard
@@ -692,6 +714,7 @@ pub async fn handle_record_env_archive(
                         verified_policy: typed.verified_policy.clone(),
                         archive_without_verify: typed.archive_without_verify,
                         operation_id: typed.operation_id.clone(),
+                        archive_path: typed.archive_path.clone(),
                     },
                 );
             if !held {
@@ -703,6 +726,35 @@ pub async fn handle_record_env_archive(
     }
     .await;
     response(request, result)
+}
+
+/// The reply to a terminal row request whose operation already ended with
+/// the requested status, or `None`. Reads metadata only: the operation's row
+/// statuses, keyed by its unguessable id, in the requested project.
+async fn already_recorded_terminal(
+    request: &RecordEnvArchiveRequest,
+    state: &crate::AgentSocketState,
+    now: i128,
+) -> Option<RecordEnvArchiveResponse> {
+    if !valid_archive_operation_id(&request.operation_id) {
+        return None;
+    }
+    let cache = state.unlock_cache.clone().lock_owned().await;
+    let pin = cache.lookup(&request.scope.project_id, now)?.store_identity.as_ref();
+    let (store, _) = state.open_store(&request.scope.store_path, pin, false).ok()?;
+    let ended = store
+        .audit_operation_state(&request.scope.project_id, "ENV_ARCHIVE", &request.operation_id)
+        .ok()?;
+    drop(cache);
+    let repeated = match ended {
+        locket_store::AuditOperationState::Succeeded => {
+            request.outcome == EnvArchiveOutcome::Archived
+        }
+        locket_store::AuditOperationState::Failed => request.outcome.failure_reason().is_some(),
+        locket_store::AuditOperationState::Unknown
+        | locket_store::AuditOperationState::Incomplete => false,
+    };
+    repeated.then_some(RecordEnvArchiveResponse { recorded: true, already_recorded: true })
 }
 
 /// Consumes the grant held for an archive's terminal row and returns the
@@ -755,6 +807,18 @@ fn archive_source_file_name(value: &str) -> Result<&str, MutationError> {
     Ok(value)
 }
 
+fn archive_path_value(value: &str) -> Result<&str, MutationError> {
+    // A path is metadata the user chose; bound it and keep it printable.
+    if value.is_empty()
+        || value.len() > 4096
+        || !Path::new(value).is_absolute()
+        || value.chars().any(char::is_control)
+    {
+        return Err(failure("MetadataInvalid", "archive path must be an absolute path"));
+    }
+    Ok(value)
+}
+
 fn archive_policy_name(value: &str) -> Result<&str, MutationError> {
     // Policy names are free-form TOML keys; only bound the size and reject control characters.
     if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
@@ -777,6 +841,7 @@ fn record_env_archive_in_store(
     if !valid_archive_operation_id(&request.operation_id) {
         return Err(failure("MetadataInvalid", "archive operation id is invalid"));
     }
+    let archive_path = request.archive_path.as_deref().map(archive_path_value).transpose()?;
     let audit_key = unwrap_audit_key_with_master(store, &request.scope.project_id, master)
         .map_err(|_| storage())?;
     let metadata_json = EnvArchiveFields {
@@ -787,6 +852,7 @@ fn record_env_archive_in_store(
         archive_without_verify: request.archive_without_verify,
         outcome: request.outcome,
         operation_id: &request.operation_id,
+        archive_path,
     }
     .metadata_json();
     let audit = AuditWrite {
@@ -801,7 +867,7 @@ fn record_env_archive_in_store(
     };
     // A terminal row needs this operation's PENDING row, and nothing after it.
     store.append_audit_phase(audit_key.as_ref(), &audit, &request.operation_id)?;
-    Ok(RecordEnvArchiveResponse { recorded: true })
+    Ok(RecordEnvArchiveResponse { recorded: true, already_recorded: false })
 }
 
 /// Handle a durable editor mutation and publish its committed policy metadata.

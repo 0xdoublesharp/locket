@@ -167,10 +167,17 @@ fn agent_routed_archive_if_matching_archives_and_audits_like_the_local_path()
 
     let rows = env_archive_rows(&fixture.local)?;
     assert_eq!(rows.len(), 4, "{rows:?}");
-    // Each writer leaves PENDING then SUCCESS; only the operation id differs.
+    // Each writer leaves PENDING then SUCCESS; only the operation id and the
+    // copy it names differ.
+    for row in rows.iter().chain(&local_rows) {
+        assert!(row["archive_path"].as_str().is_some_and(|path| path.starts_with('/')), "{row}");
+    }
     let without_operation = |row: &serde_json::Value| {
         let mut row = row.clone();
-        row.as_object_mut().map(|object| object.remove("operation_id"));
+        row.as_object_mut().map(|object| {
+            object.remove("operation_id");
+            object.remove("archive_path")
+        });
         row
     };
     for (agent, local) in rows[2..].iter().zip(&local_rows) {

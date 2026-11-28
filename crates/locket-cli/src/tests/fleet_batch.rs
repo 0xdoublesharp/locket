@@ -1331,3 +1331,107 @@ fn a_consumer_added_between_plan_and_apply_keeps_the_file() -> TestResult {
     assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
     Ok(())
 }
+
+/// Archives alpha's `.env` while the `SUCCESS` row's reply is lost after its
+/// commit, and checks the archive stands: success reported, the copy kept,
+/// and PENDING then SUCCESS rows naming the copy.
+fn assert_lost_reply_keeps_the_archive(fleet: &Fleet, alpha: &RuntimeContext) -> TestResult {
+    let source = alpha.cwd.join(".env");
+    let before = fs::read(&source)?;
+    crate::commands::secrets::import::archive_test_seam::set_lose_terminal_reply();
+    let (code, out) = archive_alpha_without_verify(fleet)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
+    assert!(!source.exists(), "the source was put back: {out}");
+    let copies = fs::read_dir(fleet.root().join("archive").join("alpha"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(copies.len(), 1, "{out}");
+    assert_eq!(fs::read(&copies[0])?, before);
+    let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_completed_archives(&rows, 1);
+    let copy = copies[0].canonicalize()?;
+    for (_, row) in &rows {
+        assert_eq!(row["archive_path"], copy.display().to_string(), "{rows:?}");
+    }
+    assert_eq!(
+        archive_operation_state(alpha, &rows[0].1)?,
+        locket_store::AuditOperationState::Succeeded
+    );
+    assert_eq!(fleet.state("alpha")?, "archived");
+    assert!(!out.contains("fixture-value"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn a_lost_success_reply_after_the_commit_keeps_the_archive() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    assert_lost_reply_keeps_the_archive(&fleet, &alpha)
+}
+
+#[test]
+fn a_lost_agent_success_reply_after_the_commit_keeps_the_archive() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempdir()?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let agent_dir = tempfile::Builder::new().prefix("f").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let base = RuntimeContext {
+        agent_data_dir: Some(agent_dir.path().into()),
+        ..test_context_with_key_store(&workspace, keys.clone())
+    };
+    let fleet = Fleet { workspace, base };
+    let agent = FixtureAgent::start(&fleet.base)?;
+    let flow = || -> TestResult<usize> {
+        let alpha = ready_project(&fleet, "alpha")?;
+        FixtureAgent::unlock(&alpha)?;
+        keys.start_refusing();
+        assert_lost_reply_keeps_the_archive(&fleet, &alpha)?;
+        Ok(keys.loads())
+    };
+    let loads = flow();
+    agent.stop()?;
+    assert_eq!(loads?, 0, "the agent path must not read the keychain");
+    Ok(())
+}
+
+#[test]
+fn a_source_that_cannot_be_put_back_is_named_by_doctor() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let source = alpha.cwd.join(".env");
+    let before = fs::read(&source)?;
+    locket_store::Store::open(&fleet.base.store_path)?.connection().execute_batch(
+        "CREATE TRIGGER fail_env_archive_success BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'ENV_ARCHIVE' AND NEW.status = 'SUCCESS'
+         BEGIN SELECT RAISE(ABORT, 'fixture archive success failure'); END;",
+    )?;
+    let (_, out) = cli(&alpha, &["doctor"])?;
+    assert!(out.contains("stranded_env_archives"), "{out}");
+    crate::commands::secrets::import::archive_test_seam::set_fail_restore();
+    let (code, out) = archive_alpha_without_verify(&fleet)?;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("could not be put back"), "{out}");
+    assert!(out.contains("locket doctor"), "{out}");
+    assert!(!source.exists());
+    let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let copy = PathBuf::from(rows[0].1["archive_path"].as_str().ok_or("archive_path")?);
+    assert_eq!(fs::read(&copy)?, before);
+    // The directory holds only the copy: no partial restore was left beside it.
+    assert_eq!(
+        fs::read_dir(&alpha.cwd)?
+            .filter_map(Result::ok)
+            .filter(|entry| { entry.file_name().to_string_lossy().starts_with(".locket-restore-") })
+            .count(),
+        0
+    );
+
+    let (_, out) = cli(&alpha, &["doctor"])?;
+    let line = out.lines().find(|line| line.contains("stranded_env_archives")).ok_or("check")?;
+    assert!(line.contains(&copy.display().to_string()), "{out}");
+    assert!(!out.contains("fixture-value"), "{out}");
+    Ok(())
+}

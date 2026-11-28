@@ -389,6 +389,10 @@ fn collect_diagnostics(
                         prune_runtime_session_secret_names,
                     ));
                     checks.push(check_automation_client_nonces_pruning(&store));
+                    checks.push(check_stranded_env_archives(
+                        &store,
+                        project.config.project_id.as_str(),
+                    ));
                     checks.push(
                         match store.get_profile_by_name(
                             project.config.project_id.as_str(),
@@ -672,6 +676,44 @@ fn check_bundle_conflict_index(store: &locket_store::Store) -> DiagnosticCheck {
             format!("unexpected secrets_bundle_conflict_idx columns={}", columns.join(",")),
         ),
         Err(error) => DiagnosticCheck::fail("bundle_conflict_index", false, error.to_string()),
+    }
+}
+
+/// Lists dotenv archives that stopped after their `PENDING` row while the
+/// copy they recorded still exists: Locket stopped (or could not put the
+/// source back) between the move and its `SUCCESS` row, so the source may be
+/// missing from the project.
+fn check_stranded_env_archives(store: &locket_store::Store, project_id: &str) -> DiagnosticCheck {
+    const NAME: &str = "stranded_env_archives";
+    let stranded = (|| {
+        let mut statement = store.connection().prepare(
+            "SELECT MAX(json_extract(metadata_json, '$.archive_path')) FROM audit_log \
+             WHERE project_id = ?1 AND action = 'ENV_ARCHIVE' \
+             GROUP BY json_extract(metadata_json, '$.operation_id') \
+             HAVING COUNT(*) = 1 AND MAX(status) = 'PENDING'",
+        )?;
+        let paths = statement
+            .query_map([project_id], |row| row.get::<_, Option<String>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, rusqlite::Error>(
+            paths
+                .into_iter()
+                .flatten()
+                .filter(|path| Path::new(path).is_file())
+                .collect::<Vec<_>>(),
+        )
+    })();
+    match stranded {
+        Ok(paths) if paths.is_empty() => DiagnosticCheck::pass(NAME, "none"),
+        Ok(paths) => DiagnosticCheck::warn(
+            NAME,
+            format!(
+                "{} dotenv archive(s) stopped after the copy and before the SUCCESS row; if the source is missing from the project, move it back from: {}",
+                paths.len(),
+                paths.join(", ")
+            ),
+        ),
+        Err(error) => DiagnosticCheck::fail(NAME, false, error.to_string()),
     }
 }
 

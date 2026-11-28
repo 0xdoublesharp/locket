@@ -485,8 +485,8 @@ fn inspect_project_policies(
         policies_total = parsed.commands.len();
         ignore_files = parsed.ignore_import_files;
         for name in parsed.commands.keys() {
-            let approved = locket_core::policy::policy_source_digest(&raw, name).ok().filter(
-                |digest| {
+            let approved =
+                locket_core::policy::policy_source_digest(&raw, name).ok().filter(|digest| {
                     store.get_command_policy_index(project_id, name).ok().flatten().is_some_and(
                         |idx| {
                             crate::commands::policy::policy_index_matches_source(
@@ -495,8 +495,7 @@ fn inspect_project_policies(
                             .unwrap_or(false)
                         },
                     )
-                },
-            );
+                });
             match approved {
                 Some(digest) => {
                     approved_digests.insert(name.clone(), digest);
@@ -539,9 +538,8 @@ fn inspect_fleet_project(
     let resolved = crate::commands::discovery::trusted_project_config(store, &project.id)?;
     // A run verifies only a revision the live `locket.toml` still holds and
     // that is approved, so no root or an unreadable file verifies nothing.
-    let policy_info = resolved
-        .as_ref()
-        .map(|resolved| inspect_project_policies(store, &project.id, resolved));
+    let policy_info =
+        resolved.as_ref().map(|resolved| inspect_project_policies(store, &project.id, resolved));
     let approved_digests =
         policy_info.as_ref().map(|info| info.approved_digests.clone()).unwrap_or_default();
     let runs_by_profile_id = count_policy_runs_by_profile(store, &project.id, &approved_digests);
