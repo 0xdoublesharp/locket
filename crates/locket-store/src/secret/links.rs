@@ -432,8 +432,9 @@ impl Store {
     /// local row with the highest source precedence, or the active `@shared`
     /// link when it outranks that row (`locket_core::source_precedence`).
     ///
-    /// Value access, `locket run`, and the import skip and archive checks all
-    /// use this, so they agree on which value a name has.
+    /// The CLI's value access and `locket run`, and both import paths' skip
+    /// and archive checks, use this. The agent's reference resolution and
+    /// reveal handlers apply the same rule in their own copies.
     ///
     /// # Errors
     ///
