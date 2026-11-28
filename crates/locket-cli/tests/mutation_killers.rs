@@ -1349,6 +1349,15 @@ env_mode = "strict"
                 Ok(json!({"value": "stored-fixture-value", "version": 1, "profile_id": PROFILE}))
             }
             AgentMethod::RequestGrant => fixture_grant_response(&request.payload),
+            // Keep the audit key local: `locket run` falls back to loading it.
+            AgentMethod::ReserveRunAudit | AgentMethod::RecordRunPolicy => {
+                return Ok(ResponseEnvelope::Error(ErrorEnvelope::new(
+                    request.id.clone(),
+                    "AgentUnavailable",
+                    "fixture does not reserve run audits",
+                    false,
+                )));
+            }
             AgentMethod::RevokeGrant => {
                 let id =
                     request.payload["grant_id"].as_str().ok_or("revocation needs a grant id")?;

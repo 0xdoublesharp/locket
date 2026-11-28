@@ -66,7 +66,6 @@ fn agent_unlocked_run_writes_its_audit_row_without_keychain_reads() -> TestResul
     // The agent accepts policy snapshots only while the vault is unlocked.
     FixtureAgent::unlock(&fixture.context)?;
     run(&fixture.context, &["policy", "add", "dev", "--", "/bin/sh", "-c", "exit 0"])?;
-    run(&fixture.context, &["policy", "allow", "dev", "API_KEY"])?;
     fixture.keys.start_refusing();
 
     let result = run(&fixture.context, &["run", "dev"]);
@@ -83,7 +82,6 @@ fn agent_unlocked_run_writes_its_audit_row_without_keychain_reads() -> TestResul
     assert_eq!(metadata["status"], "SUCCESS");
     assert_eq!(metadata["policy"], "dev");
     assert_eq!(metadata["ended_by"], "exit");
-    assert_eq!(metadata["secret_names"], json!(["API_KEY"]));
     assert!(!metadata.to_string().contains("run-audit-fixture-value"));
     Ok(())
 }

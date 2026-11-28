@@ -291,7 +291,7 @@ struct PreparedPolicyExecution {
     external_env_names: Vec<String>,
     protection_inputs: Option<ProtectionInputs>,
     prepared: locket_exec::PreparedExecution,
-    /// The agent holds this vault unlocked and supplied the values.
+    /// The agent reported this vault unlocked.
     agent_unlocked: bool,
 }
 
@@ -703,7 +703,11 @@ fn run_policy_status(
                 resolved,
                 &profile,
                 &approved,
-                PrepareOptions { protect_output: redaction.is_some(), probe_agent: true },
+                PrepareOptions {
+                    protect_output: redaction.is_some(),
+                    probe_agent: true,
+                    agent_values: mode.verification,
+                },
             )
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
@@ -1271,9 +1275,12 @@ pub fn required_variable_availability(
 struct PrepareOptions {
     /// Child output is redacted.
     protect_output: bool,
-    /// Ask the agent once whether it holds this vault unlocked; if so, values
-    /// (and the audit row) come from the agent.
+    /// Ask the agent once whether it holds this vault unlocked, so the audit
+    /// row can be reserved in the agent.
     probe_agent: bool,
+    /// Verification runs (`fleet verify`, `import --verify-policy`) also take
+    /// values from an unlocked agent, so they read no OS keychain item.
+    agent_values: bool,
 }
 
 fn prepare_policy_execution(
@@ -1308,7 +1315,7 @@ fn prepare_policy_execution(
         approved,
         &selections,
         &parent_env,
-        agent_unlocked,
+        agent_unlocked && options.agent_values,
     )?;
     write_configuration_warnings(document, policy, output)?;
 
@@ -1398,8 +1405,8 @@ fn prepare_policy_sources(
     let policy = &approved.effective.policy;
     // The IDE source needs a grant for its session map and reference lookups.
     let has_ide_source = policy_has_ide_source(policy);
-    // When the agent already holds this vault unlocked, values come from the
-    // agent so the run never reads the OS keychain.
+    // Verification runs take values from an agent that already holds this
+    // vault unlocked, so they never read the OS keychain.
     let agent_access = if policy.require_agent
         || policy_command_has_lk_references(policy)
         || has_ide_source
