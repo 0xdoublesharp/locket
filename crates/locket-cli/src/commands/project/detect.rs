@@ -687,7 +687,12 @@ fn shell_script_sources_env(text: &str) -> bool {
     })
 }
 
-fn resolve_underlying_command_line(root: &Path, target: &PolicyCommandTarget) -> Option<String> {
+/// The command line a policy ultimately runs, resolving package scripts and
+/// Makefile recipes when possible.
+pub fn resolve_underlying_command_line(
+    root: &Path,
+    target: &PolicyCommandTarget,
+) -> Option<String> {
     if let Some(shell) = &target.shell {
         return Some(shell.clone());
     }

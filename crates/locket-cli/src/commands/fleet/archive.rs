@@ -1,0 +1,336 @@
+//! `locket archive --fleet`: archive every ready env file, after one
+//! confirmation, through the same import path as `locket import --archive
+//! --archive-if-matching`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+use serde::Serialize;
+
+use super::{
+    confirm_phrase, interactive, plural, project_context, row_root, select_project_ids, select_rows,
+};
+use crate::commands::project::status::ReadyBy;
+use crate::commands::secrets::import::{archive_name_fragment, import_and_archive_if_matching};
+use crate::runtime::RuntimeContext;
+use crate::runtime::error::{CliError, confirmation_failed_error, tty_required_error};
+
+/// Arguments for `locket archive`.
+#[derive(Debug, Args)]
+pub struct ArchiveArgs {
+    /// Archive every env file that `status --fleet` marks ready, after one confirmation.
+    #[arg(long, required = true)]
+    pub fleet: bool,
+    /// Directory that receives one 0700 subdirectory per project.
+    #[arg(long, value_name = "DIR", default_value = "~/.locket-archive")]
+    pub archive_root: PathBuf,
+    /// Also archive every live env file of this project without a verified run
+    /// (recorded as `archive_without_verify`; values must still match). Repeatable.
+    #[arg(long = "without-verify", value_name = "PROJECT")]
+    pub without_verify: Vec<String>,
+    /// Limit archiving to these projects (name, id, or trusted root; repeatable).
+    #[arg(long = "project", value_name = "PROJECT")]
+    pub projects: Vec<String>,
+    /// Print the metadata-only archive list as JSON and move nothing.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// One file to archive.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchiveTarget {
+    pub project: String,
+    pub project_id: String,
+    pub root: String,
+    pub file: String,
+    pub profile: String,
+    pub ready_by: Option<&'static str>,
+    pub archive_without_verify: bool,
+    pub destination: String,
+}
+
+/// A live env file that will stay in place.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchiveSkip {
+    pub project: String,
+    pub file: String,
+    pub reason: String,
+}
+
+/// Metadata-only plan for `archive --fleet`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchivePlan {
+    pub metadata_only: bool,
+    pub archive_root: String,
+    pub targets: Vec<ArchiveTarget>,
+    pub skipped: Vec<ArchiveSkip>,
+}
+
+/// Result for one file.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchiveResult {
+    #[serde(flatten)]
+    pub target: ArchiveTarget,
+    /// `archived`, `skipped` (values differ or archive blocked), or `failed`.
+    pub status: &'static str,
+    pub archived_to: Option<String>,
+    pub reason: Option<String>,
+    pub mismatched_names: Vec<String>,
+}
+
+/// How `archive --fleet` ended.
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchiveOutcome {
+    pub results: Vec<ArchiveResult>,
+    pub skipped: Vec<ArchiveSkip>,
+}
+
+impl ArchiveOutcome {
+    /// `1` when any file failed outright; skipped mismatches are not failures.
+    pub fn exit_code(&self) -> u8 {
+        u8::from(self.results.iter().any(|result| result.status == "failed"))
+    }
+}
+
+/// Expands a leading `~` against the user's home directory.
+pub fn expand_archive_root(path: &Path) -> PathBuf {
+    let Ok(rest) = path.strip_prefix("~") else { return path.to_path_buf() };
+    directories::BaseDirs::new()
+        .map_or_else(|| path.to_path_buf(), |dirs| dirs.home_dir().join(rest))
+}
+
+/// Builds the archive list without moving or reading any value.
+pub fn plan_fleet_archive(
+    context: &RuntimeContext,
+    archive_root: &Path,
+    without_verify: &[String],
+    selectors: &[String],
+) -> Result<ArchivePlan, CliError> {
+    let archive_root = crate::absolutize(&context.cwd, &expand_archive_root(archive_root));
+    let without_verify = select_project_ids(context, without_verify)?;
+    let rows = select_rows(context, selectors)?;
+    let mut fragments: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &rows {
+        *fragments.entry(archive_name_fragment(&row.name)).or_default() += 1;
+    }
+    let mut plan = ArchivePlan {
+        metadata_only: true,
+        archive_root: archive_root.display().to_string(),
+        targets: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for row in &rows {
+        let Some(root) = row_root(row) else { continue };
+        let skip_unverified = without_verify.contains(&row.project_id);
+        let fragment = archive_name_fragment(&row.name);
+        let directory = if fragments.get(&fragment).copied().unwrap_or(0) > 1 {
+            format!("{fragment}-{}", archive_name_fragment(&row.project_id))
+        } else {
+            fragment
+        };
+        let destination = archive_root.join(directory).display().to_string();
+        for file in &row.env_files_on_disk {
+            let skip = |reason: String| ArchiveSkip {
+                project: row.name.clone(),
+                file: file.rel_path.clone(),
+                reason,
+            };
+            let included = file.ready_by.is_some() || skip_unverified;
+            if !included {
+                plan.skipped.push(skip("not ready; run `locket fleet verify`".to_owned()));
+            } else if file.is_non_dotenv {
+                plan.skipped.push(skip("not a dotenv file".to_owned()));
+            } else if file.target_profile_missing {
+                plan.skipped.push(skip(format!(
+                    "profile '{}' does not exist; create it first",
+                    file.target_profile
+                )));
+            } else {
+                plan.targets.push(ArchiveTarget {
+                    project: row.name.clone(),
+                    project_id: row.project_id.clone(),
+                    root: root.display().to_string(),
+                    file: file.rel_path.clone(),
+                    profile: file.target_profile.clone(),
+                    ready_by: file.ready_by.map(ReadyBy::as_str),
+                    archive_without_verify: skip_unverified
+                        && file.ready_by != Some(ReadyBy::VerifiedRun),
+                    destination: destination.clone(),
+                });
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// `locket archive --fleet`.
+pub fn archive_command(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    args: &ArchiveArgs,
+) -> Result<u8, CliError> {
+    Ok(archive_fleet(context, output, args)?.map_or(0, |outcome| outcome.exit_code()))
+}
+
+/// Lists every file and destination, asks once, then archives each file
+/// whose values match the vault. Returns `None` when nothing was attempted.
+pub fn archive_fleet(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    args: &ArchiveArgs,
+) -> Result<Option<ArchiveOutcome>, CliError> {
+    let plan =
+        plan_fleet_archive(context, &args.archive_root, &args.without_verify, &args.projects)?;
+    if args.json {
+        serde_json::to_writer_pretty(&mut *output, &plan)?;
+        writeln!(output)?;
+        return Ok(None);
+    }
+    for skip in &plan.skipped {
+        writeln!(output, "stays: {}/{} ({})", skip.project, skip.file, skip.reason)?;
+    }
+    writeln!(output, "archive_fleet: {}", plural(plan.targets.len(), "file", "files"))?;
+    for target in &plan.targets {
+        let basis = if target.archive_without_verify {
+            "without_verify".to_owned()
+        } else {
+            format!("ready_by {}", target.ready_by.unwrap_or("-"))
+        };
+        writeln!(
+            output,
+            "  {}/{} [{}] -> {}/ ({basis}; archived only if values match)",
+            target.project, target.file, target.profile, target.destination
+        )?;
+    }
+    if plan.targets.is_empty() {
+        return Ok(None);
+    }
+    if !interactive(context) {
+        writeln!(output, "archiving needs an interactive terminal; nothing was moved")?;
+        return Err(tty_required_error("archive --fleet requires interactive confirmation"));
+    }
+    let expected = if plan.targets.len() == 1 {
+        "archive 1 file".to_owned()
+    } else {
+        format!("archive {} files", plan.targets.len())
+    };
+    writeln!(output, "type '{expected}' to archive the files listed above")?;
+    output.flush()?;
+    if !confirm_phrase(context, output, "archive --fleet", &expected)? {
+        writeln!(output, "nothing was moved")?;
+        return Err(confirmation_failed_error(
+            "confirmation did not match expected archive phrase",
+        ));
+    }
+
+    let mut created = BTreeSet::new();
+    let results = locket_platform::with_cached_root_kek(|| {
+        plan.targets
+            .iter()
+            .map(|target| {
+                let result = archive_one(context, target, &mut created);
+                let line = match (&result.archived_to, &result.reason) {
+                    (Some(path), _) => format!("archived -> {path}"),
+                    (None, Some(reason)) => format!("{}: {reason}", result.status),
+                    (None, None) => result.status.to_owned(),
+                };
+                writeln!(output, "{}/{}: {line}", target.project, target.file)?;
+                Ok(result)
+            })
+            .collect::<Result<Vec<_>, CliError>>()
+    })?;
+    let count = |status| results.iter().filter(|result| result.status == status).count();
+    writeln!(
+        output,
+        "archived: {}, skipped: {}, failed: {}",
+        count("archived"),
+        count("skipped"),
+        count("failed")
+    )?;
+    Ok(Some(ArchiveOutcome { results, skipped: plan.skipped }))
+}
+
+fn archive_one(
+    context: &RuntimeContext,
+    target: &ArchiveTarget,
+    created: &mut BTreeSet<String>,
+) -> ArchiveResult {
+    let result = |status, archived_to, reason, mismatched_names| ArchiveResult {
+        target: target.clone(),
+        status,
+        archived_to,
+        reason,
+        mismatched_names,
+    };
+    let destination = Path::new(&target.destination);
+    if created.insert(target.destination.clone())
+        && let Err(error) = create_private_directory(destination)
+    {
+        return result(
+            "failed",
+            None,
+            Some(format!("could not create {}: {error}", target.destination)),
+            Vec::new(),
+        );
+    }
+    // The import refuses symbolic links in the destination path, so pass the
+    // resolved directory (temporary and home directories may sit behind one).
+    let destination = match std::fs::canonicalize(destination) {
+        Ok(path) => path,
+        Err(error) => {
+            return result(
+                "failed",
+                None,
+                Some(format!("could not open {}: {error}", target.destination)),
+                Vec::new(),
+            );
+        }
+    };
+    let root = Path::new(&target.root);
+    let row_context = project_context(context, root);
+    match import_and_archive_if_matching(
+        &row_context,
+        &root.join(&target.file),
+        &target.profile,
+        &destination,
+        target.archive_without_verify,
+    ) {
+        Ok(outcome) if outcome.delete_env == "archived" => {
+            result("archived", outcome.archived_to, None, Vec::new())
+        }
+        Ok(outcome) if !outcome.mismatched_names.is_empty() => result(
+            "skipped",
+            None,
+            Some(format!(
+                "values differ for {}; file left in place",
+                outcome.mismatched_names.join(", ")
+            )),
+            outcome.mismatched_names,
+        ),
+        Ok(outcome) => {
+            let reason =
+                outcome.archive_error.or(outcome.archive_blocked_reason).unwrap_or_else(|| {
+                    format!("archive did not run (delete_env={})", outcome.delete_env)
+                });
+            result("skipped", None, Some(format!("{reason}; file left in place")), Vec::new())
+        }
+        Err(error) => result("failed", None, Some(error.to_string()), Vec::new()),
+    }
+}
+
+#[cfg(unix)]
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}

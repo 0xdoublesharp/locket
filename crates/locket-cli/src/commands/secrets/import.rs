@@ -163,6 +163,51 @@ pub fn import_selected_command(
     Ok(exit_code)
 }
 
+/// Metadata-only result of one fleet archive import.
+pub struct ArchiveImportOutcome {
+    /// `archived`, `kept`, or another `delete_env` state.
+    pub delete_env: &'static str,
+    pub archived_to: Option<String>,
+    pub archive_blocked_reason: Option<String>,
+    pub mismatched_names: Vec<String>,
+    pub archive_error: Option<String>,
+}
+
+/// Runs `locket import <file> --profile <profile> --archive <dir>
+/// --archive-if-matching [--archive-without-verify]` through the same code
+/// path as the command, from `context.cwd`, without prompting.
+pub fn import_and_archive_if_matching(
+    context: &RuntimeContext,
+    file: &Path,
+    profile: &str,
+    archive_dir: &Path,
+    archive_without_verify: bool,
+) -> Result<ArchiveImportOutcome, CliError> {
+    let args = ImportArgs {
+        file: file.display().to_string(),
+        profile: Some(profile.to_owned()),
+        source: None,
+        literal: false,
+        overwrite: false,
+    };
+    let selection = ImportSelectionArgs {
+        archive: Some(archive_dir.to_path_buf()),
+        archive_if_matching: true,
+        archive_without_verify,
+        verify_timeout: 60,
+        json: true,
+        ..ImportSelectionArgs::default()
+    };
+    let (report, archive_error) = import_cli(context, &mut io::sink(), &args, &selection)?;
+    Ok(ArchiveImportOutcome {
+        delete_env: report.delete_env,
+        archived_to: report.archived_to,
+        archive_blocked_reason: report.archive_blocked_reason,
+        mismatched_names: report.mismatched_names.into_iter().collect(),
+        archive_error: archive_error.map(|error| error.to_string()),
+    })
+}
+
 fn build_import_options(
     args: &ImportArgs,
     selection: &ImportSelectionArgs,
@@ -778,7 +823,10 @@ fn finalize_archive_action(
                 report.verify_policy_status = Some("timed-out");
                 return Err(error);
             }
-            Err(VerificationPolicyError::Failed(error)) => {
+            Err(
+                VerificationPolicyError::Failed(error)
+                | VerificationPolicyError::Interrupted(error),
+            ) => {
                 report.verify_policy_status = Some("failed");
                 return Err(error);
             }
@@ -2024,7 +2072,7 @@ fn same_archive_source(original: &fs::Metadata, current: &fs::Metadata) -> io::R
         && original.modified()? == current.modified()?)
 }
 
-fn archive_name_fragment(name: &str) -> String {
+pub fn archive_name_fragment(name: &str) -> String {
     name.chars()
         .take(64)
         .map(

@@ -1,0 +1,456 @@
+//! `policy setup --fleet`, `fleet verify`, `archive --fleet` on a fixture fleet.
+#![cfg(unix)]
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use super::agent_fixture::{FixtureAgent, RefusingKeyStore};
+use super::policy_profile_project::MultiProjectTestKeyStore;
+#[allow(unused_imports)]
+use super::*;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// Answers prompts from a script, in order, and records each prompt label.
+#[derive(Debug)]
+struct ScriptedReader {
+    answers: Mutex<VecDeque<String>>,
+    prompts: Mutex<Vec<String>>,
+    interactive: bool,
+}
+
+impl ScriptedReader {
+    fn new(answers: &[&str], interactive: bool) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.iter().map(|answer| (*answer).to_owned()).collect()),
+            prompts: Mutex::new(Vec::new()),
+            interactive,
+        })
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().map(|prompts| prompts.clone()).unwrap_or_default()
+    }
+}
+
+impl crate::runtime::prompts::ConfirmationReader for ScriptedReader {
+    fn read_confirmation(&self, prompt: &str) -> Result<String, crate::CliError> {
+        if let Ok(mut prompts) = self.prompts.lock() {
+            prompts.push(prompt.to_owned());
+        }
+        self.answers
+            .lock()
+            .ok()
+            .and_then(|mut answers| answers.pop_front())
+            .ok_or_else(|| crate::confirmation_failed_error("no scripted answer left"))
+    }
+
+    fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+}
+
+struct Fleet {
+    workspace: tempfile::TempDir,
+    base: RuntimeContext,
+}
+
+const MAKEFILE: &str = "dev:\n\t@sleep 60\n\ntest:\n\t@sh ./check.sh\n";
+const CHECK_SCRIPT: &str = "test -n \"$API_KEY\"\n";
+
+impl Fleet {
+    fn new() -> TestResult<Self> {
+        let workspace = tempdir()?;
+        let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
+            Arc::new(MultiProjectTestKeyStore::default());
+        let base = test_context_with_key_store(&workspace, key_store);
+        Ok(Self { workspace, base })
+    }
+
+    fn root(&self) -> PathBuf {
+        self.workspace.path().to_path_buf()
+    }
+
+    /// A `needs_policy` project: a Makefile with `dev` and `test`, and an
+    /// imported `.env` kept on disk.
+    fn project(&self, name: &str) -> TestResult<RuntimeContext> {
+        let dir = self.root().join(name);
+        fs::create_dir_all(&dir)?;
+        let ctx = RuntimeContext { cwd: dir.canonicalize()?, ..self.base.clone() };
+        cli(&ctx, &["init", "--name", name, "--profile", "dev"])?;
+        fs::write(ctx.cwd.join("Makefile"), MAKEFILE)?;
+        fs::write(ctx.cwd.join("check.sh"), CHECK_SCRIPT)?;
+        fs::write(ctx.cwd.join(".env"), format!("API_KEY={name}-fixture-value\n"))?;
+        cli(&ctx, &["import", ".env", "--keep"])?;
+        Ok(ctx)
+    }
+
+    fn with_reader(&self, reader: &Arc<ScriptedReader>) -> RuntimeContext {
+        RuntimeContext { confirmation_reader: reader.clone(), ..self.base.clone() }
+    }
+
+    fn status(&self) -> TestResult<serde_json::Value> {
+        let (_, out) = cli(&self.base, &["status", "--fleet", "--json"])?;
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn state(&self, name: &str) -> TestResult<String> {
+        let status = self.status()?;
+        let row = status["projects"]
+            .as_array()
+            .ok_or("projects")?
+            .iter()
+            .find(|row| row["name"] == name)
+            .ok_or_else(|| format!("{name} missing from {status}"))?;
+        Ok(row["state"].as_str().ok_or("state")?.to_owned())
+    }
+}
+
+fn cli(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(u8, String)> {
+    let mut output = Vec::new();
+    let code = run_with_context(
+        Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?,
+        ctx,
+        &mut output,
+    )?;
+    Ok((code, String::from_utf8(output)?))
+}
+
+/// Runs a command that may fail, returning its output either way.
+fn cli_result(ctx: &RuntimeContext, args: &[&str]) -> TestResult<(Result<u8, String>, String)> {
+    let mut output = Vec::new();
+    let result = run_with_context(
+        Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?,
+        ctx,
+        &mut output,
+    )
+    .map_err(|error| error.to_string());
+    Ok((result, String::from_utf8(output)?))
+}
+
+fn audit_rows(ctx: &RuntimeContext, action: &str) -> TestResult<Vec<(String, serde_json::Value)>> {
+    let store = locket_store::Store::open(&ctx.store_path)?;
+    let mut statement = store.connection().prepare(
+        "SELECT status, metadata_json FROM audit_log WHERE action = ?1 ORDER BY sequence",
+    )?;
+    let rows = statement
+        .query_map([action], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().map(|(status, json)| Ok((status, serde_json::from_str(&json)?))).collect()
+}
+
+fn policy_index_count(ctx: &RuntimeContext) -> TestResult<i64> {
+    let store = locket_store::Store::open(&ctx.store_path)?;
+    Ok(store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM command_policies", [], |row| row.get(0))?)
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> TestResult<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+}
+
+#[test]
+fn fixture_fleet_goes_from_needs_policy_to_archived_through_the_batch_verbs() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    let beta = fleet.project("beta")?;
+    assert_eq!(fleet.state("alpha")?, "needs_policy");
+    assert_eq!(fleet.state("beta")?, "needs_policy");
+
+    // policy setup --fleet: one review, no skips, one confirmation.
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("policy_setup_fleet: 4 proposed policies across 2 projects"), "{out}");
+    assert!(out.contains("policy_setup: dev (service, from Makefile)"), "{out}");
+    assert!(out.contains("policy_setup: test (check, from Makefile)"), "{out}");
+    assert!(out.contains("approved_policies: 4"), "{out}");
+    assert!(!out.contains("fixture-value"), "{out}");
+    assert_eq!(reader.prompts(), ["policy setup --fleet skip", "policy setup --fleet"]);
+    for ctx in [&alpha, &beta] {
+        let toml = fs::read_to_string(ctx.cwd.join("locket.toml"))?;
+        assert!(toml.contains("[commands.dev]") && toml.contains("[commands.test]"), "{toml}");
+        assert!(toml.contains("optional_secrets = [\"API_KEY\"]"), "{toml}");
+    }
+    assert_eq!(fleet.state("alpha")?, "staged");
+    assert_eq!(fleet.state("beta")?, "staged");
+
+    // fleet verify: the finite `test` check runs under `dev` in each project.
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--verify-timeout", "60", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    let results = verify["results"].as_array().ok_or("results")?;
+    assert_eq!(results.len(), 2, "{verify}");
+    for result in results {
+        assert_eq!(result["status"], "passed", "{verify}");
+        assert_eq!(result["policy"], "test", "{verify}");
+        assert_eq!(result["kind"], "check", "{verify}");
+        assert_eq!(result["profile"], "dev", "{verify}");
+    }
+    assert_eq!(verify["aborted"], false);
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    assert_eq!(fleet.state("beta")?, "ready_to_archive");
+
+    // archive --fleet: one confirmation for both files.
+    let archive_root = fleet.root().join("archive");
+    let reader = ScriptedReader::new(&["archive 2 files"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+    )?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archived: 2, skipped: 0, failed: 0"), "{out}");
+    for (ctx, name) in [(&alpha, "alpha"), (&beta, "beta")] {
+        assert!(!ctx.cwd.join(".env").exists(), "{name} .env still on disk");
+        let dir = archive_root.join(name);
+        assert_eq!(mode(&dir)?, 0o700);
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    }
+    assert_eq!(fleet.state("alpha")?, "archived");
+    assert_eq!(fleet.state("beta")?, "archived");
+    let archives = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_eq!(archives.len(), 2);
+    assert!(archives.iter().all(|(_, row)| row["archive_without_verify"] == false));
+    Ok(())
+}
+
+#[test]
+fn declining_the_policy_review_approves_nothing() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    let before = fs::read(alpha.cwd.join("locket.toml"))?;
+    let indexed = policy_index_count(&alpha)?;
+
+    let reader = ScriptedReader::new(&["", "approve", "yes", "no"], true);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("nothing was written"), "{out}");
+    assert_eq!(fs::read(alpha.cwd.join("locket.toml"))?, before);
+    assert_eq!(policy_index_count(&alpha)?, indexed);
+    assert_eq!(fleet.state("alpha")?, "needs_policy");
+
+    // Skipping every project also writes nothing.
+    let reader = ScriptedReader::new(&["alpha"], true);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert_eq!(fs::read(alpha.cwd.join("locket.toml"))?, before);
+    Ok(())
+}
+
+#[test]
+fn skipped_projects_are_left_without_policies() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    let beta = fleet.project("beta")?;
+    let before = fs::read(beta.cwd.join("locket.toml"))?;
+    let reader = ScriptedReader::new(&["beta", "approve 2 policies"], true);
+    let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("skipping: beta"), "{out}");
+    assert!(fs::read_to_string(alpha.cwd.join("locket.toml"))?.contains("[commands.test]"));
+    assert_eq!(fs::read(beta.cwd.join("locket.toml"))?, before);
+    assert_eq!(fleet.state("beta")?, "needs_policy");
+    Ok(())
+}
+
+#[test]
+fn non_interactive_policy_setup_prints_the_proposal_and_writes_nothing() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    let before = fs::read(alpha.cwd.join("locket.toml"))?;
+    let reader = ScriptedReader::new(&[], false);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("policy_setup: test (check, from Makefile)"), "{out}");
+    assert!(out.contains("nothing was written"), "{out}");
+    assert_eq!(reader.prompts(), Vec::<String>::new());
+    assert_eq!(fs::read(alpha.cwd.join("locket.toml"))?, before);
+
+    let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "setup", "--fleet", "--json"])?;
+    assert_eq!(code, 0);
+    let plan: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(plan["projects"][0]["project"], "alpha");
+    assert_eq!(plan["projects"][0]["policies"][1]["keys"], json!(["API_KEY"]));
+    assert_eq!(fs::read(alpha.cwd.join("locket.toml"))?, before);
+
+    // archive --fleet is list-only without a terminal, too.
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["archive", "--fleet"])?;
+    assert!(result.is_ok(), "nothing is ready yet: {out}");
+    Ok(())
+}
+
+/// A staged project whose `dev` file has a verified `test` run.
+fn ready_project(fleet: &Fleet, name: &str) -> TestResult<RuntimeContext> {
+    let ctx = fleet.project(name)?;
+    cli(&ctx, &["policy", "add", "test", "--", "make", "test"])?;
+    cli(&ctx, &["policy", "allow", "test", "API_KEY"])?;
+    Ok(ctx)
+}
+
+#[test]
+fn value_mismatch_skips_the_archive_and_leaves_the_file() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    fs::write(alpha.cwd.join(".env"), "API_KEY=changed-on-disk\n")?;
+
+    let archive_root = fleet.root().join("archive");
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+    )?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("values differ for API_KEY; file left in place"), "{out}");
+    assert!(out.contains("archived: 0, skipped: 1, failed: 0"), "{out}");
+    assert!(!out.contains("changed-on-disk"), "{out}");
+    assert_eq!(fs::read_to_string(alpha.cwd.join(".env"))?, "API_KEY=changed-on-disk\n");
+    assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn prod_file_is_never_run_and_is_archived_only_on_a_value_match() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    cli(&alpha, &["profile", "create", "prod"])?;
+    fs::write(alpha.cwd.join(".env.production"), "PROD_TOKEN=prod-fixture-value\n")?;
+    cli(&alpha, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+
+    let (_, out) = cli(&fleet.base, &["fleet", "verify", "--json"])?;
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    let results = verify["results"].as_array().ok_or("results")?;
+    assert_eq!(results.len(), 1, "{verify}");
+    assert_eq!(results[0]["profile"], "dev");
+    let prod_runs = audit_rows(&fleet.base, "RUN_POLICY")?
+        .into_iter()
+        .filter(|(_, row)| row.to_string().contains("prod"))
+        .count();
+    assert_eq!(prod_runs, 0);
+    let store = crate::open_store(&alpha)?;
+    let project_id = crate::require_project(&alpha)?.config.project_id;
+    let prod = store.get_profile_by_name(project_id.as_str(), "prod")?.ok_or("prod")?;
+    let prod_rows: i64 = store.connection().query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action IN ('RUN_POLICY', 'EXEC') AND profile_id = ?1",
+        [&prod.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(prod_rows, 0, "fleet verify must never run a prod profile");
+    drop(store);
+
+    // A changed prod value keeps the file; the matching dev file is archived.
+    fs::write(alpha.cwd.join(".env.production"), "PROD_TOKEN=prod-changed\n")?;
+    let archive_root = fleet.root().join("archive");
+    let root_arg = archive_root.to_str().ok_or("path")?;
+    let reader = ScriptedReader::new(&["archive 2 files"], true);
+    let (_, out) =
+        cli(&fleet.with_reader(&reader), &["archive", "--fleet", "--archive-root", root_arg])?;
+    assert!(out.contains("alpha/.env.production: skipped: values differ for PROD_TOKEN"), "{out}");
+    assert!(alpha.cwd.join(".env.production").exists());
+    assert!(!alpha.cwd.join(".env").exists());
+
+    fs::write(alpha.cwd.join(".env.production"), "PROD_TOKEN=prod-fixture-value\n")?;
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let (_, out) =
+        cli(&fleet.with_reader(&reader), &["archive", "--fleet", "--archive-root", root_arg])?;
+    assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
+    assert!(!alpha.cwd.join(".env.production").exists());
+    assert_eq!(fleet.state("alpha")?, "archived");
+    Ok(())
+}
+
+#[test]
+fn without_verify_records_archive_without_verify() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    assert_eq!(fleet.state("alpha")?, "staged");
+    let archive_root = fleet.root().join("archive");
+    let (code, out) = cli(
+        &fleet.base,
+        &[
+            "archive",
+            "--fleet",
+            "--archive-root",
+            archive_root.to_str().ok_or("path")?,
+            "--without-verify",
+            "alpha",
+            "--json",
+        ],
+    )?;
+    assert_eq!(code, 0);
+    let plan: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(plan["targets"][0]["archive_without_verify"], true, "{plan}");
+
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &[
+            "archive",
+            "--fleet",
+            "--archive-root",
+            archive_root.to_str().ok_or("path")?,
+            "--without-verify",
+            "alpha",
+        ],
+    )?;
+    assert_eq!(code, 0, "{out}");
+    assert!(!alpha.cwd.join(".env").exists(), "{out}");
+    let archives = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_eq!(archives.len(), 1);
+    assert_eq!(archives[0].1["archive_without_verify"], true, "{:?}", archives[0]);
+    Ok(())
+}
+
+#[test]
+fn agent_unlocked_fleet_verifies_and_archives_without_keychain_reads() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempdir()?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let agent_dir = tempfile::Builder::new().prefix("f").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let base = RuntimeContext {
+        agent_data_dir: Some(agent_dir.path().into()),
+        ..test_context_with_key_store(&workspace, keys.clone())
+    };
+    let fleet = Fleet { workspace, base };
+    let agent = FixtureAgent::start(&fleet.base)?;
+    let flow = || -> TestResult<usize> {
+        let alpha = fleet.project("alpha")?;
+        let beta = fleet.project("beta")?;
+        FixtureAgent::unlock(&alpha)?;
+        FixtureAgent::unlock(&beta)?;
+        let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+        let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(fleet.state("alpha")?, "staged");
+
+        // From here on the agent holds both vaults; the keychain refuses.
+        keys.start_refusing();
+        let (code, out) = cli(&fleet.base, &["fleet", "verify", "--json"])?;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+        assert_eq!(fleet.state("beta")?, "ready_to_archive");
+        let archive_root = fleet.root().join("archive");
+        let reader = ScriptedReader::new(&["archive 2 files"], true);
+        let (code, out) = cli(
+            &fleet.with_reader(&reader),
+            &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+        )?;
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("archived: 2, skipped: 0, failed: 0"), "{out}");
+        assert_eq!(fleet.state("alpha")?, "archived");
+        assert_eq!(fleet.state("beta")?, "archived");
+        assert_eq!(audit_rows(&fleet.base, "ENV_ARCHIVE")?.len(), 2);
+        assert_eq!(audit_rows(&fleet.base, "RUN_POLICY")?.len(), 2);
+        Ok(keys.loads())
+    };
+    let loads = flow();
+    agent.stop()?;
+    assert_eq!(loads?, 0, "fleet verify and archive must not read the keychain");
+    Ok(())
+}

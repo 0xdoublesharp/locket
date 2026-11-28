@@ -278,6 +278,8 @@ pub(in crate::commands) struct PolicyRun {
 pub(in crate::commands) enum VerificationPolicyError {
     Failed(CliError),
     TimedOut(CliError),
+    /// The user interrupted the run before it could count as verified.
+    Interrupted(CliError),
 }
 
 struct PreparedPolicyExecution {
@@ -591,6 +593,7 @@ fn run_exit_error(status: ExitStatus) -> CliError {
 pub(in crate::commands) struct VerificationRun {
     pub(in crate::commands) status: ExitStatus,
     pub(in crate::commands) verified: bool,
+    pub(in crate::commands) ended_by: EndedBy,
 }
 
 /// Runs a saved policy for import verification, keeping child output off stdout.
@@ -624,12 +627,16 @@ pub(in crate::commands) fn run_verification_policy(
             ),
         ))),
         EndedBy::Interrupt if !run.verified && run.status.success() => {
-            Err(VerificationPolicyError::Failed(typed_cli_error(
+            Err(VerificationPolicyError::Interrupted(typed_cli_error(
                 LocketError::PolicyValidationIncomplete,
                 format!("verify policy '{policy_name}' was interrupted before it finished"),
             )))
         }
-        _ => Ok(VerificationRun { status: run.status, verified: run.verified }),
+        _ => Ok(VerificationRun {
+            status: run.status,
+            verified: run.verified,
+            ended_by: run.ended_by,
+        }),
     }
 }
 

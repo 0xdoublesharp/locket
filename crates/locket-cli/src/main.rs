@@ -201,6 +201,16 @@ enum Command {
     Completion(CompletionArgs),
     /// Run locked-safe local diagnostics.
     Doctor(DoctorArgs),
+    /// Fleet-wide migration batch commands.
+    Fleet {
+        /// Fleet command.
+        #[command(subcommand)]
+        command: commands::fleet::FleetCommand,
+    },
+    /// Archive plaintext env files that `status --fleet` marks ready.
+    Archive(commands::fleet::archive::ArchiveArgs),
+    /// Run the whole fleet migration as one guided session.
+    Migrate(commands::fleet::migrate::MigrateArgs),
     /// Create metadata-only debug artifacts.
     Debug {
         /// Debug command.
@@ -2143,6 +2153,15 @@ fn run_with_context(
         Command::Audit { command } => audit::audit_command(context, output, command)?,
         Command::Lock(args) => vault::lock::lock_command(context, output, &args)?,
         Command::Unlock(args) => vault::lock::unlock_command(context, output, &args)?,
+        Command::Fleet { command } => {
+            return commands::fleet::fleet_command(context, output, &command);
+        }
+        Command::Archive(args) => {
+            return commands::fleet::archive::archive_command(context, output, &args);
+        }
+        Command::Migrate(args) => {
+            return commands::fleet::migrate::migrate_command(context, output, &args);
+        }
         Command::Keychain { command: KeychainCommand::Migrate { json } } => {
             return vault::keychain::migrate_command(context, output, json);
         }

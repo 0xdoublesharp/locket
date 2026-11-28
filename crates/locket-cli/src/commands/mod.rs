@@ -8,6 +8,7 @@ pub mod debug;
 pub mod diagnostics;
 pub mod discovery;
 pub mod exec;
+pub mod fleet;
 pub mod hook;
 pub mod mcp;
 pub mod parity;

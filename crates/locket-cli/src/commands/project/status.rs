@@ -301,8 +301,8 @@ const NON_RUNNABLE_PROFILE_NAMES: &[&str] = &["prod", "production", "staging", "
 const TEMPLATE_LIKE_ENV_SUFFIXES: &[&str] = &["docker", "ci", "test", "testing"];
 
 /// Why a live env file counts as ready to archive.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadyBy {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadyBy {
     /// A policy run under the file's target profile succeeded.
     VerifiedRun,
     /// The target profile is not runnable locally and holds every key name.
@@ -310,7 +310,7 @@ enum ReadyBy {
 }
 
 impl ReadyBy {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::VerifiedRun => "verified_run",
             Self::NamesMatch => "names_match",
@@ -318,19 +318,20 @@ impl ReadyBy {
     }
 }
 
+/// One live env file of a registered project, as fleet status sees it.
 #[allow(clippy::struct_excessive_bools)]
-struct FleetEnvFile {
-    rel_path: String,
-    target_profile: String,
-    target_profile_missing: bool,
-    target_profile_verified_runs: usize,
-    runnable_locally: bool,
-    world_or_group_readable_mode: Option<u32>,
+pub struct FleetEnvFile {
+    pub rel_path: String,
+    pub target_profile: String,
+    pub target_profile_missing: bool,
+    pub target_profile_verified_runs: usize,
+    pub runnable_locally: bool,
+    pub world_or_group_readable_mode: Option<u32>,
     /// `None` when the file could not be read (unreadable or too large).
-    missing_keys_in_profile: Option<usize>,
-    is_non_dotenv: bool,
-    template_like: bool,
-    ready_by: Option<ReadyBy>,
+    pub missing_keys_in_profile: Option<usize>,
+    pub is_non_dotenv: bool,
+    pub template_like: bool,
+    pub ready_by: Option<ReadyBy>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -347,20 +348,21 @@ struct FleetProfileInfo {
     runs: ProfileRunCounts,
 }
 
-struct FleetProjectRow {
-    name: String,
-    project_id: String,
-    root: Option<String>,
-    state: &'static str,
-    active_secrets: usize,
-    policies_total: usize,
-    verified_runs: usize,
-    pending_policies: Vec<String>,
-    broken_profiles: Vec<String>,
-    ignore_files: Vec<String>,
+/// One registered project, as fleet status sees it.
+pub struct FleetProjectRow {
+    pub name: String,
+    pub project_id: String,
+    pub root: Option<String>,
+    pub state: &'static str,
+    pub active_secrets: usize,
+    pub policies_total: usize,
+    pub verified_runs: usize,
+    pub pending_policies: Vec<String>,
+    pub broken_profiles: Vec<String>,
+    pub ignore_files: Vec<String>,
     /// Whether `locket.toml` already has an `[import]` table.
-    has_import_table: bool,
-    env_files_on_disk: Vec<FleetEnvFile>,
+    pub has_import_table: bool,
+    pub env_files_on_disk: Vec<FleetEnvFile>,
 }
 
 struct UnmanagedEnvFile {
@@ -393,6 +395,11 @@ struct FleetSummary {
     broken_profiles: usize,
     needs_policy: usize,
     missing_root: usize,
+}
+
+/// Fleet rows for every registered (non-shared) project, metadata only.
+pub fn collect_fleet_rows(context: &RuntimeContext) -> Result<Vec<FleetProjectRow>, CliError> {
+    Ok(collect_fleet_summary(context, None)?.rows)
 }
 
 fn collect_fleet_summary(

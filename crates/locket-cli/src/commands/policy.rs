@@ -65,6 +65,8 @@ pub enum PolicyCommand {
     Edit(PolicyEditArgs),
     /// Review and approve the current policy source for execution.
     Refresh(PolicyRefreshArgs),
+    /// Propose, review, and approve first policies across the fleet (`--fleet`).
+    Setup(crate::commands::fleet::setup::PolicySetupArgs),
     /// Validate policy metadata in locket.toml.
     Doctor,
 }
@@ -141,11 +143,14 @@ pub fn command(
         PolicyCommand::Delete(args) => delete(context, output, args),
         PolicyCommand::Edit(args) => edit(context, output, &args),
         PolicyCommand::Refresh(args) => refresh(context, output, &args),
+        PolicyCommand::Setup(args) => {
+            crate::commands::fleet::setup::policy_setup_command(context, output, &args)
+        }
         PolicyCommand::Doctor => doctor(context, output),
     }
 }
 
-fn collect_vault_key_metadata(
+pub fn collect_vault_key_metadata(
     context: &RuntimeContext,
     root: &Path,
 ) -> (BTreeSet<String>, std::collections::BTreeMap<String, Vec<String>>, Option<String>) {
@@ -381,7 +386,7 @@ fn write_key_suggestions_text(
     Ok(())
 }
 
-fn allows_immediate_policy_approval(context: &RuntimeContext) -> bool {
+pub fn allows_immediate_policy_approval(context: &RuntimeContext) -> bool {
     !crate::runtime::prompts::prompts_disabled() && context.confirmation_reader.is_interactive()
 }
 
@@ -836,7 +841,58 @@ fn refresh_all(
     Ok(())
 }
 
-fn write_refresh_review(
+/// A detected command proposed as a new argv policy with optional names.
+pub struct NewArgvPolicy {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub optional_secrets: Vec<String>,
+}
+
+/// Adds `policies` to `document` in memory, as `policy add` followed by
+/// `policy allow` would, and validates the result without writing it.
+pub fn stage_new_policies(
+    document: &mut toml::Value,
+    policies: &[NewArgvPolicy],
+) -> Result<PolicyDocument, CliError> {
+    for new in policies {
+        validate_policy_name(&new.name)?;
+        let keys = validate_secret_names(new.optional_secrets.clone())?;
+        let commands = commands_table_mut(document)?;
+        if commands.contains_key(&new.name) {
+            return Err(secret_already_exists_error(format!(
+                "command policy already exists: {}",
+                new.name
+            )));
+        }
+        let mut policy = toml::map::Map::new();
+        policy.insert("argv".to_owned(), string_array(new.argv.clone()));
+        if !keys.is_empty() {
+            append_without_duplicates(&mut policy, "optional_secrets", &keys)?;
+        }
+        commands.insert(new.name.clone(), toml::Value::Table(policy));
+    }
+    PolicyDocument::from_toml_value(document)
+        .map_err(|_| metadata_invalid_error("proposed policy configuration is invalid"))
+}
+
+/// Saves a staged `locket.toml` (refusing concurrent edits) and approves each
+/// named policy exactly as an interactive `policy add` does.
+pub fn save_and_approve_policies(
+    context: &RuntimeContext,
+    resolved: &ResolvedProject,
+    document: &locket_platform::PolicyFileDocument,
+    names: &[String],
+) -> Result<(), CliError> {
+    let path = resolved.root.join(LOCKET_TOML);
+    let parsed = write_validated_locket_toml(&path, document)?;
+    for name in names {
+        write_policy_index_update_for_root(context, resolved, document, &parsed, name, "add")?;
+    }
+    pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
+    Ok(())
+}
+
+pub fn write_refresh_review(
     output: &mut impl Write,
     policy: &CommandPolicy,
     document: &PolicyDocument,

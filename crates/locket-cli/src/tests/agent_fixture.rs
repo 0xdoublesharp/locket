@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// keychain under `LOCKET_NO_PROMPT=1`.
 #[derive(Default)]
 pub(super) struct RefusingKeyStore {
-    keys: MemoryMasterKeyStore,
+    keys: super::policy_profile_project::MultiProjectTestKeyStore,
     refuse: AtomicBool,
     loads: AtomicUsize,
 }
