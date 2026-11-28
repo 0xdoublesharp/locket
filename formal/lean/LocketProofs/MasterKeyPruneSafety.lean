@@ -33,7 +33,9 @@ covers every mint path.
 Abstractions: wrapping is ideal, so a record unwraps exactly under the root it was wrapped
 under, to the key it was wrapped from, and AAD binding to the project id is the map key.
 Unwrap verification inside `migrate_one` always succeeds here. Legacy-item delete failures are
-omitted; a leftover legacy item only adds a recovery path.
+omitted; a leftover legacy item only adds a recovery path. `store` is enabled for a new project
+or for re-storing a project's own key (recovery restore in `vault/recovery.rs`); replacing a
+live project's key with a different one is outside the model.
 -/
 
 abbrev ProjectId := String
@@ -370,8 +372,8 @@ theorem saveWrappedState_inv (env : Env) (s : Store) (project : ProjectId) (key 
     | some pair => exact loadOrMintRoot_inv env s pair.1 pair.2 inv mint
 
 theorem storeKey_inv (env : Env) (s : Store) (project : ProjectId) (key : Key)
-    (inv : Inv s) (fresh : s.created project = none) : Inv (storeKey env s project key) := by
-  have fits : ∀ k, s.created project = some k → k = key := by simp [fresh]
+    (inv : Inv s) (fits : ∀ k, s.created project = some k → k = key) :
+    Inv (storeKey env s project key) := by
   unfold storeKey
   cases save : saveWrapped env s project key with
   | none => simpa [save] using saveWrappedState_inv env s project key inv fits
@@ -598,9 +600,10 @@ theorem mintRoot_inv (env : Env) (s : Store) (inv : Inv s) : Inv (mintRoot env s
   | none => exact inv
   | some pair => exact loadOrMintRoot_inv env s pair.1 pair.2 inv mint
 
-/-- Project creation stores a key only for a project that does not exist yet. -/
+/-- `store_master_key` creates a project or re-stores a project's own key, as recovery
+restore does. Replacing a live project's key with a different one is outside the model. -/
 def Op.enabled (s : Store) : Op → Prop
-  | .store p _ => s.created p = none
+  | .store p key => ∀ k, s.created p = some k → k = key
   | _ => True
 
 /-- **Key recoverability.** Under single-writer semantics every operation preserves the

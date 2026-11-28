@@ -364,6 +364,13 @@ moves the dotenv source into the archive directory, and when a dry run reports
 The value check never reads it, so a value mismatch blocks the move with or without the flag.
 The flag is copied into the `ENV_ARCHIVE` record, which is written best-effort after a
 successful move. The planned `locket archive --fleet` runs this per-file import path.
+
+`KeyOutcome` makes every mismatched or verified-matching name a skipped name. Both import
+paths fill the report that way: the local path records the comparison only inside its
+`ImportAction::Skip` branch, and the agent's `verify_skipped_value`
+(`crates/locket-agent/src/handlers/mutations.rs`) runs only after the name is pushed to
+`skipped_names`. `archive_blocker` relies on this, since it returns early when nothing was
+skipped.
 -/
 
 /-- `--archive` alone, or with `--archive-if-matching`. Mirrors `ArchivePolicy`. -/
