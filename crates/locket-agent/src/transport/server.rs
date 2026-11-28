@@ -61,10 +61,20 @@ const PASSPHRASE_FALLBACK_DIR: &str = "passphrase-fallback";
 /// states built without a canonical store (tests and in-process fixtures).
 /// It lives under the system temp dir so those states never resolve the
 /// instance's data directory, and it is created only when a passphrase
-/// envelope is actually written.
+/// envelope is actually written. The start time keeps a reused PID from
+/// seeing an earlier process's envelopes.
 fn scratch_passphrase_fallback_dir() -> PathBuf {
-    std::env::temp_dir()
-        .join(format!("locket-agent-{}-{PASSPHRASE_FALLBACK_DIR}", std::process::id()))
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        std::env::temp_dir().join(format!(
+            "locket-agent-{}-{started}-{PASSPHRASE_FALLBACK_DIR}",
+            std::process::id()
+        ))
+    })
+    .clone()
 }
 
 /// Passphrase-fallback store used by states built without a canonical store.

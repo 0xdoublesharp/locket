@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 /// recursing.
 pub const HOST_SANDBOX_ENV: &str = "LOCKET_TEST_HOST_SANDBOX";
 
+#[cfg(unix)]
 /// Environment variables that select a vault, agent endpoint, or real
 /// keychain access. The child runs without them so nothing inherited from
 /// the developer's shell points back at real state.
@@ -123,6 +124,7 @@ pub fn run_tests_in_host_sandbox(
 }
 
 /// Parses libtest's `running N tests` header.
+#[cfg(unix)]
 fn selected_test_count(stdout: &str) -> Option<usize> {
     stdout.lines().find_map(|line| {
         let count = line.strip_prefix("running ")?;
@@ -164,7 +166,9 @@ fn names_locket_state(name: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{locket_paths_under, selected_test_count};
+    use super::locket_paths_under;
+    #[cfg(unix)]
+    use super::selected_test_count;
 
     #[test]
     fn scanner_reports_instance_directories_and_ignores_unrelated_files()
@@ -187,6 +191,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn selected_test_count_reads_the_libtest_header() {
         assert_eq!(selected_test_count("\nrunning 12 tests\ntest a ... ok\n"), Some(12));

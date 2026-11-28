@@ -501,6 +501,8 @@ argv = ["/bin/echo", "unrelated-command"]
     -> Result<(), Box<dyn std::error::Error>> {
         let project = tempfile::tempdir()?;
         let root = project.path();
+        // `run` may auto-start a daemon under this home; stop it on any exit.
+        let _stop_daemon = StopAgent(root);
         let store = initialize_project_store(root)?;
         let work_dir = root.join("apps");
         fs::create_dir(&work_dir)?;
