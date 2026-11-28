@@ -2250,6 +2250,7 @@ async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
         source_file: ".env.production".into(),
         verified_policy: Some("check".into()),
         archive_without_verify: false,
+        outcome: EnvArchiveOutcome::Archived,
     };
     let call = |state: &crate::AgentSocketState, request: &RecordEnvArchiveRequest| {
         let envelope = envelope(AgentMethod::RecordEnvArchive, request);
@@ -2296,6 +2297,25 @@ async fn record_env_archive_builds_the_audit_row_itself_and_consumes_the_grant()
             "archive_without_verify": false,
         })
     );
+    assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    // A rollback is a typed outcome on a fresh grant, recorded as FAILED.
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    request.outcome = EnvArchiveOutcome::RolledBackUnlinkFailed;
+    let ResponseEnvelope::Success(_) = call(&state, &request).await else {
+        panic!("rollback record failed")
+    };
+    let (status, metadata): (String, String) = store.connection().query_row(
+        "SELECT status, metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'
+         ORDER BY sequence DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let metadata: Value = serde_json::from_str(&metadata)?;
+    assert_eq!(status, "FAILED");
+    assert_eq!(metadata["status"], "FAILED");
+    assert_eq!(metadata["rolled_back"], true);
+    assert_eq!(metadata["failure_reason"], "unlink_failed");
+    assert_eq!(metadata["source_file"], ".env.production");
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
     Ok(())
 }
