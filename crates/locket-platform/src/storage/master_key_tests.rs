@@ -555,6 +555,20 @@ fn delete_root_and_save(
     let shared = std::sync::Arc::clone(shared);
     let path = path.to_path_buf();
     Box::new(move || {
+        // The hook models another process acting while this one holds no
+        // lock. If it fires under the lock, fail instead of deadlocking on it.
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        if matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            return Err(PlatformError::Io(std::io::Error::other(
+                "the Keychain read ran under the wrapped-key lock",
+            )));
+        }
+        drop(probe);
         shared.delete_master_key(super::ROOT_KEK_ACCOUNT)?;
         WrappedMasterKeyStore::new(path, std::sync::Arc::clone(&shared), MapStore::default())
             .store_master_key(project, &key)
