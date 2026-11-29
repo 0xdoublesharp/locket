@@ -109,7 +109,7 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 | WP2 command surface + deletions | merged (`135f37b0`); `hook install/status/scan-push` (Git scanner hooks, mislabelled "shell hook" in old help) restored in `1a715745` |
 | WP2b legacy automation-client cleanup | merged; deletion restricted to `automation-client:<id>` Keychain accounts and `<store>/automation-clients/<id>.key` |
 | WP1 renewing unlock | merged (`01c92a9a`); agent+CLI suites, clippy, TLC model/canary and all trace replays pass on the merge |
-| WP3 unlock when needed; `run --` | in progress |
+| WP3 unlock when needed; `run --` | merged; agent forces Touch ID whenever an unlock carries an action reason and labels the vault itself; old silent cache-miss unlock removed; suites (2,456) and trace replays pass on the merge |
 | WP4 one-step `setup` | merged; clippy + core/store/platform/CLI/agent suites (2,449) pass on the merge; policy model TLC passes (4,840 states). Any non-simple policy sends the whole batch to full review; `setup` makes passkey registration opt-in (plain `init` unchanged) |
 | WP5 team join design | done: v2 spec, verified model (`a22a79c0`), recheck applied (`d930ca8f`); gate passed |
 | WP6 team join implementation (core, agent, CLI) | in progress |
