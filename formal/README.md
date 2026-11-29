@@ -22,10 +22,10 @@ uses Python 3 to locate the built executable.
 The negative canary removes the audit row from a real secret mutation and
 requires TLC to reject the first transition.
 
-`./scripts/formal-check.sh` also checks eight expected invariant violations.
+`./scripts/formal-check.sh` also checks nine expected invariant violations.
 [MasterKeyWrappingUnlocked](tla/MasterKeyWrappingUnlocked.cfg) removes the
 cross-process lock, and the check fails unless TLC reports a `KeyRecoverable`
-violation. The three run-supervision canaries and four pairing configurations
+violation. The three run-supervision canaries and five pairing configurations
 with expected violations are described below.
 
 | Trace model | Observed behavior |
@@ -65,7 +65,7 @@ declarations and placeholders, and treats TLC and Lean warnings as failures.
 | [SecretLifecycleAuditChain](tla/SecretLifecycleAuditChain.tla) | 245,530 | 33,714 | One current version per active source, permanent purge and tombstones, source-first version selection, atomic audited mutation, and authenticated checkpoints that preserve earlier anchors. | [Store lifecycle](../crates/locket-store/src/secret/lifecycle.rs), [CLI purge guard](../crates/locket-cli/src/commands/secrets/lifecycle.rs), [reference resolver](../crates/locket-agent/src/handlers/resolve.rs), and [audit writer and verifier](../crates/locket-store/src/auditing/audit.rs). |
 | [EgressProxyAndRedaction](tla/EgressProxyAndRedaction.tla) | 168,413 | 64,181 | Proxy authentication and stripping, request framing and authority agreement, strict CONNECT policy, screened DNS addresses despite rebinding, host-scoped substitution, and split-independent response and redirect redaction. | [Proxy](../crates/locket-exec/src/egress_proxy.rs), [destination policy](../crates/locket-exec/src/egress_proxy/destination.rs), [HTTP forwarding](../crates/locket-exec/src/egress_proxy/http.rs), [substitution](../crates/locket-exec/src/egress_proxy/substitution.rs), [wire framing](../crates/locket-exec/src/egress_proxy/wire.rs), and [streaming redaction](../crates/locket-exec/src/streaming_redactor.rs). |
 | [TeamSyncAndAuditWitness](tla/TeamSyncAndAuditWitness.tla) | 595,429 | 21,133 | Owner-authorized membership changes, monotonic removal preservation (no silent reinstatement), revocation and profile key rotation, stale publication drafts, recipient reconciliation, ordered witness receipts, persistence, and rollback detection at restart. | [Agent handler](../crates/locket-agent/src/handlers/team_sync.rs), [snapshot publishing and application](../crates/locket-agent/src/team_sync/snapshot.rs), [team package format](../crates/locket-core/src/formats/team_package.rs), [receipt format](../crates/locket-core/src/formats/audit_witness.rs), and [witness store](../crates/locket-store/src/auditing/witness.rs). |
-| [TeamPairing](tla/TeamPairing.tla) | 4,018 | 2,458 | Mutual confirmation, first-request binding, expiry and revocation, automatic first publication, and acceptance under the pinned owner key. Assumes a gate with access to both human decisions. | [Proposed two-step join](../docs/superpowers/specs/2026-11-29-two-step-team-join-design.md). |
+| [TeamPairing](tla/TeamPairing.tla) | 6,104 | 4,280 | Signed transcript-bound decisions, first-request binding, expiry and revocation, atomic membership changes, and pinning on receipt of the signed first package. | [Proposed two-step join](../docs/superpowers/specs/2026-11-29-two-step-team-join-design.md). |
 | [BackupAndRecoveryLifecycle](tla/BackupAndRecoveryLifecycle.tla) | 1,275,398 | 228,600 | Audit-first bundle export, signed vs. unsigned bundle import, dangerous-profile confirmation, atomic config-and-profile rollback, and recovery rotation/restore key continuity across store, keychain, and filesystem faults. | [Backup handler](../crates/locket-agent/src/handlers/backup.rs), [config handler](../crates/locket-agent/src/handlers/config.rs), and [recovery CLI](../crates/locket-cli/src/commands/vault/recovery.rs). |
 | [SharedVaultIsolation](tla/SharedVaultIsolation.tla) | 301,244 | 8,200 | Multi-project and Global Vault (`@shared`) lock isolation, fail-closed dual-vault `locket run`/`exec`, atomic `CopySecretToShared` overwrite and dangerous-profile gates, and Docker/Compose rejection of `shared_secrets`. | [Desktop CRUD](../crates/locket-agent/src/handlers/desktop_crud.rs), [run](../crates/locket-cli/src/commands/exec/run.rs), [exec](../crates/locket-cli/src/commands/exec/exec.rs), and [docker](../crates/locket-cli/src/commands/exec/docker.rs). |
 | [SharedSecretLinks](tla/SharedSecretLinks.tla) | 759,296 | 47,496 | Dual-vault linked reads, reviewed unlink-all authorization, dangerous-profile gates, atomic unlink audits, and exclusion of links and local dedup tags from Team Sync. | [Link usage RPC](../crates/locket-agent/src/handlers/shared_links.rs), [deletion handler](../crates/locket-agent/src/handlers/desktop_crud.rs), [store transaction](../crates/locket-store/src/secret/links.rs), and [Team Sync snapshot](../crates/locket-agent/src/team_sync/snapshot.rs). |
@@ -83,20 +83,20 @@ attempt, two private nonce symbols per honest role, two attacker nonce symbols,
 and one attacker key. The attacker reads the code and every emitted file, keeps
 them for replay, and chooses what each party reads. It can generate messages
 under its own key and reuse learned nonces. Withholding a read models delay or
-loss. Signatures, fingerprints, and commitments are symbolic. Expiry is one
-terminal transition on the owner, and adding membership, consuming the invite,
-and emitting the first package are one atomic step. The model covers one
-process lifetime and assumes honest phrase comparison. A gate observes both
-explicit human decisions directly, abstracting how they reach the clients.
-The model allows one lucky collision per run and leaves its probability and
-work factor unspecified.
+loss. Signatures, fingerprints, hashes, and commitments are symbolic. The owner
+reads the joiner's signed decision at finalization or when processing a reject.
+The add and invite consumption are atomic, followed by publication. The joiner
+pins when it accepts the signed package for its key and invite. A shared
+deadline closes an open invite and stops an unfinished join. The model covers
+one process lifetime and assumes honest phrase comparison. It allows one lucky
+collision per run and leaves its probability and work factor unspecified.
 
 | Check | Property |
 | --- | --- |
-| `AddedDeviceConfirmed` | The added device is the honest joiner's and both confirmed the same transcript, or the counted lucky collision matches the confirmed pair. |
-| `PinnedOwnerConfirmed` | The pinned owner is the honest owner's key and the owner confirmed that transcript, or the counted lucky collision matches the confirmed pair. |
+| `AddedDeviceConfirmed` | The added device is the honest joiner's and the joiner approved that transcript, or the counted lucky collision matches the two displays. |
+| `PinnedOwnerConfirmed` | The pinned owner is the honest owner's key and the owner approved that transcript, or the counted lucky collision matches the two displays. |
 | `SingleDeviceBinding` | The invite's binding history contains at most one device key. |
-| `NoTrustBeforeBothConfirmations` | Pin, add, and publication require both human confirmations of the matching display. |
+| `TrustRequiresApprovalEvidence` | Adding requires local owner approval and a confirmation signed by the bound key over the same transcript. Pinning requires local joiner approval and a signed package for the joiner and invite. Without a lucky collision, the add requires approval by the intended joiner and the pin requires finalization by the genuine owner. |
 | `InviteActiveAtMutation` | Every bind and add records an open invite in its pre-state, before expiry, revocation, rejection, or use. |
 
 | Expected violation | What TLC witnesses |
@@ -104,7 +104,8 @@ work factor unspecified.
 | [TeamPairingReachable](tla/TeamPairingReachable.cfg) | `NoHonestCompletion` fails when both humans confirm and the joiner accepts the genuine first package. This establishes reachability under honest delivery. |
 | [TeamPairingNoCommitment](tla/TeamPairingNoCommitment.cfg) | `AddedDeviceConfirmed` fails with zero lucky events. Without the commitment, the attacker can select a reveal nonce for the already-known target phrase. The canary assumes successful chosen-output search without estimating its cost. |
 | [TeamPairingMultipleRequests](tla/TeamPairingMultipleRequests.cfg) | `SingleDeviceBinding` fails when requests for two distinct keys bind the same invite. |
-| [TeamPairingLocalConfirmation](tla/TeamPairingLocalConfirmation.cfg) | `NoTrustBeforeBothConfirmations` fails under the design's local-confirmation triggers, when the owner adds and publishes before the joiner confirms. |
+| [TeamPairingLocalConfirmation](tla/TeamPairingLocalConfirmation.cfg) | `TrustRequiresApprovalEvidence` fails when the owner adds the device on local approval alone. |
+| [TeamPairingWrongConfirmationHash](tla/TeamPairingWrongConfirmationHash.cfg) | `TrustRequiresApprovalEvidence` fails when the owner accepts a signature by the bound key over a different transcript. |
 
 ### Model bounds
 
