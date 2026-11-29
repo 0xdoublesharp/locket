@@ -107,6 +107,9 @@ fn run_step(
                 verify_timeout: args.verify_timeout,
                 projects: Vec::new(),
                 json: false,
+                env_only: false,
+                rerun: false,
+                show_output: false,
             };
             // A failed run leaves its files unready, so archiving skips them;
             // only a Ctrl-C stops the session here.

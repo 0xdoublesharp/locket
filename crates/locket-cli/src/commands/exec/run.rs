@@ -262,6 +262,9 @@ struct RunMode<'a> {
     /// Set once the child process exists, so a caller can tell an error
     /// before the spawn from one after it.
     spawned: Option<&'a std::cell::Cell<bool>>,
+    /// `fleet verify --env-only`: run Locket's probe child instead of the
+    /// policy's command and compare what arrived with these files.
+    env_probe: Option<&'a super::env_probe::EnvProbeExpectation>,
 }
 
 /// Process supervision for one runtime child.
@@ -271,6 +274,8 @@ struct ChildSupervision<'a> {
     signals: Option<&'a ChildSignalWatch>,
     /// Called with the child's PID once it is spawned and attached.
     on_spawn: Option<&'a dyn Fn(u32)>,
+    /// The child's stdout, for an env probe's report. Its stderr is discarded.
+    stdout_file: Option<&'a fs::File>,
 }
 
 impl ChildSupervision<'_> {
@@ -291,6 +296,11 @@ pub(in crate::commands) struct PolicyRun {
     pub(in crate::commands) ended_by: EndedBy,
     pub(in crate::commands) uptime: Duration,
     ready_after: Option<Duration>,
+    /// Outcome of the policy's `ready_when` probe, when a `--verify-for`
+    /// run polled one.
+    pub(in crate::commands) ready_when: Option<locket_agent::RunReadyWhenOutcome>,
+    /// Names-only result of an env probe run.
+    pub(in crate::commands) env_probe: Option<locket_agent::RunEnvProbeAudit>,
 }
 
 pub(in crate::commands) enum VerificationPolicyError {
@@ -403,13 +413,30 @@ pub(super) fn child_output_redaction(
     }
 }
 
+/// Names `[variables.NAME]` classifies `public`: child output never
+/// redacts their values.
+pub(super) fn public_variable_names(document: &PolicyDocument) -> BTreeSet<String> {
+    document
+        .variables
+        .iter()
+        .filter(|(_, contract)| {
+            contract.classification == locket_core::VariableClassification::Public
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Redaction settings for a child's output. Trivial values of
+/// non-sensitive names and public variables are not matched; see
+/// [`locket_exec::redaction_candidates`].
 pub(super) fn child_redactor(
     mode: OutputRedaction,
     known_secrets: Vec<(String, Zeroizing<String>)>,
+    public_names: &BTreeSet<String>,
 ) -> StreamingRedactorConfig {
     let strict = mode == OutputRedaction::Always;
     StreamingRedactorConfig {
-        known_secrets,
+        known_secrets: locket_exec::redaction_candidates(known_secrets, public_names),
         include_encoded_variants: true,
         redact_generic_patterns: strict,
         min_secret_len: if strict { 1 } else { 8 },
@@ -427,6 +454,7 @@ impl RunProtection {
         args: &RunArgs,
         policy: &mut PreparedPolicyExecution,
         redaction: Option<OutputRedaction>,
+        public_names: &BTreeSet<String>,
     ) -> Result<Option<Self>, CliError> {
         let (Some(ProtectionInputs { injected_env_names, mut known_secrets }), Some(mode)) =
             (policy.protection_inputs.take(), redaction)
@@ -482,7 +510,7 @@ impl RunProtection {
             }
             Some(broker)
         };
-        Ok(Some(Self { redactor: child_redactor(mode, known_secrets), broker }))
+        Ok(Some(Self { redactor: child_redactor(mode, known_secrets, public_names), broker }))
     }
 }
 
@@ -599,9 +627,17 @@ fn run_and_score(
         verification: false,
         limit: run_args.verify_for.map(ChildLimit::VerifyFor),
         spawned: None,
+        env_probe: None,
     };
-    let run =
-        run_policy_status(context, output, diagnostics, &resolved, run_args, io::stdout(), mode)?;
+    let run = run_policy_status(
+        context,
+        output,
+        diagnostics,
+        &resolved,
+        run_args,
+        (io::stdout(), io::stderr()),
+        mode,
+    )?;
     if run.ended_by != EndedBy::Exit {
         write_run_verdict(diagnostics, &run)?;
     }
@@ -616,6 +652,12 @@ fn run_and_score(
 fn write_run_verdict(diagnostics: &mut impl Write, run: &PolicyRun) -> io::Result<()> {
     let uptime = run.uptime.as_secs();
     let ended_by = run.ended_by.as_str();
+    if run.ready_when == Some(locket_agent::RunReadyWhenOutcome::Failed) {
+        return writeln!(
+            diagnostics,
+            "run not verified: ended_by={ended_by} after {uptime}s; the policy's ready_when probe never succeeded before the deadline"
+        );
+    }
     match run.ready_after {
         Some(ready_after) if run.verified => writeln!(
             diagnostics,
@@ -644,6 +686,43 @@ fn run_exit_error(status: ExitStatus) -> CliError {
     child_exit_error(status)
 }
 
+/// Where a verification child's redacted stdout and stderr go.
+#[derive(Clone)]
+pub(in crate::commands) enum ChildStream {
+    /// Locket's own stderr, as `import --verify-policy` streams it.
+    Stderr,
+    /// A shared writer, such as `fleet verify`'s per-run log.
+    Shared(std::sync::Arc<std::sync::Mutex<dyn Write + Send>>),
+    /// Locket's own stderr, noting that something was written, so `fleet
+    /// verify` can start its result on a fresh line.
+    Noted(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl Write for ChildStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Stderr => io::stderr().write(buf),
+            Self::Noted(written) => {
+                written.store(true, std::sync::atomic::Ordering::SeqCst);
+                io::stderr().write(buf)
+            }
+            Self::Shared(shared) => shared
+                .lock()
+                .map_err(|_| io::Error::other("child output writer poisoned"))?
+                .write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stderr | Self::Noted(_) => io::stderr().flush(),
+            Self::Shared(shared) => {
+                shared.lock().map_err(|_| io::Error::other("child output writer poisoned"))?.flush()
+            }
+        }
+    }
+}
+
 /// Result of an import verification run.
 pub(in crate::commands) struct VerificationRun {
     pub(in crate::commands) status: ExitStatus,
@@ -651,6 +730,10 @@ pub(in crate::commands) struct VerificationRun {
     /// See [`PolicyRun::counted`].
     pub(in crate::commands) counted: bool,
     pub(in crate::commands) ended_by: EndedBy,
+    /// See [`PolicyRun::ready_when`].
+    pub(in crate::commands) ready_when: Option<locket_agent::RunReadyWhenOutcome>,
+    /// See [`PolicyRun::env_probe`].
+    pub(in crate::commands) env_probe: Option<locket_agent::RunEnvProbeAudit>,
 }
 
 /// Runs a saved policy for import verification, keeping child output off stdout.
@@ -666,17 +749,56 @@ pub(in crate::commands) fn run_verification_policy(
         policy_name,
         limit,
         &std::cell::Cell::new(false),
+        (&ChildStream::Stderr, &ChildStream::Stderr),
     )
 }
 
 /// [`run_verification_policy`] that sets `spawned` once the child process
-/// exists, whatever the result.
+/// exists, whatever the result. `streams` are the child's redacted output
+/// and Locket's own messages (prompts and warnings).
 pub(in crate::commands) fn run_verification_policy_tracked(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
     policy_name: &str,
     limit: ChildLimit,
     spawned: &std::cell::Cell<bool>,
+    streams: (&ChildStream, &ChildStream),
+) -> Result<VerificationRun, VerificationPolicyError> {
+    run_verification(context, resolved, policy_name, limit, spawned, streams, None)
+}
+
+/// `fleet verify --env-only`: runs Locket's probe child under the policy's
+/// grant and environment construction instead of the policy's command, and
+/// compares the names that arrived, and their delivered values, with the
+/// source files. Sets `spawned` once the probe child exists.
+pub(in crate::commands) fn run_env_probe_policy(
+    context: &RuntimeContext,
+    resolved: &ResolvedProject,
+    policy_name: &str,
+    timeout: Duration,
+    expectation: &super::env_probe::EnvProbeExpectation,
+    spawned: &std::cell::Cell<bool>,
+    notes: &ChildStream,
+) -> Result<VerificationRun, VerificationPolicyError> {
+    run_verification(
+        context,
+        resolved,
+        policy_name,
+        ChildLimit::Timeout(timeout),
+        spawned,
+        (&ChildStream::Stderr, notes),
+        Some(expectation),
+    )
+}
+
+fn run_verification(
+    context: &RuntimeContext,
+    resolved: &ResolvedProject,
+    policy_name: &str,
+    limit: ChildLimit,
+    spawned: &std::cell::Cell<bool>,
+    (output, notes): (&ChildStream, &ChildStream),
+    env_probe: Option<&super::env_probe::EnvProbeExpectation>,
 ) -> Result<VerificationRun, VerificationPolicyError> {
     let args = RunArgs {
         policy: policy_name.to_owned(),
@@ -685,12 +807,12 @@ pub(in crate::commands) fn run_verification_policy_tracked(
     };
     let run = run_policy_status(
         context,
-        &mut io::stderr(),
-        &mut io::stderr(),
+        &mut notes.clone(),
+        &mut notes.clone(),
         resolved,
         &args,
-        io::stderr(),
-        RunMode { verification: true, limit: Some(limit), spawned: Some(spawned) },
+        (output.clone(), output.clone()),
+        RunMode { verification: true, limit: Some(limit), spawned: Some(spawned), env_probe },
     )
     .map_err(VerificationPolicyError::Failed)?;
     match run.ended_by {
@@ -712,6 +834,8 @@ pub(in crate::commands) fn run_verification_policy_tracked(
             verified: run.verified,
             counted: run.counted,
             ended_by: run.ended_by,
+            ready_when: run.ready_when,
+            env_probe: run.env_probe,
         }),
     }
 }
@@ -723,7 +847,7 @@ fn run_policy_status(
     diagnostics: &mut impl Write,
     resolved: &ResolvedProject,
     run_args: &RunArgs,
-    child_stdout: impl Write + Send,
+    (child_stdout, child_stderr): (impl Write + Send, impl Write + Send),
     mode: RunMode<'_>,
 ) -> Result<PolicyRun, CliError> {
     let mut store = open_store(context)?;
@@ -798,7 +922,23 @@ fn run_policy_status(
             )
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
-    let protection = RunProtection::configure(run_args, &mut prepared_policy, redaction)?;
+    // An env probe runs Locket's own probe child in place of the command,
+    // under the same environment, and reports names on an unredacted file.
+    let mut probe_stdout = None;
+    let protection = if mode.env_probe.is_some() {
+        let (program, args) = super::env_probe::probe_command()?;
+        prepared_policy.prepared.program = program;
+        prepared_policy.prepared.args = args;
+        probe_stdout = Some(tempfile::tempfile()?);
+        None
+    } else {
+        RunProtection::configure(
+            run_args,
+            &mut prepared_policy,
+            redaction,
+            &public_variable_names(&approved.source.document),
+        )?
+    };
     let grant_request = RunPolicyGrantRequest {
         resolved,
         source: &approved.source,
@@ -827,7 +967,12 @@ fn run_policy_status(
         prepared_policy.agent_unlocked,
     )
     .inspect_err(|_| revoke_run_policy_grant(context, Some(&run_policy_grant)))?;
-    let supervision = ChildSupervision { limit: mode.limit, signals: None, on_spawn: None };
+    let supervision = ChildSupervision {
+        limit: mode.limit,
+        signals: None,
+        on_spawn: None,
+        stdout_file: probe_stdout.as_ref(),
+    };
     // Catch Ctrl-C only once the child is about to start, so prompts above
     // still end Locket. The watch lives until the audit row is written.
     let stdin_is_terminal = io::stdin().is_terminal();
@@ -836,8 +981,23 @@ fn run_policy_status(
         stdin_is_terminal || super::child_signals::test_seams::assume_terminal();
     let forward_interrupt = supervision.own_process_group() || !stdin_is_terminal;
     let signals = ChildSignalWatch::begin(forward_interrupt);
+    // A `--verify-for` run of a policy with `ready_when` polls the probe from
+    // the spawn until the deadline.
+    let ready_probe = std::cell::RefCell::new(None);
+    let ready_when = match (mode.limit, policy.ready_when.as_ref()) {
+        (Some(ChildLimit::VerifyFor(duration)), Some(ready_when)) => Some((ready_when, duration)),
+        _ => None,
+    };
     // The agent observes the child's lifetime itself, from its PID.
-    let observe_child = |pid| audit_writer.observe_child(context, &run_id, pid);
+    let observe_child = |pid| {
+        if let Some((ready_when, duration)) = ready_when {
+            ready_probe.replace(Some(super::ready_probe::ReadinessProbe::start(
+                ready_when,
+                Instant::now() + duration,
+            )));
+        }
+        audit_writer.observe_child(context, &run_id, pid);
+    };
     let outcome = execute_runtime_child(
         context,
         &RuntimeExecutionRequest {
@@ -852,7 +1012,7 @@ fn run_policy_status(
         },
         Some(run_policy_grant),
         protection,
-        child_stdout,
+        (child_stdout, child_stderr),
         ChildSupervision { signals: Some(&signals), on_spawn: Some(&observe_child), ..supervision },
     )?;
     // `execute_runtime_child` returns `Ok` whenever the child was spawned.
@@ -860,7 +1020,42 @@ fn run_policy_status(
         spawned.set(true);
     }
     let ready_after = ChildLimit::ready_after(mode.limit);
-    let verified = outcome.verified(ready_after);
+    // The probe gates a pass by uptime (`deadline` or `interrupt`). A child
+    // that exited on its own is scored by its exit status, as without one.
+    let ready_when = ready_probe.take().and_then(|probe| {
+        let passed = probe.finish();
+        if passed {
+            Some(locket_agent::RunReadyWhenOutcome::Passed)
+        } else if outcome.ended_by == EndedBy::Exit {
+            None
+        } else {
+            Some(locket_agent::RunReadyWhenOutcome::Failed)
+        }
+    });
+    let env_probe = match (mode.env_probe, probe_stdout.as_mut()) {
+        (Some(expectation), Some(file)) => {
+            let arrived = super::env_probe::read_report(file).ok().flatten().unwrap_or_default();
+            let policy_names = policy
+                .allowed_secrets
+                .iter()
+                .chain(&policy.shared_secrets)
+                .map(|name| name.as_str().to_owned())
+                .collect();
+            Some(super::env_probe::compare(
+                expectation,
+                &policy_names,
+                &prepared_policy.prepared.env,
+                &arrived,
+            ))
+        }
+        _ => None,
+    };
+    // A pass by uptime needs the policy's `ready_when` probe to have
+    // succeeded, and an env probe must have found every checked name with
+    // the file's value.
+    let verified = outcome.verified(ready_after)
+        && ready_when != Some(locket_agent::RunReadyWhenOutcome::Failed)
+        && env_probe.as_ref().is_none_or(super::env_probe::passed);
     let audit_status = if verified {
         locket_agent::RunPolicyAuditStatus::Success
     } else {
@@ -885,6 +1080,8 @@ fn run_policy_status(
         insecure_argv,
         run_end: Some(&run_end),
         failure_reason: outcome.failure_reason,
+        ready_when,
+        env_probe: env_probe.as_ref(),
     });
     let audit = audit_writer.write(context, &mut store, resolved, &profile, &fields);
     drop(signals);
@@ -895,12 +1092,29 @@ fn run_policy_status(
     // Only verification runs report it; a plain run skips the query.
     let counted = mode.verification
         && verified
-        && crate::commands::project::status::run_counts_toward_readiness(
-            &store,
-            resolved.config.project_id.as_str(),
-            &run_id,
-        );
-    Ok(PolicyRun { status, verified, counted, ended_by, uptime, ready_after })
+        && if env_probe.is_some() {
+            crate::commands::project::status::env_probe_counts_toward_readiness(
+                &store,
+                resolved.config.project_id.as_str(),
+                &run_id,
+            )
+        } else {
+            crate::commands::project::status::run_counts_toward_readiness(
+                &store,
+                resolved.config.project_id.as_str(),
+                &run_id,
+            )
+        };
+    Ok(PolicyRun {
+        status,
+        verified,
+        counted,
+        ended_by,
+        uptime,
+        ready_after,
+        ready_when,
+        env_probe,
+    })
 }
 
 fn authorize_run_invocation(
@@ -2951,7 +3165,7 @@ pub(super) fn execute_exec_child(
             request,
             None,
             protection,
-            io::stdout(),
+            (io::stdout(), io::stderr()),
             ChildSupervision::default(),
         )?
         .into_status();
@@ -2977,7 +3191,7 @@ fn execute_runtime_child(
     request: &RuntimeExecutionRequest<'_>,
     run_policy_grant: Option<RunPolicyGrant>,
     protection: Option<RunProtection>,
-    child_stdout: impl Write + Send,
+    child_output: (impl Write + Send, impl Write + Send),
     supervision: ChildSupervision<'_>,
 ) -> Result<RuntimeExecutionOutcome, CliError> {
     let started_at = now_unix_nanos()?;
@@ -2992,6 +3206,17 @@ fn execute_runtime_child(
     }
     if protection.is_some() {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    if let Some(file) = supervision.stdout_file {
+        match file.try_clone() {
+            Ok(file) => {
+                command.stdout(Stdio::from(file)).stderr(Stdio::null()).stdin(Stdio::null());
+            }
+            Err(error) => {
+                revoke_run_policy_grant(context, run_policy_grant.as_ref());
+                return Err(error.into());
+            }
+        }
     }
     let own_group = supervision.own_process_group();
     #[cfg(unix)]
@@ -3076,7 +3301,7 @@ fn execute_runtime_child(
 
     let (redactor, broker) = protection
         .map_or((None, None), |protection| (Some(protection.redactor), protection.broker));
-    let waited = wait_for_runtime_child(&mut child, child_stdout, redactor, limit, target);
+    let waited = wait_for_runtime_child(&mut child, child_output, redactor, limit, target);
     let (ended_by, ended_at) = classify_reaped_child(
         supervision,
         limit,
@@ -3180,14 +3405,14 @@ struct ChildWait {
 
 fn wait_for_runtime_child(
     child: &mut Child,
-    child_stdout: impl Write + Send,
+    (child_stdout, child_stderr): (impl Write + Send, impl Write + Send),
     redactor: Option<StreamingRedactorConfig>,
     limit: Option<(ChildLimit, Instant)>,
     target: SignalTarget,
 ) -> ChildWait {
     if let Some(limit) = limit {
         return if let Some(redactor) = redactor {
-            wait_with_timed_redaction(child, child_stdout, redactor, limit, target)
+            wait_with_timed_redaction(child, (child_stdout, child_stderr), redactor, limit, target)
         } else {
             let (status, limit_reached, exited_at) =
                 wait_for_timed_child(child, limit, target, || true);
@@ -3195,7 +3420,7 @@ fn wait_for_runtime_child(
         };
     }
     let redaction = redactor.map_or(Ok(()), |redactor| {
-        redact_child_output(child, child_stdout, io::stderr(), redactor).map(|_| ())
+        redact_child_output(child, child_stdout, child_stderr, redactor).map(|_| ())
     });
     if redaction.is_err() {
         let _ignored = child.kill();
@@ -3206,7 +3431,7 @@ fn wait_for_runtime_child(
 
 fn wait_with_timed_redaction(
     child: &mut Child,
-    child_stdout: impl Write + Send,
+    (child_stdout, child_stderr): (impl Write + Send, impl Write + Send),
     redactor: StreamingRedactorConfig,
     limit: (ChildLimit, Instant),
     target: SignalTarget,
@@ -3224,7 +3449,7 @@ fn wait_with_timed_redaction(
                 redact_verification_stream(stdout, child_stdout, stdout_config)
             })?);
             stderr_worker = Some(thread::Builder::new().spawn_scoped(scope, move || {
-                redact_verification_stream(stderr, io::stderr(), redactor)
+                redact_verification_stream(stderr, child_stderr, redactor)
             })?);
             Ok(())
         })();

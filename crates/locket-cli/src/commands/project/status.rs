@@ -330,6 +330,10 @@ const TEMPLATE_LIKE_ENV_SUFFIXES: &[&str] = &["docker", "ci", "test", "testing"]
 pub enum ReadyBy {
     /// A policy run under the file's target profile succeeded.
     VerifiedRun,
+    /// `fleet verify --env-only` found every name the policy delivers under
+    /// the file's target profile arriving with the files' values. Weaker
+    /// than a verified run: the app's start was not checked.
+    EnvProbe,
     /// The target profile is not runnable locally and holds every key name.
     NamesMatch,
 }
@@ -338,7 +342,17 @@ impl ReadyBy {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::VerifiedRun => "verified_run",
+            Self::EnvProbe => "env_probe",
             Self::NamesMatch => "names_match",
+        }
+    }
+
+    /// Human label for `status --fleet` and `archive --fleet`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VerifiedRun => "ready_by verified_run",
+            Self::EnvProbe => "ready by env probe, app start not verified",
+            Self::NamesMatch => "ready_by names_match",
         }
     }
 }
@@ -350,6 +364,8 @@ pub struct FleetEnvFile {
     pub target_profile: String,
     pub target_profile_missing: bool,
     pub target_profile_verified_runs: usize,
+    /// Passing env probes under the target profile for a current policy digest.
+    pub target_profile_env_probes: usize,
     pub runnable_locally: bool,
     pub world_or_group_readable_mode: Option<u32>,
     /// `None` when the file could not be read (unreadable or too large).
@@ -375,6 +391,9 @@ struct ProfileRunCounts {
     attempts: usize,
     /// `RUN_POLICY`/`EXEC` rows with status `SUCCESS`.
     verified: usize,
+    /// Passing `fleet verify --env-only` rows for a current policy digest.
+    /// Env probes are neither attempts nor verified runs.
+    env_probes: usize,
 }
 
 struct FleetProfileInfo {
@@ -719,9 +738,22 @@ fn inspect_fleet_project(
 /// only when the agent observed the child itself.
 pub const VERIFIED_RUN_ROW: &str = "(action = 'RUN_POLICY' AND status = 'SUCCESS' \
      AND COALESCE(json_extract(metadata_json, '$.delayed'), 0) = 0 \
+     AND json_extract(metadata_json, '$.verification') IS NULL \
      AND (COALESCE(json_extract(metadata_json, '$.ended_by'), 'exit') \
           NOT IN ('interrupt', 'deadline') \
           OR COALESCE(json_extract(metadata_json, '$.observed_by_agent'), 0) = 1))";
+
+/// SQL predicate over one `audit_log` row: a `fleet verify --env-only`
+/// probe (`verification` `env_probe`). Such a row is never an attempt or a
+/// verified run.
+pub const ENV_PROBE_ROW: &str = "(action = 'RUN_POLICY' \
+     AND COALESCE(json_extract(metadata_json, '$.verification'), '') = 'env_probe')";
+
+/// SQL predicate over one `audit_log` row: a passing env probe readiness may
+/// count (given a current `policy_digest`). Delayed rows never count.
+pub const PASSED_ENV_PROBE_ROW: &str = "(action = 'RUN_POLICY' AND status = 'SUCCESS' \
+     AND COALESCE(json_extract(metadata_json, '$.verification'), '') = 'env_probe' \
+     AND COALESCE(json_extract(metadata_json, '$.delayed'), 0) = 0)";
 
 /// Whether the `RUN_POLICY` row of `run_id` counts toward readiness.
 pub fn run_counts_toward_readiness(
@@ -743,6 +775,27 @@ pub fn run_counts_toward_readiness(
         .is_ok_and(|count| count > 0)
 }
 
+/// Whether the env probe row of `run_id` counts toward readiness (before
+/// the digest check, which the caller's run already passed).
+pub fn env_probe_counts_toward_readiness(
+    store: &locket_store::Store,
+    project_id: &str,
+    run_id: &str,
+) -> bool {
+    store
+        .connection()
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM audit_log WHERE project_id = ?1 \
+                 AND action = 'RUN_POLICY' \
+                 AND json_extract(metadata_json, '$.run_id') = ?2 AND {PASSED_ENV_PROBE_ROW}"
+            ),
+            rusqlite::params![project_id, run_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|count| count > 0)
+}
+
 fn count_policy_runs_by_profile(
     store: &locket_store::Store,
     project_id: &str,
@@ -753,10 +806,11 @@ fn count_policy_runs_by_profile(
     let Ok(mut stmt) = store.connection().prepare(&format!(
         "SELECT COALESCE(profile_id, ''), {VERIFIED_RUN_ROW}, \
          json_extract(metadata_json, '$.policy'), \
-         json_extract(metadata_json, '$.policy_digest'), COUNT(*) \
+         json_extract(metadata_json, '$.policy_digest'), \
+         {ENV_PROBE_ROW}, {PASSED_ENV_PROBE_ROW}, COUNT(*) \
          FROM audit_log \
          WHERE project_id = ?1 AND action IN ('RUN_POLICY', 'EXEC') \
-         GROUP BY 1, 2, 3, 4",
+         GROUP BY 1, 2, 3, 4, 5, 6",
     )) else {
         return counts;
     };
@@ -766,21 +820,27 @@ fn count_policy_runs_by_profile(
             row.get::<_, bool>(1)?,
             row.get::<_, Option<String>>(2).ok().flatten(),
             row.get::<_, Option<String>>(3).ok().flatten(),
-            row.get::<_, i64>(4)?,
+            (row.get::<_, bool>(4)?, row.get::<_, bool>(5)?),
+            row.get::<_, i64>(6)?,
         ))
     }) else {
         return counts;
     };
-    for (profile_id, succeeded, policy, digest, rows) in rows.flatten() {
+    for (profile_id, succeeded, policy, digest, (env_probe, probe_passed), rows) in rows.flatten() {
         let Ok(rows) = usize::try_from(rows) else { continue };
-        let verified = succeeded
-            && policy
-                .as_deref()
-                .and_then(|policy| approved_digests.get(policy))
-                .is_some_and(|approved| digest.as_deref() == Some(approved.as_str()));
+        let current = policy
+            .as_deref()
+            .and_then(|policy| approved_digests.get(policy))
+            .is_some_and(|approved| digest.as_deref() == Some(approved.as_str()));
         let entry = counts.entry(profile_id).or_default();
+        if env_probe {
+            if probe_passed && current {
+                entry.env_probes += rows;
+            }
+            continue;
+        }
         entry.attempts += rows;
-        if verified {
+        if succeeded && current {
             entry.verified += rows;
         }
     }
@@ -900,6 +960,8 @@ fn file_ready_by(file: &FleetEnvFile) -> Option<ReadyBy> {
         None
     } else if file.target_profile_verified_runs > 0 {
         Some(ReadyBy::VerifiedRun)
+    } else if file.target_profile_env_probes > 0 {
+        Some(ReadyBy::EnvProbe)
     } else if file.runnable_locally {
         None
     } else {
@@ -1189,6 +1251,7 @@ fn classify_env_file(
         target_profile,
         target_profile_missing,
         target_profile_verified_runs: runs.verified,
+        target_profile_env_probes: runs.env_probes,
         world_or_group_readable_mode: world_or_group_readable_mode(path),
         missing_keys_in_profile,
         is_non_dotenv,
@@ -1742,7 +1805,7 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
                     crate::support::handoff::shell_quote(&file.target_profile),
                 ));
             } else if let Some(ready_by) = file.ready_by {
-                tags.push(format!("ready_by {}", ready_by.as_str()));
+                tags.push(ready_by.label().to_owned());
             } else if file.is_non_dotenv {
                 tags.push("not dotenv format, cannot be imported".to_owned());
             } else if file.target_profile_missing {
@@ -2047,6 +2110,7 @@ mod tests {
     ];
     const ATTEMPTS: [usize; 2] = [0, 3];
     const VERIFIED: [usize; 2] = [0, 2];
+    const ENV_PROBES: [usize; 2] = [0, 1];
     const MISSING_KEYS: [Option<usize>; 3] = [Some(0), Some(2), None];
 
     /// One point of the readiness input space.
@@ -2056,6 +2120,7 @@ mod tests {
         kind: ProfileKind,
         attempts: usize,
         verified: usize,
+        env_probes: usize,
         missing_keys: Option<usize>,
         is_non_dotenv: bool,
         target_profile_missing: bool,
@@ -2076,18 +2141,21 @@ mod tests {
         for &(profile, kind) in PROFILES {
             for attempts in ATTEMPTS {
                 for verified in VERIFIED {
-                    for missing_keys in MISSING_KEYS {
-                        for is_non_dotenv in [false, true] {
-                            for target_profile_missing in [false, true] {
-                                cases.push(Case {
-                                    profile,
-                                    kind,
-                                    attempts,
-                                    verified,
-                                    missing_keys,
-                                    is_non_dotenv,
-                                    target_profile_missing,
-                                });
+                    for env_probes in ENV_PROBES {
+                        for missing_keys in MISSING_KEYS {
+                            for is_non_dotenv in [false, true] {
+                                for target_profile_missing in [false, true] {
+                                    cases.push(Case {
+                                        profile,
+                                        kind,
+                                        attempts,
+                                        verified,
+                                        env_probes,
+                                        missing_keys,
+                                        is_non_dotenv,
+                                        target_profile_missing,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2106,6 +2174,7 @@ mod tests {
             target_profile: case.profile.to_owned(),
             target_profile_missing: case.target_profile_missing,
             target_profile_verified_runs: case.verified,
+            target_profile_env_probes: case.env_probes,
             runnable_locally,
             world_or_group_readable_mode: None,
             missing_keys_in_profile: case.missing_keys,
@@ -2131,6 +2200,8 @@ mod tests {
             None
         } else if case.verified > 0 {
             Some("verified_run")
+        } else if case.env_probes > 0 {
+            Some("env_probe")
         } else if names_alone {
             Some("names_match")
         } else {
@@ -2175,7 +2246,7 @@ mod tests {
     #[test]
     fn file_ready_by_table_is_exhaustive() {
         let cases = all_cases();
-        assert_eq!(cases.len(), PROFILES.len() * 2 * 2 * 3 * 2 * 2);
+        assert_eq!(cases.len(), PROFILES.len() * 2 * 2 * 2 * 3 * 2 * 2);
         for case in cases {
             let (_, ready_by) = classify(case);
             assert_eq!(ready_by, expected_ready_by(case), "{case:?}");
@@ -2199,13 +2270,20 @@ mod tests {
     }
 
     #[test]
-    fn default_profile_files_are_ready_only_through_a_verified_run() {
+    fn default_profile_files_are_ready_only_through_run_evidence() {
         for case in all_cases().into_iter().filter(|case| case.kind == ProfileKind::Default) {
             let (runnable_locally, ready_by) = classify(case);
             assert!(runnable_locally, "{case:?}");
-            assert!(matches!(ready_by, None | Some("verified_run")), "{case:?}: {ready_by:?}");
+            assert!(
+                matches!(ready_by, None | Some("verified_run" | "env_probe")),
+                "{case:?}: {ready_by:?}"
+            );
             if case.names_match() {
-                assert_eq!(ready_by.is_some(), case.verified > 0, "{case:?}");
+                assert_eq!(
+                    ready_by.is_some(),
+                    case.verified > 0 || case.env_probes > 0,
+                    "{case:?}"
+                );
             }
         }
     }
@@ -2217,7 +2295,7 @@ mod tests {
             assert!(!runnable_locally, "{case:?}");
             // Matching names alone make the file ready, whatever the run history.
             assert_eq!(ready_by.is_some(), case.names_match(), "{case:?}");
-            if case.names_match() && case.verified == 0 {
+            if case.names_match() && case.verified == 0 && case.env_probes == 0 {
                 assert_eq!(ready_by, Some("names_match"), "{case:?}");
             }
         }
@@ -2228,7 +2306,8 @@ mod tests {
         for case in all_cases().into_iter().filter(|case| case.kind == ProfileKind::Other) {
             let (runnable_locally, ready_by) = classify(case);
             assert_eq!(runnable_locally, case.attempts > 0, "{case:?}");
-            if case.names_match() && case.attempts > 0 && case.verified == 0 {
+            if case.names_match() && case.attempts > 0 && case.verified == 0 && case.env_probes == 0
+            {
                 assert_eq!(ready_by, None, "a failed run must not count: {case:?}");
             }
         }
@@ -2238,6 +2317,17 @@ mod tests {
     fn a_verified_run_takes_precedence_over_a_names_match() {
         for case in all_cases().into_iter().filter(|case| case.names_match() && case.verified > 0) {
             assert_eq!(classify(case).1, Some("verified_run"), "{case:?}");
+        }
+    }
+
+    /// An env probe is weaker than a verified run and stronger than a names match.
+    #[test]
+    fn an_env_probe_ranks_between_a_verified_run_and_a_names_match() {
+        for case in all_cases()
+            .into_iter()
+            .filter(|case| case.names_match() && case.verified == 0 && case.env_probes > 0)
+        {
+            assert_eq!(classify(case).1, Some("env_probe"), "{case:?}");
         }
     }
 
@@ -2258,6 +2348,7 @@ mod tests {
                     target_profile: default.to_owned(),
                     target_profile_missing: false,
                     target_profile_verified_runs: verified,
+                    target_profile_env_probes: 0,
                     runnable_locally: profile_runnable_locally(default, default, verified),
                     world_or_group_readable_mode: None,
                     missing_keys_in_profile: Some(0),

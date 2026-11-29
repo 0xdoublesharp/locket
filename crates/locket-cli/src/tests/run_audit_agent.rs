@@ -378,6 +378,9 @@ fn run_audit_fields(run_id: &str) -> locket_agent::RunPolicyAudit {
         run_end: None,
         grant: None,
         failure_reason: None,
+        ready_when: None,
+        verification: None,
+        env_probe: None,
     }
 }
 

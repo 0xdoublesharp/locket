@@ -137,10 +137,11 @@ pub use mutations::{
     ObserveRunChildRequest, ObserveRunChildResponse, PolicyApproval, PolicyApprovalOperation,
     RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest, RecordEnvArchiveResponse,
     RecordRunPolicyRequest, RecordRunPolicyResponse, ReserveRunAuditRequest,
-    ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy, RunGrantAudit,
-    RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit, RunUserVerificationAudit,
-    SHARED_LINK_UNLOCK_REQUIRED_MESSAGE, UnlinkSecretResponse, apply_policy_with_master,
-    import_dotenv_with_master, normalized_policy_json,
+    ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy, RunEnvProbeAudit,
+    RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit, RunReadyWhenOutcome,
+    RunUserVerificationAudit, RunVerificationKind, SHARED_LINK_UNLOCK_REQUIRED_MESSAGE,
+    UnlinkSecretResponse, apply_policy_with_master, import_dotenv_with_master,
+    normalized_policy_json,
 };
 
 pub mod team_sync;

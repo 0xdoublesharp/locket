@@ -9,6 +9,7 @@ use crate::{Duration, EnvMode, EnvOverrideMode, SecretName};
 
 use super::env_source::{ExternalEnvSource, RawExternalEnvSource, parse_external_env_sources};
 use super::error::PolicyParseError;
+use super::ready_when::{RawReadyWhen, ReadyWhen, parse_ready_when};
 
 const DEFAULT_COMMAND_POLICY_TTL_SECONDS: u64 = 15 * 60;
 
@@ -69,6 +70,8 @@ pub struct CommandPolicy {
     pub allow_extra_args: bool,
     /// Live agent grant duration for this policy.
     pub ttl: Duration,
+    /// Optional readiness probe a `--verify-for` uptime pass also requires.
+    pub ready_when: Option<ReadyWhen>,
 }
 
 /// Whether a policy field was set explicitly or came from a default.
@@ -186,6 +189,7 @@ impl CommandPolicy {
         let ttl = parse_ttl(name, raw.ttl)?;
         let external_env_sources =
             parse_external_env_sources(name, raw.external_env_sources.unwrap_or_default())?;
+        let ready_when = parse_ready_when(name, raw.ready_when)?;
 
         Ok(Self {
             name: name.to_owned(),
@@ -205,6 +209,7 @@ impl CommandPolicy {
             require_agent: raw.require_agent.unwrap_or(false),
             allow_extra_args,
             ttl,
+            ready_when,
         })
     }
 }
@@ -228,6 +233,7 @@ struct RawCommandPolicy {
     require_agent: Option<bool>,
     allow_extra_args: Option<bool>,
     ttl: Option<String>,
+    ready_when: Option<RawReadyWhen>,
 }
 
 pub(super) fn parse_secret_list(

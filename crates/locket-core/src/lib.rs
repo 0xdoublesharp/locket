@@ -53,10 +53,10 @@ pub use pgp_word_list::{
     EVEN_SYLLABLE_WORDS, ODD_SYLLABLE_WORDS, SAFETY_WORD_COUNT, safety_words_from_fingerprint_hex,
 };
 pub use policy::{
-    CommandPolicy, CommandSpec, ExternalEnvSource, MAX_COMMAND_POLICY_TTL_SECONDS, OutputRedaction,
-    PathEnvSet, PolicyDocument, PolicyFieldSource, PolicyParseError, SecretAccessPolicy,
-    VariableClassification, VariableContract, VariableReadinessRow, VariableReadinessState,
-    VariableType, variable_exposure_warning,
+    CommandPolicy, CommandSpec, ExternalEnvSource, HttpReadiness, MAX_COMMAND_POLICY_TTL_SECONDS,
+    OutputRedaction, PathEnvSet, PolicyDocument, PolicyFieldSource, PolicyParseError, ReadyWhen,
+    SecretAccessPolicy, VariableClassification, VariableContract, VariableReadinessRow,
+    VariableReadinessState, VariableType, is_loopback_host, variable_exposure_warning,
 };
 pub use privacy::privacy_alias;
 pub use profile_name::{InvalidProfileName, MAX_PROFILE_NAME_LEN, ProfileName};
@@ -65,7 +65,9 @@ pub use reference_uri::{
     InvalidReferenceUri, InvalidSecretSource, LkReferenceUri, SecretSource, SecretVersion,
     source_precedence,
 };
-pub use secret_name::{InvalidSecretName, SecretName};
+pub use secret_name::{
+    InvalidSecretName, SecretName, is_high_risk_secret_name, is_sensitive_secret_name,
+};
 pub use time::{Duration, InvalidDuration, Timestamp};
 pub use update_manifest::{
     ReleaseKey, UpdateArtifact, UpdateChannel, UpdateManifestError, UpdateManifestFetchRequest,

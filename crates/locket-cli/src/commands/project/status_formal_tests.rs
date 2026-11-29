@@ -34,6 +34,7 @@ const fn ready_code(ready_by: Option<ReadyBy>) -> u8 {
         None => 0,
         Some(ReadyBy::VerifiedRun) => 1,
         Some(ReadyBy::NamesMatch) => 2,
+        Some(ReadyBy::EnvProbe) => 3,
     }
 }
 
@@ -45,29 +46,32 @@ fn file_ready_by_matches_lean_vector() -> Result<(), String> {
         for target_profile_missing in BOOLS {
             for missing_keys_in_profile in [None, Some(0), Some(1)] {
                 for target_profile_verified_runs in [0, 1] {
-                    for runnable_locally in BOOLS {
-                        let file = FleetEnvFile {
-                            rel_path: ".env".to_owned(),
-                            target_profile: "dev".to_owned(),
-                            target_profile_missing,
-                            target_profile_verified_runs,
-                            runnable_locally,
-                            world_or_group_readable_mode: None,
-                            missing_keys_in_profile,
-                            is_non_dotenv,
-                            template_like: false,
-                            ready_by: None,
-                            empty: false,
-                            conflict_keys: Vec::new(),
-                            duplicate_keys: Vec::new(),
-                        };
-                        digits.push(ready_code(file_ready_by(&file)));
+                    for target_profile_env_probes in [0, 1] {
+                        for runnable_locally in BOOLS {
+                            let file = FleetEnvFile {
+                                rel_path: ".env".to_owned(),
+                                target_profile: "dev".to_owned(),
+                                target_profile_missing,
+                                target_profile_verified_runs,
+                                target_profile_env_probes,
+                                runnable_locally,
+                                world_or_group_readable_mode: None,
+                                missing_keys_in_profile,
+                                is_non_dotenv,
+                                template_like: false,
+                                ready_by: None,
+                                empty: false,
+                                conflict_keys: Vec::new(),
+                                duplicate_keys: Vec::new(),
+                            };
+                            digits.push(ready_code(file_ready_by(&file)));
+                        }
                     }
                 }
             }
         }
     }
-    assert_eq!(pack_hex(&digits, 2)?, "008500000000000000000000");
+    assert_eq!(pack_hex(&digits, 2)?, "00008f550000000000000000000000000000000000000000");
     Ok(())
 }
 
@@ -103,8 +107,13 @@ type Readiness = (String, usize, bool, Option<&'static str>);
 
 fn runs_label(dev: ProfileRunCounts, admin: ProfileRunCounts) -> String {
     format!(
-        "dev attempts={} verified={}, admin attempts={} verified={}",
-        dev.attempts, dev.verified, admin.attempts, admin.verified
+        "dev attempts={} verified={} probes={}, admin attempts={} verified={} probes={}",
+        dev.attempts,
+        dev.verified,
+        dev.env_probes,
+        admin.attempts,
+        admin.verified,
+        admin.env_probes
     )
 }
 
@@ -134,8 +143,9 @@ fn readiness_depends_only_on_the_target_profile_runs() -> Result<(), Box<dyn std
             &profile_infos(dev, admin),
         ))
     };
-    let grid = [(0, 0), (1, 0), (1, 1), (2, 2)]
-        .map(|(attempts, verified)| ProfileRunCounts { attempts, verified });
+    let grid = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (2, 2, 0), (0, 0, 1), (1, 1, 1)].map(
+        |(attempts, verified, env_probes)| ProfileRunCounts { attempts, verified, env_probes },
+    );
     let none = ProfileRunCounts::default();
     for dev in grid {
         for admin in grid {
@@ -151,8 +161,13 @@ fn readiness_depends_only_on_the_target_profile_runs() -> Result<(), Box<dyn std
                 runs_label(dev, admin)
             );
         }
-        // The default profile is runnable, so only its own verified run makes `.env` ready.
-        let expected = (dev.verified > 0).then_some("verified_run");
+        // The default profile is runnable, so only its own run evidence makes `.env` ready:
+        // a verified run, else a passing env probe.
+        let expected = if dev.verified > 0 {
+            Some("verified_run")
+        } else {
+            (dev.env_probes > 0).then_some("env_probe")
+        };
         assert_eq!(classify(".env", dev, none).3, expected, "{}", runs_label(dev, none));
     }
     Ok(())

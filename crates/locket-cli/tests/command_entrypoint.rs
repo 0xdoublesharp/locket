@@ -45,6 +45,37 @@ mod unix_tests {
         Ok(child.wait_with_output()?)
     }
 
+    /// The probe child `fleet verify --env-only` spawns reports names only,
+    /// framed, and needs no vault or data directory.
+    #[test]
+    fn internal_env_probe_reports_names_never_values() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let canary = "probe-canary-value-8f2a";
+        let output = Command::new(env!("CARGO_BIN_EXE_locket"))
+            .arg("internal-env-probe")
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("API_KEY", canary)
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let begin = b"\0LOCKET_ENV_PROBE_BEGIN\0";
+        let end = b"\0LOCKET_ENV_PROBE_END\0";
+        assert!(output.stdout.starts_with(begin), "{:?}", output.stdout);
+        assert!(output.stdout.ends_with(end), "{:?}", output.stdout);
+        let names: Vec<&[u8]> = output.stdout[begin.len()..output.stdout.len() - end.len()]
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert!(names.contains(&b"API_KEY".as_slice()), "{names:?}");
+        assert!(names.contains(&b"HOME".as_slice()), "{names:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(canary));
+        let entries = fs::read_dir(home.path())?.count();
+        assert_eq!(entries, 0, "the probe must not create data or config directories");
+        Ok(())
+    }
+
     #[test]
     fn mcp_config_prints_client_snippets_without_initializing_the_vault()
     -> Result<(), Box<dyn std::error::Error>> {

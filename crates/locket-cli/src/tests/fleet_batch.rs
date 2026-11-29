@@ -13,7 +13,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Answers prompts from a script, in order, and records each prompt label.
 #[derive(Debug)]
-pub(super) struct ScriptedReader {
+pub(crate) struct ScriptedReader {
     answers: Mutex<VecDeque<String>>,
     prompts: Mutex<Vec<String>>,
     interactive: bool,

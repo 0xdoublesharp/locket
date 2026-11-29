@@ -2443,6 +2443,22 @@ fn import_verification_unlock_required() -> CliError {
     )
 }
 
+/// A dotenv file's entries as `import` parses them (expansion, not
+/// literal), for `fleet verify --env-only`. Values stay in memory.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or has a syntax error.
+pub fn read_env_file_values(
+    path: &std::path::Path,
+) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
+    let parsed = env_files::read_env_file(env_files::open_env_file(path)?, false)?;
+    if !parsed.errors.is_empty() {
+        return Err(metadata_invalid_error("the env file has syntax errors"));
+    }
+    Ok(parsed.entries)
+}
+
 /// Compares two values in constant time for equal lengths.
 pub fn equal_value_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {

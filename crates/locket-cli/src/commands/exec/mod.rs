@@ -5,8 +5,10 @@ pub mod compose;
 pub mod docker;
 mod docker_context;
 pub mod env;
+pub mod env_probe;
 #[allow(clippy::module_inception)]
 pub mod exec;
+pub mod ready_probe;
 pub mod run;
 pub mod run_audit;
 

@@ -48,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
         require_agent: false,
         allow_extra_args,
         ttl: Duration::from_secs(60),
+        ready_when: None,
     };
 
     let mut full_argv = prefix.clone();

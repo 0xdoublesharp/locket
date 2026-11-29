@@ -455,7 +455,11 @@ fn fleet_policy_setup_plan(
 
 /// Read-only run list of `fleet verify`; nothing is run.
 fn fleet_verify_plan(context: &RuntimeContext, args: &FleetPlanArgs) -> Result<Value, CliError> {
-    let plan = crate::commands::fleet::verify::plan_fleet_verify(context, &args.projects)?;
+    let plan = crate::commands::fleet::verify::plan_fleet_verify(
+        context,
+        &args.projects,
+        crate::commands::fleet::verify::VerifyPlanOptions::default(),
+    )?;
     Ok(serde_json::to_value(plan)?)
 }
 

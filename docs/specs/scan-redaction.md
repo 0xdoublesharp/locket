@@ -83,6 +83,13 @@ For streaming output, every nonempty line of a known multiline value is redacted
 
 Strict redaction, enabled by `always`, `--redact-output`, or `--egress-host`, matches nonempty known values of any length, their encoded variants, and recognized provider tokens. The provider-token scan can buffer partial lines and suppress lines over 64 KiB. See [runtime.md](runtime.md#child-output) for configuration and precedence.
 
+In every mode, including the strict mode `fleet verify` and `import --verify-policy` use, some delivered values are never matched, so ordinary configuration stays readable (`http://localhost:3000/` instead of `http://[REDACTED:locket]:3000/`):
+
+- trivial values, unless the name is sensitive: `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`; local URLs whose host is one of those, with no userinfo, query or fragment (`http://localhost:3000/api`); `true`/`false`, `yes`/`no`, `on`/`off`, `0`/`1`; integers of up to six digits; `development`, `production`, `test`, `staging`; the log levels `debug`, `info`, `warn`, `error`, `trace`; and any value under four characters.
+- values of names that a `[variables.NAME]` contract classifies `public`.
+
+A name is sensitive when it is one of the high-risk names `policy detect --suggest-keys` flags (private keys, seed phrases, signing, master or encryption keys, JWT, session and cookie secrets, admin or root passwords, peppers) or matches `*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*PASSPHRASE*`, `*KEY`, or has a segment such as `PASS`, `PWD`, `AUTH`, `CREDENTIALS`, `PRIVATE`, `SALT`, `DSN` or `CERT`. A value with no name, such as an `lk://` reference in argv, counts as sensitive. A URL value with userinfo (`postgres://app:pw@localhost/db`) is never trivial, and its `user:password` and password are always matched on their own as well, even for a local host or a public name. The egress broker keeps matching its bound secrets unfiltered.
+
 ## Inline Suppressions
 
 Findings can be suppressed in source via inline directives. Three forms:

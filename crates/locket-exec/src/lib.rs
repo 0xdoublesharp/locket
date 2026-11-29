@@ -15,6 +15,7 @@ use thiserror::Error;
 mod egress_proxy;
 mod ephemeral_env_file;
 mod network_sandbox;
+mod redaction_scope;
 mod secret_encoding;
 mod streaming_redactor;
 
@@ -29,6 +30,7 @@ pub use network_sandbox::{
     NetworkContainmentError, NetworkContainmentPolicy, NetworkContainmentSupport,
     network_containment_support, wrap_command_with_network_containment,
 };
+pub use redaction_scope::{is_trivial_value, redaction_candidates};
 pub use streaming_redactor::{
     StreamingRedactionStats, StreamingRedactor, StreamingRedactorConfig, redact_child_output,
 };

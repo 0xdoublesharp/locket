@@ -412,7 +412,7 @@ require_agent = true
         let root = project.path();
         let mut store = initialize_project_store(root)?;
         let canary = "synthetic-run-etherscan-value";
-        fs::write(root.join(".settings"), format!("ETHERSCAN_API_KEY={canary}\nPORT=3000\n"))?;
+        fs::write(root.join(".settings"), format!("ETHERSCAN_API_KEY={canary}\nREGION=eu-west\n"))?;
         let policy = format!(
             r#"
 schema_version = 1
@@ -421,8 +421,8 @@ name = "mutation"
 default_profile = "dev"
 
 [commands.serve]
-shell = '''printf '[env: ETHERSCAN_API_KEY=%s]\nPORT=%s\n' "$ETHERSCAN_API_KEY" "$PORT"; printf %s "$ETHERSCAN_API_KEY" >&2'''
-required_secrets = ["ETHERSCAN_API_KEY", "PORT"]
+shell = '''printf '[env: ETHERSCAN_API_KEY=%s]\nREGION=%s\n' "$ETHERSCAN_API_KEY" "$REGION"; printf %s "$ETHERSCAN_API_KEY" >&2'''
+required_secrets = ["ETHERSCAN_API_KEY", "REGION"]
 external_env_sources = [{{file = ".settings"}}]
 require_agent = true
 "#,
@@ -453,7 +453,9 @@ require_agent = true
             let shown = if redact { "[REDACTED:locket]" } else { canary };
             assert!(stdout.contains(&format!("[env: ETHERSCAN_API_KEY={shown}]")), "{stdout}");
             assert!(stderr.contains(shown), "{stderr}");
-            assert_eq!(stdout.contains("PORT=3000"), !strict, "{stdout}");
+            // A short value is matched only by strict redaction. (A trivial
+            // one such as `3000` is never matched for a non-sensitive name.)
+            assert_eq!(stdout.contains("REGION=eu-west"), !strict, "{stdout}");
             assert_eq!(stdout.contains(canary), !redact);
             assert_eq!(stderr.contains(canary), !redact);
             Ok(())

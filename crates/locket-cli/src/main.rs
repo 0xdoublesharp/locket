@@ -423,6 +423,12 @@ enum Command {
     /// from stdin so it is never placed in argv or the environment.
     #[command(name = "internal-clipboard-clear", hide = true)]
     InternalClipboardClear(InternalClipboardClearArgs),
+    /// Internal: report which environment names arrived. Hidden from --help.
+    ///
+    /// Spawned by `locket fleet verify --env-only` in place of a policy's
+    /// command. Writes names only, never values, to stdout.
+    #[command(name = "internal-env-probe", hide = true)]
+    InternalEnvProbe,
 }
 
 #[derive(Debug, Args)]
@@ -2001,6 +2007,13 @@ fn main() -> ProcessExitCode {
 
     let mut output = io::stdout();
     let cli = match Cli::parse().command {
+        Some(Command::InternalEnvProbe) => {
+            // The probe child needs no vault, keyring, or data directory.
+            return match commands::exec::env_probe::write_report(&mut output) {
+                Ok(()) => ProcessExitCode::SUCCESS,
+                Err(error) => write_error_and_exit(&CliError::from(error)),
+            };
+        }
         Some(Command::Completion(args)) => {
             return match completion_command(&mut output, args.shell) {
                 Ok(()) => ProcessExitCode::SUCCESS,
@@ -2309,6 +2322,9 @@ fn run_with_context(
         }
         Command::InternalClipboardClear(args) => {
             secrets::get::run_internal_clipboard_clear(args.ttl_seconds)?;
+        }
+        Command::InternalEnvProbe => {
+            commands::exec::env_probe::write_report(output)?;
         }
     }
 
@@ -3473,6 +3489,7 @@ fn effective_command_policy_for_argv(
         require_agent: false,
         allow_extra_args: false,
         ttl: LocketDuration::from_secs(15 * 60),
+        ready_when: None,
     };
     let canonical_cwd = cwd.canonicalize()?;
     let path_scope = policy_document.path_scope_for(&resolved.root, &canonical_cwd).cloned();
@@ -3606,6 +3623,10 @@ pub(crate) struct RuntimePolicyAuditInput<'a> {
     pub run_end: Option<&'a RunEndAudit>,
     /// Why Locket's own bookkeeping failed the run.
     pub failure_reason: Option<&'a str>,
+    /// `ready_when` probe outcome of a `--verify-for` run with one.
+    pub ready_when: Option<locket_agent::RunReadyWhenOutcome>,
+    /// Names-only result of an env probe, for `fleet verify --env-only`.
+    pub env_probe: Option<&'a locket_agent::RunEnvProbeAudit>,
 }
 
 /// Builds the typed, metadata-only `RUN_POLICY` fields shared by the local
@@ -3685,6 +3706,9 @@ pub(crate) fn runtime_policy_audit_fields(
                 .map(|scope| format_hex(&Sha256::digest(scope.cwd.to_string_lossy().as_bytes()))),
         }),
         failure_reason: input.failure_reason.map(str::to_owned),
+        ready_when: input.ready_when,
+        verification: input.env_probe.map(|_| locket_agent::RunVerificationKind::EnvProbe),
+        env_probe: input.env_probe.cloned(),
     }
 }
 

@@ -565,6 +565,68 @@ fn run_redacts_child_stdout_and_stderr() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// Trivial values of non-sensitive names and public `[variables]` stay
+/// readable; sensitive names and URL userinfo are still redacted.
+#[cfg(unix)]
+#[test]
+fn run_redaction_skips_trivial_and_public_values_but_not_sensitive_ones()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD_MODE: &str = "LOCKET_TEST_CHILD_TRIVIAL_REDACTION";
+    if std::env::var_os(CHILD_MODE).is_some() {
+        let directory = tempdir()?;
+        let context = test_context(&directory);
+        run_with_context(
+            Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
+            &context,
+            &mut Vec::new(),
+        )?;
+        for (name, value) in [
+            ("APP_HOST", "localhost"),
+            ("APP_PORT", "14323"),
+            ("APP_DEBUG", "true"),
+            ("DB_PASSWORD", "8080"),
+            ("DATABASE_URL", "postgres://app:hunter2pw@localhost:5432/db"),
+            ("SITE_NAME", "public-site-name"),
+        ] {
+            crate::set_secret_value(&context, &test_secret_write_args(name), value, "manual", 1)?;
+        }
+        let script = concat!(
+            "printf 'host=http://%s:%s/ debug=%s\\n' \"$APP_HOST\" \"$APP_PORT\" \"$APP_DEBUG\"; ",
+            "printf 'password=%s\\n' \"$DB_PASSWORD\"; ",
+            "printf 'userinfo=app:hunter2pw password-only=hunter2pw\\n'; ",
+            "printf 'site=%s\\n' \"$SITE_NAME\"",
+        );
+        let argv = serde_json::to_string(&[test_shell(), "-c", script])?;
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(directory.path().join("locket.toml"))?,
+            "\n[variables.SITE_NAME]\nclassification = 'public'\n\n[commands.show]\nargv = {argv}\nrequired_secrets = ['APP_HOST', 'APP_PORT', 'APP_DEBUG', 'DB_PASSWORD', 'DATABASE_URL', 'SITE_NAME']\nenv_mode = 'strict'",
+        )?;
+        approve_test_policy(&context, "show")?;
+        let cli = Cli::try_parse_from(["locket", "run", "--redact-output", "show"])?;
+        run_with_context(cli, &context, &mut Vec::new())?;
+        return Ok(());
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::exec::run_redaction_skips_trivial_and_public_values_but_not_sensitive_ones",
+            "--nocapture",
+        ])
+        .env(CHILD_MODE, "1")
+        .output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("host=http://localhost:14323/ debug=true"), "{stdout}");
+    assert!(stdout.contains("password=[REDACTED:locket]"), "{stdout}");
+    assert!(
+        stdout.contains("userinfo=[REDACTED:locket] password-only=[REDACTED:locket]"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("site=public-site-name"), "{stdout}");
+    assert!(!stdout.contains("hunter2pw"), "{stdout}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn run_egress_validates_bindings_and_injects_placeholder() -> Result<(), Box<dyn std::error::Error>>
@@ -3366,7 +3428,9 @@ fn exec_redacts_captured_long_values_and_leaves_short_values_visible()
                 assert!(!stderr.contains(CANARY));
                 assert!(stderr.contains("[REDACTED:locket]"));
             }
-            assert_eq!(stdout.contains("PORT=3000"), mode != "strict", "{stdout}");
+            // A short integer of a non-sensitive name is trivial, so even
+            // strict redaction leaves it visible.
+            assert!(stdout.contains("PORT=3000"), "{mode}: {stdout}");
         }
         return Ok(());
     };

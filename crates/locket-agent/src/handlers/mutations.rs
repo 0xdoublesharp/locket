@@ -16,9 +16,9 @@ pub use run_audit::{
     ObserveRunChildRequest, ObserveRunChildResponse, RUN_AUDIT_RESERVATION_MAX_SECONDS,
     RecordRunPolicyRequest, RecordRunPolicyResponse, ReserveRunAuditRequest,
     ReserveRunAuditResponse, RunAuditReservations, RunCommandType, RunEndAuditFields, RunEndedBy,
-    RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit,
-    RunUserVerificationAudit, handle_observe_run_child, handle_record_run_policy,
-    handle_reserve_run_audit,
+    RunEnvProbeAudit, RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit,
+    RunReadyWhenOutcome, RunUserVerificationAudit, RunVerificationKind, handle_observe_run_child,
+    handle_record_run_policy, handle_reserve_run_audit,
 };
 
 use std::collections::BTreeMap;

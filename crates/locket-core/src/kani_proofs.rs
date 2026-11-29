@@ -142,6 +142,7 @@ fn bounded_prefix_policy_matches_iff_prefix_and_rejects_shell_extra_args() {
         require_agent: false,
         allow_extra_args: allow_extra,
         ttl: crate::Duration::from_secs(60),
+        ready_when: None,
     };
 
     let mut argv =

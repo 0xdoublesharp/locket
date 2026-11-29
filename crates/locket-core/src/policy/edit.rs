@@ -109,6 +109,9 @@ pub fn command_policy_value(policy: &CommandPolicy) -> toml::Value {
         table.insert("allow_extra_args".into(), toml::Value::Boolean(true));
     }
     table.insert("ttl".into(), toml::Value::String(format!("{}s", policy.ttl.as_secs())));
+    if let Some(ready_when) = &policy.ready_when {
+        table.insert("ready_when".into(), ready_when.to_toml());
+    }
     let external = policy
         .external_env_sources
         .iter()
@@ -207,6 +210,36 @@ mod tests {
         let mut changed = rendered;
         changed["commands"]["dev"]["shared_secrets"] = strings(["OTHER_TOKEN"]);
         assert_ne!(policy_source_digest(&changed, "dev")?, digest);
+        Ok(())
+    }
+
+    #[test]
+    fn ready_when_round_trips_and_changes_source_digest() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let source = "schema_version=1\n[commands.dev]\nargv=['npm','run','dev']\n";
+        let mut desired: toml::Value = toml::from_str(source)?;
+        let without = policy_source_digest(&desired, "dev")?;
+        desired["commands"]["dev"]
+            .as_table_mut()
+            .ok_or("command table")?
+            .insert("ready_when".into(), toml::from_str::<toml::Value>("tcp = 3000")?);
+        let with_tcp = policy_source_digest(&desired, "dev")?;
+        assert_ne!(with_tcp, without);
+        let parsed = PolicyDocument::from_toml_value(&desired)?;
+        assert_eq!(parsed.commands["dev"].ready_when, Some(crate::ReadyWhen::Tcp(3000)));
+        desired["commands"]["dev"] = command_policy_value(&parsed.commands["dev"]);
+        let rendered = render_policy_document(source, &desired)?;
+        let round_trip = PolicyDocument::from_toml_str(&rendered)?;
+        assert_eq!(round_trip.commands["dev"].ready_when, Some(crate::ReadyWhen::Tcp(3000)));
+        let mut changed: toml::Value = toml::from_str(&rendered)?;
+        let rendered_digest = policy_source_digest(&changed, "dev")?;
+        changed["commands"]["dev"]["ready_when"] =
+            toml::from_str::<toml::Value>("http = 'http://localhost:3000/health'")?;
+        assert_ne!(policy_source_digest(&changed, "dev")?, rendered_digest);
+        assert!(PolicyDocument::from_toml_value(&changed).is_ok());
+        changed["commands"]["dev"]["ready_when"] =
+            toml::from_str::<toml::Value>("http = 'http://example.com/health'")?;
+        assert!(PolicyDocument::from_toml_value(&changed).is_err(), "non-loopback refused");
         Ok(())
     }
 
