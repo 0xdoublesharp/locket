@@ -223,11 +223,11 @@ fn project_files_rejects_profile_against_and_check_plaintext()
 #[test]
 fn agent_unlocked_project_files_reads_the_keychain_zero_times()
 -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new()?;
     fixture.write(".env.local", "BETA=pf-beta-fixture\nGAMMA=pf-changed-fixture\n")?;
     let (local_code, local_report) = Fixture::parity(&fixture.fresh_local())?;
 
-    use std::os::unix::fs::PermissionsExt;
     let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
     fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
     let agent_context =

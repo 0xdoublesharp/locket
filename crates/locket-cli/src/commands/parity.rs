@@ -23,6 +23,7 @@ use crate::commands::discovery::{
 use crate::{CliError, RuntimeContext, now_unix_nanos, profile_not_found_error, require_project};
 
 #[derive(Args, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 #[command(group(clap::ArgGroup::new("value_source").args(["against", "project_files"])))]
 pub struct ParityArgs {
     /// Project id, name, or trusted root.

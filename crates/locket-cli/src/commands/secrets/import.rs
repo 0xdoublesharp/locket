@@ -555,12 +555,12 @@ fn import_cli(
         agent_vault,
         output,
     )?;
-    if !selection.dry_run {
-        refresh_import_project_files(context, root.as_deref())?;
-    } else {
+    if selection.dry_run {
         report.values_compared = Some(report.skipped_names.iter().all(|name| {
             report.verified_matching_names.contains(name) || report.mismatched_names.contains(name)
         }));
+    } else {
+        refresh_import_project_files(context, root.as_deref())?;
     }
     if selection.dry_run && options.archive.is_none() {
         report.set_consumer_warnings(consumers::filter_ignored_archive_warnings(
@@ -1600,6 +1600,22 @@ fn write_import_diagnostics(
     Ok(())
 }
 
+/// The dry-run line saying whether skipped names were compared by value.
+fn write_values_compared(output: &mut impl Write, compared: Option<bool>) -> Result<(), CliError> {
+    match compared {
+        Some(true) => writeln!(output, "values_compared: yes")?,
+        Some(false) => {
+            writeln!(output, "values_compared: no")?;
+            writeln!(
+                output,
+                "note: skipped names were not compared with the vault; use `locket parity --against`"
+            )?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 fn write_import_report(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -1648,15 +1664,7 @@ fn write_import_report(
     writeln!(output, "env_names: {}", report.env_names.len())?;
     writeln!(output, "profile_names: {}", report.profile_name_count)?;
     writeln!(output, "skipped_names: {}", format_name_set(&report.skipped_names))?;
-    if let Some(compared) = report.values_compared {
-        writeln!(output, "values_compared: {}", if compared { "yes" } else { "no" })?;
-        if !compared {
-            writeln!(
-                output,
-                "note: skipped names were not compared with the vault; use `locket parity --against`"
-            )?;
-        }
-    }
+    write_values_compared(output, report.values_compared)?;
     if report.verified_matching > 0 || !report.mismatched_names.is_empty() {
         writeln!(output, "verified_matching: {}", report.verified_matching)?;
     }
@@ -2406,7 +2414,7 @@ fn import_verification_unlock_required() -> CliError {
 }
 
 /// Compares two values in constant time for equal lengths.
-pub(crate) fn equal_value_bytes(left: &[u8], right: &[u8]) -> bool {
+pub fn equal_value_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }

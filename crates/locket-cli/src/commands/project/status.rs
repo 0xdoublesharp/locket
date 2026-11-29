@@ -1753,6 +1753,54 @@ fn write_fleet_next_commands(
     Ok(())
 }
 
+fn write_unmanaged_text(output: &mut impl Write, summary: &FleetSummary) -> Result<(), CliError> {
+    if !summary.unmanaged_scanned {
+        writeln!(output, "unmanaged: not scanned (pass --scan-unmanaged <DIR> to look for them)")?;
+    } else if summary.unmanaged.is_empty() {
+        writeln!(output, "unmanaged: none found")?;
+    } else {
+        writeln!(output, "unmanaged plaintext ({} directories):", summary.unmanaged.len())?;
+        for entry in &summary.unmanaged {
+            let formatted = entry
+                .env_files
+                .iter()
+                .map(|file| {
+                    let mut tags = Vec::new();
+                    if file.empty {
+                        tags.push("empty (0 keys)");
+                    }
+                    if file.is_non_dotenv {
+                        tags.push("not dotenv format, cannot be imported");
+                    }
+                    if file.is_git_tracked {
+                        tags.push("git-tracked: template or leak, check it");
+                    }
+                    if tags.is_empty() {
+                        file.name.clone()
+                    } else {
+                        format!("{} [{}]", file.name, tags.join(", "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let submodule = if entry.in_submodule {
+                " (inside a project, past a .git boundary: a candidate for its own project)"
+            } else {
+                ""
+            };
+            writeln!(output, "  {}{submodule} — {formatted}", entry.path)?;
+        }
+    }
+    if !summary.unmanaged_tracked_only.is_empty() {
+        writeln!(
+            output,
+            "tracked templates only: {} directories hold only git-tracked .env files (listed under unmanaged.tracked_templates_only in --json)",
+            summary.unmanaged_tracked_only.len()
+        )?;
+    }
+    Ok(())
+}
+
 pub fn fleet_status_text(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -1813,50 +1861,7 @@ pub fn fleet_status_text(
             }
         }
     }
-    if !summary.unmanaged_scanned {
-        writeln!(output, "unmanaged: not scanned (pass --scan-unmanaged <DIR> to look for them)")?;
-    } else if summary.unmanaged.is_empty() {
-        writeln!(output, "unmanaged: none found")?;
-    } else {
-        writeln!(output, "unmanaged plaintext ({} directories):", summary.unmanaged.len())?;
-        for entry in &summary.unmanaged {
-            let formatted = entry
-                .env_files
-                .iter()
-                .map(|file| {
-                    let mut tags = Vec::new();
-                    if file.empty {
-                        tags.push("empty (0 keys)");
-                    }
-                    if file.is_non_dotenv {
-                        tags.push("not dotenv format, cannot be imported");
-                    }
-                    if file.is_git_tracked {
-                        tags.push("git-tracked: template or leak, check it");
-                    }
-                    if tags.is_empty() {
-                        file.name.clone()
-                    } else {
-                        format!("{} [{}]", file.name, tags.join(", "))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let submodule = if entry.in_submodule {
-                " (inside a project, past a .git boundary: a candidate for its own project)"
-            } else {
-                ""
-            };
-            writeln!(output, "  {}{submodule} — {formatted}", entry.path)?;
-        }
-    }
-    if !summary.unmanaged_tracked_only.is_empty() {
-        writeln!(
-            output,
-            "tracked templates only: {} directories hold only git-tracked .env files (listed under unmanaged.tracked_templates_only in --json)",
-            summary.unmanaged_tracked_only.len()
-        )?;
-    }
+    write_unmanaged_text(output, &summary)?;
     write_fleet_next_commands(output, &build_fleet_next_commands(&summary))?;
     writeln!(
         output,

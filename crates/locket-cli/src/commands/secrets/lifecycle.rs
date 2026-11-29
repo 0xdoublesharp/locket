@@ -508,9 +508,9 @@ pub fn list_json(context: &RuntimeContext, args: &ListArgs) -> Result<serde_json
     for secret in secrets {
         let mut entry = json!({
             "name": secret.name,
-            "source": secret.source.to_string(),
+            "source": secret.source.clone(),
             "version": secret.current_version,
-            "state": secret.state.to_string(),
+            "state": secret.state.clone(),
         });
         if is_shared {
             entry["linked_by"] = json!(store.list_shared_secret_usages(&secret.id)?.len());
@@ -523,7 +523,7 @@ pub fn list_json(context: &RuntimeContext, args: &ListArgs) -> Result<serde_json
             "source": "shared-link",
             "target": format!("@shared/{}", resolved.target_secret.name),
             "version": resolved.target_secret.current_version,
-            "state": resolved.target_secret.state.to_string(),
+            "state": resolved.target_secret.state.clone(),
         }));
     }
     Ok(json!({

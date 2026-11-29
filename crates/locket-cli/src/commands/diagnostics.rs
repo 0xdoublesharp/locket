@@ -163,6 +163,7 @@ impl DiagnosticReport {
     }
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 pub fn doctor_command(
     context: &RuntimeContext,
     output: &mut impl Write,

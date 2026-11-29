@@ -462,6 +462,7 @@ struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct DoctorArgs {
     /// Prune expired runtime-session secret-name metadata after reporting it.
     #[arg(long)]
