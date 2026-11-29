@@ -2847,16 +2847,21 @@ fn archive_relative_path(path: &Path, root: Option<&Path>) -> PathBuf {
         .unwrap_or(name)
 }
 
-/// The UTC `YYYYMMDD-HHMMSS` name of a run's timestamp directory.
+/// The `YYYYMMDD-HHMMSS` name of a run's timestamp directory, in local time
+/// (UTC where the local zone is unavailable). A name repeated by a clock
+/// change gets `-2` like any other taken name.
 pub fn archive_stamp() -> Result<String, CliError> {
     #[cfg(test)]
     if let Some(stamp) = archive_test_seam::stamp() {
         return Ok(stamp);
     }
     let seconds = now_unix_nanos()?.div_euclid(NANOS_PER_SECOND);
-    format_archive_stamp(seconds).ok_or(CliError::Time)
+    locket_agent::local_time_stamp(seconds)
+        .or_else(|| format_archive_stamp(seconds))
+        .ok_or(CliError::Time)
 }
 
+/// The UTC fallback for [`archive_stamp`].
 fn format_archive_stamp(seconds: i64) -> Option<String> {
     let seconds = u64::try_from(seconds).ok()?;
     let (year, month, day) = crate::support::time::days_to_ymd(seconds / 86_400)?;
@@ -3215,7 +3220,7 @@ mod archive_path_tests {
     }
 
     #[test]
-    fn the_stamp_is_utc_year_month_day_hour_minute_second() {
+    fn the_fallback_stamp_is_utc_year_month_day_hour_minute_second() {
         assert_eq!(format_archive_stamp(1_795_907_702).as_deref(), Some("20261128-231502"));
         assert_eq!(format_archive_stamp(0).as_deref(), Some("19700101-000000"));
         assert_eq!(format_archive_stamp(-1), None);

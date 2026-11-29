@@ -65,7 +65,7 @@ pub use ide_env_session::{
     IdeEnvSessionRequest, IdeEnvSessionResponse, MAX_IDE_ENV_SESSION_NAMES,
     MAX_IDE_ENV_SESSION_TTL_SECONDS, RegisterIdeEnvSessionRequest, RegisterIdeEnvSessionResponse,
 };
-pub use local_time::local_time_label;
+pub use local_time::{local_time_label, local_time_stamp};
 pub use method::{AgentMethod, UnknownMethod};
 pub use peer_cred::{PeerIdentity, current_process_uid};
 #[cfg(unix)]
