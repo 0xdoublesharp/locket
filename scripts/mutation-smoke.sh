@@ -27,9 +27,9 @@ set -euo pipefail
 #                        crates/locket-agent/src/handlers/prepare_exec.rs
 #   typed_error_map    - crates/locket-core/src/error.rs
 #                        crates/locket-cli/src/runtime/error.rs (error -> exit code)
-#   authz_boundaries   - crates/locket-agent/src/handlers/auth.rs
-#                        crates/locket-agent/src/state/grant.rs
-#                        crates/locket-store/src/access/grants.rs
+#   authz_boundaries   - crates/locket-agent/src/state/grant.rs
+#                        crates/locket-agent/src/team_sync/pairing/owner.rs (join approval)
+#                        crates/locket-core/src/formats/team_join.rs (pairing signatures)
 #   key_wrapping       - crates/locket-platform/src/storage/master_key.rs
 #                        crates/locket-platform/src/storage/keychain_access.rs
 #   fleet_readiness    - crates/locket-cli/src/commands/project/status.rs
@@ -74,7 +74,7 @@ mutation_areas=(
   "policy_evaluation:crates/locket-core/src/policy/**/*.rs,crates/locket-agent/src/handlers/policies.rs"
   "env_merge:crates/locket-cli/src/commands/exec/run.rs,crates/locket-agent/src/handlers/prepare_exec.rs"
   "typed_error_map:crates/locket-core/src/error.rs,crates/locket-cli/src/runtime/error.rs"
-  "authz_boundaries:crates/locket-agent/src/handlers/auth.rs,crates/locket-agent/src/state/grant.rs,crates/locket-store/src/access/grants.rs"
+  "authz_boundaries:crates/locket-agent/src/state/grant.rs,crates/locket-agent/src/team_sync/pairing/owner.rs,crates/locket-core/src/formats/team_join.rs"
   "key_wrapping:crates/locket-platform/src/storage/master_key.rs,crates/locket-platform/src/storage/keychain_access.rs"
   "fleet_readiness:crates/locket-cli/src/commands/project/status.rs"
   "run_supervision:crates/locket-cli/src/commands/exec/child_signals.rs"
