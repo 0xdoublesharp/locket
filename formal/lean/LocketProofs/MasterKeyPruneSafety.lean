@@ -32,6 +32,10 @@ covers every mint path.
 
 Abstractions: wrapping is ideal, so a record unwraps exactly under the root it was wrapped
 under, to the key it was wrapped from, and AAD binding to the project id is the map key.
+The keyed fingerprint is ideal too: a record's `fingerprint` is `some k` when it is marked as
+migrated with the fingerprint of key `k` (a tampered fingerprint is a `k` other than the
+record's key), and `none` when it is unmarked or has no fingerprint. Prune deletes a legacy
+item only when the record unwraps and its fingerprint is that of the unwrapped key.
 Unwrap verification inside `migrate_one` always succeeds here. Legacy-item delete failures are
 omitted; a leftover legacy item only adds a recovery path. `store` is enabled for a new project
 or for re-storing a project's own key (recovery restore in `vault/recovery.rs`); replacing a
@@ -42,10 +46,12 @@ abbrev ProjectId := String
 abbrev Key := Nat
 abbrev RootId := Nat
 
-/-- A wrapped record: the root it was wrapped under and the key it unwraps to. -/
+/-- A wrapped record: the root it was wrapped under, the key it unwraps to, and the key its
+legacy-provenance fingerprint was computed from (`none` for a fresh, unmarked record). -/
 structure Entry where
   root : RootId
   key : Key
+  fingerprint : Option Key
   deriving DecidableEq, Repr
 
 /-! ## The wrapped-key file as an association list -/
@@ -147,28 +153,32 @@ def loadOrMintRoot (env : Env) (s : Store) : Option (Store × RootId) :=
       some ({ s with root := some s.nextRoot, nextRoot := s.nextRoot + 1 }, s.nextRoot)
     else none
 
-/-- `save_wrapped_entry`: wrap `key` under the loaded or minted root and write the record. -/
-def saveWrapped (env : Env) (s : Store) (project : ProjectId) (key : Key) : Option Store :=
+/-- `save_wrapped_entry`: wrap `key` under the loaded or minted root and write the record,
+with fingerprint `fp` (`some key` for a key read from the legacy item, `none` otherwise). -/
+def saveWrapped (env : Env) (s : Store) (project : ProjectId) (key : Key) (fp : Option Key) :
+    Option Store :=
   match loadOrMintRoot env s with
   | none => none
   | some (s', r) =>
-    if env.writeOk then some { s' with entries := insertEntry s'.entries project ⟨r, key⟩ }
+    if env.writeOk then some { s' with entries := insertEntry s'.entries project ⟨r, key, fp⟩ }
     else none
 
 /-- The root may have been minted even when the write then failed. -/
-def saveWrappedState (env : Env) (s : Store) (project : ProjectId) (key : Key) : Store :=
-  match saveWrapped env s project key with
+def saveWrappedState (env : Env) (s : Store) (project : ProjectId) (key : Key)
+    (fp : Option Key) : Store :=
+  match saveWrapped env s project key fp with
   | some s' => s'
   | none =>
     match loadOrMintRoot env s with
     | some (s', _) => s'
     | none => s
 
-/-- `store_master_key` while creating a project. On success the project exists with `key`. -/
+/-- `store_master_key` while creating a project. On success the project exists with `key`.
+Its record is never marked as migrated. -/
 def storeKey (env : Env) (s : Store) (project : ProjectId) (key : Key) : Store :=
-  match saveWrapped env s project key with
+  match saveWrapped env s project key none with
   | some s' => { s' with created := update s'.created project (some key) }
-  | none => saveWrappedState env s project key
+  | none => saveWrappedState env s project key none
 
 /-- `load_master_key`: a wrapped record is only read. Without one, the legacy key is loaded
 and a wrapped copy is saved best-effort. -/
@@ -178,7 +188,7 @@ def lazyMigrate (env : Env) (s : Store) (project : ProjectId) : Store :=
   | none =>
     match s.legacy project with
     | none => s
-    | some key => saveWrappedState env s project key
+    | some key => saveWrappedState env s project key (some key)
 
 /-- `migrate_legacy_keys`' root choice: create only when the snapshot has no entries. -/
 def migrateRoot (env : Env) (s : Store) : Option (Store × RootId) :=
@@ -192,7 +202,8 @@ def migrateEach (env : Env) (wrapped : Entries) (r : RootId) : Store → List Pr
     let s' :=
       match lookup wrapped project, s.legacy project with
       | none, some key =>
-        if env.writeOk then { s with entries := insertEntry s.entries project ⟨r, key⟩ } else s
+        if env.writeOk then { s with entries := insertEntry s.entries project ⟨r, key, some key⟩ }
+        else s
       | _, _ => s
     migrateEach env wrapped r s' rest
 
@@ -212,13 +223,18 @@ def deleteKey (env : Env) (s : Store) (project : ProjectId) : Store :=
              created := update s.created project none }
   else s
 
-/-- The record for `project` unwraps under `root`. -/
+/-- The record for `project` unwraps under `root` and carries the fingerprint of the key it
+unwraps to. -/
 def verifies (root : Option RootId) (entries : Entries) (project : ProjectId) : Bool :=
   match lookup entries project with
-  | some e => (unwrap root e).isSome
+  | some e =>
+    match unwrap root e with
+    | some k => e.fingerprint == some k
+    | none => false
   | none => false
 
-/-- `prune_verified` deletes the legacy item of each project whose record unwraps. -/
+/-- `prune_verified` deletes the legacy item of each project whose record unwraps and was
+migrated from that key. -/
 def pruneEach (root : Option RootId) (entries : Entries) :
     (ProjectId → Option Key) → List ProjectId → (ProjectId → Option Key)
   | legacy, [] => legacy
@@ -320,9 +336,9 @@ theorem loadOrMintRoot_inv (env : Env) (s s' : Store) (r : RootId) (inv : Inv s)
 /-- Writing a record for `project` under the current root, when `project` is not created or
 already maps to `key`, preserves the invariant. -/
 private theorem insert_inv (s : Store) (r : RootId) (project : ProjectId) (key : Key)
-    (inv : Inv s) (rootR : s.root = some r)
+    (fp : Option Key) (inv : Inv s) (rootR : s.root = some r)
     (fits : ∀ k, s.created project = some k → k = key) :
-    Inv { s with entries := insertEntry s.entries project ⟨r, key⟩ } := by
+    Inv { s with entries := insertEntry s.entries project ⟨r, key, fp⟩ } := by
   obtain ⟨rec, agree, under⟩ := inv
   refine ⟨fun p k h => ?_, fun p k e h l => ?_, fun p e l => ?_⟩
   · simp only at h ⊢
@@ -330,7 +346,7 @@ private theorem insert_inv (s : Store) (r : RootId) (project : ProjectId) (key :
     · subst same
       have := fits k h
       subst this
-      exact Or.inr ⟨⟨r, k⟩, by simp [lookup_insertEntry], by simp [unwrap, rootR]⟩
+      exact Or.inr ⟨⟨r, k, fp⟩, by simp [lookup_insertEntry], by simp [unwrap, rootR]⟩
     · rcases rec p k h with leg | ⟨e, l, u⟩
       · exact Or.inl leg
       · exact Or.inr ⟨e, by simp [lookup_insertEntry, same, l], u⟩
@@ -344,8 +360,8 @@ private theorem insert_inv (s : Store) (r : RootId) (project : ProjectId) (key :
     · exact under p e l
 
 theorem saveWrapped_inv (env : Env) (s t : Store) (project : ProjectId) (key : Key)
-    (inv : Inv s) (fits : ∀ k, s.created project = some k → k = key)
-    (ok : saveWrapped env s project key = some t) : Inv t := by
+    (fp : Option Key) (inv : Inv s) (fits : ∀ k, s.created project = some k → k = key)
+    (ok : saveWrapped env s project key fp = some t) : Inv t := by
   unfold saveWrapped at ok
   cases mint : loadOrMintRoot env s with
   | none => simp [mint] at ok
@@ -355,16 +371,16 @@ theorem saveWrapped_inv (env : Env) (s t : Store) (project : ProjectId) (key : K
     split at ok
     · cases ok
       obtain ⟨_, _, created, rootR, _⟩ := loadOrMintRoot_spec env s s' r mint
-      exact insert_inv s' r project key (loadOrMintRoot_inv env s s' r inv mint) rootR
+      exact insert_inv s' r project key fp (loadOrMintRoot_inv env s s' r inv mint) rootR
         (by rw [created]; exact fits)
     · cases ok
 
 theorem saveWrappedState_inv (env : Env) (s : Store) (project : ProjectId) (key : Key)
-    (inv : Inv s) (fits : ∀ k, s.created project = some k → k = key) :
-    Inv (saveWrappedState env s project key) := by
+    (fp : Option Key) (inv : Inv s) (fits : ∀ k, s.created project = some k → k = key) :
+    Inv (saveWrappedState env s project key fp) := by
   unfold saveWrappedState
-  cases save : saveWrapped env s project key with
-  | some t => exact saveWrapped_inv env s t project key inv fits save
+  cases save : saveWrapped env s project key fp with
+  | some t => exact saveWrapped_inv env s t project key fp inv fits save
   | none =>
     simp only
     cases mint : loadOrMintRoot env s with
@@ -375,12 +391,12 @@ theorem storeKey_inv (env : Env) (s : Store) (project : ProjectId) (key : Key)
     (inv : Inv s) (fits : ∀ k, s.created project = some k → k = key) :
     Inv (storeKey env s project key) := by
   unfold storeKey
-  cases save : saveWrapped env s project key with
-  | none => simpa [save] using saveWrappedState_inv env s project key inv fits
+  cases save : saveWrapped env s project key none with
+  | none => simpa [save] using saveWrappedState_inv env s project key none inv fits
   | some t =>
     simp only
-    have invT := saveWrapped_inv env s t project key inv fits save
-    have hasEntry : lookup t.entries project = some ⟨(t.root.getD 0), key⟩ ∧
+    have invT := saveWrapped_inv env s t project key none inv fits save
+    have hasEntry : lookup t.entries project = some ⟨(t.root.getD 0), key, none⟩ ∧
         t.root.isSome := by
       unfold saveWrapped at save
       cases mint : loadOrMintRoot env s with
@@ -419,7 +435,7 @@ theorem lazyMigrate_inv (env : Env) (s : Store) (project : ProjectId) (inv : Inv
     | none => exact inv
     | some key =>
       simp only
-      apply saveWrappedState_inv env s project key inv
+      apply saveWrappedState_inv env s project key (some key) inv
       intro k created
       rcases inv.1 project k created with h | ⟨e, l, _⟩
       · rw [leg] at h; cases h; rfl
@@ -429,7 +445,7 @@ private theorem migrateEach_inv (env : Env) (wrapped : Entries) (r : RootId)
     (projects : List ProjectId) :
     ∀ s : Store, Inv s → s.root = some r →
       (∀ p, lookup wrapped p = none → lookup s.entries p = none ∨
-        ∃ k, s.legacy p = some k ∧ lookup s.entries p = some ⟨r, k⟩) →
+        ∃ k, s.legacy p = some k ∧ lookup s.entries p = some ⟨r, k, some k⟩) →
       Inv (migrateEach env wrapped r s projects) := by
   induction projects with
   | nil => intro s inv _ _; exact inv
@@ -440,13 +456,13 @@ private theorem migrateEach_inv (env : Env) (wrapped : Entries) (r : RootId)
     · split
       · rename_i key notWrapped leg
         split
-        · apply insert_inv s r project key inv rootR
+        · apply insert_inv s r project key (some key) inv rootR
           intro k created
           rcases inv.1 project k created with h | ⟨e, l, u⟩
           · rw [leg] at h; cases h; rfl
           · rcases fresh project notWrapped with none' | ⟨k', leg', l'⟩
             · rw [none'] at l; cases l
-            · have h1 : k' = k := inv.2.1 project k ⟨r, k'⟩ created l'
+            · have h1 : k' = k := inv.2.1 project k ⟨r, k', some k'⟩ created l'
               have h2 : key = k' := Option.some.inj (leg.symm.trans leg')
               rw [← h1, ← h2]
         · exact inv
@@ -522,11 +538,11 @@ theorem pruneEach_spec (root : Option RootId) (entries : Entries) (projects : Li
     · by_cases v' : verifies root entries project = true <;> simp [v', update, same]
 
 /-- **Prune safety.** In any state, prune deletes a legacy item only when the project's
-wrapped record unwraps under the root it read. -/
+wrapped record unwraps under the root it read and carries the fingerprint of that key. -/
 theorem prune_deletes_only_verified (env : Env) (s : Store) (project : ProjectId)
     (had : s.legacy project ≠ none) (gone : (prune env s).legacy project = none) :
     ∃ r e, loadRoot env s = some r ∧ lookup s.entries project = some e ∧
-      unwrap (some r) e = some e.key := by
+      unwrap (some r) e = some e.key ∧ e.fingerprint = some e.key := by
   unfold prune at gone
   split at gone
   · exact absurd gone had
@@ -541,12 +557,12 @@ theorem prune_deletes_only_verified (env : Env) (s : Store) (project : ProjectId
         cases l : lookup s.entries project with
         | none => simp [l] at v
         | some e =>
-          refine ⟨r, e, rfl, rfl, ?_⟩
           simp only [l] at v
-          unfold unwrap at v ⊢
-          split at v
-          · rename_i eq; simp [eq]
-          · simp at v
+          unfold unwrap at v
+          by_cases eq : some r = some e.root
+          · simp only [eq, ↓reduceIte, beq_iff_eq] at v
+            exact ⟨r, e, rfl, rfl, by simp [unwrap, eq], v⟩
+          · simp [eq] at v
       · exact absurd gone had
 
 /-- Prune touches only legacy items. -/
@@ -580,7 +596,7 @@ theorem prune_inv (env : Env) (s : Store) (inv : Inv s) : Inv (prune env s) := b
     rw [entries, root]
     rcases rec p k h with leg | ⟨e, l, u⟩
     · by_cases gone : (prune env s).legacy p = none
-      · obtain ⟨r, e, _, l, u⟩ :=
+      · obtain ⟨r, e, _, l, u, _⟩ :=
           prune_deletes_only_verified env s p (by rw [leg]; simp) gone
         refine Or.inr ⟨e, l, ?_⟩
         have rootE := under p e l
@@ -634,6 +650,199 @@ under the current root. -/
 theorem reachable_key_recoverable (s : Store) (reach : Reachable s) : KeyRecoverable s :=
   (reachable_inv s reach).1
 
+/-! ## Prune never destroys a key held only by a legacy item -/
+
+/-- A record marked as migrated from key `k` exists only while the project's legacy item is
+gone or still holds `k`: migration reads `k` from that item, and legacy items are never
+rewritten. -/
+def FingerprintsMatchLegacy (s : Store) : Prop :=
+  ∀ project e k, lookup s.entries project = some e → e.fingerprint = some k →
+    s.legacy project = none ∨ s.legacy project = some k
+
+theorem legacyOnly_fingerprints (legacy : ProjectId → Option Key) :
+    FingerprintsMatchLegacy (legacyOnly legacy) := by
+  intro p e k l
+  simp [legacyOnly, lookup] at l
+
+private theorem fingerprints_insert (s : Store) (r : RootId) (project : ProjectId) (key : Key)
+    (fp : Option Key) (fm : FingerprintsMatchLegacy s)
+    (fits : ∀ k, fp = some k → s.legacy project = some k) :
+    FingerprintsMatchLegacy { s with entries := insertEntry s.entries project ⟨r, key, fp⟩ } := by
+  intro p e k l f
+  simp only [lookup_insertEntry] at l
+  split at l
+  · rename_i same; subst same; cases l; exact Or.inr (fits k f)
+  · exact fm p e k l f
+
+private theorem fingerprints_of_same (s t : Store) (fm : FingerprintsMatchLegacy s)
+    (entries : t.entries = s.entries) (legacy : t.legacy = s.legacy) :
+    FingerprintsMatchLegacy t := by
+  intro p e k l f
+  rw [entries] at l; rw [legacy]; exact fm p e k l f
+
+theorem saveWrappedState_fingerprints (env : Env) (s : Store) (project : ProjectId) (key : Key)
+    (fp : Option Key) (fm : FingerprintsMatchLegacy s)
+    (fits : ∀ k, fp = some k → s.legacy project = some k) :
+    FingerprintsMatchLegacy (saveWrappedState env s project key fp) ∧
+      (∀ t, saveWrapped env s project key fp = some t → FingerprintsMatchLegacy t ∧
+        t.legacy = s.legacy) := by
+  have saved : ∀ t, saveWrapped env s project key fp = some t →
+      FingerprintsMatchLegacy t ∧ t.legacy = s.legacy := by
+    intro t ok
+    unfold saveWrapped at ok
+    cases mint : loadOrMintRoot env s with
+    | none => simp [mint] at ok
+    | some pair =>
+      obtain ⟨s', r⟩ := pair
+      obtain ⟨entries, legacy, _, _, _⟩ := loadOrMintRoot_spec env s s' r mint
+      simp only [mint] at ok
+      split at ok
+      · cases ok
+        refine ⟨fingerprints_insert s' r project key fp
+          (fingerprints_of_same s s' fm entries legacy) (by rw [legacy]; exact fits), ?_⟩
+        exact legacy
+      · cases ok
+  refine ⟨?_, saved⟩
+  unfold saveWrappedState
+  cases save : saveWrapped env s project key fp with
+  | some t => exact (saved t save).1
+  | none =>
+    simp only
+    cases mint : loadOrMintRoot env s with
+    | none => exact fm
+    | some pair =>
+      obtain ⟨entries, legacy, _, _, _⟩ := loadOrMintRoot_spec env s pair.1 pair.2 mint
+      exact fingerprints_of_same s pair.1 fm entries legacy
+
+private theorem migrateEach_fingerprints (env : Env) (wrapped : Entries) (r : RootId)
+    (projects : List ProjectId) :
+    ∀ s : Store, FingerprintsMatchLegacy s →
+      FingerprintsMatchLegacy (migrateEach env wrapped r s projects) := by
+  induction projects with
+  | nil => intro s fm; exact fm
+  | cons project rest ih =>
+    intro s fm
+    simp only [migrateEach]
+    apply ih
+    split
+    · rename_i key _ leg
+      split
+      · exact fingerprints_insert s r project key (some key) fm (by intro k h; cases h; exact leg)
+      · exact fm
+    · exact fm
+
+theorem step_fingerprints (env : Env) (s : Store) (op : Op) (fm : FingerprintsMatchLegacy s) :
+    FingerprintsMatchLegacy (step env s op) := by
+  cases op with
+  | store p k =>
+    simp only [step, storeKey]
+    have both := saveWrappedState_fingerprints env s p k none fm (by intro _ h; cases h)
+    cases save : saveWrapped env s p k none with
+    | none => exact both.1
+    | some t =>
+      obtain ⟨ft, _⟩ := both.2 t save
+      exact fun q e k' l f => ft q e k' l f
+  | lazyMigrate p =>
+    simp only [step, lazyMigrate]
+    cases lookup s.entries p with
+    | some _ => exact fm
+    | none =>
+      simp only
+      cases leg : s.legacy p with
+      | none => exact fm
+      | some key =>
+        exact (saveWrappedState_fingerprints env s p key (some key) fm
+          (by intro k h; cases h; exact leg)).1
+  | migrate ps =>
+    simp only [step, migrate]
+    split
+    · exact fm
+    · cases mint : migrateRoot env s with
+      | none => exact fm
+      | some pair =>
+        simp only
+        rw [migrateRoot_eq_guarded_mint] at mint
+        obtain ⟨entries, legacy, _, _, _⟩ := loadOrMintRoot_spec env s pair.1 pair.2 mint
+        exact migrateEach_fingerprints env s.entries pair.2 ps pair.1
+          (fingerprints_of_same s pair.1 fm entries legacy)
+  | delete p =>
+    simp only [step, deleteKey]
+    split
+    · intro q e k l f
+      simp only [lookup_eraseEntry] at l
+      split at l
+      · cases l
+      · rename_i same; simp only [update, same, ↓reduceIte]; exact fm q e k l f
+    · exact fm
+  | prune =>
+    obtain ⟨entries, _, _⟩ := prune_keeps_entries_and_root env s
+    intro q e k l f
+    simp only [step] at l ⊢
+    rw [entries] at l
+    rcases prune_legacy_cases env s q with gone | kept
+    · exact Or.inl gone
+    · rw [kept]; exact fm q e k l f
+  | mintRoot =>
+    simp only [step, mintRoot]
+    cases mint : loadOrMintRoot env s with
+    | none => exact fm
+    | some pair =>
+      obtain ⟨entries, legacy, _, _, _⟩ := loadOrMintRoot_spec env s pair.1 pair.2 mint
+      exact fingerprints_of_same s pair.1 fm entries legacy
+
+theorem reachable_fingerprints (s : Store) (reach : Reachable s) : FingerprintsMatchLegacy s := by
+  induction reach with
+  | init legacy => exact legacyOnly_fingerprints legacy
+  | step env s op _ _ ih => exact step_fingerprints env s op ih
+
+/-- **Prune keeps reference copies.** In a reachable store, prune deletes a legacy item only
+when the project's wrapped record holds exactly that item's key and unwraps under the current
+root, so no key exists only in a deleted item, whether or not any live project needs it (a
+vault rebuilt under the same project id with a new key leaves the legacy item in place). -/
+theorem reachable_prune_deletes_only_copies (env : Env) (s : Store) (reach : Reachable s)
+    (project : ProjectId) (key : Key) (had : s.legacy project = some key)
+    (gone : (prune env s).legacy project = none) :
+    ∃ e, lookup (prune env s).entries project = some e ∧
+      unwrap (prune env s).root e = some key := by
+  obtain ⟨r, e, read, l, u, f⟩ :=
+    prune_deletes_only_verified env s project (by rw [had]; simp) gone
+  obtain ⟨entries, root, _⟩ := prune_keeps_entries_and_root env s
+  have same : key = e.key := by
+    rcases reachable_fingerprints s reach project e e.key l f with none' | some'
+    · rw [had] at none'; cases none'
+    · rw [had] at some'; exact Option.some.inj some'
+  have rootR : s.root = some r := by
+    unfold loadRoot at read
+    by_cases h : env.rootReadOk = true <;> simp_all
+  refine ⟨e, by rw [entries]; exact l, ?_⟩
+  rw [root, rootR, same]; exact u
+
+/-- A record written by `store_master_key` carries no fingerprint, so prune never deletes the
+project's legacy item through it. -/
+theorem prune_keeps_legacy_of_unmarked (env : Env) (s : Store) (project : ProjectId) (e : Entry)
+    (l : lookup s.entries project = some e) (unmarked : e.fingerprint = none) :
+    (prune env s).legacy project = s.legacy project := by
+  unfold prune
+  split
+  · rfl
+  · cases loadRoot env s with
+    | none => rfl
+    | some r =>
+      simp only [pruneEach_spec]
+      have v : verifies (some r) s.entries project = false := by
+        unfold verifies
+        simp only [l]
+        cases unwrap (some r) e <;> simp [unmarked]
+      simp [v]
+
+/-- A vault rebuilt under the project id of a legacy vault with a new key: prune keeps the
+legacy item, the old store's only copy of its key. -/
+theorem rebuilt_vault_keeps_reference_legacy :
+    (prune ⟨true, true⟩
+      (storeKey ⟨true, true⟩ (legacyOnly fun p => if p = "a" then some 7 else none) "a" 9)).legacy
+        "a" = some 7 := by
+  decide
+
 /-! ## Why the guard matters -/
 
 /-- `save_wrapped_entry` on `main`: mint whenever the root read reports not found. -/
@@ -641,12 +850,12 @@ def unguardedStoreKey (env : Env) (s : Store) (project : ProjectId) (key : Key) 
   let (s', r) := match loadRoot env s with
     | some r => (s, r)
     | none => ({ s with root := some s.nextRoot, nextRoot := s.nextRoot + 1 }, s.nextRoot)
-  { s' with entries := insertEntry s'.entries project ⟨r, key⟩
+  { s' with entries := insertEntry s'.entries project ⟨r, key, none⟩
             created := update s'.created project (some key) }
 
 /-- Project `a` has only a wrapped record. -/
 def wrappedOnly : Store :=
-  ⟨[("a", ⟨0, 7⟩)], some 0, 1, fun _ => none, fun p => if p = "a" then some 7 else none⟩
+  ⟨[("a", ⟨0, 7, none⟩)], some 0, 1, fun _ => none, fun p => if p = "a" then some 7 else none⟩
 
 theorem wrappedOnly_inv : Inv wrappedOnly := by
   refine ⟨fun p k h => ?_, fun p k e h l => ?_, fun p e l => ?_⟩
@@ -654,18 +863,18 @@ theorem wrappedOnly_inv : Inv wrappedOnly := by
     · subst pa
       have hk : k = 7 := by simp [wrappedOnly] at h; exact h.symm
       subst hk
-      exact Or.inr ⟨⟨0, 7⟩, by simp [wrappedOnly, lookup], by simp [wrappedOnly, unwrap]⟩
+      exact Or.inr ⟨⟨0, 7, none⟩, by simp [wrappedOnly, lookup], by simp [wrappedOnly, unwrap]⟩
     · simp [wrappedOnly, pa] at h
   · by_cases pa : p = "a"
     · subst pa
       have hk : k = 7 := by simp [wrappedOnly] at h; exact h.symm
-      have he : e = ⟨0, 7⟩ := by simp [wrappedOnly, lookup] at l; exact l.symm
+      have he : e = ⟨0, 7, none⟩ := by simp [wrappedOnly, lookup] at l; exact l.symm
       subst hk he
       rfl
     · simp [wrappedOnly, pa] at h
   · by_cases pa : p = "a"
     · subst pa
-      have he : e = ⟨0, 7⟩ := by simp [wrappedOnly, lookup] at l; exact l.symm
+      have he : e = ⟨0, 7, none⟩ := by simp [wrappedOnly, lookup] at l; exact l.symm
       subst he
       rfl
     · simp [wrappedOnly, lookup, Ne.symm pa] at l

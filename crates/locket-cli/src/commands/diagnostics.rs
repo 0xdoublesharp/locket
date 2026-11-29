@@ -585,36 +585,54 @@ fn check_legacy_keychain_prune(
     migration: &dyn locket_platform::LegacyKeychainMigration,
     dry_run: bool,
 ) -> DiagnosticCheck {
+    // Legacy items of records that were not migrated from them (a vault
+    // rebuilt under the same project id) are kept and listed.
+    let kept = |report: &locket_platform::LegacyKeyPruneReport| {
+        format!(
+            "kept_unrelated_legacy={} kept_projects=[{}]",
+            report.kept_unrelated_legacy,
+            report.kept_project_ids.join(", ")
+        )
+    };
     match migration.prune_verified_legacy_keys(dry_run) {
         Ok(report) if report.dry_run && report.failed == 0 => DiagnosticCheck::pass(
             "master_key_wrapping",
             format!(
-                "dry_run=yes verified={} would_prune_projects=[{}]",
+                "dry_run=yes verified={} would_prune_projects=[{}] {}",
                 report.verified_wrapped,
-                report.verified_project_ids.join(", ")
+                report.verified_project_ids.join(", "),
+                kept(&report)
             ),
         ),
         Ok(report) if report.dry_run => DiagnosticCheck::warn(
             "master_key_wrapping",
             format!(
-                "dry_run=yes verified={} failed={} would_prune_projects=[{}] (failed entries would be kept)",
+                "dry_run=yes verified={} failed={} would_prune_projects=[{}] {} (failed entries would be kept)",
                 report.verified_wrapped,
                 report.failed,
-                report.verified_project_ids.join(", ")
+                report.verified_project_ids.join(", "),
+                kept(&report)
             ),
         ),
         Ok(report) if report.failed == 0 => DiagnosticCheck::pass(
             "master_key_wrapping",
             format!(
-                "verified={} pruned_legacy={} already_absent={}",
-                report.verified_wrapped, report.pruned_legacy, report.already_absent
+                "verified={} pruned_legacy={} already_absent={} {}",
+                report.verified_wrapped,
+                report.pruned_legacy,
+                report.already_absent,
+                kept(&report)
             ),
         ),
         Ok(report) => DiagnosticCheck::warn(
             "master_key_wrapping",
             format!(
-                "verified={} pruned_legacy={} already_absent={} failed={} (unverified legacy entries were kept)",
-                report.verified_wrapped, report.pruned_legacy, report.already_absent, report.failed
+                "verified={} pruned_legacy={} already_absent={} failed={} {} (unverified legacy entries were kept)",
+                report.verified_wrapped,
+                report.pruned_legacy,
+                report.already_absent,
+                report.failed,
+                kept(&report)
             ),
         ),
         Err(locket_platform::PlatformError::KeyringInteractionRequired) => {

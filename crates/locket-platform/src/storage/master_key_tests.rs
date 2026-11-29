@@ -317,7 +317,7 @@ fn prune_holds_the_cross_process_lock_across_every_legacy_delete() -> TestResult
 fn wrapped_record_verification_rejects_missing_mismatched_and_rebound_records() -> TestResult {
     let kek = [7; KEY_LEN];
     let key = [8; KEY_LEN];
-    let record = super::wrap_project_key(&kek, "lk_proj_a", &key)?;
+    let record = super::wrap_project_key(&kek, "lk_proj_a", &key, super::KeyProvenance::Fresh)?;
     super::verify_wrapped_record(&kek, "lk_proj_a", Some(&record), &key)?;
     // The saved copy vanished after the write.
     assert!(matches!(
@@ -352,10 +352,20 @@ fn migration_never_replaces_an_entry_saved_after_its_snapshot() -> TestResult {
     );
     store.store_master_key("lk_proj_a", &[2; KEY_LEN])?;
     assert!(!store.migrate_one("lk_proj_a", &[1; KEY_LEN])?);
-    assert!(!store.save_wrapped_entry("lk_proj_a", &[1; KEY_LEN], true)?);
+    assert!(!store.save_wrapped_entry(
+        "lk_proj_a",
+        &[1; KEY_LEN],
+        true,
+        super::KeyProvenance::Legacy
+    )?);
     assert_eq!(*store.load_master_key("lk_proj_a")?, [2; KEY_LEN]);
     // An unconditional store does replace it.
-    assert!(store.save_wrapped_entry("lk_proj_a", &[3; KEY_LEN], false)?);
+    assert!(store.save_wrapped_entry(
+        "lk_proj_a",
+        &[3; KEY_LEN],
+        false,
+        super::KeyProvenance::Fresh
+    )?);
     assert_eq!(*store.load_master_key("lk_proj_a")?, [3; KEY_LEN]);
     assert!(store.migrate_one("lk_proj_b", &[4; KEY_LEN])?);
     assert_eq!(*store.load_master_key("lk_proj_b")?, [4; KEY_LEN]);
@@ -1040,4 +1050,117 @@ mod relocation {
         assert!(new.exists() && !old.exists());
         Ok(())
     }
+}
+
+/// Legacy Keychain stand-in that counts reads, to prove prune never reads it.
+struct CountingLegacy {
+    inner: MapStore,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl MasterKeyStore for CountingLegacy {
+    fn store_master_key(&self, id: &str, key: &KeyBytes) -> Result<(), PlatformError> {
+        self.inner.store_master_key(id, key)
+    }
+
+    fn load_master_key(&self, id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.load_master_key(id)
+    }
+
+    fn delete_master_key(&self, id: &str) -> Result<(), PlatformError> {
+        self.inner.delete_master_key(id)
+    }
+}
+
+fn prune_fixture(dir: &Path) -> WrappedMasterKeyStore<MapStore, CountingLegacy> {
+    WrappedMasterKeyStore::new(
+        wrapped_file(dir),
+        MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])]),
+        CountingLegacy {
+            inner: MapStore::with(&[
+                ("lk_proj_reference", [0x0a; KEY_LEN]),
+                ("lk_proj_migrated", [0x0b; KEY_LEN]),
+                ("lk_proj_lazy", [0x0c; KEY_LEN]),
+            ]),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        },
+    )
+}
+
+#[test]
+fn prune_keeps_the_legacy_item_of_a_vault_rebuilt_under_the_same_project_id() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = prune_fixture(dir.path());
+    // A fresh `locket init` reuses the project id with a new key; the old
+    // store, kept as a reference, still needs the legacy item.
+    store.store_master_key("lk_proj_reference", &[0x1a; KEY_LEN])?;
+    store.migrate_legacy_keys(&["lk_proj_migrated".to_owned()])?;
+    assert_eq!(*store.load_master_key("lk_proj_lazy")?, [0x0c; KEY_LEN]);
+    let legacy = store.legacy_store.inner();
+    let reads_before = legacy.loads.load(std::sync::atomic::Ordering::SeqCst);
+
+    for dry_run in [true, false] {
+        let report = store.prune_verified_legacy_keys(dry_run)?;
+        assert_eq!(report.verified_wrapped, 3, "{report:?}");
+        assert_eq!(report.verified_project_ids, ["lk_proj_lazy", "lk_proj_migrated"]);
+        assert_eq!(report.kept_unrelated_legacy, 1);
+        assert_eq!(report.kept_project_ids, ["lk_proj_reference"]);
+        assert_eq!(report.pruned_legacy, if dry_run { 0 } else { 2 });
+        assert_eq!(report.failed, 0);
+    }
+    assert_eq!(
+        legacy.loads.load(std::sync::atomic::Ordering::SeqCst),
+        reads_before,
+        "prune must never read a legacy item"
+    );
+    assert_eq!(*legacy.inner.load_master_key("lk_proj_reference")?, [0x0a; KEY_LEN]);
+    assert!(!legacy.inner.contains("lk_proj_migrated"));
+    assert!(!legacy.inner.contains("lk_proj_lazy"));
+    // The rebuilt vault still loads its own new key.
+    assert_eq!(*store.load_master_key("lk_proj_reference")?, [0x1a; KEY_LEN]);
+    Ok(())
+}
+
+#[test]
+fn prune_keeps_the_legacy_item_when_the_fingerprint_or_mark_is_tampered() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let store = prune_fixture(dir.path());
+    store.migrate_legacy_keys(&[
+        "lk_proj_reference".to_owned(),
+        "lk_proj_migrated".to_owned(),
+        "lk_proj_lazy".to_owned(),
+    ])?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(doc["entries"]["lk_proj_lazy"]["migrated_from_legacy"], true);
+    // Another project's fingerprint, and a record with the mark removed.
+    doc["entries"]["lk_proj_reference"]["legacy_fingerprint"] =
+        doc["entries"]["lk_proj_migrated"]["legacy_fingerprint"].clone();
+    if let Some(record) = doc["entries"]["lk_proj_lazy"].as_object_mut() {
+        record.remove("migrated_from_legacy");
+    }
+    fs::write(&path, serde_json::to_vec(&doc)?)?;
+
+    let report = store.prune_verified_legacy_keys(false)?;
+    assert_eq!(report.verified_project_ids, ["lk_proj_migrated"]);
+    assert_eq!(report.kept_project_ids, ["lk_proj_lazy", "lk_proj_reference"]);
+    assert_eq!(report.pruned_legacy, 1);
+    let legacy = &store.legacy_store.inner().inner;
+    assert!(legacy.contains("lk_proj_reference") && legacy.contains("lk_proj_lazy"));
+    assert!(!legacy.contains("lk_proj_migrated"));
+    Ok(())
+}
+
+#[test]
+fn fresh_records_carry_no_legacy_provenance() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = wrapped_file(dir.path());
+    let store = prune_fixture(dir.path());
+    store.store_master_key("lk_proj_new", &[1; KEY_LEN])?;
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let record = doc["entries"]["lk_proj_new"].as_object().ok_or("record")?;
+    assert!(!record.contains_key("migrated_from_legacy"));
+    assert!(!record.contains_key("legacy_fingerprint"));
+    Ok(())
 }

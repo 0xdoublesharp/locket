@@ -12,7 +12,8 @@ use data_encoding::BASE64URL_NOPAD;
 use keyring_core::Entry;
 use locket_crypto::{
     KEY_LEN, KeyBytes, NONCE_LEN, WrappedKeyMaterial, append_canonical_field, append_u16_le,
-    generate_key, unwrap_key_material_v1, wrap_key_material_v1,
+    generate_key, legacy_master_key_fingerprint_v1, unwrap_key_material_v1,
+    verify_legacy_master_key_fingerprint_v1, wrap_key_material_v1,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -132,6 +133,23 @@ struct WrappedMasterKeyFile {
 struct WrappedMasterKeyRecord {
     nonce: String,
     ciphertext: String,
+    /// Set when the key was wrapped from the project's legacy
+    /// `master:<project_id>` Keychain item. Fresh keys are never marked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migrated_from_legacy: bool,
+    /// [`legacy_master_key_fingerprint_v1`] of the legacy key, under the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_fingerprint: Option<String>,
+}
+
+/// Where a wrapped key came from. Only a key wrapped from the project's
+/// legacy item lets prune delete that item.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyProvenance {
+    /// A key Locket generated or restored (`store_master_key`).
+    Fresh,
+    /// A key read from the legacy `master:<project_id>` item.
+    Legacy,
 }
 
 fn parse_wrapped_file(bytes: &[u8]) -> Result<WrappedMasterKeyFile, PlatformError> {
@@ -163,14 +181,50 @@ fn wrap_project_key(
     root_kek: &KeyBytes,
     project_id: &str,
     master_key: &KeyBytes,
+    provenance: KeyProvenance,
 ) -> Result<WrappedMasterKeyRecord, PlatformError> {
     let aad = root_wrap_aad_v1(project_id)?;
     let wrapped = wrap_key_material_v1(root_kek, master_key, &aad)
         .map_err(|_| PlatformError::InvalidMasterKey)?;
+    let legacy_fingerprint = match provenance {
+        KeyProvenance::Fresh => None,
+        KeyProvenance::Legacy => Some(
+            BASE64URL_NOPAD.encode(
+                &legacy_master_key_fingerprint_v1(root_kek, project_id, master_key)
+                    .map_err(|_| PlatformError::InvalidMasterKey)?,
+            ),
+        ),
+    };
     Ok(WrappedMasterKeyRecord {
         nonce: BASE64URL_NOPAD.encode(&wrapped.nonce),
         ciphertext: BASE64URL_NOPAD.encode(&wrapped.ciphertext),
+        migrated_from_legacy: provenance == KeyProvenance::Legacy,
+        legacy_fingerprint,
     })
+}
+
+/// Whether `record` provably holds the key of the project's legacy item: it
+/// is marked as migrated and its fingerprint matches `unwrapped`, the key it
+/// unwraps to under `root_kek`. The legacy item itself is never read.
+fn proves_legacy_copy(
+    root_kek: &KeyBytes,
+    project_id: &str,
+    record: &WrappedMasterKeyRecord,
+    unwrapped: &KeyBytes,
+) -> bool {
+    record.migrated_from_legacy
+        && record
+            .legacy_fingerprint
+            .as_ref()
+            .and_then(|encoded| BASE64URL_NOPAD.decode(encoded.as_bytes()).ok())
+            .is_some_and(|fingerprint| {
+                verify_legacy_master_key_fingerprint_v1(
+                    root_kek,
+                    project_id,
+                    unwrapped,
+                    &fingerprint,
+                )
+            })
 }
 
 fn unwrap_project_key(
@@ -386,6 +440,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         project_id: &str,
         master_key: &KeyBytes,
         only_if_absent: bool,
+        provenance: KeyProvenance,
     ) -> Result<bool, PlatformError> {
         let preloaded = self.try_load_root_kek()?;
         let lock = self.lock()?;
@@ -394,7 +449,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             return Ok(false);
         }
         let kek = self.root_kek_locked(&lock, preloaded, &doc)?;
-        let record = wrap_project_key(&kek, project_id, master_key)?;
+        let record = wrap_project_key(&kek, project_id, master_key, provenance)?;
         doc.entries.insert(project_id.to_owned(), record);
         write_wrapped_file(&self.file_path, &doc)?;
         drop(lock);
@@ -415,7 +470,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             return Ok(false);
         }
         let kek = self.root_kek_locked(&lock, preloaded, &doc)?;
-        let record = wrap_project_key(&kek, project_id, legacy_key)?;
+        let record = wrap_project_key(&kek, project_id, legacy_key, KeyProvenance::Legacy)?;
         verify_wrapped_record(&kek, project_id, Some(&record), legacy_key)?;
         doc.entries.insert(project_id.to_owned(), record);
         write_wrapped_file(&self.file_path, &doc)?;
@@ -425,7 +480,12 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         Ok(true)
     }
 
-    /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly.
+    /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly
+    /// and provably holds that legacy key: the record must be marked as
+    /// migrated from it and carry a matching fingerprint. A record created
+    /// fresh under the same project id (a rebuilt vault) keeps the legacy
+    /// item, which may be another store's only copy. The legacy item is
+    /// never read, so prune costs no per-vault dialog.
     ///
     /// The root is read before the lock (it can raise a dialog). The wrapped
     /// file is then re-read and every verify-and-delete runs under one lock
@@ -441,11 +501,16 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             let doc = read_wrapped_file(&self.file_path)?;
             let mut report = LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() };
             for (project_id, record) in &doc.entries {
-                if unwrap_project_key(&kek, project_id, record).is_err() {
+                let Ok(unwrapped) = unwrap_project_key(&kek, project_id, record) else {
                     report.failed += 1;
                     continue;
-                }
+                };
                 report.verified_wrapped += 1;
+                if !proves_legacy_copy(&kek, project_id, record, &unwrapped) {
+                    report.kept_unrelated_legacy += 1;
+                    report.kept_project_ids.push(project_id.clone());
+                    continue;
+                }
                 report.verified_project_ids.push(project_id.clone());
                 if dry_run {
                     continue;
@@ -668,8 +733,15 @@ pub struct LegacyKeyPruneReport {
     pub dry_run: bool,
     /// Wrapped project keys verified to unwrap under `root:local-v1`.
     pub verified_wrapped: usize,
-    /// Project IDs verified under `root:local-v1` (candidates for legacy removal).
+    /// Project IDs whose record unwraps and was migrated from their legacy
+    /// item (candidates for legacy removal).
     pub verified_project_ids: Vec<String>,
+    /// Records that unwrap but were not provably migrated from the legacy
+    /// item (created fresh, or with a missing or mismatched fingerprint);
+    /// any legacy item for them is kept and never read.
+    pub kept_unrelated_legacy: usize,
+    /// Project IDs counted in `kept_unrelated_legacy`.
+    pub kept_project_ids: Vec<String>,
     /// Legacy `master:<project_id>` Keychain entries deleted after verification.
     pub pruned_legacy: usize,
     /// Verified projects whose legacy Keychain entry was already absent.
@@ -849,7 +921,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
         project_id: &str,
         master_key: &KeyBytes,
     ) -> Result<(), PlatformError> {
-        self.save_wrapped_entry(project_id, master_key, false).map(|_| ())
+        self.save_wrapped_entry(project_id, master_key, false, KeyProvenance::Fresh).map(|_| ())
     }
 
     fn load_master_key(&self, project_id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
@@ -866,7 +938,10 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
         // auto-migrate a wrapped copy under `root:local-v1` (keeping the legacy item intact).
         // Never replace an entry another writer saved after the read above.
         let legacy_key = self.legacy_store.load_master_key(project_id)?;
-        if matches!(self.save_wrapped_entry(project_id, &legacy_key, true), Ok(true)) {
+        if matches!(
+            self.save_wrapped_entry(project_id, &legacy_key, true, KeyProvenance::Legacy),
+            Ok(true)
+        ) {
             record_keychain_access(|report| report.migrated += 1);
         }
         Ok(legacy_key)

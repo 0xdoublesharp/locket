@@ -1325,3 +1325,26 @@ fn passphrase_derivation_matches_argon2id_reference_vector() -> Result<(), Crypt
     );
     Ok(())
 }
+
+#[test]
+fn legacy_master_key_fingerprints_bind_the_root_project_and_key() -> crate::CryptoResult<()> {
+    use crate::{legacy_master_key_fingerprint_v1, verify_legacy_master_key_fingerprint_v1};
+
+    let root = [7_u8; KEY_LEN];
+    let key = [9_u8; KEY_LEN];
+    let fingerprint = legacy_master_key_fingerprint_v1(&root, "lk_proj_a", &key)?;
+    assert!(verify_legacy_master_key_fingerprint_v1(&root, "lk_proj_a", &key, &fingerprint));
+    // Another root, project, or key, or a truncated tag, never verifies.
+    let other_root = [8_u8; KEY_LEN];
+    assert!(!verify_legacy_master_key_fingerprint_v1(&other_root, "lk_proj_a", &key, &fingerprint));
+    assert!(!verify_legacy_master_key_fingerprint_v1(&root, "lk_proj_b", &key, &fingerprint));
+    let other_key = [1_u8; KEY_LEN];
+    assert!(!verify_legacy_master_key_fingerprint_v1(&root, "lk_proj_a", &other_key, &fingerprint));
+    assert!(!verify_legacy_master_key_fingerprint_v1(&root, "lk_proj_a", &key, &fingerprint[..16]));
+    // Domain-separated from the secret-value fingerprint under the same key.
+    assert_ne!(
+        crate::secret_fingerprint_v1(&root, "x")?,
+        legacy_master_key_fingerprint_v1(&root, "x", &key)?
+    );
+    Ok(())
+}

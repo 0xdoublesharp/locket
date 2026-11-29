@@ -60,6 +60,54 @@ pub fn local_dedup_tag_v1(
     Ok(mac.finalize().into_bytes().into())
 }
 
+const LEGACY_MASTER_KEY_FINGERPRINT_LABEL: &[u8] = b"locket-legacy-master-key-fingerprint-v1";
+
+fn legacy_master_key_mac(
+    root_kek: &KeyBytes,
+    project_id: &str,
+    master_key: &KeyBytes,
+) -> CryptoResult<Hmac<Sha256>> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(root_kek)
+        .map_err(|_| CryptoError::KeyDerivationFailed)?;
+    mac.update(LEGACY_MASTER_KEY_FINGERPRINT_LABEL);
+    mac.update(&(project_id.len() as u64).to_le_bytes());
+    mac.update(project_id.as_bytes());
+    mac.update(master_key);
+    Ok(mac)
+}
+
+/// Computes the keyed fingerprint of a project master key wrapped from a
+/// legacy per-project Keychain item.
+///
+/// `master-keys.v1.json` stores it beside the wrapped record so a later
+/// prune can confirm, without reading the legacy item, that the wrapped key
+/// is the legacy key. Keyed by the root wrapping key and domain-separated,
+/// so it reveals nothing about the master key without that root.
+///
+/// # Errors
+///
+/// Returns an error if the HMAC cannot be keyed.
+pub fn legacy_master_key_fingerprint_v1(
+    root_kek: &KeyBytes,
+    project_id: &str,
+    master_key: &KeyBytes,
+) -> CryptoResult<FingerprintBytes> {
+    Ok(legacy_master_key_mac(root_kek, project_id, master_key)?.finalize().into_bytes().into())
+}
+
+/// Checks `fingerprint` against [`legacy_master_key_fingerprint_v1`] in
+/// constant time.
+#[must_use]
+pub fn verify_legacy_master_key_fingerprint_v1(
+    root_kek: &KeyBytes,
+    project_id: &str,
+    master_key: &KeyBytes,
+    fingerprint: &[u8],
+) -> bool {
+    legacy_master_key_mac(root_kek, project_id, master_key)
+        .is_ok_and(|mac| mac.verify_slice(fingerprint).is_ok())
+}
+
 /// Encrypts a UTF-8 secret value and wraps its generated DEK.
 ///
 /// The returned `encrypted_dek` embeds its own wrap nonce. The returned

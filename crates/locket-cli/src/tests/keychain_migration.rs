@@ -751,3 +751,31 @@ fn recover_without_the_root_wrapping_key_stops_before_touching_wrapped_entries()
     assert_eq!(fs::read(&wrapped_path)?, before, "recover changed the wrapped key file");
     Ok(())
 }
+
+#[test]
+fn doctor_prune_keeps_the_legacy_item_of_a_vault_rebuilt_under_its_project_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = Keychain::context(&directory);
+    let ids = seed_legacy_vaults(&context, &keychain, 2)?;
+    run(&context, &["keychain", "migrate"])?;
+    // The first vault is rebuilt with a new key under the same project id;
+    // its legacy item is now an older store's only copy.
+    context.key_store.store_master_key(&ids[0], &[0x77; locket_crypto::KEY_LEN])?;
+
+    for args in [
+        &["doctor", "--prune-legacy-keychain", "--dry-run"][..],
+        &["doctor", "--prune-legacy-keychain"],
+    ] {
+        let (_, text) = run(&fresh(&context), args)?;
+        let expected = format!("kept_unrelated_legacy=1 kept_projects=[{}]", ids[0]);
+        assert!(text.contains(&expected), "{text}");
+    }
+    let legacy = keychain.legacy.items.lock().map_err(|_| "poisoned")?;
+    let reference = legacy.get(&ids[0]).map(|key| **key);
+    let migrated_kept = legacy.contains_key(&ids[1]);
+    drop(legacy);
+    assert_eq!(reference, Some([0; locket_crypto::KEY_LEN]));
+    assert!(!migrated_kept, "the migrated vault's legacy item is pruned");
+    Ok(())
+}
