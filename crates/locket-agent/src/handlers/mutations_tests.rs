@@ -3342,3 +3342,53 @@ async fn dotenv_import_skips_and_verifies_against_the_effective_value_under_sour
     assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn compare_dotenv_buckets_names_by_effective_value_and_consumes_its_grant()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    let seed = fixture.import(&format!("SAME={CANARY}\nCHANGED=vault\nOLD=kept\n"), false);
+    success(handle_import_dotenv(&envelope(AgentMethod::ImportDotenv, &seed), &state, NOW).await);
+    let store = fixture.store();
+    let old = store.get_active_secret(PROJECT, PROFILE, "OLD", "user-local")?.unwrap();
+    store.set_secret_expiry_policy(
+        &old.id,
+        locket_store::SecretExpiryPolicy { expires_at: Some(1), rotate_after_days: None },
+        2,
+    )?;
+
+    let path = fixture.scope.project_root.join(".env.compare");
+    std::fs::write(&path, format!("SAME={CANARY}\nCHANGED=file-{CANARY}\nOLD=kept\nNEW=x\n"))?;
+    let request =
+        CompareDotenvRequest { scope: fixture.scope.clone(), env_path: path, literal: false };
+    fixture.grant(&state, GrantAction::ImportDotenv).await;
+    let response =
+        handle_compare_dotenv(&envelope(AgentMethod::CompareDotenv, &request), &state, NOW).await;
+    assert!(!serde_json::to_string(&response)?.contains(CANARY));
+    let payload = success(response);
+    assert_eq!(payload["matching"], json!(["SAME"]));
+    assert_eq!(payload["differs"], json!(["CHANGED"]));
+    assert_eq!(payload["expired"], json!(["OLD"]));
+    assert_eq!(payload["missing"], json!(["NEW"]));
+    // Read-only: nothing was written for the missing name.
+    assert!(store.get_secret_by_source(PROJECT, PROFILE, "NEW", "user-local")?.is_none());
+    // The grant authorized one comparison.
+    assert_eq!(
+        code(
+            handle_compare_dotenv(&envelope(AgentMethod::CompareDotenv, &request), &state, NOW)
+                .await
+        ),
+        "GrantRequired"
+    );
+    // Another action's grant does not authorize a comparison.
+    fixture.grant(&state, GrantAction::ApplyPolicy).await;
+    assert_eq!(
+        code(
+            handle_compare_dotenv(&envelope(AgentMethod::CompareDotenv, &request), &state, NOW)
+                .await
+        ),
+        "GrantRequired"
+    );
+    Ok(())
+}

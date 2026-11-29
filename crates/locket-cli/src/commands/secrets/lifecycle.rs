@@ -42,6 +42,21 @@ pub fn lifecycle_target(
     Ok((store, profile))
 }
 
+/// The profile `locket list` reads: any registered project by selector and
+/// any of its profiles. Listing reads metadata only.
+fn list_target(
+    context: &RuntimeContext,
+    selector: Option<&str>,
+    profile: Option<&str>,
+) -> Result<(Store, ProfileRecord), CliError> {
+    if selector.is_none() && profile.is_none() {
+        return lifecycle_target(context, None);
+    }
+    let store = open_store(context)?;
+    let target = select_target(context, &store, selector, profile)?;
+    Ok((store, target.profile))
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn rm_command(
     context: &RuntimeContext,
@@ -483,7 +498,7 @@ pub fn list_command(
     output: &mut impl Write,
     args: &ListArgs,
 ) -> Result<(), CliError> {
-    let (store, profile) = lifecycle_target(context, args.project.as_deref())?;
+    let (store, profile) = list_target(context, args.project.as_deref(), args.profile.as_deref())?;
     let secrets = if args.all {
         store.list_secrets_by_profile(&profile.project_id, &profile.id)?
     } else {

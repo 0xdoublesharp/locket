@@ -179,7 +179,15 @@ fn file_check(
     file: &FleetEnvFile,
     include_unverified: bool,
 ) -> Result<Vec<String>, String> {
-    if file.ready_by.is_none() && !include_unverified {
+    if file.empty {
+        Err("empty (0 keys): nothing to import".to_owned())
+    } else if !file.conflict_keys.is_empty() {
+        Err(format!(
+            "conflicts with another '{}' file on {}; compare values with `locket parity --against`",
+            file.target_profile,
+            file.conflict_keys.join(", ")
+        ))
+    } else if file.ready_by.is_none() && !include_unverified {
         Err("not ready; run `locket fleet verify`".to_owned())
     } else if file.is_non_dotenv {
         Err("not a dotenv file".to_owned())

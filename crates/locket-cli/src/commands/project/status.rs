@@ -332,6 +332,11 @@ pub struct FleetEnvFile {
     pub is_non_dotenv: bool,
     pub template_like: bool,
     pub ready_by: Option<ReadyBy>,
+    /// A dotenv file that defines no keys: nothing to import.
+    pub empty: bool,
+    /// Keys this nested file defines that a file in another folder, targeting
+    /// the same profile, also defines (names only). Never ready while set.
+    pub conflict_keys: Vec<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -608,11 +613,11 @@ fn inspect_fleet_project(
         "broken_profiles"
     } else if !pending_policies.is_empty() {
         "pending_approval"
-    } else if env_files_on_disk.is_empty() {
+    } else if env_files_on_disk.iter().all(|file| file.empty) {
         "archived"
     } else if policies_total == 0 {
         "needs_policy"
-    } else if env_files_on_disk.iter().any(|file| file.ready_by.is_none()) {
+    } else if env_files_on_disk.iter().any(|file| file.ready_by.is_none() && !file.empty) {
         "staged"
     } else {
         "ready_to_archive"
@@ -760,6 +765,12 @@ fn count_missing_env_keys(
     path: &Path,
     vault_keys: &std::collections::BTreeSet<String>,
 ) -> Option<usize> {
+    Some(env_key_names(path)?.iter().filter(|name| !vault_keys.contains(*name)).count())
+}
+
+/// The key names a dotenv file defines, or `None` when the file cannot be
+/// inspected or has a syntax error the import would refuse.
+fn env_key_names(path: &Path) -> Option<std::collections::BTreeSet<String>> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 256 * 1024 {
         return None;
@@ -771,11 +782,11 @@ fn count_missing_env_keys(
         &text,
         locket_core::dotenv::DotenvOptions { literal: true },
     );
-    let missing = document.entries.iter().filter(|entry| !vault_keys.contains(&entry.key)).count();
     for entry in &mut document.entries {
         zeroize::Zeroize::zeroize(&mut entry.value);
     }
-    document.errors.is_empty().then_some(missing)
+    let names = document.entries.into_iter().map(|entry| entry.key).collect();
+    document.errors.is_empty().then_some(names)
 }
 
 #[cfg(unix)]
@@ -849,18 +860,53 @@ fn list_live_env_files_recursive(
                 if ignore_files.iter().any(|pat| pat == &rel_path || pat == name) {
                     continue;
                 }
-                found.push(classify_env_file(
-                    &path,
-                    name,
-                    rel_path,
-                    default_profile,
-                    profile_infos,
-                ));
+                let file = classify_env_file(&path, name, rel_path, default_profile, profile_infos);
+                let names = if file.is_non_dotenv { None } else { env_key_names(&path) };
+                found.push((file, names));
             }
         }
     }
+    mark_empty_and_conflicting_files(&mut found);
+    let mut found: Vec<FleetEnvFile> = found.into_iter().map(|(file, _)| file).collect();
     found.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     found
+}
+
+/// Marks dotenv files that define no keys as `empty`, and nested files that
+/// define a key another folder's file for the same profile also defines as
+/// conflicting. Compares key names only. Neither kind is ready: an empty file
+/// has nothing to import, and a conflicting one probably belongs to a nested
+/// project with its own values.
+fn mark_empty_and_conflicting_files(
+    found: &mut [(FleetEnvFile, Option<std::collections::BTreeSet<String>>)],
+) {
+    let folder = |file: &FleetEnvFile| {
+        Path::new(&file.rel_path).parent().map(Path::to_path_buf).unwrap_or_default()
+    };
+    let mut conflicts = vec![std::collections::BTreeSet::new(); found.len()];
+    for (index, (file, names)) in found.iter().enumerate() {
+        let Some(names) = names else { continue };
+        let nested = folder(file).components().next().is_some();
+        if !nested {
+            continue;
+        }
+        for (other, other_names) in
+            found.iter().filter_map(|(other, names)| Some((other, names.as_ref()?)))
+        {
+            if other.target_profile.eq_ignore_ascii_case(&file.target_profile)
+                && folder(other) != folder(file)
+            {
+                conflicts[index].extend(names.intersection(other_names).cloned());
+            }
+        }
+    }
+    for ((file, names), conflict) in found.iter_mut().zip(conflicts) {
+        file.empty = names.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
+        file.conflict_keys = conflict.into_iter().collect();
+        if file.empty || !file.conflict_keys.is_empty() {
+            file.ready_by = None;
+        }
+    }
 }
 
 /// Resolves a live env file's target profile and readiness.
@@ -907,6 +953,8 @@ fn classify_env_file(
         is_non_dotenv,
         template_like: is_template_like_env_filename(name),
         ready_by: None,
+        empty: false,
+        conflict_keys: Vec::new(),
     };
     file.ready_by = file_ready_by(&file);
     file
@@ -1206,6 +1254,8 @@ struct FleetNextCommands {
     create_profiles: Vec<String>,
     ignore_files: Vec<FleetIgnoreHint>,
     refresh: Option<String>,
+    /// `locket init --here` for each folder holding a conflicting nested file.
+    nested_projects: Vec<String>,
 }
 
 fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
@@ -1213,6 +1263,7 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
     let mut create_profiles = Vec::new();
     let mut ignore_files = Vec::new();
     let mut refresh_projects = Vec::new();
+    let mut nested_projects = Vec::new();
     for row in &summary.rows {
         let selector = crate::support::handoff::shell_quote(&row.name);
         for profile in &row.broken_profiles {
@@ -1224,7 +1275,10 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
         let mut missing_profiles = std::collections::BTreeSet::new();
         let mut template_paths = Vec::new();
         for file in row.env_files_on_disk.iter().filter(|file| file.target_profile_missing) {
-            if !file.is_non_dotenv && missing_profiles.insert(file.target_profile.as_str()) {
+            if !file.is_non_dotenv
+                && !file.empty
+                && missing_profiles.insert(file.target_profile.as_str())
+            {
                 create_profiles.push(format!(
                     "locket profile create {} --project {selector}",
                     crate::support::handoff::shell_quote(&file.target_profile)
@@ -1232,6 +1286,26 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
             }
             if file.template_like {
                 template_paths.push(file.rel_path.clone());
+            }
+        }
+        // An empty file has nothing to import: ignore it (or delete it).
+        for file in row.env_files_on_disk.iter().filter(|file| file.empty) {
+            if !template_paths.contains(&file.rel_path) {
+                template_paths.push(file.rel_path.clone());
+            }
+        }
+        if let Some(root) = &row.root {
+            let mut folders = std::collections::BTreeSet::new();
+            for file in row.env_files_on_disk.iter().filter(|file| !file.conflict_keys.is_empty()) {
+                if let Some(folder) = Path::new(&file.rel_path).parent()
+                    && folders.insert(folder.to_path_buf())
+                {
+                    let path = Path::new(root).join(folder).display().to_string();
+                    nested_projects.push(format!(
+                        "cd {} && locket init --here",
+                        crate::support::handoff::shell_quote(&path)
+                    ));
+                }
             }
         }
         if let (Some(root), false) = (&row.root, template_paths.is_empty()) {
@@ -1253,7 +1327,7 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
     }
     let refresh = (!refresh_projects.is_empty())
         .then(|| format!("locket policy refresh --all {}", refresh_projects.join(" ")));
-    FleetNextCommands { repairs, create_profiles, ignore_files, refresh }
+    FleetNextCommands { repairs, create_profiles, ignore_files, refresh, nested_projects }
 }
 
 fn unmanaged_dir_json(entry: &UnmanagedEnvDir) -> Value {
@@ -1300,6 +1374,9 @@ pub fn fleet_status_json(
                         "comparison": "names_only",
                         "format": if file.is_non_dotenv { "non_dotenv" } else { "dotenv" },
                         "template_like": file.template_like,
+                        "empty": file.empty,
+                        "conflict": !file.conflict_keys.is_empty(),
+                        "conflict_keys": file.conflict_keys,
                         "world_or_group_readable_mode": file.world_or_group_readable_mode.map(|m| format!("{m:04o}")),
                     })
                 })
@@ -1360,6 +1437,7 @@ pub fn fleet_status_json(
             "create_profiles": next.create_profiles,
             "ignore_files": ignore_hints,
             "refresh_policies": next.refresh,
+            "nested_projects": next.nested_projects,
         },
     }))
 }
@@ -1369,7 +1447,23 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
         .iter()
         .map(|file| {
             let mut tags = Vec::new();
-            if let Some(ready_by) = file.ready_by {
+            if file.empty {
+                tags.push(
+                    "empty (0 keys): nothing to import; delete it or add it to [import] ignore_files"
+                        .to_owned(),
+                );
+            } else if !file.conflict_keys.is_empty() {
+                let folder = Path::new(&file.rel_path)
+                    .parent()
+                    .map_or_else(String::new, |folder| folder.display().to_string());
+                tags.push(format!(
+                    "conflict: {} also defined by another '{}' file; run `locket init --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
+                    file.conflict_keys.join(", "),
+                    file.target_profile,
+                    crate::support::handoff::shell_quote(&file.rel_path),
+                    crate::support::handoff::shell_quote(&file.target_profile),
+                ));
+            } else if let Some(ready_by) = file.ready_by {
                 tags.push(format!("ready_by {}", ready_by.as_str()));
             } else if file.is_non_dotenv {
                 tags.push("not dotenv format, cannot be imported".to_owned());
@@ -1432,6 +1526,9 @@ fn write_fleet_next_commands(
     if let Some(cmd) = &next.refresh {
         writeln!(output, "next_refresh: {cmd}")?;
     }
+    for cmd in &next.nested_projects {
+        writeln!(output, "next_nested_project: {cmd}")?;
+    }
     Ok(())
 }
 
@@ -1468,6 +1565,10 @@ pub fn fleet_status_text(
             ),
             "needs_policy" => format!(
                 "no policies configured ({})",
+                format_env_file_summary(&row.env_files_on_disk)
+            ),
+            "archived" if !row.env_files_on_disk.is_empty() => format!(
+                "nothing to import; env files: {}",
                 format_env_file_summary(&row.env_files_on_disk)
             ),
             "archived" if row.policies_total == 0 => "no policies, 0 .env on disk".to_owned(),
@@ -1515,7 +1616,7 @@ pub fn fleet_status_text(
     write_fleet_next_commands(output, &build_fleet_next_commands(&summary))?;
     writeln!(
         output,
-        "env_comparison: names_only (values not checked while locked; use `locket import --archive-if-matching` to verify values)"
+        "env_comparison: names_only (values not checked while locked; use `locket parity --against <file>` to compare values)"
     )?;
     writeln!(output, "metadata_only: yes")?;
     Ok(())
@@ -1700,6 +1801,8 @@ mod tests {
             is_non_dotenv: case.is_non_dotenv,
             template_like: false,
             ready_by: None,
+            empty: false,
+            conflict_keys: Vec::new(),
         };
         (runnable_locally, file_ready_by(&file).map(ReadyBy::as_str))
     }
@@ -1849,6 +1952,8 @@ mod tests {
                     is_non_dotenv: false,
                     template_like: false,
                     ready_by: None,
+                    empty: false,
+                    conflict_keys: Vec::new(),
                 };
                 let expected = (verified > 0).then_some("verified_run");
                 assert_eq!(file_ready_by(&file).map(ReadyBy::as_str), expected, "{default}");

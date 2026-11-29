@@ -125,7 +125,15 @@ pub fn plan_fleet_verify(
         let Some(root) = row_root(&row) else { continue };
         let mut candidates: BTreeMap<String, Vec<&FleetEnvFile>> = BTreeMap::new();
         for file in row.env_files_on_disk.iter().filter(|file| file.ready_by.is_none()) {
-            let reason = if file.is_non_dotenv {
+            let reason = if file.empty {
+                Some("empty (0 keys): nothing to import".to_owned())
+            } else if !file.conflict_keys.is_empty() {
+                Some(format!(
+                    "conflicts with another '{}' file on {}",
+                    file.target_profile,
+                    file.conflict_keys.join(", ")
+                ))
+            } else if file.is_non_dotenv {
                 Some("not a dotenv file".to_owned())
             } else if file.target_profile_missing {
                 Some(format!("profile '{}' does not exist", file.target_profile))

@@ -730,9 +730,12 @@ struct PurgeArgs {
 
 #[derive(Debug, Args)]
 struct ListArgs {
-    /// Select the Global Vault.
-    #[arg(long, value_parser = [commands::discovery::GLOBAL_VAULT])]
+    /// Project id, name, trusted root, or @shared.
+    #[arg(long)]
     project: Option<String>,
+    /// Profile to list (default: the project's default profile).
+    #[arg(long)]
+    profile: Option<String>,
     /// Include deleted sources and deprecated version counts.
     #[arg(long)]
     all: bool,
@@ -1345,6 +1348,17 @@ enum KeychainCommand {
     /// Wrap every vault's legacy per-project Keychain key under root:local-v1
     /// once, so later unlocks need a single Keychain dialog. Unlocks nothing,
     /// leaves legacy items in place, and is safe to rerun.
+    ///
+    /// Every vault still on a legacy per-project Keychain item costs one
+    /// dialog the first time any differently signed build (such as a rebuild)
+    /// reads it. The single root:local-v1 item helps only once a
+    /// vault is wrapped; this command wraps them all in one pass.
+    ///
+    /// Alternative: rebuild a vault from its .env files. `locket init` beside
+    /// an existing `locket.toml` keeps its `project_id` and creates a new key
+    /// wrapped under root:local-v1, reading no legacy item, when the store
+    /// holds no keys for that project (for example a new store) and init runs
+    /// before any other command on it. Then re-import the .env files.
     Migrate {
         /// Emit JSON output.
         #[arg(long)]
