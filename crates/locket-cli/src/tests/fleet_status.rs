@@ -628,3 +628,86 @@ fn fleet_state_order_holds_for_every_combination_of_conditions() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn fleet_empty_env_file_is_nothing_to_import() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    fs::write(ctx.cwd.join(".env"), "# only a comment\n\n")?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    let file = env_file(row, ".env")?;
+    assert_eq!(file["empty"], true, "{file}");
+    assert_eq!(file["ready"], false, "{file}");
+    // Nothing to import is neither ready nor staged work.
+    assert_eq!(row["state"], "archived", "{row}");
+    assert_eq!(fleet_json["summary"]["staged"], 0, "{fleet_json}");
+    let hints = fleet_json["next_commands"]["ignore_files"].as_array().ok_or("ignore_files")?;
+    assert!(hints.iter().any(|hint| hint["paths"] == json!([".env"])), "{fleet_json}");
+    let text = fleet.text(&[])?;
+    assert!(text.contains(".env [empty (0 keys): nothing to import"), "{text}");
+    assert!(text.contains("next_ignore: add to"), "{text}");
+
+    // Beside a ready file, the empty one does not hold the project back.
+    cli(&ctx, &["profile", "create", "prod"])?;
+    fs::write(ctx.cwd.join(".env.production"), "PROD_KEY=value\n")?;
+    cli(&ctx, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    assert_eq!(row["state"], "ready_to_archive", "{row}");
+    Ok(())
+}
+
+#[test]
+fn fleet_nested_env_file_redefining_a_key_of_the_same_profile_is_a_conflict() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    fs::write(ctx.cwd.join(".env"), "DATABASE_URL=root-value\nAPI_KEY=value\n")?;
+    cli(&ctx, &["import", ".env", "--keep"])?;
+    seed_audit(&ctx, "dev", "RUN_POLICY", "SUCCESS")?;
+    let nested = ctx.cwd.join("packages").join("database");
+    fs::create_dir_all(&nested)?;
+    fs::write(nested.join(".env"), "DATABASE_URL=nested-value\n")?;
+    let separate = ctx.cwd.join("packages").join("web");
+    fs::create_dir_all(&separate)?;
+    fs::write(separate.join(".env"), "WEB_ONLY=1\n")?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    let conflicting = env_file(row, "packages/database/.env")?;
+    assert_eq!(conflicting["target_profile"], "dev", "{conflicting}");
+    assert_eq!(conflicting["conflict"], true, "{conflicting}");
+    assert_eq!(conflicting["conflict_keys"], json!(["DATABASE_URL"]), "{conflicting}");
+    // Every name is in the vault, but a conflicting file is never ready.
+    assert_eq!(conflicting["missing_keys_in_profile"], 0, "{conflicting}");
+    assert_eq!(conflicting["ready"], false, "{conflicting}");
+    // The root file is the project's own, and a nested file with its own
+    // names does not conflict.
+    assert_eq!(env_file(row, ".env")?["conflict"], false, "{row}");
+    assert_eq!(env_file(row, ".env")?["ready"], true, "{row}");
+    assert_eq!(env_file(row, "packages/web/.env")?["conflict"], false, "{row}");
+    assert_eq!(row["state"], "staged", "{row}");
+    let nested_hint = format!(
+        "cd {} && locket init --here",
+        crate::support::handoff::shell_quote(&nested.display().to_string())
+    );
+    assert_eq!(fleet_json["next_commands"]["nested_projects"], json!([nested_hint]));
+
+    let text = fleet.text(&[])?;
+    assert!(
+        text.contains(
+            "packages/database/.env [conflict: DATABASE_URL also defined by another 'dev' file"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("locket parity --against packages/database/.env --profile dev"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("next_nested_project: {nested_hint}")), "{text}");
+    assert!(!text.contains("nested-value") && !text.contains("root-value"), "{text}");
+    Ok(())
+}

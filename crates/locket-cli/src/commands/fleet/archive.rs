@@ -170,7 +170,15 @@ pub fn plan_fleet_archive(
 /// admits a file without readiness evidence (`--without-verify`). The plan
 /// and the re-check right before each move both decide with this.
 fn file_skip_reason(root: &Path, file: &FleetEnvFile, include_unverified: bool) -> Option<String> {
-    if file.ready_by.is_none() && !include_unverified {
+    if file.empty {
+        Some("empty (0 keys): nothing to import".to_owned())
+    } else if !file.conflict_keys.is_empty() {
+        Some(format!(
+            "conflicts with another '{}' file on {}; compare values with `locket parity --against`",
+            file.target_profile,
+            file.conflict_keys.join(", ")
+        ))
+    } else if file.ready_by.is_none() && !include_unverified {
         Some("not ready; run `locket fleet verify`".to_owned())
     } else if file.is_non_dotenv {
         Some("not a dotenv file".to_owned())

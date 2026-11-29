@@ -57,6 +57,8 @@ fn file_ready_by_matches_lean_vector() -> Result<(), String> {
                             is_non_dotenv,
                             template_like: false,
                             ready_by: None,
+                            empty: false,
+                            conflict_keys: Vec::new(),
                         };
                         digits.push(ready_code(file_ready_by(&file)));
                     }
