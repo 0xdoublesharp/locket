@@ -693,12 +693,19 @@ pub(in crate::commands) enum ChildStream {
     Stderr,
     /// A shared writer, such as `fleet verify`'s per-run log.
     Shared(std::sync::Arc<std::sync::Mutex<dyn Write + Send>>),
+    /// Locket's own stderr, noting that something was written, so `fleet
+    /// verify` can start its result on a fresh line.
+    Noted(std::sync::Arc<std::sync::atomic::AtomicBool>),
 }
 
 impl Write for ChildStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Stderr => io::stderr().write(buf),
+            Self::Noted(written) => {
+                written.store(true, std::sync::atomic::Ordering::SeqCst);
+                io::stderr().write(buf)
+            }
             Self::Shared(shared) => shared
                 .lock()
                 .map_err(|_| io::Error::other("child output writer poisoned"))?
@@ -708,7 +715,7 @@ impl Write for ChildStream {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Stderr => io::stderr().flush(),
+            Self::Stderr | Self::Noted(_) => io::stderr().flush(),
             Self::Shared(shared) => {
                 shared.lock().map_err(|_| io::Error::other("child output writer poisoned"))?.flush()
             }
@@ -742,21 +749,22 @@ pub(in crate::commands) fn run_verification_policy(
         policy_name,
         limit,
         &std::cell::Cell::new(false),
-        &ChildStream::Stderr,
+        (&ChildStream::Stderr, &ChildStream::Stderr),
     )
 }
 
 /// [`run_verification_policy`] that sets `spawned` once the child process
-/// exists, whatever the result.
+/// exists, whatever the result. `streams` are the child's redacted output
+/// and Locket's own messages (prompts and warnings).
 pub(in crate::commands) fn run_verification_policy_tracked(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
     policy_name: &str,
     limit: ChildLimit,
     spawned: &std::cell::Cell<bool>,
-    output: &ChildStream,
+    streams: (&ChildStream, &ChildStream),
 ) -> Result<VerificationRun, VerificationPolicyError> {
-    run_verification(context, resolved, policy_name, limit, spawned, output, None)
+    run_verification(context, resolved, policy_name, limit, spawned, streams, None)
 }
 
 /// `fleet verify --env-only`: runs Locket's probe child under the policy's
@@ -770,6 +778,7 @@ pub(in crate::commands) fn run_env_probe_policy(
     timeout: Duration,
     expectation: &super::env_probe::EnvProbeExpectation,
     spawned: &std::cell::Cell<bool>,
+    notes: &ChildStream,
 ) -> Result<VerificationRun, VerificationPolicyError> {
     run_verification(
         context,
@@ -777,7 +786,7 @@ pub(in crate::commands) fn run_env_probe_policy(
         policy_name,
         ChildLimit::Timeout(timeout),
         spawned,
-        &ChildStream::Stderr,
+        (&ChildStream::Stderr, notes),
         Some(expectation),
     )
 }
@@ -788,7 +797,7 @@ fn run_verification(
     policy_name: &str,
     limit: ChildLimit,
     spawned: &std::cell::Cell<bool>,
-    output: &ChildStream,
+    (output, notes): (&ChildStream, &ChildStream),
     env_probe: Option<&super::env_probe::EnvProbeExpectation>,
 ) -> Result<VerificationRun, VerificationPolicyError> {
     let args = RunArgs {
@@ -798,8 +807,8 @@ fn run_verification(
     };
     let run = run_policy_status(
         context,
-        &mut io::stderr(),
-        &mut io::stderr(),
+        &mut notes.clone(),
+        &mut notes.clone(),
         resolved,
         &args,
         (output.clone(), output.clone()),
@@ -1011,11 +1020,16 @@ fn run_policy_status(
         spawned.set(true);
     }
     let ready_after = ChildLimit::ready_after(mode.limit);
-    let ready_when = ready_probe.take().map(|probe| {
-        if probe.finish() {
-            locket_agent::RunReadyWhenOutcome::Passed
+    // The probe gates a pass by uptime (`deadline` or `interrupt`). A child
+    // that exited on its own is scored by its exit status, as without one.
+    let ready_when = ready_probe.take().and_then(|probe| {
+        let passed = probe.finish();
+        if passed {
+            Some(locket_agent::RunReadyWhenOutcome::Passed)
+        } else if outcome.ended_by == EndedBy::Exit {
+            None
         } else {
-            locket_agent::RunReadyWhenOutcome::Failed
+            Some(locket_agent::RunReadyWhenOutcome::Failed)
         }
     });
     let env_probe = match (mode.env_probe, probe_stdout.as_mut()) {
@@ -1036,8 +1050,9 @@ fn run_policy_status(
         }
         _ => None,
     };
-    // A policy's `ready_when` probe must also have succeeded, and an env
-    // probe must have found every checked name with the file's value.
+    // A pass by uptime needs the policy's `ready_when` probe to have
+    // succeeded, and an env probe must have found every checked name with
+    // the file's value.
     let verified = outcome.verified(ready_after)
         && ready_when != Some(locket_agent::RunReadyWhenOutcome::Failed)
         && env_probe.as_ref().is_none_or(super::env_probe::passed);

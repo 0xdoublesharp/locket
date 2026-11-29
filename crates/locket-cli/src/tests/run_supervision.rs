@@ -487,16 +487,25 @@ mod unix {
     /// is kept.
     #[test]
     fn report_keychain_prints_on_sigint_and_sigterm() -> Result<(), Box<dyn std::error::Error>> {
-        for (whole_group, terminate, expected_exit) in
-            [(true, false, "130"), (false, false, "130"), (false, true, "143"), (true, true, "143")]
-        {
+        use crate::commands::exec::child_signals::test_seams::ASSUME_TERMINAL;
+        let plain: &[(&str, &str)] = &[(SIGNAL_FIXTURE_REPORT_KEYCHAIN, "1")];
+        // Stdin on a terminal: Locket does not forward the Ctrl-C the group got.
+        let terminal: &[(&str, &str)] =
+            &[(SIGNAL_FIXTURE_REPORT_KEYCHAIN, "1"), (ASSUME_TERMINAL, "1")];
+        for (whole_group, terminate, env, expected_exit) in [
+            (true, false, plain, "130"),
+            (true, false, terminal, "130"),
+            (false, false, plain, "130"),
+            (false, true, plain, "143"),
+            (true, true, plain, "143"),
+        ] {
             let result = run_signal_fixture_with(&FixtureOptions {
                 whole_group,
+                env,
                 terminate,
-                env: &[(SIGNAL_FIXTURE_REPORT_KEYCHAIN, "1")],
                 ..Default::default()
             })?;
-            let label = format!("whole_group={whole_group} terminate={terminate}");
+            let label = format!("whole_group={whole_group} terminate={terminate} env={env:?}");
             let lines =
                 result.stderr.lines().filter(|line| line.starts_with("keychain: reads=")).count();
             assert_eq!(lines, 1, "{label}: {}", result.stderr);

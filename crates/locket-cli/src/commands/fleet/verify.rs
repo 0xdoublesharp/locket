@@ -503,37 +503,40 @@ pub fn fleet_verify(
     if nothing_staged {
         return Ok(outcome);
     }
-    // One approval covers every run's agent grants.
-    let grants = request_verify_grants(context, &plan.runs, args)?;
-    let logs = if plan.runs.iter().any(|run| run.kind != "env_probe") {
-        let settings = VerifyLogSettings::load(context)?;
-        Some(VerifyLogs::create(&settings, time::OffsetDateTime::now_utc())?)
-    } else {
-        None
-    };
-    if let Some(logs) = &logs {
-        outcome.log_dir = Some(logs.dir.display().to_string());
-        if text {
-            writeln!(output, "logs: {}", logs.dir.display())?;
+    if !plan.runs.is_empty() {
+        // A bad `[verify] log_dir` fails before anything is approved or run.
+        let logs = if plan.runs.iter().any(|run| run.kind != "env_probe") {
+            let settings = VerifyLogSettings::load(context)?;
+            Some(VerifyLogs::create(&settings, time::OffsetDateTime::now_utc())?)
+        } else {
+            None
+        };
+        // One approval covers every run's agent grants.
+        let grants = request_verify_grants(context, &plan.runs, args)?;
+        if let Some(logs) = &logs {
+            outcome.log_dir = Some(logs.dir.display().to_string());
+            if text {
+                writeln!(output, "logs: {}", logs.dir.display())?;
+            }
         }
+        let mut runs = plan.runs.into_iter();
+        for run in runs.by_ref() {
+            let result = run_and_report(context, output, args, &run, logs.as_ref())?;
+            if let Some(grants) = &grants {
+                grants.revoke_used();
+            }
+            let interrupted = result.status == "interrupted";
+            if run.starts_containers && result.spawned {
+                outcome.docker_stacks.push(run.clone());
+            }
+            outcome.results.push(result);
+            if interrupted {
+                outcome.aborted = true;
+                break;
+            }
+        }
+        outcome.not_started = runs.collect();
     }
-    let mut runs = plan.runs.into_iter();
-    for run in runs.by_ref() {
-        let result = run_and_report(context, output, args, &run, logs.as_ref())?;
-        if let Some(grants) = &grants {
-            grants.revoke_used();
-        }
-        let interrupted = result.status == "interrupted";
-        if run.starts_containers && result.spawned {
-            outcome.docker_stacks.push(run.clone());
-        }
-        outcome.results.push(result);
-        if interrupted {
-            outcome.aborted = true;
-            break;
-        }
-    }
-    outcome.not_started = runs.collect();
     outcome.summary = summary_rows(&outcome);
     outcome.next = next_after(context, args, &outcome)?;
     if text {
@@ -572,17 +575,26 @@ fn run_and_report(
         }
         output.flush()?;
     }
-    let (log_path, log_file) = match logs {
-        Some(logs) if run.kind != "env_probe" => {
-            let (path, file) = logs.open_run(&run.project, &run.policy)?;
-            (Some(path), Some(file))
-        }
-        _ => (None, None),
+    let mut log_error = false;
+    let (log_path, log_file) = match logs.filter(|_| run.kind != "env_probe") {
+        Some(logs) => match logs.open_run(&run.project, &run.policy) {
+            Ok((path, file)) => (Some(path), Some(file)),
+            Err(error) => {
+                log_error = true;
+                if text {
+                    writeln!(output)?;
+                    writeln!(output, "  warning: could not create the run's log: {error}")?;
+                }
+                (None, None)
+            }
+        },
+        None => (None, None),
     };
     let terminal: Option<Box<dyn Write + Send>> =
         args.show_output.then(|| Box::new(std::io::stderr()) as Box<dyn Write + Send>);
     let sink = VerifySink::new(log_file, terminal);
-    let mut result = verify_one(context, run, args, &sink);
+    let noted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut result = verify_one(context, run, args, &sink, &ChildStream::Noted(noted.clone()));
     // A streamed run that stopped mid-line (a `\r` progress bar) ends its
     // line, so the result starts on a fresh one.
     sink.finish_line();
@@ -591,7 +603,14 @@ fn run_and_report(
         result.tail = sink.tail();
     }
     if text {
-        write_result_line(output, &result, args.show_output, sink.log_failed())?;
+        // Locket's own messages during the run (a prompt, a warning) went to
+        // stderr after the progress line, so the result starts a fresh line.
+        let fresh_line =
+            args.show_output || noted.load(std::sync::atomic::Ordering::SeqCst) || log_error;
+        if fresh_line && !args.show_output {
+            writeln!(output)?;
+        }
+        write_result_line(output, &result, (fresh_line, args.show_output), sink.log_failed())?;
     }
     Ok(result)
 }
@@ -601,7 +620,7 @@ fn run_and_report(
 fn write_result_line(
     output: &mut impl Write,
     result: &VerifyRunResult,
-    streamed: bool,
+    (on_fresh_line, streamed): (bool, bool),
     log_failed: bool,
 ) -> Result<(), CliError> {
     let detail = result
@@ -614,7 +633,7 @@ fn write_result_line(
     } else {
         result.label()
     };
-    let prefix = if streamed { "  " } else { " " };
+    let prefix = if on_fresh_line { "  " } else { " " };
     writeln!(output, "{prefix}-> {status} {detail}")?;
     if !streamed && !result.tail.is_empty() {
         writeln!(output, "  last {} lines:", result.tail.len())?;
@@ -836,6 +855,7 @@ fn verify_one(
     run: &VerifyRunPlan,
     args: &FleetVerifyArgs,
     sink: &VerifySink,
+    notes: &ChildStream,
 ) -> VerifyRunResult {
     let spawned = std::cell::Cell::new(false);
     let mut result = VerifyRunResult {
@@ -862,6 +882,7 @@ fn verify_one(
                 Duration::from_secs(args.verify_timeout),
                 &expectation,
                 &spawned,
+                notes,
             )
         } else {
             let limit = if run.kind == "check" {
@@ -876,7 +897,7 @@ fn verify_one(
                 &run.policy,
                 limit,
                 &spawned,
-                &stream,
+                (&stream, notes),
             )
         })
     });

@@ -362,3 +362,86 @@ fn a_deadline_pass_without_a_readiness_probe_is_labelled_in_the_summary() -> Tes
     assert_eq!(verify["summary"][0]["kind"], "service", "{verify}");
     Ok(())
 }
+
+#[test]
+fn ready_when_gates_only_passes_by_uptime() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    // A service policy that exits 0 on its own before the deadline.
+    let (code, out) = cli(&alpha, &["policy", "add", "dev", "--", "/bin/sh", "-c", "exit 0"])?;
+    assert_eq!(code, 0, "{out}");
+    set_ready_when(&alpha, &format!("tcp = {}", closed_port()?))?;
+    approve_test_policy(&alpha, "dev")?;
+    let (result, recorded) = verify_with_probe(&fleet)?;
+    assert_eq!(result["kind"], "service", "{result}");
+    assert_eq!(result["ended_by"], "exit", "{result}");
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["ready_when"], serde_json::Value::Null, "{result}");
+    assert_eq!(recorded, serde_json::Value::Null);
+    Ok(())
+}
+
+#[test]
+fn env_only_through_the_agent_records_and_counts_the_probe() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::agent_fixture::FixtureAgent;
+
+    let fleet = Fleet::new()?;
+    let agent_dir = tempfile::Builder::new().prefix("o").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let fleet = Fleet {
+        base: RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..fleet.base },
+        workspace: fleet.workspace,
+    };
+    let alpha = fleet.project("alpha")?;
+    let agent = FixtureAgent::start(&fleet.base)?;
+    let result = (|| -> TestResult<String> {
+        FixtureAgent::unlock(&alpha)?;
+        add_test_policy(&alpha, "touch ran-marker")?;
+        let (code, out) = cli(&fleet.base, &["fleet", "verify", "--env-only", "--json"])?;
+        assert_eq!(code, 0, "{out}");
+        Ok(out)
+    })();
+    agent.stop()?;
+    let verify: serde_json::Value = serde_json::from_str(&result?)?;
+    let run = &verify["results"][0];
+    assert_eq!(run["status"], "passed", "{run}");
+    assert_eq!(run["counted"], true, "{run}");
+    assert!(!alpha.cwd.join("ran-marker").exists());
+    assert_eq!(env_file_status(&fleet, "alpha")?["ready_by"], "env_probe");
+    let rows = audit_rows(&fleet.base, "RUN_POLICY")?;
+    let (status, metadata) = rows.last().ok_or("no RUN_POLICY row")?;
+    assert_eq!(status, "SUCCESS");
+    assert_eq!(metadata["verification"], "env_probe", "{metadata}");
+    assert_eq!(metadata["env_probe"]["checked"], serde_json::json!(["API_KEY"]), "{metadata}");
+    // The agent reserved and wrote the row: it watched the probe child.
+    assert_eq!(metadata["observed_by_agent"], true, "{metadata}");
+    Ok(())
+}
+
+#[test]
+fn a_prompt_during_a_run_moves_its_result_to_a_fresh_line() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    add_test_policy(&alpha, "test -n \"$API_KEY\"")?;
+    let path = alpha.cwd.join("locket.toml");
+    let mut document: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+    document
+        .get_mut("commands")
+        .and_then(|commands| commands.get_mut("test"))
+        .and_then(toml::Value::as_table_mut)
+        .ok_or("commands.test")?
+        .insert("confirm".to_owned(), toml::Value::Boolean(true));
+    fs::write(&path, toml::to_string(&document)?)?;
+    approve_test_policy(&alpha, "test")?;
+
+    let reader = super::fleet_batch::ScriptedReader::new(&["run test"], true);
+    let (code, out) = cli(&fleet.with_reader(&reader), &["fleet", "verify"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("verify: alpha [dev] test (check) ...\n  -> passed ended_by=exit"),
+        "{out}"
+    );
+    Ok(())
+}

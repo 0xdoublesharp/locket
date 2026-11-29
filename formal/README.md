@@ -240,7 +240,13 @@ reported archived exactly when its operation has a SUCCESS row. The model follow
 `t3/fix-run-audit-races`. `keychain migrate` and `unlock --all` are one step
 that succeeds or is declined. Here, writes are policy files, approvals,
 env-file moves, and `ENV_ARCHIVE` rows. `RUN_POLICY` rows from `fleet verify`
-are not writes, because verification runs unattended. A failed copy, source
+are not writes, because verification runs unattended. The verify step is the
+default real-run batch `migrate --fleet` issues: it plans files with no
+readiness. `fleet verify --env-only`, the `env_probe` readiness it records
+(see FleetReadiness), `--rerun`, and the real run that upgrades a file ready
+only by an env probe are outside the model. An env probe only adds a
+readiness reason: `archive --fleet` still archives a ready file only on a
+value match, as the model checks for every ready file. A failed copy, source
 change or unlink failure after the PENDING row is excluded here and checked by
 the [archive row configuration](tla/FleetBatchArchiveRow.cfg) (809,358,592
 generated and 3,968,576 distinct states, every FleetBatch invariant),
