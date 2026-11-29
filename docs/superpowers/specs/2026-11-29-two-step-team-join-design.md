@@ -1,6 +1,6 @@
 # Two-step team join
 
-Date: 2026-11-29. Status: **design v2, not implemented**. v1 was reviewed by Codex and Gemini (both "sound with changes"); v2 applies every change they asked for. Implementation waits for the model update and recheck listed at the end.
+Date: 2026-11-29. Status: **design v2**. The review gate and formal model results are recorded below.
 
 ## Problem
 
@@ -33,6 +33,12 @@ Assumptions:
 ## Protocol
 
 Notation: `O` = owner device identity (device id, Ed25519 signing key, X25519 sealing key); `D` = joiner device identity; `‖` = length-prefixed concatenation; `H(tag ‖ …)` = SHA-256 with a distinct domain tag. All signatures use `verify_strict` and a distinct domain per message type: `locket-join-req-v1\0`, `locket-join-rev-v1\0`, `locket-join-cnf-v1\0`, `locket-join-rej-v1\0` (joiner reject), `locket-join-orej-v1\0` (owner reject). Finalization evidence is the existing team package statement (`locket-team-state-v1\0`); there is no separate finalize message. Every identity is checked with `DeviceIdentity::valid()`. Malformed or badly signed files are ignored and never change invite state.
+
+### Wire representation
+
+A domain tag is written as the literal ASCII bytes shown, including the trailing NUL where specified for signatures. Every following tuple field is prefixed with its byte length as a little-endian unsigned 32-bit integer. Project IDs and device IDs use UTF-8. Invite IDs, nonces, and hashes are fixed-width byte strings. A device identity in a signature or transcript is the tuple of device ID, raw signing public key, and raw sealing public key. Its fingerprint is recomputed from the two keys. `H(ctx)` and `H(m)` are plain SHA-256 over the canonical context bytes and the sealed names ciphertext respectively.
+
+The code body and message files use compact UTF-8 JSON in the field order defined by the pairing codec. Arrays of byte values use unsigned JSON integers. Profile entries are ordered by profile ID and include the dangerous-profile flag. The code body has `ctx` and `commitment`; a message has a typed `body` and an unpadded base64url `signature`. The decoder requires the canonical re-encoding. Paste blocks wrap the message bytes in unpadded base64url with the `lkjoinmsg1_` prefix. SAS indices are consecutive 11-bit values in big-endian bit order, starting with the first bit of the hash. The embedded [BIP-39 English list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) defines the index order.
 
 ### Invite context
 

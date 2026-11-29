@@ -6,40 +6,13 @@ This file is part of the normative Locket v1 specification. Start at [index.md](
 
 Locket must make secure team setup as easy as copying a `.env` file, without ever copying plaintext secrets.
 
-Target teammate experience:
+The owner runs `locket team invite <name>` from a trusted project root. This requires fresh local verification, and initializes the local device and team when missing. The teammate runs `locket team join <code>` from a directory resolving to a `locket.toml` with the same project ID. Pairing never generates or changes a recovery envelope.
 
-```bash
-git clone <repo>
-cd <repo>
-locket device init
-locket team accept ./alice.locket-invite
-locket bootstrap
-locket run dev
-```
+The owner and joiner compare the phrase, project, team, role, and profile grant on a trusted channel. The agent's local-only `ApproveJoin` RPC verifies the user against a reason it constructs from the bound transcript. The owner commits enrollment and the first encrypted package to the outbox only after both approvals. The teammate pins the owner and applies the first package in a single write. A saved attempt resumes with the original invite code, device, and nonce.
 
-Maintainer invite flow:
+The [two-step team join protocol](../superpowers/specs/2026-11-29-two-step-team-join-design.md#protocol) defines the signed messages, state transitions, expiration, and recipient-only provenance. The first paired package must carry a v2 statement with matching provenance. Peers whose v2 capability has yet to be established continue to receive v1 statements. Legacy descriptor-based commands and explicit `--owner` joins keep their original verification rules.
 
-1. Maintainer runs `locket team init` once for the project. `locket team init` requires a resolved project from a trusted root, an unlocked vault, and an initialized local device key. If no local device key exists, it fails with `KeychainEntryMissing` and directs the user to run `locket device init`. When no `Team` record exists, any authenticated local user who can unlock the local vault for that project may run `locket team init`; the first successful caller becomes Owner. This deliberately relies on OS-level user account isolation and the local vault unlock boundary. On the first invocation for the current user-local store, it creates a `Team` record for the current project, registers the running user's local device as the first `TeamMember` with `Owner` role, writes a `TEAM_INIT` audit row, and is idempotent: if a `Team` record already exists for this project it exits successfully with a notice rather than creating a duplicate or changing ownership. Because the store is user-scoped, "first Owner" means first owner in this OS user's local Locket store; shared-machine safety still depends on per-user store permissions.
-2. New teammate runs `locket device init` and sends their device descriptor to a maintainer through any existing trusted communication channel. v1 uses device descriptors as the only invite request artifact.
-3. Maintainer runs `locket team invite <name> --device <device-descriptor> --profile dev --role developer [--output <path>]`.
-4. Locket creates a sealed invite encrypted to the teammate's device sealing key. The invite file is written to `locket-invite-<utc-timestamp>.locket-invite` in the current working directory by default so human names are not leaked through filenames; `--output <path>` overrides the destination.
-5. Maintainer sends the invite file through any existing channel.
-6. Teammate runs `locket team accept <invite.locket>`.
-7. Locket imports only the profiles, profile secret/fingerprint keys, and command policies included in the invite, rewraps imported profile keys into the local `keys` table, and records audit events. `team accept` must run inside a directory containing a `locket.toml` whose `project_id` matches the invite. When that project is not yet present in the local store, `team accept` creates the local `Project`, `Profile`, `Team`, and `TeamMember` records, registers the issuer device as a trusted member device, and adds the current canonicalized root path to the project's trusted roots. When the current directory has no `locket.toml`, has a mismatched `project_id`, or already maps to a different local project, `team accept` fails closed with a typed error rather than silently creating or overwriting state. If no local device key exists in the OS keychain, `team accept` fails with `KeychainEntryMissing` and directs the user to run `locket device init` first.
-8. Teammate runs `locket bootstrap` to validate the environment and run setup checks.
-
-Agent invite handoff uses the same primitive with paste-friendly command wrappers:
-
-```bash
-locket setup agent
-locket agent invite request
-locket agent invite create <label> --device <descriptor> --profile dev --role developer [--expires-in 7d]
-cat <<'LOCKET_INVITE' | locket agent invite accept -
-<sealed invite block>
-LOCKET_INVITE
-```
-
-`locket setup agent` prints the receiver, maintainer, and accept commands in the order they should be used. `locket setup share` lists the agent invite, team invite, and sealed bundle paths for users who are not sure which sharing flow they need. `locket agent invite request` uses the active local device descriptor, or a supplied `--device <descriptor>`, to print a request block containing the descriptor, fingerprint, safety words, and a ready-to-run maintainer command. If no local descriptor exists, it directs the user to run `locket device init`; it does not silently initialize a device because that flow may display recovery material. `locket agent invite create` is a CLI and desktop handoff wrapper for `locket team invite`: it accepts the same device descriptor, profile, role, expiry, issuer authorization, dangerous-profile confirmation, and audit requirements, writes the standard signed invite file, then prints a heredoc accept block suitable for copying through chat, issue comments, or another user-mediated channel. `locket agent invite accept -` reads that block from stdin and applies the same verification, replay protection, user-verification policy, import, and audit behavior as `locket team accept`. These commands do not define a new cryptographic protocol, trust root, role model, or unattended grant path; they only package the existing team invite/accept flow for agent and desktop handoff surfaces.
+Writable folders carry the handshake files. With S3, WebDAV, or no shared storage, users exchange signed paste blocks. The owner can hand off the encrypted first package as a file. The teammate can configure credentialed delivery after pinning the owner.
 
 `locket bootstrap` must:
 
@@ -58,7 +31,7 @@ LOCKET_INVITE
 
 `locket init` triggers the same master-key bootstrap the first time it runs on a machine and additionally creates the project records. On a machine that already has a master key (e.g., the user has another Locket project), `locket init` reuses the existing master key and only creates new project/profile-scoped keys. Re-running `locket init` in an already initialized project is idempotent as defined in [project-cli.md](project-cli.md): it must not create new keys or re-display the recovery code.
 
-Team invite trust ceremony:
+Legacy descriptor-based invite trust ceremony:
 
 - Every device has a public-key fingerprint and a short safety-words representation.
 - `locket device pubkey` prints a device descriptor containing both the Ed25519 signing public key and X25519 sealing public key, plus the combined fingerprint and safety words.
@@ -84,7 +57,7 @@ Team security rules:
   unlocked. Offline devices and secrets already delivered still require the
   provider credential rotation described above.
 
-- Signed `team add` and manual `team publish` require typed `team share <profile names>` confirmation before granting or delivering dangerous profiles. Automatic publication separately requires the owner's explicit dangerous-profile folder consent. Recipient-side holds are not a substitute for sender consent: an encrypted package already grants cryptographic access to its recipient.
+- Legacy `team add` and manual `team publish` require typed `team share <profile names>` confirmation before granting or delivering dangerous profiles. Automatic publication separately requires the owner's explicit dangerous-profile folder consent. Recipient-side holds are not a substitute for sender consent: an encrypted package already grants cryptographic access to its recipient.
 
 - Invites are sealed to recipient device sealing public keys; invite files never contain plaintext secret values outside the age-encrypted payload. Profile secret and fingerprint keys are included as plaintext key material inside the age-sealed payload so the recipient can rewrap them into their local `keys` table; the recipient device private key is the cryptographic protection for that payload.
 - Invites are profile-scoped and role-scoped.
@@ -107,7 +80,7 @@ Authorization matrix for team-managed state:
 
 | Action | Owner | Maintainer | Developer | ReadOnly |
 | --- | --- | --- | --- | --- |
-| Invite or remove members | yes | invite/remove Developers and ReadOnly only | no | no |
+| Invite or remove members | yes | legacy invitations and removal for Developers and ReadOnly only | no | no |
 | Register or revoke team devices | yes | non-owner devices only | own device only through invite/accept | no |
 | Read metadata for granted profiles | yes | yes | granted profiles | granted profiles |
 | Run command policies for granted profiles | yes | yes | yes | only policies explicitly marked read-only-safe |
