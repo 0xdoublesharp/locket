@@ -1,5 +1,6 @@
 //! `locket policy setup --fleet`: propose and approve first policies for every
-//! `needs_policy` project in one review.
+//! `needs_policy` project, and re-approve every `pending_approval` project
+//! whose only change is the policy digest revision, in one review.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -10,12 +11,14 @@ use serde::Serialize;
 
 use super::{confirm_phrase, interactive, plural, row_root, select_rows};
 use crate::commands::policy::{
-    NewArgvPolicy, collect_vault_key_metadata, read_locket_toml, save_and_approve_policies,
-    stage_new_policies, write_refresh_review,
+    NewArgvPolicy, collect_vault_key_metadata, policy_index_matches_source, policy_json,
+    read_locket_toml, reapprove_policies, save_and_approve_policies, stage_new_policies,
+    write_refresh_review,
 };
 use crate::commands::project::detect::{
     PolicyCommandTarget, PolicyDetection, detect_policy_commands, suggest_project_keys,
 };
+use crate::commands::project::status::FleetProjectRow;
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, confirmation_failed_error, tty_required_error};
 use crate::{LOCKET_TOML, ResolvedProject};
@@ -24,7 +27,9 @@ use crate::{LOCKET_TOML, ResolvedProject};
 #[derive(Debug, Args)]
 pub struct PolicySetupArgs {
     /// Propose policies for every registered project that has live env files
-    /// but no command policy, review them together, and approve them at once.
+    /// but no command policy, and re-approve projects whose approvals only
+    /// predate the current policy digest; review them together and approve
+    /// them at once.
     #[arg(long, required = true)]
     pub fleet: bool,
     /// Limit the proposal to these projects (name, id, or trusted root; repeatable).
@@ -69,11 +74,24 @@ pub struct SkippedProject {
     pub reason: String,
 }
 
+/// A `pending_approval` project whose `locket.toml` is unchanged since
+/// approval: its approvals predate the digest that covers `default_profile`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReapprovalProposal {
+    pub project: String,
+    pub project_id: String,
+    pub root: String,
+    /// The profile these policies run under outside a bound path scope.
+    pub default_profile: Option<String>,
+    pub policies: Vec<String>,
+}
+
 /// Metadata-only proposal for `policy setup --fleet`.
 #[derive(Clone, Debug, Serialize)]
 pub struct PolicySetupPlan {
     pub metadata_only: bool,
     pub projects: Vec<ProjectProposal>,
+    pub reapprovals: Vec<ReapprovalProposal>,
     pub skipped: Vec<SkippedProject>,
 }
 
@@ -81,6 +99,93 @@ impl PolicySetupPlan {
     fn policy_count(&self) -> usize {
         self.projects.iter().map(|project| project.policies.len()).sum()
     }
+
+    fn reapproval_count(&self) -> usize {
+        self.reapprovals.iter().map(|project| project.policies.len()).sum()
+    }
+}
+
+/// Re-approval line of the review.
+const REAPPROVE_REASON: &str =
+    "re-approve (policy digest now covers default_profile; no command changes)";
+/// Readiness consequence of re-approval, shown in the review.
+const REAPPROVE_READINESS: &str =
+    "runs before re-approval don't count toward readiness; `locket fleet verify` runs them again";
+
+/// The approved digest before it hashed `default_profile` and a version tag.
+/// It only labels a stale approval whose command, path scopes, and secret
+/// rules are unchanged; nothing authorizes against it.
+pub fn untagged_policy_source_digest(
+    document: &toml::Value,
+    name: &str,
+) -> Result<String, serde_json::Error> {
+    use sha2::{Digest, Sha256};
+    let relevant = serde_json::json!({
+        "schema_version": document.get("schema_version"),
+        "project_id": document.get("project_id"),
+        "command": document.get("commands").and_then(|commands| commands.get(name)),
+        "paths": document.get("paths"),
+        "secrets": document.get("secrets"),
+        "variables": document.get("variables"),
+    });
+    Ok(data_encoding::HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(&relevant)?)))
+}
+
+/// The policies of `source` whose approval is stale only because it predates
+/// the current digest, or why the project needs a full review instead.
+fn stale_digest_policies(
+    store: &locket_store::Store,
+    resolved: &ResolvedProject,
+    source: &toml::Value,
+) -> Result<Result<Vec<String>, String>, CliError> {
+    let path = resolved.root.join(LOCKET_TOML);
+    let Ok(parsed) = locket_core::PolicyDocument::from_toml_value(source) else {
+        return Ok(Err(format!("invalid policy configuration in {}", path.display())));
+    };
+    let mut stale = Vec::new();
+    for name in parsed.commands.keys() {
+        let index = store.get_command_policy_index(resolved.config.project_id.as_str(), name)?;
+        let Some(index) = index else {
+            return Ok(Err(format!("policy {name} was never approved")));
+        };
+        let digest = locket_core::policy::policy_source_digest(source, name)?;
+        if policy_index_matches_source(&index, resolved, source, name, &digest)? {
+            continue;
+        }
+        let unchanged = index.normalized_json.get("source_path") == Some(&serde_json::json!(path))
+            && index.policy_json == policy_json(source, name)?
+            && index.normalized_json.get("source_digest").and_then(serde_json::Value::as_str)
+                == Some(untagged_policy_source_digest(source, name)?.as_str());
+        if !unchanged {
+            return Ok(Err(format!("policy {name} changed since approval")));
+        }
+        stale.push(name.clone());
+    }
+    Ok(Ok(stale))
+}
+
+fn default_profile(source: &toml::Value) -> Option<String> {
+    source.get("default_profile").and_then(toml::Value::as_str).map(str::to_owned)
+}
+
+/// The re-approval of a `pending_approval` project, or why it cannot be
+/// re-approved here.
+fn classify_reapproval(
+    context: &RuntimeContext,
+    row: &FleetProjectRow,
+    root: &Path,
+) -> Result<Result<ReapprovalProposal, String>, CliError> {
+    let resolved = crate::require_project(&super::project_context(context, root))?;
+    let store = crate::open_store(context)?;
+    crate::ensure_trusted_project_root(&store, &resolved)?;
+    let source = read_locket_toml(&resolved.root.join(LOCKET_TOML))?;
+    Ok(stale_digest_policies(&store, &resolved, &source)?.map(|policies| ReapprovalProposal {
+        project: row.name.clone(),
+        project_id: row.project_id.clone(),
+        root: resolved.root.display().to_string(),
+        default_profile: default_profile(&source),
+        policies,
+    }))
 }
 
 /// How `policy setup --fleet` ended.
@@ -108,10 +213,14 @@ pub fn plan_policy_setup(
     context: &RuntimeContext,
     selectors: &[String],
 ) -> Result<PolicySetupPlan, CliError> {
-    let mut plan =
-        PolicySetupPlan { metadata_only: true, projects: Vec::new(), skipped: Vec::new() };
+    let mut plan = PolicySetupPlan {
+        metadata_only: true,
+        projects: Vec::new(),
+        reapprovals: Vec::new(),
+        skipped: Vec::new(),
+    };
     for row in select_rows(context, selectors)? {
-        if row.state != "needs_policy" {
+        if row.state != "needs_policy" && row.state != "pending_approval" {
             continue;
         }
         let Some(root) = row_root(&row) else { continue };
@@ -120,6 +229,20 @@ pub fn plan_policy_setup(
             project_id: row.project_id.clone(),
             reason,
         };
+        if row.state == "pending_approval" {
+            match classify_reapproval(context, &row, &root) {
+                Ok(Ok(proposal)) if !proposal.policies.is_empty() => {
+                    plan.reapprovals.push(proposal);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(reason)) => plan.skipped.push(skip(format!(
+                    "{reason}; review it with `locket policy refresh --all --project {}`",
+                    row.name
+                ))),
+                Err(error) => plan.skipped.push(skip(format!("re-approval check failed: {error}"))),
+            }
+            continue;
+        }
         let policies = match propose_policies(context, &root) {
             Ok(policies) if policies.is_empty() => {
                 plan.skipped.push(skip(
@@ -223,6 +346,12 @@ struct StagedProject<'a> {
     document: locket_platform::PolicyFileDocument,
 }
 
+struct StagedReapproval<'a> {
+    proposal: &'a ReapprovalProposal,
+    resolved: ResolvedProject,
+    document: locket_platform::PolicyFileDocument,
+}
+
 /// `locket policy setup --fleet`.
 pub fn policy_setup_command(
     context: &RuntimeContext,
@@ -258,7 +387,7 @@ pub fn policy_setup_fleet(
     for skipped in &plan.skipped {
         writeln!(output, "skipped: {} ({})", skipped.project, skipped.reason)?;
     }
-    if plan.projects.is_empty() {
+    if plan.projects.is_empty() && plan.reapprovals.is_empty() {
         writeln!(output, "policy_setup_fleet: nothing to propose")?;
         writeln!(output, "metadata_only: yes")?;
         return Ok(SetupOutcome::NothingToDo);
@@ -271,14 +400,51 @@ pub fn policy_setup_fleet(
         let document = read_locket_toml(&resolved.root.join(LOCKET_TOML))?;
         staged.push(StagedProject { proposal, resolved, document });
     }
-    writeln!(
-        output,
-        "policy_setup_fleet: {} across {}",
-        plural(plan.policy_count(), "proposed policy", "proposed policies"),
-        plural(plan.projects.len(), "project", "projects")
-    )?;
+    let mut reapprovals = Vec::new();
+    if !plan.reapprovals.is_empty() {
+        let store = crate::open_store(context)?;
+        for proposal in &plan.reapprovals {
+            let row_context = super::project_context(context, Path::new(&proposal.root));
+            let resolved = crate::require_project(&row_context)?;
+            let path = resolved.root.join(LOCKET_TOML);
+            let document = read_locket_toml(&path)?;
+            // The review shows and approves exactly this document.
+            if stale_digest_policies(&store, &resolved, &document)?.as_ref()
+                != Ok(&proposal.policies)
+                || default_profile(&document) != proposal.default_profile
+            {
+                return Err(crate::metadata_invalid_error(format!(
+                    "command configuration changed during review in {}; retry policy setup --fleet",
+                    path.display()
+                )));
+            }
+            reapprovals.push(StagedReapproval { proposal, resolved, document });
+        }
+    }
+    if !staged.is_empty() {
+        writeln!(
+            output,
+            "policy_setup_fleet: {} across {}",
+            plural(plan.policy_count(), "proposed policy", "proposed policies"),
+            plural(plan.projects.len(), "project", "projects")
+        )?;
+    }
+    if !reapprovals.is_empty() {
+        writeln!(
+            output,
+            "policy_setup_fleet: {} to re-approve across {}",
+            plural(plan.reapproval_count(), "policy", "policies"),
+            plural(plan.reapprovals.len(), "project", "projects")
+        )?;
+    }
     for project in &staged {
         write_project_review(output, project)?;
+    }
+    for project in &reapprovals {
+        write_reapproval_review(output, project.proposal)?;
+    }
+    if !reapprovals.is_empty() {
+        writeln!(output, "note: {REAPPROVE_READINESS}")?;
     }
 
     if !interactive(context) {
@@ -286,8 +452,11 @@ pub fn policy_setup_fleet(
         return Err(tty_required_error("policy setup --fleet requires interactive confirmation"));
     }
 
-    let names: BTreeSet<&str> =
-        staged.iter().map(|project| project.proposal.project.as_str()).collect();
+    let names: BTreeSet<&str> = staged
+        .iter()
+        .map(|project| project.proposal.project.as_str())
+        .chain(reapprovals.iter().map(|project| project.proposal.project.as_str()))
+        .collect();
     writeln!(
         output,
         "to skip projects, type their names separated by spaces; press Enter to keep all"
@@ -303,10 +472,15 @@ pub fn policy_setup_fleet(
         }
     }
     staged.retain(|project| !skipped.contains(&project.proposal.project));
+    reapprovals.retain(|project| !skipped.contains(&project.proposal.project));
     for name in &skipped {
         writeln!(output, "skipping: {name}")?;
     }
-    let total: usize = staged.iter().map(|project| project.proposal.policies.len()).sum();
+    let total: usize = staged
+        .iter()
+        .map(|project| project.proposal.policies.len())
+        .chain(reapprovals.iter().map(|project| project.proposal.policies.len()))
+        .sum();
     if total == 0 {
         writeln!(output, "every project was skipped; nothing was written")?;
         return Err(confirmation_failed_error("policy setup --fleet declined"));
@@ -328,9 +502,13 @@ pub fn policy_setup_fleet(
     }
 
     // Refuse before approving anything if any locket.toml changed during the review.
-    for project in &staged {
-        let path = project.resolved.root.join(LOCKET_TOML);
-        if *read_locket_toml(&path)? != *project.document {
+    let reviewed = staged
+        .iter()
+        .map(|project| (&project.resolved, &project.document))
+        .chain(reapprovals.iter().map(|project| (&project.resolved, &project.document)));
+    for (resolved, document) in reviewed {
+        let path = resolved.root.join(LOCKET_TOML);
+        if *read_locket_toml(&path)? != **document {
             writeln!(output, "nothing was written")?;
             return Err(crate::metadata_invalid_error(format!(
                 "command configuration changed during review in {}; retry policy setup --fleet",
@@ -362,13 +540,63 @@ pub fn policy_setup_fleet(
                     }
                 }
             }
+            for project in &reapprovals {
+                let names = &project.proposal.policies;
+                let saved = locket_core::PolicyDocument::from_toml_value(&project.document)
+                    .map_err(|_| {
+                        crate::metadata_invalid_error(
+                            "Invalid policy configuration. Check locket.toml.",
+                        )
+                    })
+                    .and_then(|parsed| {
+                        reapprove_policies(
+                            context,
+                            &project.resolved,
+                            &project.document,
+                            &parsed,
+                            names,
+                        )
+                    });
+                let name = &project.proposal.project;
+                match saved {
+                    Ok(()) => {
+                        approved += names.len();
+                        writeln!(output, "re-approved: {name} ({})", names.join(", "))?;
+                    }
+                    Err(error) => {
+                        writeln!(output, "failed: {name}: {error}")?;
+                        failed.push(name.clone());
+                    }
+                }
+            }
             Ok((approved, failed))
         })?;
     writeln!(output, "approved_policies: {approved}")?;
-    writeln!(output, "approved_projects: {}", staged.len() - failed.len())?;
+    writeln!(output, "approved_projects: {}", staged.len() + reapprovals.len() - failed.len())?;
     writeln!(output, "failed_projects: {}", failed.len())?;
     writeln!(output, "metadata_only: yes")?;
     Ok(SetupOutcome::Applied { approved, failed })
+}
+
+fn write_reapproval_review(
+    output: &mut impl Write,
+    proposal: &ReapprovalProposal,
+) -> Result<(), CliError> {
+    writeln!(output, "project: {} ({})", proposal.project, proposal.project_id)?;
+    writeln!(
+        output,
+        "review_source: {:?}",
+        Path::new(&proposal.root).join(LOCKET_TOML).display().to_string()
+    )?;
+    writeln!(
+        output,
+        "default_profile: {}",
+        proposal.default_profile.as_deref().unwrap_or("(none)")
+    )?;
+    for name in &proposal.policies {
+        writeln!(output, "policy_setup: {name} ({REAPPROVE_REASON})")?;
+    }
+    Ok(())
 }
 
 fn write_project_review(
@@ -392,7 +620,7 @@ fn write_project_review(
             "policy_setup: {} ({}, from {})",
             policy.name, policy.kind, policy.source_file
         )?;
-        write_refresh_review(output, command, &parsed)?;
+        write_refresh_review(output, command, &parsed, &preview)?;
         let fallback = if policy.scope_is_fallback { " (fallback)" } else { "" };
         writeln!(output, "suggested_keys_scope: {}{fallback}", policy.scope)?;
         if !policy.excluded_sensitive_keys.is_empty() {
@@ -412,4 +640,28 @@ fn write_project_review(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// The earlier digest must stay byte-for-byte what earlier releases
+    /// stored, or no stale approval would classify as unchanged.
+    #[test]
+    fn untagged_digest_matches_what_earlier_releases_stored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let document: toml::Value = toml::from_str(concat!(
+            "schema_version=1\nproject_id='p1'\ndefault_profile='dev'\n",
+            "[commands.dev]\nargv=['npm','run','dev']\noptional_secrets=['API_KEY']\n",
+            "[paths.api]\nrequired_secrets=['TOKEN']\n",
+        ))?;
+        assert_eq!(
+            super::untagged_policy_source_digest(&document, "dev")?,
+            "3b3d9918a7a83cd6fbda81488e5a47bc29b4e7f790a70e22675e26a53148ef57"
+        );
+        assert_ne!(
+            locket_core::policy::policy_source_digest(&document, "dev")?,
+            super::untagged_policy_source_digest(&document, "dev")?
+        );
+        Ok(())
+    }
 }

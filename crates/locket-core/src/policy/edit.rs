@@ -126,8 +126,20 @@ pub fn command_policy_value(policy: &CommandPolicy) -> toml::Value {
     toml::Value::Table(table)
 }
 
+/// Revision of the material [`policy_source_digest`] hashes. It is hashed
+/// with that material, so changing the hashed fields and bumping it makes
+/// every earlier approval stale instead of colliding with it.
+pub const POLICY_DIGEST_VERSION: u32 = 2;
+
 /// Fingerprints one command and the project rules that can change its access.
-/// Unrelated commands and presentation metadata do not invalidate this cache.
+///
+/// It hashes the command itself, `schema_version`, `project_id`,
+/// `default_profile`, `paths`, `secrets` and `variables`, tagged with
+/// [`POLICY_DIGEST_VERSION`].
+/// This is the approved revision of the command: approval stores it, and the
+/// agent, `policy refresh`, fleet readiness and `RUN_POLICY` audit rows all
+/// compare against it. Unrelated commands and presentation metadata do not
+/// change it.
 ///
 /// # Errors
 /// Returns a serialization error if the metadata cannot be represented as JSON.
@@ -137,6 +149,8 @@ pub fn policy_source_digest(
 ) -> Result<String, serde_json::Error> {
     use sha2::{Digest, Sha256};
     let relevant = serde_json::json!({
+        "digest_version": POLICY_DIGEST_VERSION,
+        "default_profile": document.get("default_profile"),
         "schema_version": document.get("schema_version"),
         "project_id": document.get("project_id"),
         "command": document.get("commands").and_then(|commands| commands.get(name)),
@@ -232,6 +246,37 @@ mod tests {
             toml::from_str::<toml::Value>("[api]\nrequired_secrets=[\"TOKEN\"]")?,
         );
         assert_ne!(policy_source_digest(&document, "dev")?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn source_digest_covers_default_profile() -> Result<(), Box<dyn std::error::Error>> {
+        let base = "schema_version=1\nproject_id='p1'\n[commands.dev]\nargv=['true']\n";
+        let digest = |default_profile: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let document: toml::Value = toml::from_str(&format!("{default_profile}{base}"))?;
+            Ok(policy_source_digest(&document, "dev")?)
+        };
+        let absent = digest("")?;
+        let dev = digest("default_profile='dev'\n")?;
+        let prod = digest("default_profile='prod'\n")?;
+        assert_ne!(dev, prod);
+        assert_ne!(absent, dev);
+        assert_ne!(absent, prod);
+        Ok(())
+    }
+
+    #[test]
+    fn source_digest_is_tagged_with_its_version() -> Result<(), Box<dyn std::error::Error>> {
+        // The untagged digest of this document, before default_profile was
+        // hashed. A versioned digest never equals an earlier revision's.
+        const UNTAGGED: &str = "3b3d9918a7a83cd6fbda81488e5a47bc29b4e7f790a70e22675e26a53148ef57";
+        let document: toml::Value = toml::from_str(concat!(
+            "schema_version=1\nproject_id='p1'\ndefault_profile='dev'\n",
+            "[commands.dev]\nargv=['npm','run','dev']\noptional_secrets=['API_KEY']\n",
+            "[paths.api]\nrequired_secrets=['TOKEN']\n",
+        ))?;
+        assert_ne!(policy_source_digest(&document, "dev")?, UNTAGGED);
+        assert_eq!(POLICY_DIGEST_VERSION, 2);
         Ok(())
     }
 

@@ -630,7 +630,7 @@ fn refresh(
     writeln!(output, "policy_refresh: {name}")?;
     writeln!(output, "status: {status}")?;
     writeln!(output, "review_source: {:?}", path.display().to_string())?;
-    write_refresh_review(output, policy, &parsed)?;
+    write_refresh_review(output, policy, &parsed, &source)?;
     writeln!(output, "review the command, path scopes, and secret ACLs in this file")?;
     writeln!(output, "type '{name}' to confirm policy refresh")?;
     output.flush()?;
@@ -768,7 +768,7 @@ fn refresh_all(
             writeln!(output, "policy_refresh: {name}")?;
             writeln!(output, "status: {status}")?;
             writeln!(output, "review_source: {:?}", project.path.display().to_string())?;
-            write_refresh_review(output, policy, &project.parsed)?;
+            write_refresh_review(output, policy, &project.parsed, &project.source)?;
         }
     }
 
@@ -897,10 +897,33 @@ pub fn save_and_approve_policies(
     Ok(())
 }
 
+/// Approves `names` against the unchanged `source`, as `policy refresh` does,
+/// without rewriting `locket.toml`.
+pub fn reapprove_policies(
+    context: &RuntimeContext,
+    resolved: &ResolvedProject,
+    source: &toml::Value,
+    parsed: &PolicyDocument,
+    names: &[String],
+) -> Result<(), CliError> {
+    if let Some(mut index) = PolicyIndexWriter::open(context, resolved.config.project_id.as_str())?
+    {
+        for name in names {
+            index.upsert(resolved, source, parsed, name, "refresh")?;
+        }
+    }
+    pump_policies_to_agent(context, resolved.config.project_id.as_str(), parsed);
+    Ok(())
+}
+
+/// Prints the approved metadata of `policy`: its command, secret names,
+/// `default_profile` (the profile it runs under outside a bound path scope),
+/// path scopes and gates. `source` is the raw `locket.toml` it was parsed from.
 pub fn write_refresh_review(
     output: &mut impl Write,
     policy: &CommandPolicy,
     document: &PolicyDocument,
+    source: &toml::Value,
 ) -> Result<(), CliError> {
     // Show configured command metadata without resolving references or retrieving vault values.
     let (kind, preview) = match &policy.command {
@@ -922,6 +945,11 @@ pub fn write_refresh_review(
     }
     writeln!(output, "env_mode: {}", policy.env_mode)?;
     writeln!(output, "override: {}", policy.override_behavior)?;
+    writeln!(
+        output,
+        "default_profile: {}",
+        source.get("default_profile").and_then(toml::Value::as_str).unwrap_or("(none)")
+    )?;
     writeln!(output, "path_scopes:")?;
     if document.path_scopes.is_empty() {
         writeln!(output, "  (none)")?;
@@ -2211,7 +2239,10 @@ fn policy_update_metadata(operation: &str, policy: &str) -> serde_json::Value {
     })
 }
 
-fn policy_json(document: &toml::Value, policy_name: &str) -> Result<serde_json::Value, CliError> {
+pub fn policy_json(
+    document: &toml::Value,
+    policy_name: &str,
+) -> Result<serde_json::Value, CliError> {
     let policy = document
         .get("commands")
         .and_then(toml::Value::as_table)

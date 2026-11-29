@@ -972,6 +972,38 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn approved_run_scope_refuses_a_default_profile_changed_after_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_fixture()?;
+        Store::open(&fixture.store_path)?.insert_profile_if_absent(
+            "lk_prof_prod",
+            PROJECT_ID,
+            "prod",
+            false,
+            1,
+        )?;
+        let approved = format!(
+            "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='{PROFILE_NAME}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\n"
+        );
+        install_source_policy(&fixture, &approved, &[])?;
+        let store = Store::open(&fixture.store_path)?;
+        let scope = crate::grant::ExecutionScope {
+            policy_name: POLICY_NAME.to_owned(),
+            cwd: fixture.directory.path().canonicalize()?,
+        };
+        assert!(super::approved_run_scope(&store, PROJECT_ID, PROFILE_ID, &scope, false).is_ok());
+
+        let moved = approved.replace(&format!("'{PROFILE_NAME}'"), "'prod'");
+        std::fs::write(fixture.directory.path().join("locket.toml"), moved)?;
+        assert!(
+            super::approved_run_scope(&store, PROJECT_ID, "lk_prof_prod", &scope, false).is_err()
+        );
+        assert!(super::approved_run_scope(&store, PROJECT_ID, PROFILE_ID, &scope, false).is_err());
+        assert!(super::approved_policy_document(&store, PROJECT_ID, POLICY_NAME).is_err());
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn agent_reference_enforces_command_acl() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;

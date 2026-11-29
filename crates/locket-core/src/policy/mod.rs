@@ -16,7 +16,8 @@ pub use variable_contract::{
 pub use command::{CommandPolicy, CommandSpec, MAX_COMMAND_POLICY_TTL_SECONDS, PolicyFieldSource};
 pub use document::{OutputRedaction, PolicyDocument};
 pub use edit::{
-    PolicyEditError, command_policy_value, policy_source_digest, render_policy_document,
+    POLICY_DIGEST_VERSION, PolicyEditError, command_policy_value, policy_source_digest,
+    render_policy_document,
 };
 pub use env_source::ExternalEnvSource;
 pub use error::PolicyParseError;

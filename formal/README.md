@@ -481,3 +481,19 @@ for the same rollback guarantee.
   outcomes, and exits 1 if any project failed, which stops `migrate --fleet`.
   [Dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs)
   and [fleet setup](../crates/locket-cli/src/commands/fleet/setup.rs)
+- **Default profile outside the approved digest (fixed).** The approved
+  `source_digest` hashed the command, `schema_version`, `project_id`,
+  `paths`, `secrets` and `variables`, but not `default_profile`, which the
+  agent read from the same `locket.toml` to pick the profile a run must use.
+  Moving `default_profile` from `dev` to `prod` therefore moved every
+  approved policy onto `prod` without a new approval, and readiness counted
+  those runs. The digest now hashes `default_profile` and a digest version
+  tag. Neither model enumerates the hashed fields: `PolicyLifecycleAndExecution`
+  treats the source digest as an abstract version number (`sourceDigest`,
+  `approvedDigest`) and `FleetReadiness` treats `policy_digest` as an opaque
+  value, so their invariants hold unchanged; the field list is pinned by Rust
+  tests instead. `policy setup --fleet` re-approves approvals made under the
+  earlier digest when nothing else changed.
+  [Policy digest](../crates/locket-core/src/policy/edit.rs),
+  [agent approval check](../crates/locket-agent/src/handlers/resolve.rs), and
+  [fleet setup](../crates/locket-cli/src/commands/fleet/setup.rs)
