@@ -481,7 +481,7 @@ pub fn suggest_project_keys(
                 key_locations.insert(key.clone(), paths.clone());
                 merge_locations(&mut all_locations, key, paths);
                 all_referenced.insert(key.clone());
-                if caution && is_sensitive_key_name(key) {
+                if caution && locket_core::is_high_risk_secret_name(key) {
                     excluded_sensitive_keys.push(key.clone());
                 } else {
                     referenced_keys.push(key.clone());
@@ -570,28 +570,6 @@ fn is_non_runtime_policy(name: &str) -> bool {
         || lower.starts_with("forge-test")
         || lower.starts_with("forge-build")
         || lower.starts_with("cargo-test")
-}
-
-fn is_sensitive_key_name(key: &str) -> bool {
-    key == "PRIVATE_KEY"
-        || key.ends_with("_PRIVATE_KEY")
-        || key.contains("PRIVATE_KEY")
-        || key == "MNEMONIC"
-        || key.ends_with("_MNEMONIC")
-        || key == "SEED_PHRASE"
-        || key.ends_with("_SEED_PHRASE")
-        || key.contains("DEPLOYER")
-        || key.contains("SIGN_KEY")
-        || key.contains("SIGNING_KEY")
-        || key.contains("PEPPER")
-        || key.contains("MASTER_KEY")
-        || key.contains("ENCRYPTION_KEY")
-        || key.contains("JWT_SECRET")
-        || key.contains("SESSION_SECRET")
-        || key.contains("COOKIE_SECRET")
-        || key.contains("ADMIN_PASSWORD")
-        || key.contains("ROOT_PASSWORD")
-        || key == "SIGNER_KEY"
 }
 
 fn resolve_command_scope(root: &Path, target: &PolicyCommandTarget) -> (CommandScanScope, String) {

@@ -65,7 +65,9 @@ pub use reference_uri::{
     InvalidReferenceUri, InvalidSecretSource, LkReferenceUri, SecretSource, SecretVersion,
     source_precedence,
 };
-pub use secret_name::{InvalidSecretName, SecretName};
+pub use secret_name::{
+    InvalidSecretName, SecretName, is_high_risk_secret_name, is_sensitive_secret_name,
+};
 pub use time::{Duration, InvalidDuration, Timestamp};
 pub use update_manifest::{
     ReleaseKey, UpdateArtifact, UpdateChannel, UpdateManifestError, UpdateManifestFetchRequest,

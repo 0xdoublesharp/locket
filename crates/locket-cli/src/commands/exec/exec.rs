@@ -11,8 +11,8 @@ use serde_json::json;
 
 use super::run::{
     RuntimeExecutionRequest, child_output_redaction, child_redactor, execute_exec_child,
-    require_linked_secret_access, require_shared_vault_unlocked, require_vault_unlocked,
-    unique_secret_names,
+    public_variable_names, require_linked_secret_access, require_shared_vault_unlocked,
+    require_vault_unlocked, unique_secret_names,
 };
 use crate::commands::agent::ensure_agent_running_for_execution;
 use crate::commands::discovery::{SHARED_PROJECT_PREFIX, select_project, trusted_project_configs};
@@ -93,8 +93,9 @@ pub fn exec_command(
         documents.first().and_then(|document| document.output_redaction),
         false,
     )?;
-    let redactor =
-        redaction.map(|mode| child_redactor(mode, request.locket_env.into_iter().collect()));
+    let public_names = documents.iter().flat_map(public_variable_names).collect();
+    let redactor = redaction
+        .map(|mode| child_redactor(mode, request.locket_env.into_iter().collect(), &public_names));
     let status = execute_exec_child(
         context,
         &RuntimeExecutionRequest {

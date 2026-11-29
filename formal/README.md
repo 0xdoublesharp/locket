@@ -377,6 +377,16 @@ for the same rollback guarantee.
   [Streaming redactor](../crates/locket-exec/src/streaming_redactor.rs),
   [egress proxy](../crates/locket-exec/src/egress_proxy.rs), and
   [substitution](../crates/locket-exec/src/egress_proxy/substitution.rs)
+- **Which values child output matches is chosen before the redactor.** The
+  CLI drops trivial values (local hosts and URLs without userinfo, booleans,
+  integers up to six digits, environment names, log levels, and anything under
+  four characters) unless their name classifies as sensitive, and values that
+  `[variables.NAME]` declares public. URL userinfo and its password are always
+  added as patterns of their own. The streaming redactor receives only the
+  resulting pattern set, and the egress broker keeps matching its bound
+  secrets unfiltered, so the streaming and egress models are unchanged: their
+  guarantees cover the patterns they are given, not the dropped values.
+  [Redaction scope](../crates/locket-exec/src/redaction_scope.rs)
 - **HTTP output includes unscanned bytes.** Response status and framing bytes
   are generated locally, response header values are scanned independently, and
   CONNECT tunnels copy opaque bytes. Known-secret filtering over a response

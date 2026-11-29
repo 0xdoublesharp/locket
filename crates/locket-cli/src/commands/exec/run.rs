@@ -403,13 +403,30 @@ pub(super) fn child_output_redaction(
     }
 }
 
+/// Names `[variables.NAME]` classifies `public`: child output never
+/// redacts their values.
+pub(super) fn public_variable_names(document: &PolicyDocument) -> BTreeSet<String> {
+    document
+        .variables
+        .iter()
+        .filter(|(_, contract)| {
+            contract.classification == locket_core::VariableClassification::Public
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Redaction settings for a child's output. Trivial values of
+/// non-sensitive names and public variables are not matched; see
+/// [`locket_exec::redaction_candidates`].
 pub(super) fn child_redactor(
     mode: OutputRedaction,
     known_secrets: Vec<(String, Zeroizing<String>)>,
+    public_names: &BTreeSet<String>,
 ) -> StreamingRedactorConfig {
     let strict = mode == OutputRedaction::Always;
     StreamingRedactorConfig {
-        known_secrets,
+        known_secrets: locket_exec::redaction_candidates(known_secrets, public_names),
         include_encoded_variants: true,
         redact_generic_patterns: strict,
         min_secret_len: if strict { 1 } else { 8 },
@@ -427,6 +444,7 @@ impl RunProtection {
         args: &RunArgs,
         policy: &mut PreparedPolicyExecution,
         redaction: Option<OutputRedaction>,
+        public_names: &BTreeSet<String>,
     ) -> Result<Option<Self>, CliError> {
         let (Some(ProtectionInputs { injected_env_names, mut known_secrets }), Some(mode)) =
             (policy.protection_inputs.take(), redaction)
@@ -482,7 +500,7 @@ impl RunProtection {
             }
             Some(broker)
         };
-        Ok(Some(Self { redactor: child_redactor(mode, known_secrets), broker }))
+        Ok(Some(Self { redactor: child_redactor(mode, known_secrets, public_names), broker }))
     }
 }
 
@@ -798,7 +816,12 @@ fn run_policy_status(
             )
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
-    let protection = RunProtection::configure(run_args, &mut prepared_policy, redaction)?;
+    let protection = RunProtection::configure(
+        run_args,
+        &mut prepared_policy,
+        redaction,
+        &public_variable_names(&approved.source.document),
+    )?;
     let grant_request = RunPolicyGrantRequest {
         resolved,
         source: &approved.source,

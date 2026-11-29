@@ -89,12 +89,115 @@ const fn is_secret_name_rest(value: char) -> bool {
     matches!(value, 'A'..='Z' | '0'..='9' | '_')
 }
 
+/// Whether `name` names high-risk material: private keys, seed phrases,
+/// signing, master or encryption keys, and app-wide secrets such as JWT or
+/// session secrets. `policy detect --suggest-keys` marks these for caution.
+/// Names compare case-insensitively.
+#[must_use]
+pub fn is_high_risk_secret_name(name: &str) -> bool {
+    let key = name.to_ascii_uppercase();
+    key.contains("PRIVATE_KEY")
+        || key == "MNEMONIC"
+        || key.ends_with("_MNEMONIC")
+        || key == "SEED_PHRASE"
+        || key.ends_with("_SEED_PHRASE")
+        || key.contains("DEPLOYER")
+        || key.contains("SIGN_KEY")
+        || key.contains("SIGNING_KEY")
+        || key.contains("PEPPER")
+        || key.contains("MASTER_KEY")
+        || key.contains("ENCRYPTION_KEY")
+        || key.contains("JWT_SECRET")
+        || key.contains("SESSION_SECRET")
+        || key.contains("COOKIE_SECRET")
+        || key.contains("ADMIN_PASSWORD")
+        || key.contains("ROOT_PASSWORD")
+        || key == "SIGNER_KEY"
+}
+
+/// Name segments that mark a value as sensitive whatever it holds.
+const SENSITIVE_NAME_SEGMENTS: &[&str] = &[
+    "KEY",
+    "KEYS",
+    "APIKEY",
+    "SECRET",
+    "SECRETS",
+    "TOKEN",
+    "TOKENS",
+    "PASSWORD",
+    "PASSWD",
+    "PWD",
+    "PASS",
+    "PASSPHRASE",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "CREDS",
+    "AUTH",
+    "PRIVATE",
+    "SALT",
+    "PEPPER",
+    "DSN",
+    "COOKIE",
+    "CERT",
+    "SIGNATURE",
+];
+
+/// Whether `name` classifies as sensitive, so its value is treated as secret
+/// even when it looks trivial (`localhost`, `true`, a short number).
+///
+/// Every [`is_high_risk_secret_name`] name, `*_SECRET`, `*_KEY`, `*TOKEN*`,
+/// `*PASSWORD*`, `*PEPPER*`, and names with a segment such as `PASS`,
+/// `CREDENTIALS`, `AUTH`, `PRIVATE`, `SALT` or `DSN`. An empty name (a value
+/// with no environment name, such as an argv reference) is sensitive.
+/// Names compare case-insensitively.
+#[must_use]
+pub fn is_sensitive_secret_name(name: &str) -> bool {
+    let key = name.to_ascii_uppercase();
+    key.is_empty()
+        || is_high_risk_secret_name(&key)
+        || key.contains("SECRET")
+        || key.contains("TOKEN")
+        || key.contains("PASSWORD")
+        || key.contains("PASSPHRASE")
+        || key.ends_with("KEY")
+        || key.split(['_', '-', '.']).any(|segment| SENSITIVE_NAME_SEGMENTS.contains(&segment))
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
     use std::str::FromStr;
 
     use super::SecretName;
+
+    #[test]
+    fn sensitive_names_cover_generic_and_high_risk_patterns() {
+        use super::{is_high_risk_secret_name, is_sensitive_secret_name};
+        for name in [
+            "API_KEY",
+            "STRIPE_SECRET",
+            "GITHUB_TOKEN",
+            "ACCESSTOKEN",
+            "DB_PASSWORD",
+            "PASSWORD",
+            "AUTH_PEPPER",
+            "PRIVATE_KEY",
+            "DEPLOYER_PRIVATE_KEY",
+            "SMTP_PASS",
+            "AWS_CREDENTIALS",
+            "SENTRY_DSN",
+            "PASSWORD_SALT",
+            "openai_api_key",
+            "",
+        ] {
+            assert!(is_sensitive_secret_name(name), "{name}");
+        }
+        for name in ["HOST", "DATABASE_HOST", "PORT", "NODE_ENV", "LOG_LEVEL", "APP_URL", "DEBUG"] {
+            assert!(!is_sensitive_secret_name(name), "{name}");
+        }
+        assert!(is_high_risk_secret_name("JWT_SECRET"));
+        assert!(!is_high_risk_secret_name("API_KEY"), "detect's caution list stays narrow");
+    }
 
     #[test]
     fn accepts_portable_secret_names() {
