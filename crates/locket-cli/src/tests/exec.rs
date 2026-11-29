@@ -3428,7 +3428,9 @@ fn exec_redacts_captured_long_values_and_leaves_short_values_visible()
                 assert!(!stderr.contains(CANARY));
                 assert!(stderr.contains("[REDACTED:locket]"));
             }
-            assert_eq!(stdout.contains("PORT=3000"), mode != "strict", "{stdout}");
+            // A short integer of a non-sensitive name is trivial, so even
+            // strict redaction leaves it visible.
+            assert!(stdout.contains("PORT=3000"), "{mode}: {stdout}");
         }
         return Ok(());
     };
