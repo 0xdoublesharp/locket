@@ -82,28 +82,12 @@ So each side's phrase is uniformly random to the attacker at the moment it could
 
 ## Model findings (resolved in step 5)
 
-TLC found that step 5 conflicts with the rule requiring both explicit
-confirmations before any trust change. The joiner submits an honest request,
-the owner binds and reveals, and the joiner verifies and shows the same
-phrase. The owner types `y`, adds the device, and publishes while the joiner's
-answer is still pending. This trace needs neither an attacker nor a collision.
-The joiner can still reject at that point.
-
-Proposed change for review. Have each `y` record local approval only. Define how
-finalization obtains evidence of both human approvals bound to the project,
-invite, and full pairing transcript, and specify what happens when either
-side rejects or never receives the other's approval. At finalization, recheck
-the invite's status while adding the device and consuming the invite. Publish
-automatically after that commit, and let the joiner pin after it verifies
-finalization evidence. Because the rule also applies when phrases collide,
-the confirmation mechanism needs to establish that the two real humans
-approved. An attacker who controls a candidate key can sign confirmation
-messages under that key.
-
-The passing model assumes access to the actual human decisions and checks the
-gate under that assumption. How the two clients obtain that evidence remains
-an open design decision. The [local-confirmation canary](../../../formal/tla/TeamPairingLocalConfirmation.cfg)
-checks the triggers as written.
+TLC found that the original step 5 could change trust after only one approval.
+Both people display the same phrase on an honest request, then the owner types
+`y` and adds the device while the joiner's answer is still pending. The revised
+step makes both answers local and requires signed evidence before adding or
+pinning. The [local-confirmation canary](../../../formal/tla/TeamPairingLocalConfirmation.cfg)
+still reproduces the original defect.
 
 ## Open questions for review
 
@@ -113,7 +97,32 @@ checks the triggers as written.
 
 ## Model follow-up
 
-The passing model reads both humans' decisions directly. Before implementation, refine it so the owner learns the joiner's decision only from a `confirm`/`reject` message signed by the bound key and delivered through the attacker-controlled folder, and so the joiner learns finalization only from the owner-signed package.
+TLC explored 4,280 distinct states in the [revised model](../../../formal/tla/TeamPairing.tla)
+and passed all five safety invariants. The owner reads a signed decision from
+the folder and checks the bound key, project, invite, and transcript hash. Its
+own approval, the open invite check, and the signed confirmation gate the
+atomic add and use transition. Publication follows separately. The joiner can
+pin after local approval and receipt of a signed package for its key and invite.
+
+The honest run completed, and the no-commitment, multiple-request, and
+owner-approval-only canaries failed as expected. The
+[wrong-hash canary](../../../formal/tla/TeamPairingWrongConfirmationHash.cfg)
+also failed. After a lucky phrase collision, the owner approved the bound
+transcript but finalized using a confirmation signed by that key for a
+different transcript. The collision exception applies to the identity of the
+peer. Local approval and correctly scoped signed evidence are still required.
+A collision can let an attacker holding the bound key confirm even if the real
+joiner rejects.
+
+The expiry message can be wrong. In a TLC trace with no collision, both humans
+approve and the owner adds the device and consumes the invite. The deadline
+then passes before publication, so the joiner times out even though the owner
+finalized. Report that the joiner received no valid package before expiry.
+
+The model uses one project, invite, join attempt, attacker key, and shared
+deadline. It uses symbolic cryptography, assumes honest phrase comparison, and
+allows one lucky phrase collision. It leaves cross-invite replay, process
+recovery, and eventual delivery outside its scope.
 
 ## Review gate
 

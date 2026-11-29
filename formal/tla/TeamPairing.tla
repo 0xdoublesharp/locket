@@ -1,7 +1,8 @@
 ---- MODULE TeamPairing ----
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Absent, CommitToNa, FirstRequestOnly, RequireBothConfirmations
+CONSTANTS Absent, CommitToNa, FirstRequestOnly, RequireSignedConfirmation,
+          CheckConfirmationHash
 
 OwnerKey == "O"
 JoinerKey == "D"
@@ -14,26 +15,42 @@ AttackerSeeds == {"m1", "m2"}
 GroundNonce == "chosen preimage"
 Nonces == OwnerNonces \cup JoinerNonces \cup AttackerSeeds \cup {GroundNonce}
 Statuses == {"open", "expired", "revoked", "used", "rejected"}
+DecisionKinds == {"confirm", "reject"}
 
-\* One fixed project and invite ID. A key denotes its signing/sealing pair.
+\* An honest key denotes its signing/sealing pair. An authenticated term's
+\* signer field denotes the signing key, as checked by the receiver.
+Project == "project"
+Invite == "invite"
 Transcript(o, d, na, nb) == <<o, d, na, nb>>
 Transcripts == OwnerKeys \X DeviceKeys \X Nonces \X Nonces
+TranscriptHash(t) == <<"transcript hash", t>>
 Request(d, nb) == <<d, nb>>
 Commit(na) == <<"commit", na>>
 Code(key, commitment) == [key |-> key, commitment |-> commitment]
-Package(o, d) == <<o, d>>
+DecisionMessage(kind, d, hash) ==
+    [kind |-> kind, signer |-> d, project |-> Project, invite |-> Invite, hash |-> hash]
+DecisionMessages ==
+    [kind : DecisionKinds, signer : DeviceKeys, project : {Project}, invite : {Invite},
+     hash : {TranscriptHash(t) : t \in Transcripts}]
+Package(o, d) == [signer |-> o, recipient |-> d, project |-> Project, invite |-> Invite]
 Binding(t, status) == [transcript |-> t, priorStatus |-> status]
+Finalization(t, status, confirmation) ==
+    [transcript |-> t, priorStatus |-> status, confirmation |-> confirmation]
 
-VARIABLES owner, joiner, comparison
-vars == <<owner, joiner, comparison>>
+VARIABLES owner, joiner, comparison, deadlinePassed
+vars == <<owner, joiner, comparison, deadlinePassed>>
 
 Init ==
     /\ \E na \in OwnerNonces:
         owner = [na |-> na, status |-> "open", bound |-> Absent, bindings |-> {},
                  confirmed |-> Absent, addition |-> Absent, published |-> Absent]
     /\ joiner = [code |-> Absent, nb |-> Absent, shown |-> Absent,
-                  decision |-> "pending", pinned |-> Absent, accepted |-> Absent]
+                  decision |-> "pending", sent |-> Absent,
+                  pinned |-> Absent, accepted |-> Absent]
     /\ comparison = [lucky |-> Absent, luckyCount |-> 0, ground |-> Absent]
+    /\ deadlinePassed = FALSE
+
+OpenInvite == owner.status = "open" /\ ~deadlinePassed
 
 \* The attacker mediates all reads. Authenticated writes enter its knowledge
 \* immediately and remain replayable. Choosing another readable term replaces
@@ -59,6 +76,8 @@ ReadableRequests ==
 CanReadReveal(t) ==
     t \in OwnerReveals \/ (t[1] = AttackerKey /\ t[3] \in KnownNonces)
 
+CanReadDecision(m) == m = joiner.sent \/ m.signer = AttackerKey
+
 ReadablePackages ==
     {Package(AttackerKey, d) : d \in DeviceKeys} \cup ({owner.published} \ {Absent})
 
@@ -66,12 +85,13 @@ ReadablePackages ==
 \* invert a commitment or sign a new request or reveal with honest keys.
 JoinerRequest ==
     /\ joiner.code = Absent
+    /\ ~deadlinePassed
     /\ \E c \in ReadableCodes, nb \in JoinerNonces:
         joiner' = [joiner EXCEPT !.code = c, !.nb = nb]
-    /\ UNCHANGED <<owner, comparison>>
+    /\ UNCHANGED <<owner, comparison, deadlinePassed>>
 
 OwnerBindAndReveal ==
-    /\ owner.status = "open"
+    /\ OpenInvite
     /\ owner.confirmed = Absent
     /\ FirstRequestOnly => owner.bound = Absent
     /\ \E r \in ReadableRequests:
@@ -79,11 +99,12 @@ OwnerBindAndReveal ==
         IN /\ t # owner.bound
            /\ owner' = [owner EXCEPT !.bound = t,
                           !.bindings = @ \cup {Binding(t, owner.status)}]
-    /\ UNCHANGED <<joiner, comparison>>
+    /\ UNCHANGED <<joiner, comparison, deadlinePassed>>
 
 JoinerDisplay(t) ==
     /\ joiner.code # Absent
     /\ joiner.shown = Absent
+    /\ ~deadlinePassed
     /\ t = Transcript(joiner.code.key, JoinerKey, t[3], joiner.nb)
     /\ CommitToNa => Commit(t[3]) = joiner.code.commitment
     /\ joiner' = [joiner EXCEPT !.shown = t]
@@ -94,7 +115,7 @@ JoinerReadReveal ==
         LET t == Transcript(joiner.code.key, JoinerKey, na, joiner.nb)
         IN /\ CanReadReveal(t)
            /\ JoinerDisplay(t)
-    /\ UNCHANGED <<owner, comparison>>
+    /\ UNCHANGED <<owner, comparison, deadlinePassed>>
 
 \* Normal phrases are injective symbolic terms. A lucky event equates one
 \* pair of displays and is counted. The no-commit canary additionally models
@@ -111,7 +132,7 @@ Phrase(t) ==
 LuckyCollision ==
     /\ comparison.luckyCount = 0
     /\ comparison.ground = Absent
-    /\ owner.status = "open"
+    /\ OpenInvite
     /\ owner.bound # Absent
     /\ joiner.shown # Absent
     /\ owner.bound # joiner.shown
@@ -119,12 +140,12 @@ LuckyCollision ==
     /\ joiner.decision = "pending"
     /\ comparison' = [comparison EXCEPT !.luckyCount = @ + 1,
                        !.lucky = <<owner.bound, joiner.shown>>]
-    /\ UNCHANGED <<owner, joiner>>
+    /\ UNCHANGED <<owner, joiner, deadlinePassed>>
 
 ChooseRevealPreimage ==
     /\ ~CommitToNa
     /\ comparison.luckyCount = 0
-    /\ owner.status = "open"
+    /\ OpenInvite
     /\ owner.bound \in OwnerReveals
     /\ owner.bound[2] = AttackerKey
     /\ joiner.code # Absent
@@ -132,7 +153,7 @@ ChooseRevealPreimage ==
     /\ LET t == Transcript(AttackerKey, JoinerKey, GroundNonce, joiner.nb)
        IN /\ JoinerDisplay(t)
           /\ comparison' = [comparison EXCEPT !.ground = <<owner.bound, t>>]
-    /\ UNCHANGED owner
+    /\ UNCHANGED <<owner, deadlinePassed>>
 
 PhrasesMatch ==
     /\ owner.bound # Absent
@@ -140,120 +161,167 @@ PhrasesMatch ==
     /\ Phrase(owner.bound) = Phrase(joiner.shown)
 
 OwnerConfirm ==
-    /\ owner.status = "open"
+    /\ OpenInvite
     /\ owner.confirmed = Absent
     /\ PhrasesMatch
     /\ owner' = [owner EXCEPT !.confirmed = owner.bound]
-    /\ UNCHANGED <<joiner, comparison>>
+    /\ UNCHANGED <<joiner, comparison, deadlinePassed>>
+
+JoinerDecide(decision, kind) ==
+    /\ ~deadlinePassed
+    /\ joiner.shown # Absent
+    /\ joiner.decision = "pending"
+    /\ joiner' = [joiner EXCEPT !.decision = decision,
+                  !.sent = DecisionMessage(kind, JoinerKey, TranscriptHash(joiner.shown))]
+    /\ UNCHANGED <<owner, comparison, deadlinePassed>>
 
 JoinerConfirm ==
-    /\ joiner.decision = "pending"
     /\ PhrasesMatch
-    /\ joiner' = [joiner EXCEPT !.decision = "confirmed"]
-    /\ UNCHANGED <<owner, comparison>>
+    /\ JoinerDecide("confirmed", "confirm")
 
 CloseInvite(status) ==
-    /\ owner.status = "open"
+    /\ OpenInvite
     /\ owner' = [owner EXCEPT !.status = status]
-    /\ UNCHANGED <<joiner, comparison>>
+    /\ UNCHANGED <<joiner, comparison, deadlinePassed>>
 
 OwnerReject ==
     /\ owner.bound # Absent
     /\ owner.confirmed = Absent
     /\ CloseInvite("rejected")
 
-JoinerReject ==
-    /\ joiner.shown # Absent
-    /\ joiner.decision = "pending"
-    /\ joiner' = [joiner EXCEPT !.decision = "rejected"]
-    /\ UNCHANGED <<owner, comparison>>
+JoinerReject == JoinerDecide("rejected", "reject")
 
-BothConfirmed ==
-    /\ owner.confirmed # Absent
-    /\ joiner.decision = "confirmed"
-    /\ Phrase(owner.confirmed) = Phrase(joiner.shown)
+OwnerReadReject ==
+    /\ owner.bound # Absent
+    /\ CanReadDecision(DecisionMessage("reject", owner.bound[2], TranscriptHash(owner.bound)))
+    /\ CloseInvite("rejected")
 
-\* The modeled gate has access to both human decisions. Step 5 of the design
-\* specifies only local decisions; the local-confirmation canary removes it.
-OwnerAddAndPublish ==
-    /\ owner.status = "open"
-    /\ owner.confirmed # Absent
-    /\ RequireBothConfirmations => BothConfirmed
-    /\ owner' = [owner EXCEPT !.status = "used",
-                  !.addition = Binding(owner.confirmed, owner.status),
-                  !.published = Package(OwnerKey, owner.confirmed[2])]
+\* A shared deadline closes an open owner invite and stops a waiting joiner.
+\* A decision already written to the folder remains readable after expiry.
+Expire ==
+    /\ ~deadlinePassed
+    /\ deadlinePassed' = TRUE
+    /\ owner' = IF owner.status = "open" THEN [owner EXCEPT !.status = "expired"] ELSE owner
     /\ UNCHANGED <<joiner, comparison>>
 
+ReadableConfirmations(t) ==
+    IF ~RequireSignedConfirmation THEN {Absent}
+    ELSE LET transcripts == IF CheckConfirmationHash THEN {t} ELSE Transcripts
+             messages == {DecisionMessage("confirm", t[2], TranscriptHash(candidate)) :
+                          candidate \in transcripts}
+         IN {m \in messages : CanReadDecision(m)}
+
+\* The folder read and its rechecks are part of the finalization transaction.
+\* Publication follows the transaction and may be delayed independently.
+OwnerFinalize ==
+    /\ OpenInvite
+    /\ owner.confirmed # Absent
+    /\ owner.bound = owner.confirmed
+    /\ \E m \in ReadableConfirmations(owner.bound):
+        owner' = [owner EXCEPT !.status = "used",
+                  !.addition = Finalization(owner.bound, owner.status, m)]
+    /\ UNCHANGED <<joiner, comparison, deadlinePassed>>
+
+OwnerPublish ==
+    /\ owner.addition # Absent
+    /\ owner.published = Absent
+    /\ owner' = [owner EXCEPT !.published = Package(OwnerKey, owner.addition.transcript[2])]
+    /\ UNCHANGED <<joiner, comparison, deadlinePassed>>
+
 JoinerPin ==
+    /\ ~deadlinePassed
     /\ joiner.decision = "confirmed"
     /\ joiner.pinned = Absent
-    /\ RequireBothConfirmations => BothConfirmed
-    /\ joiner' = [joiner EXCEPT !.pinned = joiner.shown[1]]
-    /\ UNCHANGED <<owner, comparison>>
-
-JoinerAcceptPackage ==
-    /\ joiner.pinned # Absent
-    /\ joiner.accepted = Absent
-    /\ LET p == Package(joiner.pinned, JoinerKey)
+    /\ LET p == Package(joiner.shown[1], JoinerKey)
        IN /\ p \in ReadablePackages
-          /\ joiner' = [joiner EXCEPT !.accepted = p]
-    /\ UNCHANGED <<owner, comparison>>
+          /\ joiner' = [joiner EXCEPT !.pinned = p.signer, !.accepted = p]
+    /\ UNCHANGED <<owner, comparison, deadlinePassed>>
 
 Next ==
     \/ JoinerRequest \/ OwnerBindAndReveal \/ JoinerReadReveal
     \/ LuckyCollision \/ ChooseRevealPreimage
-    \/ OwnerConfirm \/ JoinerConfirm \/ OwnerReject \/ JoinerReject
-    \/ CloseInvite("expired") \/ CloseInvite("revoked")
-    \/ OwnerAddAndPublish \/ JoinerPin \/ JoinerAcceptPackage
+    \/ OwnerConfirm \/ JoinerConfirm \/ OwnerReject \/ JoinerReject \/ OwnerReadReject
+    \/ Expire \/ CloseInvite("revoked")
+    \/ OwnerFinalize \/ OwnerPublish \/ JoinerPin
 
 Spec == Init /\ [][Next]_vars
 
 TypeInvariant ==
+    /\ deadlinePassed \in BOOLEAN
     /\ owner.na \in OwnerNonces
     /\ owner.status \in Statuses
     /\ owner.bound \in {Absent} \cup Transcripts
     /\ owner.bindings \subseteq [transcript : Transcripts, priorStatus : Statuses]
     /\ owner.confirmed \in {Absent} \cup OwnerReveals
-    /\ owner.addition \in {Absent} \cup owner.bindings
+    /\ owner.addition \in {Absent} \cup
+        [transcript : OwnerReveals, priorStatus : Statuses,
+         confirmation : {Absent} \cup DecisionMessages]
     /\ owner.published \in {Absent} \cup {Package(OwnerKey, d) : d \in DeviceKeys}
     /\ joiner.code \in {Absent} \cup
         [key : OwnerKeys, commitment : {Absent} \cup {Commit(n) : n \in Nonces}]
     /\ joiner.nb \in {Absent} \cup JoinerNonces
     /\ joiner.shown \in {Absent} \cup Transcripts
     /\ joiner.decision \in {"pending", "confirmed", "rejected"}
+    /\ joiner.sent \in {Absent} \cup DecisionMessages
     /\ joiner.pinned \in {Absent} \cup OwnerKeys
     /\ joiner.accepted \in {Absent} \cup {Package(o, JoinerKey) : o \in OwnerKeys}
     /\ comparison.lucky \in {Absent} \cup (Transcripts \X Transcripts)
     /\ comparison.luckyCount = IF comparison.lucky = Absent THEN 0 ELSE 1
     /\ comparison.ground \in {Absent} \cup (Transcripts \X Transcripts)
 
-LuckyForConfirmedPair ==
+LuckyFor(t) ==
     /\ comparison.luckyCount = 1
-    /\ comparison.lucky = <<owner.confirmed, joiner.shown>>
+    /\ comparison.lucky = <<t, joiner.shown>>
+
+JoinerApprovedTranscript(t) ==
+    /\ joiner.decision = "confirmed"
+    /\ t = joiner.shown
+    /\ t[2] = JoinerKey
 
 AddedDeviceConfirmed ==
     owner.addition # Absent =>
-        LuckyForConfirmedPair \/
-        (/\ joiner.decision = "confirmed"
-         /\ owner.addition.transcript = joiner.shown
-         /\ owner.addition.transcript[2] = JoinerKey)
+        LuckyFor(owner.addition.transcript) \/ JoinerApprovedTranscript(owner.addition.transcript)
 
 PinnedOwnerConfirmed ==
     joiner.pinned # Absent =>
-        LuckyForConfirmedPair \/
+        LuckyFor(owner.bound) \/
         (/\ joiner.pinned = OwnerKey
          /\ owner.confirmed = joiner.shown)
 
 SingleDeviceBinding ==
     Cardinality({t[2] : t \in OwnerReveals}) <= 1
 
-NoTrustBeforeBothConfirmations ==
-    (owner.addition # Absent \/ owner.published # Absent \/ joiner.pinned # Absent)
-        => BothConfirmed
+\* A phrase collision can defeat peer authentication, but it never substitutes
+\* for the local approval or the correctly scoped signed evidence.
+TrustRequiresApprovalEvidence ==
+    /\ owner.addition # Absent =>
+        LET t == owner.addition.transcript
+            m == DecisionMessage("confirm", t[2], TranscriptHash(t))
+        IN /\ owner.confirmed = t
+           /\ owner.addition.confirmation = m
+           /\ CanReadDecision(m)
+           /\ \/ JoinerApprovedTranscript(t)
+              \/ LuckyFor(t)
+    /\ owner.published # Absent =>
+        /\ owner.addition # Absent
+        /\ owner.published = Package(OwnerKey, owner.addition.transcript[2])
+    /\ joiner.pinned # Absent =>
+        /\ joiner.decision = "confirmed"
+        /\ joiner.pinned = joiner.shown[1]
+        /\ joiner.accepted = Package(joiner.pinned, JoinerKey)
+        /\ joiner.accepted \in ReadablePackages
+        /\ \/ LuckyFor(owner.bound)
+           \/ /\ joiner.pinned = OwnerKey
+              /\ owner.addition # Absent
+              /\ owner.addition.transcript = joiner.shown
+              /\ joiner.accepted = owner.published
 
 InviteActiveAtMutation ==
     /\ \A b \in owner.bindings: b.priorStatus = "open"
-    /\ owner.addition # Absent => owner.addition.priorStatus = "open"
+    /\ owner.addition # Absent =>
+        /\ owner.addition.priorStatus = "open"
+        /\ owner.addition.transcript = owner.bound
+        /\ owner.status = "used"
 
 \* Expected violation witnesses the genuine package being read after pairing.
 NoHonestCompletion ==
