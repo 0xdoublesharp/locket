@@ -508,6 +508,7 @@ mod leak_canary;
 mod list_profile;
 mod mutation_expired_versions;
 mod parity_against;
+mod parity_project_files;
 mod parsers;
 mod passphrase_recovery_hooks;
 mod policy_digest_reapproval;

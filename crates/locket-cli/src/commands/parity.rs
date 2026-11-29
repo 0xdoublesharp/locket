@@ -1,8 +1,11 @@
 //! Compare profiles and report plaintext drift using key names and timestamps.
-//! With `--against <FILE>`, compare a dotenv file's values with one profile.
+//! With `--against <FILE>`, compare a dotenv file's values with one profile;
+//! with `--project-files`, compare every live env file of the project.
 
 #[path = "parity_against.rs"]
 mod against;
+#[path = "parity_project_files.rs"]
+mod project_files;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -20,6 +23,7 @@ use crate::commands::discovery::{
 use crate::{CliError, RuntimeContext, now_unix_nanos, profile_not_found_error, require_project};
 
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("value_source").args(["against", "project_files"])))]
 pub struct ParityArgs {
     /// Project id, name, or trusted root.
     #[arg(long)]
@@ -33,8 +37,15 @@ pub struct ParityArgs {
     /// when a value differs, is missing, or has expired.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["check_plaintext", "max_age_days"])]
     against: Option<PathBuf>,
-    /// With --against, treat expansion expressions as literal data.
-    #[arg(long, requires = "against")]
+    /// Compare every live env file of the project (found as `status --fleet`
+    /// finds them) with the value `locket run` would serve for each file's
+    /// target profile. Prints key names only. Exits 1 when a value differs,
+    /// is missing, or has expired; 2 when the only finding is vault names no
+    /// live file defines (`vault_only`); 0 otherwise.
+    #[arg(long, conflicts_with_all = ["check_plaintext", "max_age_days", "profile"])]
+    project_files: bool,
+    /// With --against or --project-files, treat expansion expressions as literal data.
+    #[arg(long, requires = "value_source")]
     literal: bool,
     /// Inspect the trusted workspace root for lingering dotenv files.
     #[arg(long)]
@@ -54,6 +65,9 @@ pub fn parity_command(
 ) -> Result<u8, CliError> {
     if let Some(file) = &args.against {
         return against::against_command(context, output, args, file);
+    }
+    if args.project_files {
+        return project_files::project_files_command(context, output, args);
     }
     let result = parity_report(context, args);
     if args.json {

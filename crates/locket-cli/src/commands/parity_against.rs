@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// What a refused comparison names in the agent restart hint.
-const PARITY_ACTION: &str = "compare an env file";
+pub(super) const PARITY_ACTION: &str = "compare an env file";
 const MAX_ENV_BYTES: usize = 1024 * 1024;
 
 /// Runs the comparison and writes its report. Exits `1` when any name in the
@@ -71,9 +71,9 @@ pub(super) fn against_command(
     Ok(code)
 }
 
-struct Target {
-    project_id: String,
-    root: Option<PathBuf>,
+pub(super) struct Target {
+    pub(super) project_id: String,
+    pub(super) root: Option<PathBuf>,
     default_profile: String,
 }
 
@@ -154,7 +154,7 @@ fn against_report(
     }))
 }
 
-fn resolve_target(
+pub(super) fn resolve_target(
     context: &RuntimeContext,
     store: &Store,
     selector: Option<&str>,
@@ -223,7 +223,10 @@ fn resolve_profile(
 
 /// Reads and parses the file as import does. Rejects syntax errors before any
 /// grant or key is requested.
-fn read_entries(path: &Path, literal: bool) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
+pub(super) fn read_entries(
+    path: &Path,
+    literal: bool,
+) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
     let (parent, name) = input_parent(path)?;
     let mut file = open_scoped_file(&parent.canonicalize()?.join(name))?;
     if !file.metadata()?.is_file() {
@@ -254,25 +257,22 @@ fn read_entries(path: &Path, literal: bool) -> Result<Vec<(String, Zeroizing<Str
 }
 
 #[derive(Default)]
-struct Buckets {
-    matching: Vec<String>,
-    differs: Vec<String>,
-    missing: Vec<String>,
-    expired: Vec<String>,
+pub(super) struct Buckets {
+    pub(super) matching: Vec<String>,
+    pub(super) differs: Vec<String>,
+    pub(super) missing: Vec<String>,
+    pub(super) expired: Vec<String>,
 }
 
-/// Compares inside the agent, which reads keys only from its unlock cache.
-fn compare_in_agent(
-    context: &RuntimeContext,
-    target: &Target,
+/// The grant one agent comparison of `profile` takes. A batch requests
+/// exactly this payload, so each comparison finds its grant in the pool.
+pub(super) fn parity_grant_payload(
+    project_id: &str,
     profile: &ProfileRecord,
-    project_root: PathBuf,
-    path: &Path,
-    literal: bool,
-) -> Result<Buckets, CliError> {
+) -> Result<locket_agent::RequestGrantPayload, CliError> {
     let binding = locket_platform::current_process_binding()?;
-    let grant_payload = locket_agent::RequestGrantPayload {
-        project_id: target.project_id.clone(),
+    Ok(locket_agent::RequestGrantPayload {
+        project_id: project_id.to_owned(),
         profile_id: profile.id.clone(),
         policy_name: None,
         action: locket_agent::GrantAction::ImportDotenv,
@@ -280,7 +280,19 @@ fn compare_in_agent(
         confirm_dangerous: true,
         ttl_seconds: 60,
         binding: locket_agent::GrantBinding::new(binding.pid, binding.process_start_time),
-    };
+    })
+}
+
+/// Compares inside the agent, which reads keys only from its unlock cache.
+pub(super) fn compare_in_agent(
+    context: &RuntimeContext,
+    target: &Target,
+    profile: &ProfileRecord,
+    project_root: PathBuf,
+    path: &Path,
+    literal: bool,
+) -> Result<Buckets, CliError> {
+    let grant_payload = parity_grant_payload(&target.project_id, profile)?;
     let grant_id = if let Some(grant_id) =
         crate::commands::grant_batch::take_preissued(context, &grant_payload)
     {
@@ -333,7 +345,7 @@ fn compare_in_agent(
 }
 
 /// Compares in this process with the vault key, which costs the normal unlock.
-fn compare_locally(
+pub(super) fn compare_locally(
     context: &RuntimeContext,
     store: &Store,
     profile: &ProfileRecord,
@@ -396,7 +408,7 @@ fn unlock_required(error: CliError) -> CliError {
     }
 }
 
-fn unlock_required_error() -> CliError {
+pub(super) fn unlock_required_error() -> CliError {
     typed_cli_error(
         LocketError::UnlockRequired,
         "unlock the project vault with `locket unlock` before comparing values with the vault",

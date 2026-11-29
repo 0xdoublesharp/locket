@@ -557,6 +557,21 @@ pub fn fleet_env_file(
     Ok(row.env_files_on_disk.into_iter().find(|file| file.rel_path == rel_path))
 }
 
+/// The project's fleet row as `status --fleet` sees it now: its trusted
+/// root and live env files with their target profiles. `None` when the
+/// project is not registered.
+///
+/// # Errors
+///
+/// Fails when the store cannot be read.
+pub fn fleet_project_row(
+    store: &locket_store::Store,
+    project_id: &str,
+) -> Result<Option<FleetProjectRow>, CliError> {
+    let Some(project) = store.get_project(project_id)? else { return Ok(None) };
+    inspect_fleet_project(store, &project).map(Some)
+}
+
 fn inspect_fleet_project(
     store: &locket_store::Store,
     project: &locket_store::ProjectRecord,
