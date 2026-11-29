@@ -51,7 +51,7 @@ describe('dotenvMigrationPrompt', () => {
     expect(steps[2]).toContain('locket policy add');
     expect(steps[2]).toContain('wait for my approval');
     expect(steps[3]).toContain('locket run <policy>');
-    expect(steps[3]).toContain('locket exec');
+    expect(steps[3]).toContain('locket run --secret <KEY> -- <COMMAND>');
     expect(steps[4]).toContain('archive_consumer_warnings');
   });
 

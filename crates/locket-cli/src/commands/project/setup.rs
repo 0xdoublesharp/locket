@@ -71,7 +71,7 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
         } else if policy_document.commands.is_empty() {
             detect_development_argv(&resolved.root).ok().flatten().map_or_else(
                 || "locket policy add dev -- <command>".to_owned(),
-                |argv| format!("locket run -- {}", argv.join(" ")),
+                |argv| format!("locket policy add dev -- {}", argv.join(" ")),
             )
         } else {
             let policy = policy_document

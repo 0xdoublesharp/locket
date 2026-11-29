@@ -2155,7 +2155,7 @@ fn policy_doctor_marks_differing_vs_matching_nested_project_overlap_values()
 }
 
 #[test]
-fn policy_allow_extra_args_supports_named_and_argv_prefix_and_enforces_secret_acls()
+fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let root = directory.path();
@@ -2216,22 +2216,6 @@ fn policy_allow_extra_args_supports_named_and_argv_prefix_and_enforces_secret_ac
             "hh",
             "--",
             "scripts/deploy.ts",
-            "--network",
-            "sepolia",
-        ])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    // Explicit argv matching the prefix policy without re-approval.
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "run",
-            "--",
-            "/bin/echo",
-            "run",
-            "scripts/verify.ts",
             "--network",
             "sepolia",
         ])?,
@@ -2472,8 +2456,7 @@ fn preferred_unlock_selector_uses_unique_name_and_falls_back_on_ambiguity()
 }
 
 #[test]
-fn policy_allow_extra_args_blocks_lk_reference_and_picks_longest_prefix()
--> Result<(), Box<dyn std::error::Error>> {
+fn policy_allow_extra_args_blocks_lk_reference() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let root = directory.path();
     let context = test_context(&directory);
@@ -2538,9 +2521,9 @@ fn policy_allow_extra_args_blocks_lk_reference_and_picks_longest_prefix()
     };
     assert!(lk_err.to_string().contains("--allow-insecure-argv"), "{lk_err}");
 
-    // Explicit argv matching both prefixes resolves to the longer prefix policy (`longer`).
+    // The named policy still accepts additional arguments after `--`.
     run_with_context(
-        Cli::try_parse_from(["locket", "run", "--", "/bin/echo", "subcmd", "arg1"])?,
+        Cli::try_parse_from(["locket", "run", "longer", "--", "arg1"])?,
         &context,
         &mut Vec::new(),
     )?;

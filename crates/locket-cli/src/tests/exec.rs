@@ -3,6 +3,55 @@
 use super::*;
 
 #[test]
+fn run_adhoc_dispatch_matches_hidden_exec() -> Result<(), Box<dyn std::error::Error>> {
+    for flags in [
+        &["--secret", "KEY", "--secret", "SECOND"][..],
+        &[
+            "--project",
+            "app",
+            "--profile",
+            "prod",
+            "--use-dangerous",
+            "--all",
+            "--force",
+            "--redact-output",
+        ],
+        &["--no-redact-output", "--secret", "KEY"],
+        &[],
+    ] {
+        let parse = |command| {
+            Cli::try_parse_from(
+                ["locket", command].into_iter().chain(flags.iter().copied()).chain([
+                    "--",
+                    "program",
+                    "--child-flag",
+                ]),
+            )
+        };
+        let exec = parse("exec")?.command.ok_or("missing exec command")?.into_dispatch();
+        let run = parse("run")?.command.ok_or("missing run command")?.into_dispatch();
+        assert_eq!(format!("{run:?}"), format!("{exec:?}"));
+    }
+    for flags in [
+        &["--egress-host", "KEY=example.com"][..],
+        &["--verify-for", "2s"],
+        &["--allow-insecure-argv"],
+        &["--report-keychain"],
+    ] {
+        let result = Cli::try_parse_from(
+            ["locket", "run"]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(["--secret", "KEY", "--", "program"]),
+        );
+        assert!(result.is_err(), "ad-hoc runs must reject policy-only flags: {flags:?}");
+    }
+    let parsed = Cli::try_parse_from(["locket", "run", "dev"])?;
+    assert!(matches!(parsed.command, Some(crate::Command::Run(args)) if args.policy == "dev"));
+    Ok(())
+}
+
+#[test]
 fn exec_enforces_secret_acl_before_spawning() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let context = test_context(&directory);
@@ -50,7 +99,7 @@ fn exec_all_force_injects_active_profile_secrets_and_writes_audit()
     run_with_context(
         Cli::try_parse_from([
             "locket",
-            "exec",
+            "run",
             "--all",
             "--force",
             "--",
@@ -1716,10 +1765,8 @@ allow_commands = ["check"]
     let store = crate::open_store(&context)?;
     let assert_unapproved = |case: &str| -> Result<(), Box<dyn std::error::Error>> {
         let marker = if case == "argv" { "ran-changed" } else { "ran-approved" };
-        let script = format!("test -n \"$API_KEY\" && touch {marker}");
-        let invocations: [&[&str]; 4] = [
+        let invocations: [&[&str]; 3] = [
             &["locket", "run", "check"],
-            &["locket", "run", "--", "/bin/sh", "-c", &script],
             &["locket", "env", "docker", "--policy", "check", "--", "docker", "run", "fixture"],
             &["locket", "compose", "run", "--policy", "check", "--", "docker", "compose", "up"],
         ];
@@ -3142,56 +3189,7 @@ fn docker_helpers_ignore_stripped_routing_environment_and_preserve_pass_through(
 }
 
 #[test]
-fn generic_run_reuses_saved_exact_argv_and_policy_authorization()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--no-device", "--no-passkey"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    crate::set_secret_value(
-        &context,
-        &test_secret_write_args("API_KEY"),
-        "fixture-value",
-        "manual",
-        1000,
-    )?;
-    let config = directory.path().join("locket.toml");
-    let mut text = std::fs::read_to_string(&config)?;
-    text.push_str("\n[commands.dev]\nargv = [\"");
-    text.push_str(test_shell());
-    text.push_str("\", \"-c\", \"test \\\"$API_KEY\\\" = fixture-value\"]\nrequired_secrets = [\"API_KEY\"]\n");
-    std::fs::write(&config, text)?;
-    approve_test_policy(&context, "dev")?;
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "run",
-            "--",
-            test_shell(),
-            "-c",
-            "test \"$API_KEY\" = fixture-value",
-        ])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    let store = crate::open_store(&context)?;
-    let resolved = crate::require_project(&context)?;
-    let sessions = store.list_incomplete_runtime_sessions(resolved.config.project_id.as_str())?;
-    assert_eq!(sessions, [] as [locket_store::RuntimeSessionRecord; 0]);
-    let policy: String = store.connection().query_row(
-        "SELECT policy_name FROM runtime_sessions ORDER BY started_at DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(policy, "dev");
-    Ok(())
-}
-
-#[test]
-fn generic_run_new_argv_requires_approval_and_persists_only_chosen_profile_names()
+fn setup_command_argv_requires_approval_and_persists_only_chosen_profile_names()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
@@ -3211,10 +3209,12 @@ fn generic_run_new_argv_requires_approval_and_persists_only_chosen_profile_names
         1000,
     )?;
     let before = std::fs::read_to_string(directory.path().join("locket.toml"))?;
-    let error = run_with_context(
-        Cli::try_parse_from(["locket", "run", "--", test_true()])?,
+    let resolved = crate::require_project(&context)?;
+    let error = crate::commands::exec::run::approve_project_command(
         &context,
         &mut Vec::new(),
+        &resolved,
+        vec![test_true().to_owned()],
     )
     .err()
     .ok_or("new command must be approved")?;
@@ -3223,12 +3223,13 @@ fn generic_run_new_argv_requires_approval_and_persists_only_chosen_profile_names
     let approved =
         test_context_with_key_store_and_confirmation(&directory, key_store, "approve dev");
     let mut output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "run", "--", test_true()])?,
+    crate::commands::exec::run::approve_project_command(
         &approved,
         &mut output,
+        &resolved,
+        vec![test_true().to_owned()],
     )?;
-    let resolved = crate::require_project(&approved)?;
+    run_with_context(Cli::try_parse_from(["locket", "run", "dev"])?, &approved, &mut output)?;
     let document = crate::read_policy_document(&directory.path().join("locket.toml"))?;
     assert_eq!(
         document.commands["dev"]
