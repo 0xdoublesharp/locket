@@ -698,14 +698,14 @@ fn inspect_fleet_project(
 /// readiness may count (given a current `policy_digest`). Delayed rows never
 /// count, and an uptime success (`ended_by` `interrupt` or `deadline`) counts
 /// only when the agent observed the child itself.
-pub(crate) const VERIFIED_RUN_ROW: &str = "(action = 'RUN_POLICY' AND status = 'SUCCESS' \
+pub const VERIFIED_RUN_ROW: &str = "(action = 'RUN_POLICY' AND status = 'SUCCESS' \
      AND COALESCE(json_extract(metadata_json, '$.delayed'), 0) = 0 \
      AND (COALESCE(json_extract(metadata_json, '$.ended_by'), 'exit') \
           NOT IN ('interrupt', 'deadline') \
           OR COALESCE(json_extract(metadata_json, '$.observed_by_agent'), 0) = 1))";
 
 /// Whether the `RUN_POLICY` row of `run_id` counts toward readiness.
-pub(crate) fn run_counts_toward_readiness(
+pub fn run_counts_toward_readiness(
     store: &locket_store::Store,
     project_id: &str,
     run_id: &str,
@@ -1569,7 +1569,7 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
 
 /// `locket policy refresh --all --project …` for every row with pending
 /// policies (`next_refresh`), or `None` when no row has any.
-pub(crate) fn refresh_command(rows: &[FleetProjectRow]) -> Option<String> {
+pub fn refresh_command(rows: &[FleetProjectRow]) -> Option<String> {
     let projects: Vec<String> = rows
         .iter()
         .filter(|row| !row.pending_policies.is_empty())

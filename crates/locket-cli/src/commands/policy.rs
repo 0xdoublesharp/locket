@@ -699,34 +699,33 @@ enum RefreshScope<'a> {
     Fleet,
 }
 
-/// The projects with pending policies, the pending count, and in fleet mode
-/// the projects left out with the reason (no trusted root, invalid
-/// `locket.toml`).
-fn collect_pending_refresh_projects(
+/// The trusted projects `scope` selects. In fleet mode a project whose root
+/// cannot be trusted is added to `skipped` with the reason instead.
+fn refresh_targets(
     context: &RuntimeContext,
+    store: &Store,
     scope: RefreshScope<'_>,
-) -> Result<(Vec<PendingRefreshProject>, usize, Vec<(String, String)>), CliError> {
-    let store = open_store(context)?;
+    skipped: &mut Vec<(String, String)>,
+) -> Result<Vec<ResolvedProject>, CliError> {
     let mut targets = Vec::new();
     let mut seen_project_ids = BTreeSet::new();
-    let mut skipped = Vec::new();
 
     match scope {
         RefreshScope::Current => {
             let resolved = require_project(context)?;
-            crate::ensure_trusted_project_root(&store, &resolved)?;
+            crate::ensure_trusted_project_root(store, &resolved)?;
             seen_project_ids.insert(resolved.config.project_id.as_str().to_owned());
             targets.push(resolved);
         }
         RefreshScope::Selected(selectors) => {
             for selector in selectors {
                 let project =
-                    crate::commands::discovery::select_project(&store, &context.cwd, selector)?;
+                    crate::commands::discovery::select_project(store, &context.cwd, selector)?;
                 if !seen_project_ids.insert(project.id.clone()) {
                     continue;
                 }
                 let resolved =
-                    crate::commands::discovery::trusted_project_config(&store, &project.id)?
+                    crate::commands::discovery::trusted_project_config(store, &project.id)?
                         .ok_or_else(|| {
                             typed_cli_error(
                                 LocketError::ProjectRootUntrusted,
@@ -736,7 +735,7 @@ fn collect_pending_refresh_projects(
                                 ),
                             )
                         })?;
-                crate::ensure_trusted_project_root(&store, &resolved)?;
+                crate::ensure_trusted_project_root(store, &resolved)?;
                 targets.push(resolved);
             }
         }
@@ -746,23 +745,45 @@ fn collect_pending_refresh_projects(
                     continue;
                 }
                 let trusted =
-                    crate::commands::discovery::trusted_project_config(&store, &project.id)
+                    crate::commands::discovery::trusted_project_config(store, &project.id)
                         .and_then(|resolved| {
                             resolved
                                 .map(|resolved| {
-                                    crate::ensure_trusted_project_root(&store, &resolved)
+                                    crate::ensure_trusted_project_root(store, &resolved)
                                         .map(|()| resolved)
                                 })
                                 .transpose()
                         });
                 match trusted {
                     Ok(Some(resolved)) => targets.push(resolved),
-                    Ok(None) => {}
+                    Ok(None) => skipped
+                        .push((project.name, "no trusted root containing locket.toml".to_owned())),
                     Err(error) => skipped.push((project.name, error.to_string())),
                 }
             }
         }
     }
+    Ok(targets)
+}
+
+/// What `policy refresh --all` found to review.
+struct PendingRefreshScan {
+    projects: Vec<PendingRefreshProject>,
+    /// Pending policies across `projects`.
+    total: usize,
+    /// In fleet mode, projects left out with the reason (no trusted root,
+    /// invalid `locket.toml`).
+    skipped: Vec<(String, String)>,
+}
+
+/// The projects with pending policies in `scope`.
+fn collect_pending_refresh_projects(
+    context: &RuntimeContext,
+    scope: RefreshScope<'_>,
+) -> Result<PendingRefreshScan, CliError> {
+    let store = open_store(context)?;
+    let mut skipped = Vec::new();
+    let targets = refresh_targets(context, &store, scope, &mut skipped)?;
     let fleet = matches!(scope, RefreshScope::Fleet);
 
     let mut pending_projects = Vec::new();
@@ -813,7 +834,7 @@ fn collect_pending_refresh_projects(
             });
         }
     }
-    Ok((pending_projects, total_pending, skipped))
+    Ok(PendingRefreshScan { projects: pending_projects, total: total_pending, skipped })
 }
 
 fn refresh_all(
@@ -824,7 +845,7 @@ fn refresh_all(
     if !allows_immediate_policy_approval(context) {
         return Err(tty_required_error("policy refresh --all requires interactive confirmation"));
     }
-    let (pending_projects, total_pending, skipped) =
+    let PendingRefreshScan { projects: pending_projects, total: total_pending, skipped } =
         collect_pending_refresh_projects(context, scope)?;
     for (project, reason) in &skipped {
         writeln!(output, "skipped: {project} ({reason})")?;

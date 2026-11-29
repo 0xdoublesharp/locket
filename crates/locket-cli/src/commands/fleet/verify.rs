@@ -333,21 +333,7 @@ pub fn fleet_verify(
             )?;
         }
         if plan.states.get("staged").is_none_or(|staged| *staged == 0) {
-            // Nothing can run: say why, and never point at archiving alone.
-            let others: Vec<String> = STATE_LABELS
-                .iter()
-                .filter_map(|(state, label)| {
-                    plan.states.get(state).map(|count| format!("{count} {label}"))
-                })
-                .collect();
-            if others.is_empty() {
-                writeln!(output, "fleet_verify: 0 staged: no registered projects")?;
-            } else {
-                writeln!(output, "fleet_verify: 0 staged: {}", others.join(", "))?;
-            }
-            for command in &plan.next {
-                writeln!(output, "next: {command}")?;
-            }
+            write_nothing_staged(output, &plan)?;
         } else {
             writeln!(output, "fleet_verify: {}", plural(plan.runs.len(), "run", "runs"))?;
         }
@@ -428,6 +414,23 @@ pub fn fleet_verify(
         writeln!(output, "next: locket status --fleet, then locket archive --fleet")?;
     }
     Ok(outcome)
+}
+
+/// Says why nothing can run, and what to run instead; never archiving alone.
+fn write_nothing_staged(output: &mut impl Write, plan: &VerifyPlan) -> Result<(), CliError> {
+    let others: Vec<String> = STATE_LABELS
+        .iter()
+        .filter_map(|(state, label)| plan.states.get(state).map(|count| format!("{count} {label}")))
+        .collect();
+    if others.is_empty() {
+        writeln!(output, "fleet_verify: 0 staged: no registered projects")?;
+    } else {
+        writeln!(output, "fleet_verify: 0 staged: {}", others.join(", "))?;
+    }
+    for command in &plan.next {
+        writeln!(output, "next: {command}")?;
+    }
+    Ok(())
 }
 
 /// Requests the reference grant of every run that will take values from the

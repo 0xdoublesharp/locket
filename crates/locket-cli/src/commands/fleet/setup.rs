@@ -203,18 +203,29 @@ fn default_profile(source: &toml::Value) -> Option<String> {
     source.get("default_profile").and_then(toml::Value::as_str).map(str::to_owned)
 }
 
+/// The pending policies of a `pending_approval` project, with its
+/// `default_profile` and trusted root.
+struct ClassifiedPending {
+    pending: PendingPolicies,
+    default_profile: Option<String>,
+    root: String,
+}
+
 /// The pending policies of a `pending_approval` project, or why they cannot
 /// be approved here.
 fn classify_pending(
     context: &RuntimeContext,
     root: &Path,
-) -> Result<Result<(PendingPolicies, Option<String>, String), String>, CliError> {
+) -> Result<Result<ClassifiedPending, String>, CliError> {
     let resolved = crate::require_project(&super::project_context(context, root))?;
     let store = crate::open_store(context)?;
     crate::ensure_trusted_project_root(&store, &resolved)?;
     let source = read_locket_toml(&resolved.root.join(LOCKET_TOML))?;
-    Ok(pending_policies(&store, &resolved, &source)?
-        .map(|pending| (pending, default_profile(&source), resolved.root.display().to_string())))
+    Ok(pending_policies(&store, &resolved, &source)?.map(|pending| ClassifiedPending {
+        pending,
+        default_profile: default_profile(&source),
+        root: resolved.root.display().to_string(),
+    }))
 }
 
 /// How `policy setup --fleet` ended.
@@ -261,7 +272,7 @@ pub fn plan_policy_setup(
         };
         if row.state == "pending_approval" {
             match classify_pending(context, &root) {
-                Ok(Ok((pending, default_profile, root))) => {
+                Ok(Ok(ClassifiedPending { pending, default_profile, root })) => {
                     if !pending.stale.is_empty() {
                         plan.reapprovals.push(ReapprovalProposal {
                             project: row.name.clone(),
@@ -403,7 +414,7 @@ struct StagedPending {
 }
 
 impl StagedPending {
-    fn policy_count(&self) -> usize {
+    const fn policy_count(&self) -> usize {
         self.pending.stale.len() + self.pending.never_approved.len()
     }
 }
@@ -656,21 +667,25 @@ fn stage_pending(
     let mut by_project: BTreeMap<&str, (&str, &str, Option<&String>, PendingPolicies)> =
         BTreeMap::new();
     for proposal in &plan.reapprovals {
-        let entry = by_project.entry(proposal.project_id.as_str()).or_insert((
-            proposal.project.as_str(),
-            proposal.root.as_str(),
-            proposal.default_profile.as_ref(),
-            PendingPolicies::default(),
-        ));
+        let entry = by_project.entry(proposal.project_id.as_str()).or_insert_with(|| {
+            (
+                proposal.project.as_str(),
+                proposal.root.as_str(),
+                proposal.default_profile.as_ref(),
+                PendingPolicies::default(),
+            )
+        });
         entry.3.stale.clone_from(&proposal.policies);
     }
     for proposal in &plan.never_approved {
-        let entry = by_project.entry(proposal.project_id.as_str()).or_insert((
-            proposal.project.as_str(),
-            proposal.root.as_str(),
-            proposal.default_profile.as_ref(),
-            PendingPolicies::default(),
-        ));
+        let entry = by_project.entry(proposal.project_id.as_str()).or_insert_with(|| {
+            (
+                proposal.project.as_str(),
+                proposal.root.as_str(),
+                proposal.default_profile.as_ref(),
+                PendingPolicies::default(),
+            )
+        });
         entry.3.never_approved.clone_from(&proposal.policies);
     }
     if by_project.is_empty() {
