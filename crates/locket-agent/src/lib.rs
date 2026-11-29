@@ -143,7 +143,9 @@ pub use mutations::{
 pub mod team_sync;
 
 pub use handlers::team_sync::{
-    TeamSyncConfigureRequest, TeamSyncRequest, TeamSyncTestRemoteRequest, spawn_team_sync_poll,
+    CancelJoinAction, CancelJoinInvite, CanceledJoinInvite, CreateJoinInvite, CreatedJoinInvite,
+    JoinInviteDelivery, JoinInviteList, JoinInviteProject, TeamSyncConfigureRequest,
+    TeamSyncRequest, TeamSyncTestRemoteRequest, spawn_team_sync_poll,
 };
 
 #[cfg(test)]

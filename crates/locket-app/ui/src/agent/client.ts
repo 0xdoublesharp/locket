@@ -645,3 +645,31 @@ export async function desktopTeamSyncPreserveOverride(
 ): Promise<AgentResult<import('./types').TeamSyncStatus>> {
   return callTyped('desktop_team_sync_preserve_override', { request });
 }
+
+export function desktopTeamJoinList(request: {
+  project_id: string;
+}): Promise<AgentResult<import('../team/join').JoinInvites>> {
+  return callTyped('desktop_team_join_list', { request });
+}
+
+export function desktopTeamJoinInvite(
+  request: import('../team/join').CreateJoinInvite,
+): Promise<AgentResult<import('../team/join').CreatedJoinInvite>> {
+  return callTyped('desktop_team_join_invite', { request });
+}
+
+export function desktopTeamJoinApprove(request: {
+  project_id: string;
+  invite_id: string;
+  transcript_hash: number[];
+}): Promise<AgentResult<void>> {
+  return callTyped('desktop_team_join_approve', { request });
+}
+
+export function desktopTeamJoinCancel(request: {
+  project_id: string;
+  invite_id: string;
+  action: 'reject' | 'revoke';
+}): Promise<AgentResult<{ cancellation: string | null }>> {
+  return callTyped('desktop_team_join_cancel', { request });
+}

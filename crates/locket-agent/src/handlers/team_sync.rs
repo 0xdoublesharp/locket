@@ -8,6 +8,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+mod pairing;
+pub use pairing::{
+    CancelJoinAction, CancelJoinInvite, CanceledJoinInvite, CreateJoinInvite, CreatedJoinInvite,
+    JoinInviteDelivery, JoinInviteList, JoinInviteProject,
+};
+pub use pairing::{handle_cancel_join_invite, handle_create_join_invite, handle_list_join_invites};
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TeamSyncRequest {
     pub project_id: String,

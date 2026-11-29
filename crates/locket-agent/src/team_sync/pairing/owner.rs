@@ -14,13 +14,22 @@ use locket_platform::{
 };
 use locket_store::{JoinInviteRecord, Store};
 use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::super::{CommitAuthorization, Result, reject, snapshot};
 use super::{audit, delivery, exchange, id_text};
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct InviteReview {
+    pub phrase: String,
+    pub project: String,
+    pub team: String,
+    pub role: String,
+    pub profiles: Vec<GrantedProfile>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct InviteSummary {
     pub id: String,
     pub label: String,
@@ -31,6 +40,7 @@ pub struct InviteSummary {
     pub fingerprint: Option<String>,
     pub transcript_hash: Option<Hash>,
     pub reason: Option<String>,
+    pub review: Option<InviteReview>,
     pub last_error: Option<String>,
 }
 
@@ -229,6 +239,7 @@ pub fn inspect_invite(
         fingerprint: None,
         transcript_hash: None,
         reason: None,
+        review: None,
         last_error: row.last_error.clone(),
     };
     if now > row.expires && matches!(info.state.as_str(), "open" | "bound") {
@@ -237,7 +248,9 @@ pub fn inspect_invite(
     if info.state == "bound" {
         let reveal = reveal(store, &row, &code, master)?;
         let transcript = reveal.transcript(&code, &reveal.request)?;
-        info.reason = Some(prompt_reason(store, &code.ctx, &transcript)?);
+        let review = invite_review(store, &code.ctx, &transcript)?;
+        info.reason = Some(review.prompt_reason(&code.ctx.project_id));
+        info.review = Some(review);
         info.transcript_hash = Some(transcript);
         info.fingerprint = Some(reveal.request.device.fingerprint);
     }
@@ -271,20 +284,32 @@ pub fn other_requests(store: &Store, project: &str, id: &InviteId) -> Result<Vec
         .collect())
 }
 
-fn prompt_reason(store: &Store, ctx: &Context, transcript: &Hash) -> Result<String> {
+fn invite_review(store: &Store, ctx: &Context, transcript: &Hash) -> Result<InviteReview> {
     let project = store.get_project(&ctx.project_id)?.ok_or_else(|| reject("project missing"))?;
     let team = store.get_team_by_project(&ctx.project_id)?.ok_or_else(|| reject("team missing"))?;
-    let profiles =
-        ctx.profiles.iter().map(GrantedProfile::prompt_label).collect::<Vec<_>>().join(", ");
-    Ok(format!(
-        "Compare {} with your teammate on a trusted call. Project {} ({}), team {}, role {}, profiles {}.",
-        phrase(transcript)?,
-        display_name(&project.name),
-        display_name(&ctx.project_id),
-        display_name(&team.name),
-        ctx.role,
-        profiles
-    ))
+    Ok(InviteReview {
+        phrase: phrase(transcript)?,
+        project: display_name(&project.name),
+        team: display_name(&team.name),
+        role: ctx.role.clone(),
+        profiles: ctx.profiles.clone(),
+    })
+}
+
+impl InviteReview {
+    fn prompt_reason(&self, project_id: &str) -> String {
+        let profiles =
+            self.profiles.iter().map(GrantedProfile::prompt_label).collect::<Vec<_>>().join(", ");
+        format!(
+            "Compare {} with your teammate on a trusted call. Project {} ({}), team {}, role {}, profiles {}.",
+            self.phrase,
+            self.project,
+            display_name(project_id),
+            self.team,
+            self.role,
+            profiles
+        )
+    }
 }
 
 /// Consume only a correctly scoped, signed message. Invalid relay data returns false.
@@ -532,6 +557,30 @@ pub fn reject_invite(
         audit(store, project, master, "TEAM_JOIN_REJECTED", id, None, row.approval.as_ref(), now)?;
         Ok(msg)
     })
+}
+
+pub fn cancel_at(
+    store: &mut Store,
+    project: &str,
+    id: &InviteId,
+    master: &KeyBytes,
+    revoke: bool,
+    now: i64,
+    authorization: &CommitAuthorization,
+) -> Result<Option<String>> {
+    let row = invite(store, project, id)?;
+    if row.expires < now
+        || (row.cancellation.is_none()
+            && if revoke { row.status != "open" } else { row.status != "bound" })
+    {
+        return Err(reject("invite is no longer available for this action"));
+    }
+    let code = Code::decode(&row.code)?;
+    let owner = owner_for(store, &code.ctx)?;
+    let signer = signer_for(master, project, Path::new(&row.device_key_root), &owner)?;
+    let _guard = authorization()?;
+    let message = reject_invite(store, project, id, master, &signer, revoke, now)?;
+    if row.manual { Ok(Some(message.paste_block()?)) } else { Ok(None) }
 }
 
 /// Advance open exchanges and clean up terminal folder messages.

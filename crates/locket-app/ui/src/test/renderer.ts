@@ -10,6 +10,24 @@ export class TestNode extends EventTarget {
   checked = false;
   selected = false;
   selectedIndex = -1;
+  open = false;
+  focused: TestNode | null = null;
+
+  get isConnected(): boolean {
+    return this.getRootNode().tag === 'root';
+  }
+
+  showModal(): void {
+    this.open = true;
+  }
+
+  close(): void {
+    this.open = false;
+  }
+
+  focus(): void {
+    this.getRootNode().focused = this;
+  }
   constructor(
     readonly tag: string,
     public text = '',

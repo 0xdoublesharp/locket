@@ -1414,6 +1414,8 @@ export function createMockRuntime(params: URLSearchParams) {
       case 'desktop_team_sync_preserve_override':
         requireDangerousConfirmation(request);
         return syncStatus(String(request.project_id));
+      case 'desktop_team_join_list':
+        return { can_invite: false, delivery: 'shared_folder', profiles: [], invites: [] };
       case 'desktop_team_sync_status':
         return syncStatus(String(request.project_id));
       case 'agent_export_bundle':

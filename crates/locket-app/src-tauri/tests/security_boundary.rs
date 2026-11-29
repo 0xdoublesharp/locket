@@ -31,6 +31,10 @@ desktop_run_policy
 desktop_scan_project
 desktop_save_policy
 desktop_variable_readiness
+desktop_team_join_invite
+desktop_team_join_list
+desktop_team_join_approve
+desktop_team_join_cancel
 desktop_team_sync_status
 desktop_team_sync_configure
 desktop_team_sync_test_remote

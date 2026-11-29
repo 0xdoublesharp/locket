@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { formatTime } from '../utils/formatTime';
-// Desktop view for metadata-only team invite history and validated
-// invite forms. Secret values and wrapped keys never pass through the
-// webview; invite mutations remain available through the CLI.
+// Team pairing, encrypted package delivery, and legacy invite history.
 
 import { computed, ref, watch } from 'vue';
 
 import AppIcon from '../components/AppIcon.vue';
 import CommandHandoff from '../components/CommandHandoff.vue';
+import TeamJoinPanel from '../components/TeamJoinPanel.vue';
 import TeamSharingPanel from '../components/TeamSharingPanel.vue';
 import {
   defaultAcceptForm,
@@ -36,6 +35,7 @@ import type { AuditWireRow } from '../agent/types';
 
 interface Props {
   projectId?: string;
+  initialProfileId?: string;
   privacyMode?: boolean;
   confirmDangerous?: (action: string) => Promise<string | false | undefined>;
   /** Audit rows for the active project, used for invite reconstruction. */
@@ -189,6 +189,16 @@ function statusBadge(status: TeamInviteRow['status']): string {
         </button>
       </div>
     </header>
+
+    <p class="view__notice">
+      To join a team, run <code>locket team join &lt;code&gt;</code> in the project folder.
+    </p>
+    <TeamJoinPanel
+      v-if="projectId && !privacyMode"
+      :key="projectId"
+      :project-id="projectId"
+      :initial-profile-id="initialProfileId"
+    />
 
     <TeamSharingPanel
       :project-id="projectId"

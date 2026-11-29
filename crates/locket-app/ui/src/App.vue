@@ -3794,6 +3794,7 @@ onUnmounted(() => {
       <TeamInviteView
         v-else-if="currentView === 'team'"
         :project-id="activeContext?.project_id"
+        :initial-profile-id="activeContext?.profile_id"
         :privacy-mode="settings.privacyRedactNames"
         :audit-rows="rawAuditRows"
         :dangerous-profiles="settings.dangerousProfileFlag ? (status?.profile_name ?? '') : ''"
