@@ -121,11 +121,24 @@ check_model SecretLifecycleAuditChain
 check_model EgressProxyAndRedaction
 check_model TeamSyncAndAuditWitness
 check_model TeamPairing
+check_model TeamPairing TeamPairingContext
+check_model TeamPairing TeamPairingReplay
+check_model TeamPairing TeamPairingTiming
 check_violation TeamPairing TeamPairingReachable NoHonestCompletion
+check_violation TeamPairing TeamPairingLateReachable NoLateCompletion
+check_violation TeamPairing TeamPairingCutoffReachable NoCutoffReachable
+check_violation TeamPairing TeamPairingCarelessReachable NoCarelessCompletion
+check_violation TeamPairing TeamPairingCollisionReachable NoCollisionCompletion
 check_violation TeamPairing TeamPairingNoCommitment AddedDeviceConfirmed
+check_violation TeamPairing TeamPairingNonceOnlyCommitment CopiedCommitmentBindsContext
 check_violation TeamPairing TeamPairingMultipleRequests SingleDeviceBinding
+check_violation TeamPairing TeamPairingSameDeviceRebind SingleDeviceBinding
+check_violation TeamPairing TeamPairingResumeReplacement AddedDeviceConfirmed
 check_violation TeamPairing TeamPairingLocalConfirmation TrustRequiresApprovalEvidence
 check_violation TeamPairing TeamPairingWrongConfirmationHash TrustRequiresApprovalEvidence
+check_violation TeamPairing TeamPairingSplitFinalize InviteActiveAtMutation
+check_violation TeamPairing TeamPairingSplitFinalizeExpiry InviteNotExpiredAtMutation
+check_violation TeamPairing TeamPairingPinWithoutApproval PinnedOwnerConfirmed
 check_model BackupAndRecoveryLifecycle
 check_model SharedVaultIsolation
 check_model SharedSecretLinks
@@ -153,5 +166,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all sixteen TLC model configurations, ten expected violations, and all sixteen Lean modules.
-'
+printf 'Formal checks passed for all nineteen TLC model configurations, twenty expected violations, and all sixteen Lean modules.\n'
