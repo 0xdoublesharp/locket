@@ -1589,11 +1589,13 @@ fn doctor_master_key(context: &RuntimeContext, project_id: &str) -> ProbeKey {
     if let Some((key, _)) = context.master_key_cache.get(project_id) {
         return ProbeKey::Key(key);
     }
+    let passphrase_vault = context.passphrase_store.contains_project(project_id).unwrap_or(false);
     if context.key_store.side_by_side_home().is_none()
         && let Some(migration) = context.key_store.legacy_migration()
     {
         match migration.wrapped_project_ids() {
             Ok(wrapped) if wrapped.contains(project_id) => {}
+            Ok(_) if passphrase_vault => return ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL),
             Ok(_) => return ProbeKey::Skip(DEVICE_PROBE_LEGACY_ONLY),
             Err(error) => return ProbeKey::Fail(error.to_string()),
         }
@@ -1604,9 +1606,7 @@ fn doctor_master_key(context: &RuntimeContext, project_id: &str) -> ProbeKey {
         Err(locket_platform::PlatformError::KeyringInteractionRequired) => {
             ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL)
         }
-        Err(_) if context.passphrase_store.contains_project(project_id).unwrap_or(false) => {
-            ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL)
-        }
+        Err(_) if passphrase_vault => ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL),
         Err(error) => ProbeKey::Fail(error.to_string()),
     }
 }

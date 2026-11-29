@@ -459,14 +459,21 @@ fn policy_refresh_all_fleet_approves_every_project_with_pending_policies() -> Te
     assert!(result.is_err(), "{out}");
     assert_eq!(index_rows(&fleet.base)?, Vec::new());
 
+    // A project whose locket.toml no longer parses is listed, not fatal.
+    let gamma = fleet.project("gamma")?;
+    let gamma_toml = fs::read(gamma.cwd.join("locket.toml"))?;
+    fs::write(gamma.cwd.join("locket.toml"), "schema_version = [\n")?;
+
     // From outside any project, as the fleet commands run.
     let reader = ScriptedReader::new(&["approve 4 policies"], true);
     let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "refresh", "--all", "--fleet"])?;
     assert_eq!(code, 0, "{out}");
+    assert!(out.contains("skipped: gamma ("), "{out}");
     assert!(out.contains("policy_refresh_all: 4 pending across 2 project(s)"), "{out}");
     assert!(out.contains("status: new approval"), "{out}");
     assert!(out.contains(r#"argv: ["make","test"]"#), "{out}");
     assert!(out.contains("approved_policies: 4"), "{out}");
+    fs::write(gamma.cwd.join("locket.toml"), gamma_toml)?;
     assert_eq!(pending_approval_count(&fleet)?, 0);
     Ok(())
 }
