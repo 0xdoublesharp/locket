@@ -473,6 +473,9 @@ struct DoctorArgs {
     /// Preview which verified wrapped keys would have their legacy OS Keychain entries removed without deleting anything.
     #[arg(long, requires = "prune_legacy_keychain")]
     dry_run: bool,
+    /// Print every check (name, status, detail) as JSON, metadata only.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -2074,6 +2077,7 @@ fn run_with_context(
                 args.prune_runtime_session_secret_names,
                 args.prune_legacy_keychain,
                 args.dry_run,
+                args.json,
             );
         }
         Command::Debug { command } => debug::debug_command(context, output, command)?,

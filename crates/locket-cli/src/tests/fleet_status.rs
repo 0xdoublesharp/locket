@@ -981,3 +981,29 @@ fn archived_projects_show_where_each_file_went_or_that_it_was_not_recorded() -> 
     assert!(text.contains(&format!("archived: .env [dev] -> {path}")), "{text}");
     Ok(())
 }
+
+#[test]
+fn doctor_json_reports_every_check_the_text_report_shows() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    let (text_code, text) = cli(&ctx, &["doctor"])?;
+    let (json_code, out) = cli(&ctx, &["doctor", "--json"])?;
+    assert_eq!(json_code, text_code, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(report["metadata_only"], true, "{report}");
+    assert_eq!(report["exit_code"], json_code, "{report}");
+    let checks = report["checks"].as_array().ok_or("checks")?;
+    assert!(!checks.is_empty(), "{report}");
+    let text_checks = text.lines().filter(|line| {
+        ["pass ", "warn ", "fail ", "skip "].iter().any(|prefix| line.starts_with(prefix))
+    });
+    assert_eq!(text_checks.count(), checks.len(), "{text}\n{report}");
+    for check in checks {
+        let name = check["name"].as_str().ok_or("name")?;
+        let status = check["status"].as_str().ok_or("status")?;
+        assert!(matches!(status, "pass" | "warn" | "fail" | "skip"), "{check}");
+        assert!(check["detail"].is_string(), "{check}");
+        assert!(text.contains(&format!("{status} {name}:")), "{name} missing from {text}");
+    }
+    Ok(())
+}

@@ -169,6 +169,7 @@ pub fn doctor_command(
     prune_runtime_session_secret_names: bool,
     prune_legacy_keychain: bool,
     prune_dry_run: bool,
+    json: bool,
 ) -> Result<u8, CliError> {
     // No agent may start while legacy Keychain items are deleted.
     let _startup = (prune_legacy_keychain && !prune_dry_run)
@@ -185,7 +186,15 @@ pub fn doctor_command(
         DetailScope::Local,
     );
     write_doctor_audit_if_available(context, &report)?;
-    write_doctor_report(output, &report)?;
+    if json {
+        let mut value = report.as_json();
+        value["exit_code"] = Value::from(report.exit_code());
+        value["metadata_only"] = Value::Bool(true);
+        serde_json::to_writer(&mut *output, &value)?;
+        writeln!(output)?;
+    } else {
+        write_doctor_report(output, &report)?;
+    }
     Ok(report.exit_code())
 }
 
