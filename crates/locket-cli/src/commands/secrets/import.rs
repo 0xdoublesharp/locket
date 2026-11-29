@@ -557,6 +557,10 @@ fn import_cli(
     )?;
     if !selection.dry_run {
         refresh_import_project_files(context, root.as_deref())?;
+    } else {
+        report.values_compared = Some(report.skipped_names.iter().all(|name| {
+            report.verified_matching_names.contains(name) || report.mismatched_names.contains(name)
+        }));
     }
     if selection.dry_run && options.archive.is_none() {
         report.set_consumer_warnings(consumers::filter_ignored_archive_warnings(
@@ -962,6 +966,7 @@ fn try_import_via_unlocked_agent(
         archived_to: None,
         metadata_only: true,
         profile_name_count: profile_names.len(),
+        values_compared: None,
     }))
 }
 
@@ -1643,6 +1648,15 @@ fn write_import_report(
     writeln!(output, "env_names: {}", report.env_names.len())?;
     writeln!(output, "profile_names: {}", report.profile_name_count)?;
     writeln!(output, "skipped_names: {}", format_name_set(&report.skipped_names))?;
+    if let Some(compared) = report.values_compared {
+        writeln!(output, "values_compared: {}", if compared { "yes" } else { "no" })?;
+        if !compared {
+            writeln!(
+                output,
+                "note: skipped names were not compared with the vault; use `locket parity --against`"
+            )?;
+        }
+    }
     if report.verified_matching > 0 || !report.mismatched_names.is_empty() {
         writeln!(output, "verified_matching: {}", report.verified_matching)?;
     }
@@ -1775,6 +1789,12 @@ struct ImportReport {
     metadata_only: bool,
     #[serde(skip)]
     profile_name_count: usize,
+    /// Dry runs only: whether every skipped name's value was compared with
+    /// the vault (`--archive-if-matching` with the vault reachable), or
+    /// nothing was skipped. `false` means the skipped names were matched by
+    /// name only; `locket parity --against` compares them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    values_compared: Option<bool>,
 }
 
 impl ImportReport {
@@ -1969,6 +1989,7 @@ fn run_import(
         archived_to: None,
         metadata_only: true,
         profile_name_count: profile_names.len(),
+        values_compared: None,
     })
 }
 

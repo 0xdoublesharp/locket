@@ -921,3 +921,97 @@ fn an_expired_effective_secret_never_matches_for_an_archive()
     }
     Ok(())
 }
+
+fn dry_run_report(
+    context: &RuntimeContext,
+    extra: &[&str],
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut args = vec!["import", ".env.production", "--profile", "prod", "--dry-run", "--json"];
+    args.extend_from_slice(extra);
+    let (code, output) = run(context, &args)?;
+    assert_eq!(code, 0, "{output}");
+    assert!(!output.contains("agent-first-token-fixture"), "{output}");
+    Ok(serde_json::from_str(&output)?)
+}
+
+#[test]
+fn dry_run_reports_whether_skipped_values_were_compared() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = fixture()?;
+    run(&fixture.local, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+    let archive = fixture.project.path().join("archive");
+    let archive_arg = archive.to_str().ok_or("path")?;
+    let matching = ["--archive", archive_arg, "--archive-if-matching"];
+
+    // Local: a plain dry run skips by name; --archive-if-matching compares.
+    let plain = dry_run_report(&fixture.local, &[])?;
+    assert_eq!(plain["skipped"], 2, "{plain}");
+    assert_eq!(plain["values_compared"], false, "{plain}");
+    let compared = dry_run_report(&fixture.local, &matching)?;
+    assert_eq!(compared["values_compared"], true, "{compared}");
+    let (_, text) =
+        run(&fixture.local, &["import", ".env.production", "--profile", "prod", "--dry-run"])?;
+    assert!(text.contains("values_compared: no"), "{text}");
+    assert!(
+        text.contains(
+            "skipped names were not compared with the vault; use `locket parity --against`"
+        ),
+        "{text}"
+    );
+    // A real import does not report it.
+    let (_, real) = run(
+        &fixture.local,
+        &["import", ".env.production", "--profile", "prod", "--keep", "--json"],
+    )?;
+    assert!(!real.contains("values_compared"), "{real}");
+
+    // Agent: the same verdicts, with no keychain read.
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    FixtureAgent::unlock(&fixture.agent_context)?;
+    fixture.keys.start_refusing();
+    let plain = dry_run_report(&fixture.agent_context, &[]);
+    let compared = dry_run_report(&fixture.agent_context, &matching);
+    let loads = fixture.keys.loads();
+    agent.stop()?;
+    assert_eq!(plain?["values_compared"], false);
+    assert_eq!(compared?["values_compared"], true);
+    assert_eq!(loads, 0, "agent-routed dry runs must not read the keychain");
+    Ok(())
+}
+
+#[test]
+fn locked_agent_dry_run_compares_nothing_and_matching_asks_for_an_unlock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture()?;
+    run(&fixture.local, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+    let archive = fixture.project.path().join("archive");
+    let archive_arg = archive.to_str().ok_or("path")?;
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    let fresh = RuntimeContext {
+        agent_data_dir: fixture.agent_context.agent_data_dir.clone(),
+        ..test_context_with_key_store(&fixture.project, fixture.keys.clone())
+    };
+    let plain = dry_run_report(&fresh, &[]);
+    let matching = run(
+        &fresh,
+        &[
+            "import",
+            ".env.production",
+            "--profile",
+            "prod",
+            "--dry-run",
+            "--archive",
+            archive_arg,
+            "--archive-if-matching",
+        ],
+    );
+    agent.stop()?;
+    let plain = plain?;
+    assert_eq!(plain["skipped"], 2, "{plain}");
+    assert_eq!(plain["values_compared"], false, "{plain}");
+    let Err(error) = matching else {
+        return Err("--archive-if-matching with a locked agent must ask for an unlock".into());
+    };
+    assert_eq!(error.locket_kind(), Some(locket_core::LocketError::UnlockRequired));
+    Ok(())
+}
