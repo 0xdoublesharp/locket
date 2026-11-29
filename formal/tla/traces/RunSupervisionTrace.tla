@@ -40,7 +40,7 @@ Apply(row) ==
           [] pc = "spawned" -> RecordSession
           [] OTHER -> FALSE
       [] row.action = "interrupt" ->
-        CASE sent = 0 -> IF row.input[1] THEN GroupInterrupt ELSE SignalLocket("INT")
+        CASE sent = 0 -> IF row.input[1] THEN GroupInterrupt ELSE SignalLocket("INT", "ancestor")
           [] sigPending # {} -> \E sig \in sigPending : Dispatch(sig)
           [] child.state = "alive" /\ child.pend # {} -> \E sig \in child.pend : ChildReact(sig)
           [] pc = "running" /\ child.state = "exited" -> Reap
