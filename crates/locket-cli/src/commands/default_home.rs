@@ -117,6 +117,23 @@ pub struct DeviceIdentityComparison {
     pub compared: usize,
     /// Projects whose identity is not the same in both, by project id.
     pub differences: BTreeMap<String, DeviceIdentityDifference>,
+    /// Either home has a Team Sync folder or credential, so a changed device
+    /// identity matters to other members.
+    pub team_sync_configured: bool,
+}
+
+/// Whether `store` holds any Team Sync folder or credential. A store that
+/// cannot answer counts as configured, so the caller stays cautious.
+fn team_sync_configured(store: &locket_store::Store) -> bool {
+    store
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM team_sync_folders) \
+             OR EXISTS(SELECT 1 FROM team_sync_credentials)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(true)
 }
 
 fn local_devices(
@@ -147,19 +164,28 @@ pub fn compare_device_identities(
 ) -> Option<Result<DeviceIdentityComparison, CliError>> {
     let dir = default_home_dir(context)?;
     Some((|| {
+        let mut team_sync = false;
         let here = match crate::commands::discovery::read_metadata_store(context)? {
-            Some(store) => local_devices(&store)?,
+            Some(store) => {
+                team_sync |= team_sync_configured(&store);
+                local_devices(&store)?
+            }
             None => BTreeMap::new(),
         };
         let default_store = dir.join("store.db");
         let default_home = if default_store.is_file() {
-            local_devices(&locket_store::Store::open_read_only(&default_store)?)?
+            let store = locket_store::Store::open_read_only(&default_store)?;
+            team_sync |= team_sync_configured(&store);
+            local_devices(&store)?
         } else {
             BTreeMap::new()
         };
         let projects: BTreeSet<&String> = here.keys().chain(default_home.keys()).collect();
-        let mut comparison =
-            DeviceIdentityComparison { compared: projects.len(), ..Default::default() };
+        let mut comparison = DeviceIdentityComparison {
+            compared: projects.len(),
+            team_sync_configured: team_sync,
+            ..Default::default()
+        };
         for project_id in projects {
             let difference = match (here.get(project_id), default_home.get(project_id)) {
                 (Some(here), Some(default_home)) if here == default_home => continue,

@@ -650,18 +650,9 @@ fn seed_devices(
     Ok(())
 }
 
-/// `doctor` in a side-by-side home warns once per project whose device
-/// differs from the default home's or exists in only one home, naming ids
-/// and fingerprints only.
-#[cfg(unix)]
-#[test]
-fn a_side_by_side_home_warns_for_each_project_whose_device_identity_differs()
--> Result<(), Box<dyn std::error::Error>> {
-    let Some(sandbox) = sandbox()? else {
-        return spawn_sandboxed(
-            "a_side_by_side_home_warns_for_each_project_whose_device_identity_differs",
-        );
-    };
+/// Seeds the device fixture both device-identity tests share: one project
+/// unchanged, one rebuilt, one only in the default home, one only here.
+fn seed_differing_devices(sandbox: &Sandbox) -> Result<(), Box<dyn std::error::Error>> {
     seed_devices(
         &sandbox.default_home,
         &[
@@ -679,31 +670,107 @@ fn a_side_by_side_home_warns_for_each_project_whose_device_identity_differs()
             ("lk_proj_default_only", None),
             ("lk_proj_here_only", Some(("lk_dev_here", 5))),
         ],
-    )?;
+    )
+}
+
+/// The one `device_identity` check from a `doctor --json` report.
+fn device_identity_check(json: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let report: serde_json::Value = serde_json::from_str(json)?;
+    let checks: Vec<&serde_json::Value> = report["checks"]
+        .as_array()
+        .ok_or("checks")?
+        .iter()
+        .filter(|check| check["name"] == "device_identity")
+        .collect();
+    assert_eq!(checks.len(), 1, "{report}");
+    Ok(checks[0].clone())
+}
+
+/// `doctor` in a side-by-side home summarises differing device identities in
+/// one `info` check when no Team Sync is configured, and lists the
+/// per-project ids and fingerprints only in `--json`.
+#[cfg(unix)]
+#[test]
+fn a_side_by_side_home_summarises_differing_device_identities_in_one_check()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(sandbox) = sandbox()? else {
+        return spawn_sandboxed(
+            "a_side_by_side_home_summarises_differing_device_identities_in_one_check",
+        );
+    };
+    seed_differing_devices(&sandbox)?;
     let scratch = tempdir()?;
     let (_keychain, context) = listed_context_at(&scratch, &sandbox.home, true);
     let fingerprint = |key: u8| crate::device_fingerprint_hex(&[key; 32], &[key + 1; 32]);
 
     let (_, text) = run(&fresh(&context), &["doctor"])?;
-    let warnings: Vec<&str> =
-        text.lines().filter(|line| line.starts_with("warn device_identity: ")).collect();
-    assert_eq!(warnings.len(), 3, "{text}");
-    assert!(warnings[0].starts_with(&format!(
-        "warn device_identity: project lk_proj_default_only: device only in the default home (device_id=lk_dev_default fingerprint={}), none in this home;",
+    let lines: Vec<&str> =
+        text.lines().filter(|line| line.contains(" device_identity: ")).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(
+        lines[0].starts_with(
+            "info device_identity: 3 of 4 project device identities differ from the default home, as expected after a side-by-side rebuild; no Team Sync is configured"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("lk_proj_"), "{text}");
+    assert!(!text.contains("lk_dev_"), "{text}");
+
+    let (_, json) = run(&fresh(&context), &["doctor", "--json"])?;
+    let check = device_identity_check(&json)?;
+    assert_eq!(check["status"], "info", "{check}");
+    let items: Vec<&str> =
+        check["items"].as_array().ok_or("items")?.iter().filter_map(|item| item.as_str()).collect();
+    assert_eq!(items.len(), 3, "{check}");
+    assert!(items[0].starts_with(&format!(
+        "project lk_proj_default_only: device only in the default home (device_id=lk_dev_default fingerprint={}), none in this home;",
         fingerprint(3)
-    )), "{text}");
-    assert!(warnings[1].starts_with(&format!(
-        "warn device_identity: project lk_proj_here_only: device only in this home (device_id=lk_dev_here fingerprint={}), none in the default home;",
+    )), "{check}");
+    assert!(items[1].starts_with(&format!(
+        "project lk_proj_here_only: device only in this home (device_id=lk_dev_here fingerprint={}), none in the default home;",
         fingerprint(5)
-    )), "{text}");
-    assert!(warnings[2].starts_with(&format!(
-        "warn device_identity: project lk_proj_new: device identity differs from the default home (this home: device_id=lk_dev_new fingerprint={}; default home: device_id=lk_dev_old fingerprint={});",
+    )), "{check}");
+    assert!(items[2].starts_with(&format!(
+        "project lk_proj_new: device identity differs from the default home (this home: device_id=lk_dev_new fingerprint={}; default home: device_id=lk_dev_old fingerprint={});",
         fingerprint(4),
         fingerprint(2)
-    )), "{text}");
-    assert!(warnings.iter().all(|line| line.contains("device identity is per project")), "{text}");
-    assert!(!text.contains("lk_proj_same"), "{text}");
-    assert!(!text.contains("lk_proj_none"), "{text}");
+    )), "{check}");
+    assert!(!json.contains("lk_proj_same") && !json.contains("lk_proj_none"), "{json}");
+    Ok(())
+}
+
+/// With Team Sync configured in either home, the same summary is a warning:
+/// other members see the rebuilt devices.
+#[cfg(unix)]
+#[test]
+fn a_side_by_side_home_with_team_sync_warns_about_differing_device_identities()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(sandbox) = sandbox()? else {
+        return spawn_sandboxed(
+            "a_side_by_side_home_with_team_sync_warns_about_differing_device_identities",
+        );
+    };
+    seed_differing_devices(&sandbox)?;
+    let store = locket_store::Store::open(sandbox.default_home.join("store.db"))?;
+    store.connection().execute(
+        "INSERT INTO team_sync_credentials(project_id, ciphertext, nonce, updated_at) \
+         VALUES ('lk_proj_new', x'00', zeroblob(24), 1)",
+        [],
+    )?;
+    drop(store);
+    let scratch = tempdir()?;
+    let (_keychain, context) = listed_context_at(&scratch, &sandbox.home, true);
+
+    let (_, text) = run(&fresh(&context), &["doctor"])?;
+    let lines: Vec<&str> =
+        text.lines().filter(|line| line.contains(" device_identity: ")).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(
+        lines[0].starts_with(
+            "warn device_identity: 3 of 4 project device identities differ from the default home; Team Sync is configured"
+        ),
+        "{text}"
+    );
     Ok(())
 }
 

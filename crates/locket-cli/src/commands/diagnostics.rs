@@ -54,27 +54,54 @@ struct DiagnosticCheck {
     status: CheckStatus,
     critical: bool,
     detail: String,
+    /// Per-item details shown only in `doctor --json` (`items`), so one
+    /// check can summarise many projects in text.
+    items: Vec<String>,
 }
 
 impl DiagnosticCheck {
     fn pass(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, status: CheckStatus::Pass, critical: false, detail: detail.into() }
+        Self {
+            name,
+            status: CheckStatus::Pass,
+            critical: false,
+            detail: detail.into(),
+            items: Vec::new(),
+        }
     }
 
     fn warn(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, status: CheckStatus::Warn, critical: false, detail: detail.into() }
+        Self {
+            name,
+            status: CheckStatus::Warn,
+            critical: false,
+            detail: detail.into(),
+            items: Vec::new(),
+        }
     }
 
     fn fail(name: &'static str, critical: bool, detail: impl Into<String>) -> Self {
-        Self { name, status: CheckStatus::Fail, critical, detail: detail.into() }
+        Self { name, status: CheckStatus::Fail, critical, detail: detail.into(), items: Vec::new() }
     }
 
     fn skip(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, status: CheckStatus::Skip, critical: false, detail: detail.into() }
+        Self {
+            name,
+            status: CheckStatus::Skip,
+            critical: false,
+            detail: detail.into(),
+            items: Vec::new(),
+        }
     }
 
     fn info(name: &'static str, detail: impl Into<String>) -> Self {
-        Self { name, status: CheckStatus::Info, critical: false, detail: detail.into() }
+        Self {
+            name,
+            status: CheckStatus::Info,
+            critical: false,
+            detail: detail.into(),
+            items: Vec::new(),
+        }
     }
 }
 
@@ -146,12 +173,16 @@ impl DiagnosticReport {
                 "critical_fail": self.counts.critical_fail,
             },
             "checks": self.checks.iter().map(|check| {
-                json!({
+                let mut value = json!({
                     "name": check.name,
                     "status": status_label(check.status),
                     "critical": check.critical,
                     "detail": check.detail,
-                })
+                });
+                if !check.items.is_empty() {
+                    value["items"] = json!(check.items);
+                }
+                value
             }).collect::<Vec<_>>(),
         })
     }
@@ -732,10 +763,13 @@ fn check_legacy_keychain_items(
     ))
 }
 
-/// From a side-by-side home: one warning per project whose active local
-/// device (id and fingerprint, from each home's `devices` table) differs
-/// between this home and the default home, or exists in only one of them.
-/// Metadata only; no private key is read. A shareable bundle gets counts.
+/// From a side-by-side home: one check summarising the projects whose active
+/// local device (id and fingerprint, from each home's `devices` table)
+/// differs between this home and the default home, or exists in only one of
+/// them. A rebuild always changes them, so it is `info` unless either home
+/// has Team Sync configured, where other members see the new device and it
+/// is a warning. Per-project ids go to `doctor --json` only (`items`), never
+/// to a shareable bundle. Metadata only; no private key is read.
 fn check_device_identity(context: &RuntimeContext, scope: DetailScope) -> Vec<DiagnosticCheck> {
     use crate::commands::default_home;
     const NAME: &str = "device_identity";
@@ -758,26 +792,33 @@ fn check_device_identity(context: &RuntimeContext, scope: DetailScope) -> Vec<Di
             ),
         )];
     }
-    if scope == DetailScope::Shareable {
-        return vec![DiagnosticCheck::warn(
-            NAME,
-            format!(
-                "{} of {} project device identities differ from the default home",
-                comparison.differences.len(),
-                comparison.compared
-            ),
-        )];
+    let differing = comparison.differences.len();
+    let summary = if comparison.team_sync_configured {
+        format!(
+            "{differing} of {} project device identities differ from the default home; Team Sync is configured, so add the rebuilt devices to their teams (per-project ids in `locket doctor --json`)",
+            comparison.compared
+        )
+    } else {
+        format!(
+            "{differing} of {} project device identities differ from the default home, as expected after a side-by-side rebuild; no Team Sync is configured (per-project ids in `locket doctor --json`)",
+            comparison.compared
+        )
+    };
+    let mut check = if comparison.team_sync_configured {
+        DiagnosticCheck::warn(NAME, summary)
+    } else {
+        DiagnosticCheck::info(NAME, summary)
+    };
+    if scope == DetailScope::Local {
+        check.items = comparison
+            .differences
+            .iter()
+            .map(|(project_id, difference)| {
+                default_home::device_difference_detail(project_id, difference)
+            })
+            .collect();
     }
-    comparison
-        .differences
-        .iter()
-        .map(|(project_id, difference)| {
-            DiagnosticCheck::warn(
-                NAME,
-                default_home::device_difference_detail(project_id, difference),
-            )
-        })
-        .collect()
+    vec![check]
 }
 
 /// When `LOCKET_HOME` selects this store: names the home, store, wrapped
