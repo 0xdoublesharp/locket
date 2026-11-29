@@ -107,7 +107,7 @@ it('copies the native MCP JSON and the command for each selected client', async 
       ['Codex CLI', 'codex'],
     ] as const) {
       await click(label);
-      const text = `${program} mcp add locket -- '${command}' mcp`;
+      const text = `${program} mcp add locket -- '${command}' ai mcp`;
       const snippet = findNode(view.root, (node) => node.tag === 'code' && node.text === text);
       expect(snippet).toBeDefined();
       await click(`Copy ${label} command`, true);
