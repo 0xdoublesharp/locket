@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
@@ -31,7 +31,7 @@ pub struct InviteSummary {
     pub fingerprint: Option<String>,
     pub transcript_hash: Option<Hash>,
     pub reason: Option<String>,
-    pub other_requests: Vec<String>,
+    pub last_error: Option<String>,
 }
 
 /// Create an invite after the caller verifies the local owner.
@@ -67,8 +67,20 @@ pub fn create_invite(
             profiles,
         };
         check_grant(store, &ctx)?;
-        if display_name(label).trim().is_empty() || expires <= now {
+        let label = display_name(label);
+        if label.trim().is_empty() || expires <= now {
             return Err(reject("invalid invite label or expiry"));
+        }
+        check_recipient_name(store, project, &ctx.team_id, &label)?;
+        store.expire_join_invites(project, now)?;
+        let reserved: bool = store.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM team_join_invites
+             WHERE project_id=?1 AND label=?2 AND status IN ('open','bound'))",
+            params![project, label],
+            |row| row.get(0),
+        )?;
+        if reserved {
+            return Err(reject("name is already reserved by a pending invite"));
         }
         let nonce = Zeroizing::new(random()?);
         let code = Code::new(ctx, &nonce)?;
@@ -78,7 +90,7 @@ pub fn create_invite(
             &JoinInviteRecord {
                 id,
                 code: code.encode()?,
-                label: display_name(label),
+                label,
                 device_key_root: key_root.into(),
                 manual: manual || code.ctx.delivery_hint.requires_manual(),
                 expires,
@@ -89,11 +101,28 @@ pub fn create_invite(
                 approval: None,
                 confirmation: None,
                 cancellation: None,
+                last_error: None,
             },
         )?;
         audit(store, project, master, "TEAM_INVITE_CREATED", &id, None, None, now)?;
         Ok(code)
     })
+}
+
+fn check_recipient_name(store: &Store, project: &str, team: &str, label: &str) -> Result<()> {
+    let (member, device): (bool, bool) = store.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM team_members WHERE team_id=?1 AND display_name=?3),
+                EXISTS(SELECT 1 FROM devices WHERE project_id=?2 AND name=?3 AND revoked_at IS NULL)",
+        params![team, project, label],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if member {
+        return Err(reject("name is already used by a team member"));
+    }
+    if device {
+        return Err(reject("name is already used by an active device"));
+    }
+    Ok(())
 }
 
 fn nonce_aad(code: &Code) -> Result<Vec<u8>> {
@@ -180,7 +209,7 @@ pub fn reveal_message(
 /// Read an owner-local summary and recompute the phrase when bound.
 ///
 /// # Errors
-/// Returns an error for an unknown invite or invalid owner, bound state, or delivery.
+/// Returns an error for an unknown invite or invalid owner or bound state.
 pub fn inspect_invite(
     store: &Store,
     project: &str,
@@ -200,7 +229,7 @@ pub fn inspect_invite(
         fingerprint: None,
         transcript_hash: None,
         reason: None,
-        other_requests: Vec::new(),
+        last_error: row.last_error.clone(),
     };
     if now > row.expires && matches!(info.state.as_str(), "open" | "bound") {
         info.state = "expired".into();
@@ -210,29 +239,43 @@ pub fn inspect_invite(
         let transcript = reveal.transcript(&code, &reveal.request)?;
         info.reason = Some(prompt_reason(store, &code.ctx, &transcript)?);
         info.transcript_hash = Some(transcript);
-        info.fingerprint = Some(reveal.request.device.fingerprint.clone());
-        if !row.manual
-            && let Some(path) = delivery(store, project)?.1
-        {
-            for message in exchange::folder_messages(&path, id)? {
-                if let Body::Request(request) = &message.body
-                    && request != &reveal.request
-                    && request.matches(&code.ctx)?
-                    && message.verify(&request.device).is_ok()
-                {
-                    info.other_requests.push(request.device.fingerprint.clone());
-                }
-            }
-        }
+        info.fingerprint = Some(reveal.request.device.fingerprint);
     }
     Ok(info)
+}
+
+/// List additional, verified folder requests for a bound invite.
+///
+/// # Errors
+/// Returns an error if local invite state or the configured folder cannot be read.
+pub fn other_requests(store: &Store, project: &str, id: &InviteId) -> Result<Vec<String>> {
+    let row = invite(store, project, id)?;
+    let (false, Some(bound)) = (row.manual, row.request.as_deref()) else {
+        return Ok(Vec::new());
+    };
+    let Some(path) = delivery(store, project)?.1 else { return Ok(Vec::new()) };
+    let code = Code::decode(&row.code)?;
+    let Body::Request(bound) = Message::decode(bound)?.body else {
+        return Err(reject("invalid bound request"));
+    };
+    Ok(exchange::requests(&path, &code.ctx)?
+        .into_iter()
+        .filter_map(|message| {
+            if let Body::Request(request) = message.body
+                && request != bound
+            {
+                return Some(request.device.fingerprint);
+            }
+            None
+        })
+        .collect())
 }
 
 fn prompt_reason(store: &Store, ctx: &Context, transcript: &Hash) -> Result<String> {
     let project = store.get_project(&ctx.project_id)?.ok_or_else(|| reject("project missing"))?;
     let team = store.get_team_by_project(&ctx.project_id)?.ok_or_else(|| reject("team missing"))?;
     let profiles =
-        ctx.profiles.iter().map(|p| display_name(&p.name)).collect::<Vec<_>>().join(", ");
+        ctx.profiles.iter().map(GrantedProfile::prompt_label).collect::<Vec<_>>().join(", ");
     Ok(format!(
         "Compare {} with your teammate on a trusted call. Project {} ({}), team {}, role {}, profiles {}.",
         phrase(transcript)?,
@@ -404,7 +447,7 @@ fn finalize(
     signer: &SigningKey,
     clock: impl Fn() -> Result<i64>,
 ) -> Result<bool> {
-    store.with_atomic_write(|store| {
+    let result: Result<bool> = store.with_atomic_write(|store| {
         let now = clock()?;
         let row = invite(store, project, id)?;
         let (Some(approval), Some(confirmation)) = (row.approval, row.confirmation.as_deref()) else {
@@ -426,6 +469,7 @@ fn finalize(
         if store.bundle_recipient_is_denied(project, &device.sealing_key)? {
             return Err(reject("recipient was revoked"));
         }
+        check_recipient_name(store, project, &code.ctx.team_id, &row.label)?;
         let profiles: Vec<_> = code.ctx.profiles.iter().map(|p| p.id.clone()).collect();
         let now = clock()?;
         if now > row.expires {
@@ -445,6 +489,13 @@ fn finalize(
         }
         audit(store, project, master, "TEAM_JOIN_FINALIZED", id, Some(&device.fingerprint), Some(&transcript), now)?;
         Ok(true)
+    });
+    result.map_err(|error| {
+        let message =
+            format!("finalization failed; will retry while the invite is active: {error}");
+        // The failed transaction has rolled back membership, provenance and outbox writes.
+        let _ = store.set_join_invite_error(project, id, Some(&message));
+        reject(&message)
     })
 }
 
@@ -505,39 +556,31 @@ pub fn poll_owner(
         rows = store.join_invites(project)?;
     }
     let folder = delivery(store, project)?.1;
-    let Ok((team, owner)) = snapshot::local_owner(store, project) else {
-        let _guard = authorization.map(|authorize| authorize()).transpose()?;
-        for row in rows {
-            store.close_join_invite(project, &row.id, "revoked", None)?;
-            if let Some(path) = folder.as_deref().filter(|_| !row.manual) {
-                exchange::prune(path, &row.id, false)?;
-            }
-        }
-        return Ok(());
+    let owner = match snapshot::local_owner(store, project) {
+        Ok(owner) => Some(owner),
+        Err(super::super::SyncError::Rejected(_)) => None,
+        Err(error) => return Err(error),
     };
+    let mut recording_error = Ok(());
     for row in rows {
-        let code = Code::decode(&row.code)?;
-        if matches!(row.status.as_str(), "open" | "bound")
-            && (owner.fingerprint != code.ctx.owner_fingerprint || team != code.ctx.team_id)
-        {
+        let result = poll_invite(
+            store,
+            project,
+            master,
+            &row,
+            owner.as_ref(),
+            folder.as_deref(),
+            clock,
+            authorization,
+        );
+        let error = result.err().map(|error| error.to_string());
+        if error != row.last_error {
             let _guard = authorization.map(|authorize| authorize()).transpose()?;
-            store.close_join_invite(project, &row.id, "revoked", None)?;
-            continue;
-        }
-        if !row.manual || row.status == "bound" {
-            poll_invite(
-                store,
-                project,
-                master,
-                &row,
-                &owner,
-                folder.as_ref(),
-                clock,
-                authorization,
-            )?;
+            let recorded = store.set_join_invite_error(project, &row.id, error.as_deref());
+            recording_error = recording_error.and(recorded);
         }
     }
-    Ok(())
+    Ok(recording_error?)
 }
 
 fn poll_invite(
@@ -545,18 +588,48 @@ fn poll_invite(
     project: &str,
     master: &KeyBytes,
     row: &JoinInviteRecord,
-    owner: &DeviceIdentity,
-    folder: Option<&PathBuf>,
+    owner: Option<&(String, DeviceIdentity)>,
+    folder: Option<&Path>,
     clock: impl Fn() -> Result<i64> + Copy,
     authorization: Option<&CommitAuthorization>,
 ) -> Result<()> {
     let id = &row.id;
     let folder = folder.filter(|_| !row.manual);
+    let Some((team, owner)) = owner else {
+        let _guard = authorization.map(|authorize| authorize()).transpose()?;
+        store.close_join_invite(project, id, "revoked", None)?;
+        if let Some(folder) = folder {
+            exchange::prune(folder, id, false)?;
+        }
+        return Ok(());
+    };
     if matches!(row.status.as_str(), "open" | "bound") {
+        let code = Code::decode(&row.code)?;
+        if owner.fingerprint != code.ctx.owner_fingerprint || team != &code.ctx.team_id {
+            let _guard = authorization.map(|authorize| authorize()).transpose()?;
+            store.close_join_invite(project, id, "revoked", None)?;
+            if let Some(folder) = folder {
+                exchange::prune(folder, id, false)?;
+            }
+            return Ok(());
+        }
+        if row.manual && row.status == "open" {
+            return Ok(());
+        }
         let signer = signer_for(master, project, Path::new(&row.device_key_root), owner)?;
         if let Some(folder) = folder {
-            for message in exchange::folder_messages(folder, id)? {
-                receive(store, project, id, master, &signer, &message, clock, authorization)?;
+            if row.status == "open" {
+                for message in exchange::requests(folder, &code.ctx)? {
+                    if receive(store, project, id, master, &signer, &message, clock, authorization)?
+                    {
+                        break;
+                    }
+                }
+            } else {
+                let bound = reveal(store, row, &code, master)?;
+                for message in exchange::decisions(folder, id, &bound.request.device)? {
+                    receive(store, project, id, master, &signer, &message, clock, authorization)?;
+                }
             }
         }
         {

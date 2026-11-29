@@ -620,6 +620,7 @@ pub(super) fn apply_snapshot(
         &locket_core::team_join::Context,
         &DeviceIdentity,
         &locket_core::team_join::Hash,
+        bool,
     )>,
 ) -> Result<ApplyResult> {
     let local_record = store
@@ -646,7 +647,7 @@ pub(super) fn apply_snapshot(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let verified = if let Some((ctx, owner, transcript)) = pairing {
+    let verified = if let Some((ctx, owner, transcript, _)) = pairing {
         if head.is_some() || existing.is_some() {
             return Err(reject("project already has a pinned team"));
         }
@@ -747,8 +748,8 @@ pub(super) fn apply_snapshot(
         store.connection().execute("DELETE FROM team_sync_pending_packages WHERE project_id=?1",[project])?;
         store.connection().execute("INSERT INTO team_sync_pending_packages VALUES (?1,?2,?3,?4)",params![project,incoming_epoch,verified.digest,bytes])?;
         for profile in &statement.profiles {
-            let pairing_consent = pairing.is_some_and(|(ctx, _, _)| {
-                ctx.profiles.iter().any(|grant| grant.id == profile.id && grant.dangerous)
+            let pairing_consent = pairing.is_some_and(|(ctx, _, _, consent)| {
+                consent && ctx.profiles.iter().any(|grant| grant.id == profile.id && grant.dangerous)
             });
             apply_profile_or_hold(store,statement,profile,master,bytes,&mut result,head.is_some(),now,allow_dangerous || pairing_consent)?;
         }

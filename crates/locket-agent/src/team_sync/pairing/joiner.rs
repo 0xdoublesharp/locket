@@ -26,6 +26,8 @@ pub struct Peer {
     pub owner: DeviceIdentity,
     pub transcript: Hash,
     pub names: Names,
+    #[serde(default)]
+    allow_dangerous_grant: bool,
 }
 
 /// Load the open or approved joiner attempt.
@@ -204,13 +206,14 @@ pub fn read_reveal(
     };
     let Ok(names) = Names::open(&reveal.sealed_names, sealing) else { return Ok(None) };
     check_grants(store, &attempt.code.ctx)?;
-    Ok(Some(Peer { owner: reveal.owner.clone(), transcript, names }))
+    Ok(Some(Peer { owner: reveal.owner.clone(), transcript, names, allow_dangerous_grant: false }))
 }
 
 /// Persist the confirmation before releasing it. The prompt must display this authenticated reveal.
 ///
 /// # Errors
-/// Rejects stale or invalid pairing evidence, expired invites, and changed local state.
+/// Rejects stale or invalid evidence, expired invites, changed local state, and
+/// approvals that lack required dangerous-profile consent.
 pub fn decide(
     store: &mut Store,
     attempt: &Attempt,
@@ -219,6 +222,7 @@ pub fn decide(
     sealing: &KeyBytes,
     signer: &SigningKey,
     yes: bool,
+    allow_dangerous_grant: bool,
     now: i64,
 ) -> Result<Message> {
     let ctx = &attempt.code.ctx;
@@ -232,9 +236,14 @@ pub fn decide(
         {
             return Err(reject("pairing changed before decision"));
         }
-        let peer = read_reveal(store, &current, reveal, sealing, now)?
+        let mut peer = read_reveal(store, &current, reveal, sealing, now)?
             .ok_or_else(|| reject("reveal changed or invite expired before decision"))?;
-        let evidence = Decision::new(ctx, peer.transcript);
+        let dangerous = current.code.ctx.profiles.iter().any(|p| p.dangerous);
+        if yes && dangerous && !allow_dangerous_grant {
+            return Err(reject("dangerous profiles require explicit approval"));
+        }
+        peer.allow_dangerous_grant = dangerous && allow_dangerous_grant;
+        let evidence = Decision::new(&current.code.ctx, peer.transcript);
         let message = Message::sign(
             if yes { Body::Confirm(evidence) } else { Body::Reject(evidence) },
             signer,
@@ -384,7 +393,7 @@ pub fn apply_join(
     bytes: &[u8],
     master: &KeyBytes,
     sealing: &KeyBytes,
-    allow_dangerous: bool,
+    allow_automatic_dangerous: bool,
     key_root: &Path,
     clock: impl Fn() -> Result<i64>,
 ) -> Result<ApplyResult> {
@@ -418,9 +427,9 @@ pub fn apply_join(
             project,
             Some(&ctx.owner_fingerprint),
             now,
-            allow_dangerous,
+            false,
             None,
-            Some((ctx, &peer.owner, &peer.transcript)),
+            Some((ctx, &peer.owner, &peer.transcript, peer.allow_dangerous_grant)),
         )?;
         if !peer.names.team_name.is_empty() {
             store.connection().execute(
@@ -434,7 +443,7 @@ pub fn apply_join(
                 project,
                 path,
                 key_root,
-                allow_dangerous,
+                allow_automatic_dangerous,
             )?;
         }
         if !store.close_join_attempt(project, &ctx.invite_id, "used")? {

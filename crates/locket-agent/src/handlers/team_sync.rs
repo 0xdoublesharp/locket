@@ -415,7 +415,15 @@ async fn run_cached_sync(
         let selected_store = request.as_ref().and_then(|request| request.store_path.as_deref());
         check_selected_store(selected_store, &context.store_path)?;
         if request.is_none() {
-            team_sync::pairing::poll_owner(store, &project, &key, sync_now, Some(&authorization))?;
+            // Pairing records failures on individual invites. The transport still
+            // needs to deliver queued packages if the pairing poll itself fails.
+            let _ = team_sync::pairing::poll_owner(
+                store,
+                &project,
+                &key,
+                sync_now,
+                Some(&authorization),
+            );
         }
         let configured = store.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM team_sync_folders WHERE project_id=?1 AND enabled=1)",

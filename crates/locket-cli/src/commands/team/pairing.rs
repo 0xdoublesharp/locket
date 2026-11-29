@@ -270,14 +270,24 @@ pub(super) fn pending(
         writeln!(output, "No team pairing invites.")?;
         return Ok(());
     }
-    let master = load_master_key(context, project)?.0;
     if let Some(text) = &args.invite_id {
         let id = invite_id(text)?;
+        let row = store
+            .join_invite(project, &id)?
+            .ok_or_else(|| metadata_invalid_error("unknown team invite"))?;
+        if !args.reject
+            && matches!(row.status.as_str(), "open" | "bound")
+            && (row.manual || row.approval.is_none())
+            && row.expires >= now().map_err(failure)?
+        {
+            interactive(context)?;
+        }
+        let master = load_master_key(context, project)?.0;
         if args.reject {
             let signer = owner_signer(context, &store, project)?;
             return cancel(output, &mut store, project, &id, &master, &signer, false);
         }
-        if args.manual && store.join_invite(project, &id)?.is_some_and(|row| !row.manual) {
+        if args.manual && !row.manual {
             return Err(metadata_invalid_error(
                 "this owner invite uses its configured shared folder",
             ));
@@ -293,6 +303,7 @@ pub(super) fn pending(
             false,
         );
     }
+    let master = load_master_key(context, project)?.0;
     pairing::poll_owner(&mut store, project, &master, now, None).map_err(failure)?;
     let mut pending = Vec::new();
     for row in store.join_invites(project)? {
@@ -300,12 +311,17 @@ pub(super) fn pending(
             pairing::inspect_invite(&store, project, &row.id, &master, now().map_err(failure)?)
                 .map_err(failure)?;
         writeln!(output, "{}  {}  {}", info.id, info.label, info.state)?;
+        if let Some(error) = &info.last_error {
+            writeln!(output, "  {error}")?;
+        }
         if let Some(fingerprint) = info.fingerprint {
             writeln!(output, "  Bound request {fingerprint}")?;
             pending.push(row.id);
         }
-        for fingerprint in info.other_requests {
-            writeln!(output, "  Additional request {fingerprint}")?;
+        if let Ok(requests) = pairing::other_requests(&store, project, &row.id) {
+            for fingerprint in requests {
+                writeln!(output, "  Additional request {fingerprint}")?;
+            }
         }
     }
     if pending.len() == 1 && !prompts_disabled() && context.confirmation_reader.is_interactive() {
@@ -367,7 +383,7 @@ fn review(
                     return Err(metadata_invalid_error("request does not match this open invite"));
                 }
             }
-            "open" if wait => std::thread::sleep(POLL),
+            "open" if wait && info.last_error.is_none() => std::thread::sleep(POLL),
             "bound" => break,
             _ => return finish_owner(context, output, store, project, id, master, &info, package),
         }
@@ -415,7 +431,7 @@ fn review(
             {
                 return Err(metadata_invalid_error("decision does not match the bound transcript"));
             }
-        } else if wait {
+        } else if wait && info.last_error.is_none() {
             std::thread::sleep(POLL);
         } else {
             return finish_owner(context, output, store, project, id, master, &info, package);
@@ -435,6 +451,9 @@ fn finish_owner(
 ) -> Result<(), CliError> {
     if info.state != "used" {
         writeln!(output, "Invite {} is {}.", info.id, info.state)?;
+        if let Some(error) = &info.last_error {
+            writeln!(output, "{error}")?;
+        }
         return Ok(());
     }
     let hint = pairing::delivery(store, project).map_err(failure)?.0;
@@ -501,6 +520,11 @@ pub(super) fn join(
     } else {
         None
     };
+    if let Some(store) = &read_only
+        && store.get_project(project)?.is_some()
+    {
+        ensure_trusted_project_root(store, &resolved)?;
+    }
     let saved = read_only
         .as_ref()
         .map(|store| pairing::load_attempt(store, project))
@@ -525,9 +549,6 @@ pub(super) fn join(
     let checked_at = now().map_err(failure)?;
     if let Some(store) = &read_only {
         pairing::check_join_preflight(store, project, code, checked_at).map_err(failure)?;
-        if store.get_project(project)?.is_some() {
-            ensure_trusted_project_root(store, &resolved)?;
-        }
     } else if checked_at > code.ctx.expires {
         return Err(metadata_invalid_error("team invite expired"));
     }
@@ -664,7 +685,7 @@ fn join_phrase(
             let profiles = ctx
                 .profiles
                 .iter()
-                .map(|p| locket_core::team_join::display_name(&p.name))
+                .map(GrantedProfile::prompt_label)
                 .collect::<Vec<_>>()
                 .join(", ");
             writeln!(
@@ -678,14 +699,16 @@ fn join_phrase(
                 profiles
             )?;
             writeln!(output, "Phrase: {}", phrase(&peer.transcript).map_err(failure)?)?;
-            let mut yes = compare(context, output)?;
-            if yes && ctx.profiles.iter().any(|p| p.dangerous) {
-                yes = ask(
+            let phrase_matches = compare(context, output)?;
+            let dangerous = ctx.profiles.iter().any(|p| p.dangerous);
+            let dangerous_consent = phrase_matches
+                && dangerous
+                && ask(
                     context,
                     output,
                     "This grant includes dangerous profiles. Type 'allow dangerous profiles' to continue.",
                 )? == "allow dangerous profiles";
-            }
+            let yes = phrase_matches && (!dangerous || dangerous_consent);
             let decision = pairing::decide(
                 store,
                 attempt,
@@ -694,6 +717,7 @@ fn join_phrase(
                 sealing,
                 signer,
                 yes,
+                dangerous_consent,
                 now().map_err(failure)?,
             )
             .map_err(failure)?;

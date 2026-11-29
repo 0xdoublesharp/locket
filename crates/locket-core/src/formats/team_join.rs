@@ -88,6 +88,18 @@ pub struct GrantedProfile {
     pub dangerous: bool,
 }
 
+impl GrantedProfile {
+    /// Returns the sanitized profile label used in pairing approval prompts.
+    #[must_use]
+    pub fn prompt_label(&self) -> String {
+        let mut label = display_name(&self.name);
+        if self.dangerous {
+            label.push_str(" (dangerous)");
+        }
+        label
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Context {

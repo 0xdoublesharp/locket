@@ -95,7 +95,7 @@ impl TeamTransport for Folder {
 
     fn put_package(&self, filename: &str, bytes: &[u8]) -> Result<PutOutcome> {
         validate_local_filename(filename)?;
-        put_bounded_file(&self.path, filename, bytes, PACKAGE_LIMIT)
+        put_bounded_file(&self.path, filename, bytes, PACKAGE_LIMIT, false)
     }
 
     fn delete_package(&self, filename: &str) -> Result<bool> {
@@ -136,13 +136,16 @@ pub(in crate::team_sync) fn put_bounded_file(
     filename: &str,
     bytes: &[u8],
     limit: usize,
+    replace_existing: bool,
 ) -> Result<PutOutcome> {
     verify_directory(path)?;
     if bytes.len() > limit {
         return Err(reject("oversized exchange file"));
     }
     let target = path.join(filename);
-    if let Some(outcome) = existing(path, &target, bytes, limit)? {
+    if let Some(outcome) = existing(path, &target, bytes, limit)?
+        && (outcome != PutOutcome::Conflict || !replace_existing)
+    {
         return Ok(outcome);
     }
     let temporary = path.join(format!(".{}.tmp", digest(&locket_crypto::random_bytes::<32>()?)));
@@ -156,6 +159,14 @@ pub(in crate::team_sync) fn put_bounded_file(
     let mut file = options.open(&temporary)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
+    if replace_existing {
+        if let Err(error) = written.and_then(|()| fs::rename(&temporary, &target)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        sync_dir(path)?;
+        return Ok(PutOutcome::Written);
+    }
     // A hard link publishes a fully written file atomically and fails if a
     // concurrent writer already claimed the destination.
     let linked = written.and_then(|()| fs::hard_link(&temporary, &target));

@@ -1,5 +1,148 @@
 #[allow(unused_imports)]
 use super::*;
+use locket_store::Store;
+
+fn pairing_cli_fixture(
+    context: &RuntimeContext,
+) -> Result<(Store, locket_core::team_join::Code), Box<dyn std::error::Error>> {
+    use locket_core::team_join::{Code, Context, DeliveryHint, GrantedProfile};
+
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--no-device", "--no-passkey"])?,
+        context,
+        &mut Vec::new(),
+    )?;
+    let resolved = crate::require_project(context)?;
+    let project = resolved.config.project_id.to_string();
+    let store = crate::open_store(context)?;
+    let profile = store.list_profiles(&project)?.remove(0);
+    let code = Code::new(
+        Context {
+            v: 1,
+            project_id: project,
+            team_id: "test-team".into(),
+            invite_id: [7; 16],
+            owner_fingerprint: "a".repeat(64),
+            expires: crate::now_unix_nanos()? / 1_000_000_000 + 120,
+            delivery_hint: DeliveryHint::Manual,
+            role: "developer".into(),
+            profiles: vec![GrantedProfile { id: profile.id, name: profile.name, dangerous: false }],
+        },
+        &[8; 32],
+    )?;
+    Ok((store, code))
+}
+
+#[test]
+fn pairing_invite_and_pending_refuse_prompts_when_disabled_or_stdin_is_not_a_terminal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let marker = "LOCKET_TEST_PAIRING_PROMPTS";
+    if std::env::var_os(marker).is_none() {
+        for mode in ["disabled", "no-tty"] {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", concat!("tests::team_pending_cli::",
+                    "pairing_invite_and_pending_refuse_prompts_when_disabled_or_stdin_is_not_a_terminal")])
+                .env(marker, mode)
+                .env("LOCKET_NO_PROMPT", if mode == "disabled" { "1" } else { "0" })
+                .stdin(std::process::Stdio::null())
+                .output()?;
+            assert!(child.status.success(), "{mode}: {}", String::from_utf8_lossy(&child.stdout));
+        }
+        return Ok(());
+    }
+    let directory = tempdir()?;
+    let mut context = test_context(&directory);
+    let (store, code) = pairing_cli_fixture(&context)?;
+    if std::env::var(marker)?.as_str() == "no-tty" {
+        context.confirmation_reader = Arc::new(crate::runtime::prompts::StdinConfirmationReader);
+    } else {
+        assert!(context.confirmation_reader.is_interactive());
+    }
+    let id = locket_agent::team_sync::pairing::id_text(&code.ctx.invite_id);
+    store.insert_join_invite(
+        &code.ctx.project_id,
+        &locket_store::JoinInviteRecord {
+            id: code.ctx.invite_id,
+            code: code.encode()?,
+            label: "pending member".into(),
+            device_key_root: directory.path().to_string_lossy().into_owned(),
+            manual: true,
+            expires: code.ctx.expires,
+            status: "open".into(),
+            owner_nonce: Some(vec![0]),
+            request: None,
+            sealed_names: None,
+            approval: None,
+            confirmation: None,
+            cancellation: None,
+            last_error: None,
+        },
+    )?;
+    for (command, target) in [("invite", "new member"), ("pending", id.as_str())] {
+        let mut output = Vec::new();
+        let result = run_with_context(
+            Cli::try_parse_from(["locket", "team", command, target])?,
+            &context,
+            &mut output,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(crate::CliError::Typed { kind: locket_core::LocketError::TtyRequired, .. })
+            ),
+            "{command}: {result:?}"
+        );
+        assert_eq!(output.as_slice(), b"");
+    }
+    Ok(())
+}
+
+#[test]
+fn team_join_abandon_requires_the_trusted_project_root() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let mut context = test_context(&directory);
+    let (store, code) = pairing_cli_fixture(&context)?;
+    let project = &code.ctx.project_id;
+    let device = locket_core::team_package::DeviceIdentity::new(
+        "joiner".into(),
+        ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes(),
+        [42; 32],
+    );
+    store.insert_join_attempt(
+        project,
+        &locket_store::JoinAttemptRecord {
+            id: code.ctx.invite_id,
+            status: "requested".into(),
+            code: Some(code.encode()?),
+            nonce: Some([10; 32]),
+            device_json: Some(serde_json::to_string(&device)?),
+            folder: None,
+            peer: None,
+            decision: None,
+        },
+    )?;
+    let trusted = context.cwd.clone();
+    let untrusted = directory.path().join("untrusted");
+    fs::create_dir(&untrusted)?;
+    fs::copy(trusted.join("locket.toml"), untrusted.join("locket.toml"))?;
+    context.cwd = untrusted;
+    let args = ["locket", "team", "join", "--abandon"];
+    assert!(matches!(
+        run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new()),
+        Err(crate::CliError::Typed { kind: locket_core::LocketError::ProjectRootUntrusted, .. })
+    ));
+    assert_eq!(
+        store.join_attempt_status(project, &code.ctx.invite_id)?.as_deref(),
+        Some("requested")
+    );
+    context.cwd = trusted;
+    run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())?;
+    assert_eq!(
+        store.join_attempt_status(project, &code.ctx.invite_id)?.as_deref(),
+        Some("rejected")
+    );
+    Ok(())
+}
 
 #[test]
 fn team_remote_sources_are_unambiguous() {

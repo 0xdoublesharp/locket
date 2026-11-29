@@ -1,5 +1,7 @@
 use super::*;
 
+use std::time::Duration;
+
 use ed25519_dalek::SigningKey;
 use locket_agent::team_sync::{self, pairing as service};
 use locket_core::team_join::{
@@ -48,7 +50,11 @@ impl Exchange {
     }
 
     fn with_keys(hint: DeliveryHint, owner_seed: u8, joiner_seed: u8) -> Self {
-        let mut fixture = Fixture::new(&[(A, false)]);
+        Self::with_grant(hint, owner_seed, joiner_seed, false)
+    }
+
+    fn with_grant(hint: DeliveryHint, owner_seed: u8, joiner_seed: u8, dangerous: bool) -> Self {
+        let mut fixture = Fixture::new(&[(A, dangerous)]);
         let verifier = Arc::new(Recorder::default());
         fixture.state = fixture.state.clone().with_user_verifier(verifier.clone());
         let mut owner = fixture.store();
@@ -110,7 +116,7 @@ impl Exchange {
             &MASTER,
             "developerA",
             "developer",
-            vec![GrantedProfile { id: profile.id, name: profile.name, dangerous: false }],
+            vec![GrantedProfile { id: profile.id, name: profile.name, dangerous }],
             hint,
             false,
             &key_root,
@@ -147,6 +153,22 @@ impl Exchange {
             self.start,
         )
         .unwrap()
+    }
+
+    fn invite(&mut self, label: &str, expires: i64) -> team_sync::Result<Code> {
+        service::create_invite(
+            &mut self.owner,
+            A.id,
+            &MASTER,
+            label,
+            "developer",
+            self.code.ctx.profiles.clone(),
+            self.code.ctx.delivery_hint.clone(),
+            false,
+            &self.key_root,
+            expires,
+            self.start,
+        )
     }
 
     fn request(&self, attempt: &service::Attempt) -> Message {
@@ -217,6 +239,7 @@ impl Exchange {
             &RECEIVER_SEALING,
             &self.joiner,
             true,
+            false,
             self.start,
         )
         .unwrap()
@@ -302,6 +325,310 @@ impl Exchange {
                 append(pinned)
             ),
         );
+    }
+}
+
+fn queue_regular_package(f: &mut Exchange) {
+    let recipient = team_device("existing", &SigningKey::from_bytes(&[45; 32]), &[46; 32]);
+    team_sync::add_recipient(
+        &mut f.owner,
+        A.id,
+        &recipient,
+        "existing",
+        "developer",
+        &[A.profile.to_owned()],
+        f.start,
+    )
+    .unwrap();
+    let member =
+        f.owner.get_active_team_member_by_device("trace-team", &recipient.id).unwrap().unwrap();
+    f.owner.set_team_member_profiles(&member.id, &[A.profile.to_owned()]).unwrap();
+    assert_eq!(team_sync::publish(&mut f.owner, A.id, &MASTER, &f.signer, f.start).unwrap(), 1);
+}
+
+async fn background_sync_delivers_regular_package(fixture: &Fixture) {
+    fixture.store().connection().execute(
+        "UPDATE team_sync_folders SET last_error='waiting for regular sync' WHERE project_id=?1",
+        [A.id],
+    ).unwrap();
+    success(fixture.unlock(A, 120).await);
+    let poll = locket_agent::spawn_team_sync_poll(fixture.state.clone());
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let delivered: bool = fixture.store().connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_sync_outbox WHERE project_id=?1 AND delivered=1)
+                    AND EXISTS(SELECT 1 FROM team_sync_folders WHERE project_id=?1 AND last_error IS NULL)",
+                [A.id], |row| row.get(0),
+            ).unwrap();
+            if delivered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    poll.abort();
+    delivered.unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_owner_reveal_and_cancellation_are_replaced_while_sync_continues() {
+    let mut f = Exchange::new(DeliveryHint::Folder);
+    queue_regular_package(&mut f);
+    let attempt = f.begin();
+    service::put_message(&f.folder, &f.request(&attempt), None).unwrap();
+    let id = service::id_text(&f.code.ctx.invite_id);
+    let path = f.folder.join(format!("join-reveal-{id}.lkrev"));
+    fs::write(&path, b"corrupt reveal").unwrap();
+    background_sync_delivers_regular_package(&f.fixture).await;
+    assert_eq!(Message::decode(&fs::read(&path).unwrap()).unwrap(), f.reveal());
+
+    let cancellation = service::reject_invite(
+        &mut f.owner,
+        A.id,
+        &f.code.ctx.invite_id,
+        &MASTER,
+        &f.signer,
+        true,
+        f.start,
+    )
+    .unwrap();
+    let reject = f.folder.join(format!("join-reject-{id}-owner.lkrej"));
+    fs::write(&reject, b"stale cancellation").unwrap();
+    f.poll();
+    assert!(!path.exists());
+    assert_eq!(Message::decode(&fs::read(reject).unwrap()).unwrap(), cancellation);
+}
+
+#[tokio::test]
+async fn failed_grant_check_leaves_other_invites_and_background_sync_running() {
+    let mut f = Exchange::new(DeliveryHint::Folder);
+    queue_regular_package(&mut f);
+    let other = f.invite("second", f.start + 200).unwrap();
+    let attempt = f.begin();
+    assert!(f.deliver(&f.request(&attempt)));
+    let reveal = f.reveal();
+    let peer = f.peer(&attempt, &reveal);
+    let confirmation = f.confirm(&attempt, &reveal);
+    f.approve(peer.transcript).await;
+    f.owner
+        .connection()
+        .execute("UPDATE profiles SET name='renamed' WHERE id=?1", [A.profile])
+        .unwrap();
+    service::put_message(&f.folder, &confirmation, Some(&f.receiver_id)).unwrap();
+    let request = Request::new(&other.ctx, f.receiver_id.clone(), [55; 32]).unwrap();
+    service::put_message(
+        &f.folder,
+        &Message::sign(Body::Request(request), &f.joiner).unwrap(),
+        None,
+    )
+    .unwrap();
+
+    background_sync_delivers_regular_package(&f.fixture).await;
+    let row = f.row();
+    assert_eq!(row.status, "bound");
+    assert!(row.last_error.unwrap().contains("invite profile scope changed"));
+    assert!(!f.enrolled() && !f.queued());
+    assert_eq!(f.owner.join_invite(A.id, &other.ctx.invite_id).unwrap().unwrap().status, "bound");
+}
+
+#[tokio::test]
+async fn background_sync_runs_even_when_pairing_cannot_read_its_invites() {
+    let mut f = Exchange::new(DeliveryHint::Folder);
+    queue_regular_package(&mut f);
+    f.owner.connection().execute("UPDATE team_join_invites SET code=X'00'", []).unwrap();
+    background_sync_delivers_regular_package(&f.fixture).await;
+}
+
+#[test]
+fn a_crowded_invite_binds_and_prunes_without_blocking_other_invites() {
+    let mut f = Exchange::new(DeliveryHint::Folder);
+    let attempt = f.begin();
+    let request = f.request(&attempt);
+    let id = service::id_text(&f.code.ctx.invite_id);
+    for i in 0..300 {
+        let sender = format!("{i:08x}");
+        assert!(sender.as_str() < &f.receiver_id.fingerprint[..8]);
+        fs::write(f.folder.join(format!("join-request-{id}-{sender}.lkreq")), b"invalid").unwrap();
+    }
+    service::put_message(&f.folder, &request, None).unwrap();
+    let other = f.invite("second", f.start + 200).unwrap();
+    let other_request = Request::new(&other.ctx, f.receiver_id.clone(), [55; 32]).unwrap();
+    service::put_message(
+        &f.folder,
+        &Message::sign(Body::Request(other_request), &f.joiner).unwrap(),
+        None,
+    )
+    .unwrap();
+    f.poll();
+    assert_eq!(f.row().request, Some(request.encode().unwrap()));
+    assert_eq!(f.owner.join_invite(A.id, &other.ctx.invite_id).unwrap().unwrap().status, "bound");
+
+    service::reject_invite(
+        &mut f.owner,
+        A.id,
+        &f.code.ctx.invite_id,
+        &MASTER,
+        &f.signer,
+        true,
+        f.start,
+    )
+    .unwrap();
+    let prefix = format!("join-request-{id}-");
+    let count = |folder: &Path| {
+        fs::read_dir(folder)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    };
+    f.poll();
+    assert!((1..301).contains(&count(&f.folder)));
+    f.poll();
+    assert_eq!(count(&f.folder), 0);
+}
+
+#[tokio::test]
+async fn owner_can_approve_from_sqlite_when_exchange_folder_is_missing() {
+    let mut f = Exchange::new(DeliveryHint::Folder);
+    let attempt = f.begin();
+    assert!(f.deliver(&f.request(&attempt)));
+    let reveal = f.reveal();
+    let peer = f.peer(&attempt, &reveal);
+    let confirmation = f.confirm(&attempt, &reveal);
+    assert!(f.deliver(&confirmation));
+    fs::remove_dir(&f.folder).unwrap();
+    f.approve(peer.transcript).await;
+    assert_eq!(f.row().status, "used");
+    assert!(f.enrolled() && f.queued());
+    assert_eq!(f.verifier.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn invite_rejects_member_device_and_pending_label_collisions() {
+    let mut f = Exchange::new(DeliveryHint::Manual);
+    f.owner
+        .insert_team_member("former", "trace-team", None, "former member", "developer", 1)
+        .unwrap();
+    f.owner.remove_team_member("former", 2).unwrap();
+    let device = f.receiver.get_active_local_device(A.id).unwrap().unwrap();
+    f.owner
+        .insert_device(&locket_store::DeviceRecord {
+            name: "another device".into(),
+            local: false,
+            ..device
+        })
+        .unwrap();
+    for (label, reason) in [
+        ("owner", "team member"),
+        ("former member", "team member"),
+        ("another device", "active device"),
+        ("developerA", "pending invite"),
+    ] {
+        assert!(f.invite(label, f.start + 180).unwrap_err().to_string().contains(reason));
+    }
+    let attempt = f.begin();
+    assert!(f.deliver(&f.request(&attempt)));
+    assert!(
+        f.invite("developerA", f.start + 180).unwrap_err().to_string().contains("pending invite")
+    );
+}
+
+#[tokio::test]
+async fn late_name_collision_reports_retryable_finalization_and_preserves_evidence() {
+    let mut f = Exchange::new(DeliveryHint::Manual);
+    let attempt = f.begin();
+    assert!(f.deliver(&f.request(&attempt)));
+    let reveal = f.reveal();
+    let peer = f.peer(&attempt, &reveal);
+    let confirm = f.confirm(&attempt, &reveal);
+    f.approve(peer.transcript).await;
+    f.owner.insert_team_member("late", "trace-team", None, "developerA", "developer", 1).unwrap();
+    let err = service::receive(
+        &mut f.owner,
+        A.id,
+        &f.code.ctx.invite_id,
+        &MASTER,
+        &f.signer,
+        &confirm,
+        || Ok(f.start),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("name is already used by a team member"));
+    assert!(!f.enrolled() && !f.queued());
+    let row = f.row();
+    assert_eq!(row.status, "bound");
+    assert_eq!(row.approval, Some(peer.transcript));
+    assert_eq!(row.confirmation, Some(confirm.encode().unwrap()));
+    assert!(row.last_error.unwrap().contains("will retry"));
+    f.owner
+        .connection()
+        .execute("UPDATE team_members SET display_name='other' WHERE id='late'", [])
+        .unwrap();
+    f.poll();
+    assert!(f.enrolled() && f.queued());
+    assert_eq!(f.row().status, "used");
+    assert!(f.row().last_error.is_none());
+}
+
+#[tokio::test]
+async fn dangerous_grant_requires_consent_and_applies_only_with_saved_consent() {
+    for saved_consent in [true, false] {
+        let mut f = Exchange::with_grant(DeliveryHint::Manual, 31, 34, true);
+        let attempt = f.begin();
+        assert!(f.deliver(&f.request(&attempt)));
+        let reveal = f.reveal();
+        let peer = f.peer(&attempt, &reveal);
+        let decide = |store: &mut Store, yes, consent| {
+            service::decide(
+                store,
+                &attempt,
+                &reveal,
+                &RECEIVER_MASTER,
+                &RECEIVER_SEALING,
+                &f.joiner,
+                yes,
+                consent,
+                f.start,
+            )
+        };
+        let error = decide(&mut f.receiver, true, false).unwrap_err();
+        assert!(error.to_string().contains("dangerous profiles require explicit approval"));
+        assert!(service::load_attempt(&f.receiver, A.id).unwrap().unwrap().approval.is_none());
+        let confirmation = decide(&mut f.receiver, true, true).unwrap();
+        if !saved_consent {
+            // Simulate an approval stored before explicit consent was recorded.
+            let mut peer_json: serde_json::Value = serde_json::to_value(&peer).unwrap();
+            peer_json.as_object_mut().unwrap().remove("allow_dangerous_grant");
+            f.receiver
+                .connection()
+                .execute(
+                    "UPDATE team_join_attempts SET peer=?1",
+                    [serde_json::to_vec(&peer_json).unwrap()],
+                )
+                .unwrap();
+        }
+        f.approve(peer.transcript).await;
+        assert!(f.verifier.0.lock().unwrap()[0].reason.contains("default (dangerous)"));
+        assert!(f.deliver(&confirmation));
+        let package = f.package();
+        // The current folder setting must not substitute for saved grant consent.
+        let result = service::apply_join(
+            &mut f.receiver,
+            A.id,
+            &package,
+            &RECEIVER_MASTER,
+            &RECEIVER_SEALING,
+            !saved_consent,
+            &f.key_root,
+            || Ok(f.start),
+        )
+        .unwrap();
+        assert_eq!(result.pending_profiles, usize::from(!saved_consent));
+        if saved_consent {
+            assert!(f.receiver.get_profile_by_name(A.id, "default").unwrap().unwrap().dangerous);
+        }
     }
 }
 
@@ -553,6 +880,7 @@ async fn first_package_queued_atomically_rolls_back_and_manual_round_trip_late_p
     assert!(!f.enrolled() && !f.queued());
     assert_eq!(f.row().status, "bound");
     assert!(f.row().owner_nonce.is_some());
+    assert!(f.row().last_error.unwrap().contains("will retry"));
     for table in ["team_sync_outbound", "team_sync_publications", "team_join_provenance"] {
         let count: i64 = f
             .owner
@@ -692,6 +1020,27 @@ fn owner_rejection_before_reveal_removes_nonce_and_approved_attempt_is_single_us
     assert!(service::load_attempt(&f.receiver, A.id).unwrap().is_none());
     assert!(f.row().owner_nonce.is_none());
     assert!(!f.enrolled());
+
+    let mut f = Exchange::new(DeliveryHint::Manual);
+    let attempt = f.begin();
+    assert!(f.deliver(&f.request(&attempt)));
+    let reveal = f.reveal();
+    let confirmation = f.confirm(&attempt, &reveal);
+    let approved = f.begin();
+    assert_eq!(approved.approval.as_ref().unwrap().1, confirmation);
+    let repeated = service::decide(
+        &mut f.receiver,
+        &approved,
+        &reveal,
+        &RECEIVER_MASTER,
+        &RECEIVER_SEALING,
+        &f.joiner,
+        false,
+        false,
+        f.start,
+    );
+    assert!(repeated.is_err());
+    assert_eq!(f.begin().approval.unwrap().1, confirmation);
 }
 
 #[test]
@@ -784,9 +1133,10 @@ async fn careless_completion_requires_both_local_evidence_paths_despite_mismatch
             .unwrap()
         )
     );
+    success(real_owner.fixture.unlock(A, 120).await);
     assert_eq!(
         denial(real_owner.approve_response(substituted_peer.transcript, true).await),
-        "UnlockRequired"
+        "AccessDenied"
     );
 
     // The owner and joiner approve their own views despite comparing unequal transcripts.
@@ -828,8 +1178,10 @@ async fn joiner_cutoff_respected_closes_an_approved_attempt_even_with_a_valid_pa
     let accepted = service::load_attempt(&f.receiver, A.id).unwrap().unwrap();
     let cutoff = f.code.ctx.cutoff();
     assert!(!service::expire_or_abandon(&mut f.receiver, &accepted, cutoff - 1, false).unwrap());
+    let error = f.apply(&package, cutoff).unwrap_err();
+    assert!(error.to_string().contains("provenance, identity, activity or timing mismatch"));
+    assert!(service::load_attempt(&f.receiver, A.id).unwrap().unwrap().approval.is_some());
     assert!(service::expire_or_abandon(&mut f.receiver, &accepted, cutoff, false).unwrap());
-    assert!(f.apply(&package, cutoff).is_err());
     assert_eq!(
         f.receiver.join_attempt_status(A.id, &f.code.ctx.invite_id).unwrap().as_deref(),
         Some("expired")

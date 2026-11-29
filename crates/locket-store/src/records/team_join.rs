@@ -20,6 +20,7 @@ pub struct JoinInviteRecord {
     pub approval: Option<[u8; 32]>,
     pub confirmation: Option<Vec<u8>>,
     pub cancellation: Option<Vec<u8>>,
+    pub last_error: Option<String>,
 }
 
 pub struct JoinAttemptRecord {
@@ -33,7 +34,7 @@ pub struct JoinAttemptRecord {
     pub decision: Option<Vec<u8>>,
 }
 
-const INVITE_FIELDS: &str = "invite_id,code,label,device_key_root,manual,expires,status,owner_nonce,request,sealed_names,approval,confirmation,cancellation";
+const INVITE_FIELDS: &str = "invite_id,code,label,device_key_root,manual,expires,status,owner_nonce,request,sealed_names,approval,confirmation,cancellation,last_error";
 
 fn invite_row(row: &Row<'_>) -> rusqlite::Result<JoinInviteRecord> {
     Ok(JoinInviteRecord {
@@ -50,6 +51,7 @@ fn invite_row(row: &Row<'_>) -> rusqlite::Result<JoinInviteRecord> {
         approval: row.get(10)?,
         confirmation: row.get(11)?,
         cancellation: row.get(12)?,
+        last_error: row.get(13)?,
     })
 }
 
@@ -99,6 +101,20 @@ impl Store {
         )? == 1)
     }
 
+    pub fn set_join_invite_error(
+        &self,
+        project: &str,
+        id: &[u8; 16],
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.connection().execute(
+            "UPDATE team_join_invites SET last_error=?3
+             WHERE project_id=?1 AND invite_id=?2 AND last_error IS NOT ?3",
+            params![project, id, error],
+        )?;
+        Ok(())
+    }
+
     pub fn close_join_invite(
         &self,
         project: &str,
@@ -108,7 +124,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         Ok(self.connection().execute(
             "UPDATE team_join_invites SET status=?3,owner_nonce=NULL,request=NULL,sealed_names=NULL,
-                approval=NULL,confirmation=NULL,cancellation=?4
+                approval=NULL,confirmation=NULL,cancellation=?4,last_error=NULL
              WHERE project_id=?1 AND invite_id=?2 AND status IN ('open','bound')",
             params![project,id,status,cancellation],
         )? == 1)
@@ -117,7 +133,7 @@ impl Store {
     pub fn expire_join_invites(&self, project: &str, now: i64) -> Result<(), StoreError> {
         self.connection().execute(
             "UPDATE team_join_invites SET status='expired',owner_nonce=NULL,request=NULL,
-                sealed_names=NULL,approval=NULL,confirmation=NULL
+                sealed_names=NULL,approval=NULL,confirmation=NULL,last_error=NULL
              WHERE project_id=?1 AND expires<?2 AND status IN ('open','bound')",
             params![project, now],
         )?;

@@ -40,7 +40,7 @@ pub fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> 
         None => {}
     }
     transaction.execute_batch(SCHEMA_SQL)?;
-    // Existing vaults on this schema version retain their shared-folder rows.
+    // Extend tables used by existing vaults on this schema version in place.
     for (table, column, sql) in [
         (
             "team_sync_folders",
@@ -56,6 +56,11 @@ pub fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> 
             "team_sync_outbound",
             "statement_version",
             "ALTER TABLE team_sync_outbound ADD COLUMN statement_version INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "team_join_invites",
+            "last_error",
+            "ALTER TABLE team_join_invites ADD COLUMN last_error TEXT",
         ),
     ] {
         let exists = transaction.query_row(
@@ -710,7 +715,7 @@ CREATE TABLE IF NOT EXISTS team_join_invites (
  manual INTEGER NOT NULL CHECK(manual IN (0,1)), expires INTEGER NOT NULL,
  status TEXT NOT NULL CHECK(status IN ('open','bound','used','rejected','expired','revoked')),
  owner_nonce BLOB, request BLOB, sealed_names BLOB, approval BLOB, confirmation BLOB,
- cancellation BLOB,
+ cancellation BLOB, last_error TEXT,
  CHECK((status IN ('open','bound')) = (owner_nonce IS NOT NULL)),
  CHECK((status = 'bound') = (request IS NOT NULL AND sealed_names IS NOT NULL)),
  PRIMARY KEY(project_id,invite_id)

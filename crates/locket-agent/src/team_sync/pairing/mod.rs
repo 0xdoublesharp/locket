@@ -13,8 +13,8 @@ pub use joiner::{
 pub(crate) use owner::approve;
 pub use owner::poll_owner;
 pub use owner::{
-    InviteSummary, create_invite, inspect_invite, package_for_invite, receive, reject_invite,
-    reveal_message,
+    InviteSummary, create_invite, inspect_invite, other_requests, package_for_invite, receive,
+    reject_invite, reveal_message,
 };
 
 use locket_core::team_join::{Hash, InviteId};
