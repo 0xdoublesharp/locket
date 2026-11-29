@@ -2,286 +2,7 @@
 use super::*;
 
 #[test]
-fn allow_and_deny_manage_profile_scoped_directory_grants() -> Result<(), Box<dyn std::error::Error>>
-{
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    let mut output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut output,
-    )?;
-    let args = test_secret_write_args("DATABASE_URL");
-    crate::set_secret_value(&context, &args, "postgres://localhost/app", "manual", 1_000)?;
-
-    let mut allow_output = Vec::new();
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut allow_output)?;
-    let allow_output = String::from_utf8(allow_output)?;
-    assert!(allow_output.contains("directory grant allowed"));
-    assert!(allow_output.contains("metadata_only: yes"));
-    assert!(!allow_output.contains("postgres://localhost/app"));
-
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let grant_count: u32 =
-        store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM directory_grants", [], |row| row.get(0))?;
-    assert_eq!(grant_count, 1);
-    let dev_profile_id: String =
-        store
-            .connection()
-            .query_row("SELECT profile_id FROM directory_grants", [], |row| row.get(0))?;
-
-    let mut create_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "profile", "create", "staging"])?,
-        &context,
-        &mut create_output,
-    )?;
-    let mut use_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "use", "staging"])?,
-        &context,
-        &mut use_output,
-    )?;
-
-    let mut staging_deny_output = Vec::new();
-    run_with_context(Cli::try_parse_from(["locket", "deny"])?, &context, &mut staging_deny_output)?;
-    assert!(String::from_utf8(staging_deny_output)?.contains("directory grant not found"));
-    let grant_count_after_staging_deny: u32 = store.connection().query_row(
-        "SELECT COUNT(*) FROM directory_grants WHERE profile_id = ?1",
-        [dev_profile_id.as_str()],
-        |row| row.get(0),
-    )?;
-    assert_eq!(grant_count_after_staging_deny, 1);
-
-    let mut deny_all_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "deny", "--all"])?,
-        &context,
-        &mut deny_all_output,
-    )?;
-    let deny_all_output = String::from_utf8(deny_all_output)?;
-    assert!(deny_all_output.contains("directory grants revoked: 1"));
-    assert!(!deny_all_output.contains("postgres://localhost/app"));
-    // Soft-revoke: row survives with revoked_at set, so no active grants
-    // remain but the audit-bound row stays.
-    let active_remaining: u32 = store.connection().query_row(
-        "SELECT COUNT(*) FROM directory_grants WHERE revoked_at IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(active_remaining, 0);
-    let total_rows: u32 =
-        store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM directory_grants", [], |row| row.get(0))?;
-    assert_eq!(total_rows, 1);
-    Ok(())
-}
-
-#[test]
-fn hook_install_requires_active_profile_directory_grant_after_use()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-
-    let mut dev_hook_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "hook", "--install"])?,
-        &context,
-        &mut dev_hook_output,
-    )?;
-    let dev_hook_output = String::from_utf8(dev_hook_output)?;
-    assert!(dev_hook_output.contains("hook install: durable directory grant present"));
-    assert!(dev_hook_output.contains("metadata_only: yes"));
-
-    run_with_context(
-        Cli::try_parse_from(["locket", "profile", "create", "staging"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(
-        Cli::try_parse_from(["locket", "use", "staging"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    let mut staging_hook_output = Vec::new();
-    let result = run_with_context(
-        Cli::try_parse_from(["locket", "hook", "--install"])?,
-        &context,
-        &mut staging_hook_output,
-    );
-    let Err(error) = result else {
-        return Err("hook install must require a grant after switching profiles".into());
-    };
-    assert_eq!(error.exit_code(), 73);
-    assert!(error.to_string().contains("GrantRequired"));
-    let staging_hook_output = String::from_utf8(staging_hook_output)?;
-    assert!(staging_hook_output.contains("grant_required: yes"));
-    assert!(staging_hook_output.contains("reason: no directory grant for the active profile"));
-    assert!(staging_hook_output.contains("metadata_only: yes"));
-
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-    let mut granted_staging_hook_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "hook", "--install"])?,
-        &context,
-        &mut granted_staging_hook_output,
-    )?;
-    assert!(
-        String::from_utf8(granted_staging_hook_output)?
-            .contains("hook install: durable directory grant present")
-    );
-
-    Ok(())
-}
-
-#[test]
-fn allow_writes_allow_directory_audit_row() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let metadata: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'ALLOW_DIRECTORY' ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(metadata.contains("\"action\":\"ALLOW_DIRECTORY\""));
-    assert!(metadata.contains("\"status\":\"SUCCESS\""));
-    assert!(metadata.contains("\"grant_id\":"));
-    assert!(metadata.contains("\"grant_scope\":\"project-root\""));
-    assert!(metadata.contains("\"root_hash\":"));
-    assert!(metadata.contains("\"directory_hash\":"));
-    assert!(metadata.contains("\"prior_grant\":null"));
-    assert!(metadata.contains("\"result_state\":\"created\""));
-
-    // Re-allow records prior_grant metadata and result_state = "replaced".
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-    let metadata2: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'ALLOW_DIRECTORY' ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(metadata2.contains("\"result_state\":\"replaced\""));
-    assert!(metadata2.contains("\"prior_grant\":{"));
-    assert!(metadata2.contains("\"grant_id\":"));
-    assert!(metadata2.contains("\"created_at\":"));
-    Ok(())
-}
-
-#[test]
-fn deny_writes_deny_directory_audit_row_with_prior_grant() -> Result<(), Box<dyn std::error::Error>>
-{
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-
-    run_with_context(Cli::try_parse_from(["locket", "deny"])?, &context, &mut Vec::new())?;
-
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let metadata: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'DENY_DIRECTORY' ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(metadata.contains("\"action\":\"DENY_DIRECTORY\""));
-    assert!(metadata.contains("\"status\":\"SUCCESS\""));
-    assert!(metadata.contains("\"grant_scope\":\"project-root\""));
-    assert!(metadata.contains("\"prior_grant\":{"));
-    // Soft-revoke records granted_by from the prior row and the new
-    // revoked_at timestamp.
-    assert!(metadata.contains("\"granted_by\":"));
-    assert!(metadata.contains("\"revoked_at\":"));
-    assert!(metadata.contains("\"result_state\":\"removed\""));
-
-    // Deny again with no grant present records absent state and null prior_grant.
-    run_with_context(Cli::try_parse_from(["locket", "deny"])?, &context, &mut Vec::new())?;
-    let metadata2: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'DENY_DIRECTORY' ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(metadata2.contains("\"result_state\":\"absent\""));
-    // After a soft-revoke, the prior row is still present in the table
-    // (revoked_at IS NOT NULL). get_directory_grant_any_state surfaces it
-    // so re-deny audit still records prior_grant for forensics.
-    assert!(metadata2.contains("\"prior_grant\":{"));
-    Ok(())
-}
-
-#[test]
-fn deny_all_writes_deny_directory_audit_row_with_revoked_count()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-    run_with_context(
-        Cli::try_parse_from(["locket", "profile", "create", "staging"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(
-        Cli::try_parse_from(["locket", "use", "staging"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-
-    run_with_context(Cli::try_parse_from(["locket", "deny", "--all"])?, &context, &mut Vec::new())?;
-
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let metadata: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'DENY_DIRECTORY' ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
-    assert_eq!(metadata["action"], "DENY_DIRECTORY");
-    assert_eq!(metadata["command"], "deny");
-    assert_eq!(metadata["grant_scope"], "all");
-    assert_eq!(metadata["revoked_count"], 2);
-    assert_eq!(metadata["result_state"], "all");
-    assert!(metadata["revoked_at"].is_i64());
-    assert!(!metadata.to_string().contains("postgres://localhost/app"));
-    // Soft-revoke leaves both rows with revoked_at set.
-    let active_remaining: u32 = store.connection().query_row(
-        "SELECT COUNT(*) FROM directory_grants WHERE revoked_at IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(active_remaining, 0);
-    Ok(())
-}
-
-#[test]
-fn allow_requires_trusted_project_root() -> Result<(), Box<dyn std::error::Error>> {
+fn secret_commands_require_trusted_project_root() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let context = test_context(&directory);
     let mut output = Vec::new();
@@ -322,15 +43,6 @@ required_secrets = ["DATABASE_URL"]
         &mut untrust_output,
     )?;
 
-    let mut allow_output = Vec::new();
-    let Err(error) =
-        run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut allow_output)
-    else {
-        return Err("allow should fail for untrusted roots".into());
-    };
-    assert_eq!(error.exit_code(), 71);
-    assert!(error.to_string().contains("ProjectRootNotTrusted"));
-
     let mut list_output = Vec::new();
     let list_result =
         run_with_context(Cli::try_parse_from(["locket", "list"])?, &context, &mut list_output);
@@ -358,90 +70,6 @@ required_secrets = ["DATABASE_URL"]
     );
     assert_error_contains(run_result, "ProjectRootNotTrusted");
 
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let grant_count: u32 =
-        store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM directory_grants", [], |row| row.get(0))?;
-    assert_eq!(grant_count, 0);
-
-    // The spec says `locket allow` must fail before any grant happens —
-    // including before any audit row. Confirm no `ALLOW_DIRECTORY` row
-    // was written for the failed run, so denial state can't be confused
-    // with a successful grant in the audit chain.
-    let allow_audit_count: u32 = store.connection().query_row(
-        "SELECT COUNT(*) FROM audit_log WHERE action = 'ALLOW_DIRECTORY'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(allow_audit_count, 0, "untrusted-root allow must not append ALLOW_DIRECTORY");
-    Ok(())
-}
-
-#[test]
-fn untrust_root_requires_hash_confirmation_and_revokes_directory_grants()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    let mut output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut output,
-    )?;
-
-    let mut allow_output = Vec::new();
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut allow_output)?;
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let grant_count: u32 =
-        store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM directory_grants", [], |row| row.get(0))?;
-    assert_eq!(grant_count, 1);
-
-    let mut roots_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "project", "list-roots"])?,
-        &context,
-        &mut roots_output,
-    )?;
-    let root_hash = String::from_utf8(roots_output)?
-        .lines()
-        .find_map(|line| line.strip_prefix("root_hash: "))
-        .ok_or("root hash should be listed")?
-        .to_owned();
-
-    let failed_context = context_with_confirmation(&context, "wrong\n");
-    let mut failed_output = Vec::new();
-    let failed = run_with_context(
-        Cli::try_parse_from(["locket", "project", "untrust-root", root_hash.as_str()])?,
-        &failed_context,
-        &mut failed_output,
-    );
-    assert_error_contains(failed, "confirmation did not match root hash");
-    let grant_count_after_failed_confirm: u32 =
-        store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM directory_grants", [], |row| row.get(0))?;
-    assert_eq!(grant_count_after_failed_confirm, 1);
-
-    let untrust_context = context_with_confirmation(&context, &format!("{root_hash}\n"));
-    let mut untrust_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "project", "untrust-root", root_hash.as_str()])?,
-        &untrust_context,
-        &mut untrust_output,
-    )?;
-    let untrust_output = String::from_utf8(untrust_output)?;
-    assert!(untrust_output.contains("directory_grants_revoked: 1"));
-    // Soft-revoke: row stays so audit chain references stay valid; only
-    // active grants drop to zero.
-    let active_remaining: u32 = store.connection().query_row(
-        "SELECT COUNT(*) FROM directory_grants WHERE revoked_at IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(active_remaining, 0);
     Ok(())
 }
 
@@ -965,100 +593,6 @@ fn doctor_reports_and_prunes_expired_runtime_session_secret_names()
 }
 
 #[test]
-fn doctor_prunes_expired_automation_client_nonces() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    let resolved = crate::resolve_project(&context.cwd)?.ok_or("project should resolve")?;
-    let project_id = resolved.config.project_id.to_string();
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    store.insert_automation_client(&locket_store::AutomationClientRecord {
-        id: "lk_client_doctor".to_owned(),
-        project_id,
-        name: "ci".to_owned(),
-        public_key: vec![7; 32],
-        fingerprint: "fingerprint".to_owned(),
-        storage: "external".to_owned(),
-        allowed_actions: vec!["run-policy".to_owned()],
-        allowed_policies: vec!["test".to_owned()],
-        created_at: 100,
-        last_used_at: None,
-        revoked_at: None,
-    })?;
-    store.insert_automation_client_nonce(&locket_store::AutomationClientNonceRecord {
-        client_id: "lk_client_doctor".to_owned(),
-        nonce: [9; 24],
-        request_timestamp: 0,
-        seen_at: 0,
-        expires_at: 1,
-    })?;
-    let nonce_count: u32 = store.connection().query_row(
-        "SELECT COUNT(*) FROM automation_client_nonces",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(nonce_count, 1);
-    drop(store);
-
-    let mut doctor_output = Vec::new();
-    let code =
-        run_with_context(Cli::try_parse_from(["locket", "doctor"])?, &context, &mut doctor_output)?;
-    assert_eq!(code, 0);
-    let doctor_output = String::from_utf8(doctor_output)?;
-    assert!(
-        doctor_output.contains("pass automation_client_nonces_pruning: pruned_nonce_rows=1"),
-        "{doctor_output}"
-    );
-
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let remaining: u32 = store.connection().query_row(
-        "SELECT COUNT(*) FROM automation_client_nonces",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(remaining, 0);
-
-    let doctor_metadata = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'DOCTOR' ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| row.get::<_, String>(0),
-    )?;
-    let doctor_metadata: serde_json::Value = serde_json::from_str(&doctor_metadata)?;
-    assert!(doctor_metadata["check_names"].as_array().is_some_and(|names| {
-        names.iter().any(|name| name == "automation_client_nonces_pruning")
-    }));
-    assert_eq!(doctor_metadata["status"], "SUCCESS");
-    Ok(())
-}
-
-#[test]
-fn doctor_reports_zero_pruned_when_no_expired_nonces() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    let mut doctor_output = Vec::new();
-    let code =
-        run_with_context(Cli::try_parse_from(["locket", "doctor"])?, &context, &mut doctor_output)?;
-    assert_eq!(code, 0);
-    let doctor_output = String::from_utf8(doctor_output)?;
-    assert!(
-        doctor_output.contains("pass automation_client_nonces_pruning: pruned_nonce_rows=0"),
-        "{doctor_output}"
-    );
-    Ok(())
-}
-
-#[test]
 fn debug_bundle_redacted_writes_metadata_only_summary() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let context = RuntimeContext {
@@ -1360,5 +894,62 @@ fn agent_logs_accepts_minimum_unix_nanosecond_timestamp() -> Result<(), Box<dyn 
     let event: serde_json::Value = serde_json::from_str(&output)?;
     assert_eq!(event["action"], "fixture");
     assert!(!output.contains("log-synthetic-canary"));
+    Ok(())
+}
+
+#[test]
+fn doctor_reports_legacy_automation_client_records_once_from_any_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let store = crate::open_store(&context)?;
+    store.insert_project_if_absent("legacy-project", "legacy", 1)?;
+    store.connection().execute_batch(
+        "INSERT INTO automation_clients(
+            id, project_id, name, public_key, fingerprint, storage, allowed_actions_json,
+            allowed_policies_json, created_at, revoked_at
+         ) VALUES
+            ('old-active', 'legacy-project', 'active', zeroblob(32), 'active', 'external', '[]', '[]', 1, NULL),
+            ('old-revoked', 'legacy-project', 'revoked', zeroblob(32), 'revoked', 'external', '[]', '[]', 1, 2);",
+    )?;
+    let mut output = Vec::new();
+    run_with_context(Cli::try_parse_from(["locket", "doctor", "--json"])?, &context, &mut output)?;
+    let report: serde_json::Value = serde_json::from_slice(&output)?;
+    let notices: Vec<_> = report["checks"]
+        .as_array()
+        .ok_or("missing checks")?
+        .iter()
+        .filter(|check| check["name"] == "legacy_automation_clients")
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0]["detail"],
+        "2 automation client records remain from before 0.4; they no longer grant access"
+    );
+    assert_eq!(store.count_legacy_automation_clients()?, 2);
+    Ok(())
+}
+
+#[test]
+fn check_summary_uses_metadata_when_the_master_key_is_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--profile", "dev", "--no-device", "--no-passkey"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let resolved = crate::require_project(&context)?;
+    context.key_store.delete_master_key(resolved.config.project_id.as_str())?;
+    let mut output = Vec::new();
+    assert_eq!(
+        run_with_context(Cli::try_parse_from(["locket", "check"])?, &context, &mut output)?,
+        0
+    );
+    assert_eq!(
+        String::from_utf8(output)?,
+        "Vault projects: 1\nIndexed duplicate groups: 0\ndev: 0 missing, 0 stale, 0 expired, 0 expiring soon\n"
+    );
     Ok(())
 }

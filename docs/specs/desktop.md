@@ -62,7 +62,7 @@ Empty states:
 Confirmation UX:
 
 - Dangerous-profile actions require typing the profile name.
-- `--all`, shell grants, tray reveal/copy, member removal, device revocation, destructive import conflict resolution, and recovery must show what will happen using names and metadata only.
+- `--all`, tray reveal/copy, member removal, device revocation, destructive import conflict resolution, and recovery must show what will happen using names and metadata only.
 - Confirmations must be auditable and must not include values.
 
 ## Tray

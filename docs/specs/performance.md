@@ -9,7 +9,7 @@ Performance targets with an already-running unlocked agent:
 - Metadata-only CLI commands such as `list`, `profile list`, `agent status`, and `project list-roots`: p95 under 100 ms.
 - `locket run <policy>` process preparation overhead before child spawn: p95 under 150 ms for 50 or fewer secrets.
 - `lk://` resolution through the agent: p95 under 25 ms per reference after grant validation.
-- `locket scan --staged`: p95 under 500 ms for typical staged diffs under 2 MB.
+- `locket check scan --staged`: p95 under 500 ms for typical staged diffs under 2 MB.
 - Full repository scan: at least 25 MB/s on local SSDs excluding time spent decrypting known secret values.
 - Locked-vault pattern, entropy, provider-token, and `.env` scans use the same throughput budget as full repository scan because they do not require decryption.
 - Cold-start Argon2id unlock is bounded by stored KDF parameters. Default passphrase fallback parameters must complete under 300 ms on the project reference laptop class; recovery-envelope parameters must complete under 2 seconds on the same reference class.

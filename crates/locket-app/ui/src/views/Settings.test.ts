@@ -71,7 +71,7 @@ it('patches verification independently and preserves the other gates', () => {
 
 it('copies the native MCP JSON and the command for each selected client', async () => {
   const command = '/Applications/Locket Dev.app/locket';
-  const args = ['mcp'];
+  const args = ['ai', 'mcp'];
   const json = JSON.stringify({ mcpServers: { locket: { command, args } } }, null, 2);
   vi.mocked(invoke)
     .mockResolvedValueOnce(false)

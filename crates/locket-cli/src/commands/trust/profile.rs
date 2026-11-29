@@ -369,13 +369,12 @@ fn print_profile_dangerous_summary(
     target_dangerous: bool,
 ) -> Result<(), CliError> {
     let secret_count = store.list_active_secrets_by_profile(project_id, &profile.id)?.len();
-    let grant_count = store.count_directory_grants_for_profile(project_id, &profile.id)?;
     writeln!(output, "profile: {}", profile.name)?;
     writeln!(output, "profile_id: {}", profile.id)?;
     writeln!(output, "current_dangerous: {}", dangerous_state_label(profile.dangerous))?;
     writeln!(output, "target_dangerous: {}", dangerous_state_label(target_dangerous))?;
     writeln!(output, "active_secrets: {secret_count}")?;
-    writeln!(output, "directory_grants: {grant_count}")?;
+    writeln!(output, "directory_grants: 0")?;
     writeln!(output, "metadata_only: yes")?;
     Ok(())
 }

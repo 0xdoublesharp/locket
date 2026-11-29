@@ -67,7 +67,7 @@ Secret value encoding:
 - v1 secret values are UTF-8 strings for environment-variable compatibility.
 - NUL bytes are forbidden because OS environment variables cannot safely carry them.
 - Multiline values are rejected by default in `set` and `import`; a future explicit multiline delivery mode may support them without changing the default env-injection contract.
-- Docker, Compose, `exec`, `redact`, and scan paths must treat values as bytes after UTF-8 validation and must never perform locale-dependent normalization.
+- Docker, Compose, `exec`, `ai redact`, and scan paths must treat values as bytes after UTF-8 validation and must never perform locale-dependent normalization.
 
 Encryption flow:
 
@@ -176,9 +176,7 @@ Recovery envelope v1:
 - The recovery unwrap root is `Argon2id(recovery_code, stored KDF salt, stored params)`.
 - Each entry encryption key is `HKDF-SHA256(recovery_unwrap_root, info = "locket-recovery-entry-v1" || field("entry_kind", entry_kind) || field("entry_id", entry_id) || field("kdf_profile_id", kdf_profile_id))`.
 - Each entry AAD is `locket-recovery-envelope-v1 || u16_le(schema_version) || field("kdf_profile_id", kdf_profile_id) || field("entry_kind", entry_kind) || field("entry_id", entry_id)`.
-- Required wrapped entries are `master_key`, `device_signing_private_key`, and `device_sealing_private_key`; Locket-managed automation client private keys may be included as `automation_client_private_key:<client_id>` entries.
-- `locket client create` with `--storage os-keychain` or `--storage wrapped-local-file` writes the client private key wrap into the recovery envelope during creation. `locket recovery rotate` re-wraps all active managed client private keys under the new recovery code in the same atomic replacement as the master and device key wraps; revoked clients are omitted from the new envelope.
-- Externally managed automation client keys are not represented in the recovery envelope and are never recovered by Locket.
+- Required wrapped entries are `master_key`, `device_signing_private_key`, and `device_sealing_private_key`.
 
 Passkey and local user-verification model:
 

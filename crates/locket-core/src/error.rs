@@ -26,7 +26,7 @@ pub enum LocketError {
     /// Policy TOML is structurally invalid (parse, type, or value error).
     #[error("invalid policy")]
     InvalidPolicy,
-    /// Referenced command policy or automation-client policy binding was not found.
+    /// Referenced command policy was not found.
     #[error("policy not found")]
     PolicyNotFound,
     /// Environment variable conflict under `override = \"error\"`.
@@ -95,12 +95,6 @@ pub enum LocketError {
     /// Agent socket is in use by a peer that is not the active trusted agent.
     #[error("agent socket in use")]
     AgentSocketInUse,
-    /// Automation client is not trusted.
-    #[error("automation client not trusted")]
-    AutomationClientNotTrusted,
-    /// Automation client replay was detected.
-    #[error("automation client replay detected")]
-    AutomationClientReplayDetected,
     /// External environment source could not be resolved.
     #[error("external source unavailable")]
     ExternalSourceUnavailable,
@@ -207,8 +201,6 @@ impl LocketError {
             b"ProfileNotFound" => Some(Self::ProfileNotFound),
             b"AgentUnavailable" => Some(Self::AgentUnavailable),
             b"AgentSocketInUse" => Some(Self::AgentSocketInUse),
-            b"AutomationClientNotTrusted" => Some(Self::AutomationClientNotTrusted),
-            b"AutomationClientReplayDetected" => Some(Self::AutomationClientReplayDetected),
             b"ExternalSourceUnavailable" => Some(Self::ExternalSourceUnavailable),
             b"IdeEnvSessionUnavailable" => Some(Self::IdeEnvSessionUnavailable),
             b"UpdateManifestInvalid" => Some(Self::UpdateManifestInvalid),
@@ -338,7 +330,7 @@ impl LocketError {
             }),
             Self::GrantRequired => Some(ErrorDisplayCopy {
                 reason: "No live grant covers this action.",
-                next_action: "Run locket allow or refresh the shell or editor grant.",
+                next_action: "Run the approved Locket policy or refresh the editor grant.",
             }),
             Self::UserVerificationFailed => Some(ErrorDisplayCopy {
                 reason: "Local user verification failed.",
@@ -367,14 +359,6 @@ impl LocketError {
             Self::AgentSocketInUse => Some(ErrorDisplayCopy {
                 reason: "The agent socket is already in use.",
                 next_action: "Stop the stale agent or retry in direct CLI mode.",
-            }),
-            Self::AutomationClientNotTrusted => Some(ErrorDisplayCopy {
-                reason: "The automation client is not trusted.",
-                next_action: "Register the client or fix its policy scope.",
-            }),
-            Self::AutomationClientReplayDetected => Some(ErrorDisplayCopy {
-                reason: "An automation client replay was detected.",
-                next_action: "Retry with a fresh nonce and rotate the client key if replay is suspected.",
             }),
             Self::ExternalSourceUnavailable => Some(ErrorDisplayCopy {
                 reason: "An external environment source is unavailable.",
@@ -495,8 +479,6 @@ impl LocketError {
             Self::ProfileNotFound => 78,
             Self::AgentUnavailable | Self::IdeEnvSessionUnavailable => 80,
             Self::AgentSocketInUse => 81,
-            Self::AutomationClientNotTrusted => 82,
-            Self::AutomationClientReplayDetected => 83,
             Self::ExternalSourceUnavailable | Self::UpdateManifestInvalid => 89,
             Self::SecretVersionOverflow | Self::CorruptDb => 90,
             Self::StorageBusy => 91,
@@ -555,8 +537,6 @@ mod tests {
         LocketError::ProfileNotFound,
         LocketError::AgentUnavailable,
         LocketError::AgentSocketInUse,
-        LocketError::AutomationClientNotTrusted,
-        LocketError::AutomationClientReplayDetected,
         LocketError::ExternalSourceUnavailable,
         LocketError::IdeEnvSessionUnavailable,
         LocketError::UpdateManifestInvalid,
@@ -618,8 +598,6 @@ mod tests {
         let cases = [
             (LocketError::AgentUnavailable, 80),
             (LocketError::AgentSocketInUse, 81),
-            (LocketError::AutomationClientNotTrusted, 82),
-            (LocketError::AutomationClientReplayDetected, 83),
             (LocketError::ExternalSourceUnavailable, 89),
             (LocketError::IdeEnvSessionUnavailable, 80),
             (LocketError::UpdateManifestInvalid, 89),

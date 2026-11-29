@@ -153,8 +153,6 @@ test('AgentMethod union covers every method id the registrar dispatches', () => 
     'Status',
     'Unlock',
     'Lock',
-    'RegisterClient',
-    'RevokeClient',
     'RequestGrant',
     'RevokeGrant',
     'ExpireGrant',
@@ -165,7 +163,6 @@ test('AgentMethod union covers every method id the registrar dispatches', () => 
     'Copy',
     'SubscribeStatus',
     'CancelSubscription',
-    'ClientHello',
   ]);
   // Server-side methods the registrar dispatches through `invoke` that
   // are not yet in the typed `AgentMethod` union. Any addition here

@@ -1,0 +1,87 @@
+Usage: locket [COMMAND]
+
+Everyday
+  setup           Show guided local-development setup steps
+  run             Execute a named command policy, extended by any matching path scope
+  compose         Execute Docker Compose with scoped policy and path injection
+  import          Import secrets from an env file
+  set             Store a new secret
+  get             Get secret metadata, reveal, or copy
+  list            List secrets
+  unlock          Unlock the local vault
+  lock            Lock local agent-held keys
+  status          Show metadata-only status
+  doctor          Run locked-safe local diagnostics
+
+Shared
+  shared          Manage the shared local vault
+  promote         Promote a project secret to the Global Vault (@shared) and replace it with a live link
+  link            Link a project variable name to an active Global Vault (@shared) secret
+  unlink          Remove a project link to a Global Vault (@shared) secret
+
+Team
+  team            Manage team metadata
+  device          Manage local/trusted devices
+  ci              Use a standalone CI identity to read signed team secrets
+
+Checks
+  check           Inspect vault metadata and check for drift or leaked secrets
+  scan            Scan project files
+  duplicates      Find duplicate secret values stored across local projects and @shared
+  parity          Check profile parity and workspace plaintext drift
+  diff            Show metadata-only differences
+  discover        Discover metadata across the local vault
+
+AI
+  ai              Use MCP and redact data for AI tools
+  mcp             Serve tools over stdio using MCP
+  context         Emit AI-safe context metadata
+  ai-safe         Capture and redact command output
+  redact          Redact a file or stdin
+
+Backup and recovery
+  backup          Create a sealed local backup
+  restore         Restore or verify a sealed local backup
+  export          Export a sealed local bundle
+  import-bundle   Import a sealed local bundle
+  bundle          Verify sealed local bundles
+  recover         Restore vault access from a recovery code
+  recovery        Manage recovery codes
+
+Migration
+  migrate         Run the whole fleet migration as one guided session
+  fleet           Fleet-wide migration batch commands
+  archive         Archive plaintext env files that `status --fleet` marks ready
+  keychain        Manage how project master keys are kept in the OS Keychain
+
+Advanced
+  exec            Execute a child process with scoped injection
+  new             Initialize a Locket project from a template
+  init            Initialize a Locket project
+  bootstrap       Show metadata-only onboarding checklist
+  use             Switch active profile
+  profile         Manage profiles
+  generate        Generate and store a secret without displaying its value
+  secret          Manage secret metadata
+  reveal          Reveal a secret value to stdout (alias for `get --reveal`)
+  cp, clip        Copy a secret value to the clipboard (alias for `get --copy`)
+  rm              Tombstone a secret source
+  purge           Destructively purge encrypted versions
+  rotate          Rotate a secret value
+  meta            Update secret metadata
+  history         Show secret version history
+  copy            Copy a secret between profiles without revealing its value
+  audit           Audit log operations
+  agent           Manage the local agent
+  config          Manage non-secret user preferences
+  passkey         Manage passkey authenticators
+  debug           Create metadata-only debug artifacts
+  emit-example    Regenerate .env.example
+  install-hooks   Install Git hooks
+  policy          Author command policies in locket.toml
+  project         Manage trusted project roots
+  env             Inspect runtime environment decisions, including matched path scopes
+  completion      Generate shell completions
+  help            Print this message or the help of the given subcommand(s)
+
+Run locket help <command> for options and subcommands.

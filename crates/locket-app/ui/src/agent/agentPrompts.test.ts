@@ -3,12 +3,12 @@ import { dotenvMigrationPrompt, mcpClientSnippets } from './agentPrompts';
 
 describe('mcpClientSnippets', () => {
   it('generates copy-ready JSON and commands for a CLI on PATH', () => {
-    const snippets = mcpClientSnippets('locket', ['mcp']);
+    const snippets = mcpClientSnippets('locket', ['ai', 'mcp']);
     expect(JSON.parse(snippets.json)).toEqual({
-      mcpServers: { locket: { command: 'locket', args: ['mcp'] } },
+      mcpServers: { locket: { command: 'locket', args: ['ai', 'mcp'] } },
     });
-    expect(snippets.claude).toBe('claude mcp add locket -- locket mcp');
-    expect(snippets.codex).toBe('codex mcp add locket -- locket mcp');
+    expect(snippets.claude).toBe('claude mcp add locket -- locket ai mcp');
+    expect(snippets.codex).toBe('codex mcp add locket -- locket ai mcp');
   });
 
   it('quotes shell metacharacters, paths with spaces, and empty arguments', () => {

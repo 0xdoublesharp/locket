@@ -106,16 +106,16 @@ pub async fn handle_prepare_exec(
     observed_pid: Option<u32>,
 ) -> ResponseEnvelope {
     let peer = observed_pid.map(|pid| crate::PeerIdentity::new(state.daemon_uid, Some(pid), 0));
-    handle_prepare_exec_with_auth(request, state, now_unix_nanos, peer, false).await
+    handle_prepare_exec_with_peer(request, state, now_unix_nanos, peer).await
 }
 
+/// Handle a prepare request with the identity observed by the local transport.
 #[allow(clippy::too_many_lines)]
-pub async fn handle_prepare_exec_with_auth(
+pub async fn handle_prepare_exec_with_peer(
     request: &RequestEnvelope,
     state: &crate::server::AgentSocketState,
     now_unix_nanos: i128,
-    peer: Option<crate::peer_cred::PeerIdentity>,
-    authenticated_automation: bool,
+    peer: Option<crate::PeerIdentity>,
 ) -> ResponseEnvelope {
     let observed_pid = peer.and_then(|peer| peer.pid);
     let Ok(typed) = serde_json::from_value::<PrepareExecRequest>(request.payload.clone()) else {
@@ -212,7 +212,6 @@ pub async fn handle_prepare_exec_with_auth(
         state,
         &grant_payload,
         &[],
-        authenticated_automation,
         now_unix_nanos,
     )
     .await

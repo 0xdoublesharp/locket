@@ -216,7 +216,7 @@ async function scanWorkspace(resolveProject: ProjectResolver): Promise<void> {
   try {
     const terminal = vscode.window.createTerminal({
       name: 'Locket Scan', shellPath: project.cliPath,
-      shellArgs: ['scan', '--require-known'], cwd: project.root,
+      shellArgs: ['check', 'scan', '--require-known'], cwd: project.root,
     });
     terminal.show();
     void vscode.window.showInformationMessage('Continue the scan in the terminal. Known-value coverage requires an unlocked vault; findings and coverage are reported there.');

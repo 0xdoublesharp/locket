@@ -12,9 +12,9 @@ use crate::runtime::key_access::MasterKeySource;
 
 use directories::BaseDirs;
 use locket_platform::{
-    AutomationClientKeyStore, KeyringAutomationClientKeyStore, KeyringMasterKeyStore,
-    LocalUserVerifier, LocketInstance, MasterKeyStore, PassphraseFallbackMasterKeyStore,
-    PlatformPasskeyRegistrar, default_local_user_verifier, default_platform_passkey_registrar,
+    KeyringMasterKeyStore, LocalUserVerifier, LocketInstance, MasterKeyStore,
+    PassphraseFallbackMasterKeyStore, PlatformPasskeyRegistrar, default_local_user_verifier,
+    default_platform_passkey_registrar,
 };
 
 use crate::CONFIG_TOML;
@@ -43,7 +43,6 @@ pub struct RuntimeContext {
     /// SID-scoped named pipe returned by `agent_socket_path`.
     pub agent_data_dir: Option<PathBuf>,
     pub key_store: Arc<dyn MasterKeyStore + Send + Sync>,
-    pub automation_client_key_store: Arc<dyn AutomationClientKeyStore + Send + Sync>,
     pub passphrase_store: PassphraseFallbackMasterKeyStore,
     pub passphrase_reader: Arc<dyn PassphraseReader + Send + Sync>,
     pub recovery_code_reader: Arc<dyn RecoveryCodeReader + Send + Sync>,
@@ -136,7 +135,6 @@ impl RuntimeContext {
             config_path: config_dir.join(CONFIG_TOML),
             template_dir: base_dirs.home_dir().join(".locket").join("templates"),
             agent_data_dir,
-            automation_client_key_store: Arc::new(KeyringAutomationClientKeyStore),
             passphrase_store: PassphraseFallbackMasterKeyStore::new(
                 data_dir.join("passphrase-fallback"),
             ),

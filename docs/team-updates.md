@@ -143,7 +143,7 @@ If a populated local profile has the same name as an incoming team profile, rena
 locket team sync rename-local-profile INCOMING_PROFILE_ID LOCAL_PROFILE_ID dev-personal
 ```
 
-After retry, policies, `default_profile`, and `lk://` references that use the old name point to the incoming team profile. Review those references before using it. Directory grants stay bound to the renamed local profile's ID.
+After retry, policies, `default_profile`, and `lk://` references that use the old name point to the incoming team profile. Review those references before using it.
 
 If a different local shared value has the same name as an incoming value, preserve the local value as a personal override.
 

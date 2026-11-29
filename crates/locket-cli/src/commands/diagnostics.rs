@@ -478,7 +478,6 @@ fn collect_diagnostics(
                         project.config.project_id.as_str(),
                         prune_runtime_session_secret_names,
                     ));
-                    checks.push(check_automation_client_nonces_pruning(&store));
                     checks.push(check_stranded_env_archives(
                         &store,
                         project.config.project_id.as_str(),
@@ -546,6 +545,9 @@ fn collect_diagnostics(
         }
     }
 
+    if matches!(scope, DetailScope::Local) {
+        checks.extend(check_legacy_automation_clients(context));
+    }
     let agent_snapshot = diagnostic_agent_snapshot(context);
     checks.push(check_agent_placeholder(context));
     checks.push(check_agent_version_match(agent_snapshot.as_ref()));
@@ -1309,24 +1311,18 @@ fn runtime_session_secret_name_cutoff(
     }
 }
 
-fn check_automation_client_nonces_pruning(store: &locket_store::Store) -> DiagnosticCheck {
-    let now = match now_unix_nanos() {
-        Ok(now) => now,
+fn check_legacy_automation_clients(context: &RuntimeContext) -> Option<DiagnosticCheck> {
+    let store = super::discovery::read_metadata_store(context).ok()??;
+    match store.count_legacy_automation_clients() {
+        Ok(0) => None,
+        Ok(count) => Some(DiagnosticCheck::info(
+            "legacy_automation_clients",
+            format!(
+                "{count} automation client records remain from before 0.4; they no longer grant access"
+            ),
+        )),
         Err(error) => {
-            return DiagnosticCheck::fail(
-                "automation_client_nonces_pruning",
-                false,
-                error.to_string(),
-            );
-        }
-    };
-    match store.prune_automation_client_nonces(now) {
-        Ok(pruned) => DiagnosticCheck::pass(
-            "automation_client_nonces_pruning",
-            format!("pruned_nonce_rows={pruned}"),
-        ),
-        Err(error) => {
-            DiagnosticCheck::fail("automation_client_nonces_pruning", false, error.to_string())
+            Some(DiagnosticCheck::fail("legacy_automation_clients", false, error.to_string()))
         }
     }
 }

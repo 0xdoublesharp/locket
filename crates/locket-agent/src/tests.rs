@@ -53,8 +53,6 @@ fn agent_methods_round_trip_through_wire_names() -> Result<(), UnknownMethod> {
         AgentMethod::UnlockBatch,
         AgentMethod::Lock,
         AgentMethod::Shutdown,
-        AgentMethod::RegisterClient,
-        AgentMethod::RevokeClient,
         AgentMethod::RequestGrant,
         AgentMethod::RevokeGrant,
         AgentMethod::ExpireGrant,
@@ -72,7 +70,6 @@ fn agent_methods_round_trip_through_wire_names() -> Result<(), UnknownMethod> {
         AgentMethod::WriteConfig,
         AgentMethod::SubscribeStatus,
         AgentMethod::CancelSubscription,
-        AgentMethod::ClientHello,
         AgentMethod::ListSecrets,
         AgentMethod::ListVersions,
         AgentMethod::SetActiveProfile,
@@ -2147,8 +2144,7 @@ async fn status_lazily_evicts_expired_unlock_entries() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn daemon_verification_gates_unlock_grants_and_client_registration()
--> Result<(), Box<dyn std::error::Error>> {
+async fn daemon_verification_gates_unlock_and_grants() -> Result<(), Box<dyn std::error::Error>> {
     use locket_platform::MemoryLocalUserVerifier;
     use std::sync::Arc;
 
@@ -2181,14 +2177,6 @@ async fn daemon_verification_gates_unlock_grants_and_client_registration()
             }),
         )
     };
-    let register = make(
-        AgentMethod::RegisterClient,
-        json!({
-            "project_id":"p", "store_path":path, "name":"fixture",
-            "public_key":vec![0_u8; 32], "storage":"external",
-            "allowed_actions":["run-policy"], "allowed_policies":["test-policy"],
-        }),
-    );
     let assert_denied = |response: ResponseEnvelope, code| {
         assert!(
             matches!(&response, ResponseEnvelope::Error(error) if error.error == code),
@@ -2256,16 +2244,8 @@ async fn daemon_verification_gates_unlock_grants_and_client_registration()
         crate::dispatch_with_peer(&grant("Copy", "prod", true), &approved, Some(peer)).await,
         ResponseEnvelope::Success(_)
     ));
-    assert_denied(
-        crate::dispatch_with_peer(&register, &rejected, Some(peer)).await,
-        "UserVerificationFailed",
-    );
-    assert!(matches!(
-        crate::dispatch_with_peer(&register, &approved, Some(peer)).await,
-        ResponseEnvelope::Success(_)
-    ));
     let rows = store.list_exportable_audit_rows("p")?;
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 5);
     for row in rows {
         let metadata: serde_json::Value = serde_json::from_str(&row.metadata_json)?;
         let verification = &metadata["user_verification"];
@@ -2468,63 +2448,6 @@ async fn daemon_verification_gates_resolve_and_prepare_exec_and_binds_policy()
             .await,
         ResponseEnvelope::Success(_)
     ));
-
-    // Commit-time revocation check rolls back nonce and audit if client was revoked concurrently.
-    let client = locket_store::AutomationClientRecord {
-        id: "lk_client_race".to_owned(),
-        project_id: "p".to_owned(),
-        name: "race-ci".to_owned(),
-        public_key: vec![0_u8; 32],
-        fingerprint: "fp-race".to_owned(),
-        storage: "external".to_owned(),
-        allowed_actions: vec!["run-policy".to_owned()],
-        allowed_policies: vec!["policy-a".to_owned()],
-        created_at: 1,
-        last_used_at: None,
-        revoked_at: Some(2),
-    };
-    store.insert_automation_client(&client)?;
-    let before_audit: i64 = store.connection().query_row(
-        "SELECT COUNT(*) FROM audit_log WHERE project_id = 'p'",
-        [],
-        |row| row.get(0),
-    )?;
-    let nonce = locket_store::AutomationClientNonceRecord {
-        client_id: client.id,
-        nonce: [9_u8; 24],
-        request_timestamp: 3,
-        seen_at: 3,
-        expires_at: 100,
-    };
-    let race_meta = json!({
-        "schema_version": 1,
-        "action": "CLIENT_AUTH",
-        "status": "SUCCESS",
-        "command": "agent client-auth",
-        "project_id": "p",
-        "client_id": "lk_client_race",
-    });
-    let race_audit = locket_store::AuditWrite {
-        project_id: "p",
-        profile_id: None,
-        action: "CLIENT_AUTH",
-        status: "SUCCESS",
-        secret_name: None,
-        command: Some("agent client-auth"),
-        metadata_json: &race_meta,
-        timestamp: 3,
-    };
-    let err = store
-        .record_automation_client_auth_with_audit(&nonce, 3, &[11; 32], &race_audit)
-        .expect_err("revoked client auth commit must fail closed");
-    assert!(matches!(err, locket_store::StoreError::AutomationClientRevoked { .. }));
-    let (nonce_count, after_audit): (i64, i64) = store.connection().query_row(
-        "SELECT (SELECT COUNT(*) FROM automation_client_nonces WHERE client_id = 'lk_client_race'),
-                (SELECT COUNT(*) FROM audit_log WHERE project_id = 'p')",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    assert_eq!((nonce_count, after_audit), (0, before_audit));
 
     assert!(store.verify_audit_chain_read_only("p", &[11; 32])?.hmac_ok);
     Ok(())
@@ -2770,35 +2693,6 @@ async fn expire_grant_leaves_live_grant_intact() {
     );
 }
 
-fn automation_signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32])
-}
-
-fn seed_automation_client_store(
-    store_path: &std::path::Path,
-    public_key: &[u8; 32],
-) -> Result<locket_store::Store, Box<dyn std::error::Error>> {
-    let mut store = locket_store::Store::open(store_path)?;
-    store.initialize_schema()?;
-    store.insert_project_if_absent("lk_proj_auth", "auth", 1)?;
-    store.insert_profile_if_absent("lk_prof_auth", "lk_proj_auth", "dev", false, 1)?;
-    insert_snapshot_fixture_audit_key(&store, "lk_proj_auth")?;
-    store.insert_automation_client(&locket_store::AutomationClientRecord {
-        id: "lk_client_auth".to_owned(),
-        project_id: "lk_proj_auth".to_owned(),
-        name: "ci".to_owned(),
-        public_key: public_key.to_vec(),
-        fingerprint: "auth-fingerprint".to_owned(),
-        storage: "external".to_owned(),
-        allowed_actions: vec!["run-policy".to_owned()],
-        allowed_policies: vec!["deploy".to_owned()],
-        created_at: 1,
-        last_used_at: None,
-        revoked_at: None,
-    })?;
-    Ok(store)
-}
-
 fn write_profile_test_config(
     path: &std::path::Path,
     project_id: &str,
@@ -2833,44 +2727,6 @@ fn seed_profile_test_store(
     Ok(store)
 }
 
-async fn unlock_auth_project(state: &crate::server::AgentSocketState) {
-    use crate::unlock_cache::{UnlockEntry, UnlockMethod};
-    use std::time::Duration;
-
-    state.unlock_cache.lock().await.insert(
-        "lk_proj_auth".to_owned(),
-        UnlockEntry::new(
-            vec![42_u8; 32],
-            crate::server::current_unix_nanos(),
-            Duration::from_secs(60),
-            UnlockMethod::Passphrase,
-        ),
-    );
-    install_automation_test_policy(state).await;
-}
-
-async fn install_automation_test_policy(state: &crate::server::AgentSocketState) {
-    state
-        .set_command_policies_for_tests(vec![crate::CommandPolicySnapshot {
-            project_id: "lk_proj_auth".to_owned(),
-            name: "deploy".to_owned(),
-            command_kind: "argv".to_owned(),
-            command_preview: "deploy".to_owned(),
-            required_secrets: Vec::new(),
-            optional_secrets: Vec::new(),
-            allowed_secrets: Vec::new(),
-            confirm: false,
-            require_user_verification: false,
-            require_agent: true,
-            allow_remote_docker: false,
-            ttl_seconds: 30,
-            env_mode: "minimal".to_owned(),
-            override_mode: "locket".to_owned(),
-            updated_at_unix_nanos: 1,
-        }])
-        .await;
-}
-
 async fn unlock_profile_test_state(state: &crate::server::AgentSocketState, project_id: &str) {
     use crate::unlock_cache::{UnlockEntry, UnlockMethod};
     use std::time::Duration;
@@ -2886,449 +2742,8 @@ async fn unlock_profile_test_state(state: &crate::server::AgentSocketState, proj
     );
 }
 
-fn auth_now_i64() -> i64 {
+fn audit_now_i64() -> i64 {
     i64::try_from(crate::server::current_unix_nanos()).unwrap_or(i64::MAX)
-}
-
-fn canonical_test_hash(
-    request: &crate::RequestEnvelope,
-) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    use sha2::Digest;
-
-    let mut value = serde_json::to_value(request)?;
-    if let Some(payload) = value.get_mut("payload").and_then(serde_json::Value::as_object_mut) {
-        payload.remove("auth");
-    }
-    let mut bytes = Vec::new();
-    write_test_canonical_json(&value, &mut bytes)?;
-    Ok(sha2::Sha256::digest(&bytes).into())
-}
-
-fn write_test_canonical_json(
-    value: &serde_json::Value,
-    out: &mut Vec<u8>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match value {
-        serde_json::Value::Null => out.extend_from_slice(b"null"),
-        serde_json::Value::Bool(true) => out.extend_from_slice(b"true"),
-        serde_json::Value::Bool(false) => out.extend_from_slice(b"false"),
-        serde_json::Value::Number(number) => out.extend_from_slice(number.to_string().as_bytes()),
-        serde_json::Value::String(text) => {
-            out.extend_from_slice(serde_json::to_string(text)?.as_bytes());
-        }
-        serde_json::Value::Array(items) => {
-            out.push(b'[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                write_test_canonical_json(item, out)?;
-            }
-            out.push(b']');
-        }
-        serde_json::Value::Object(map) => {
-            out.push(b'{');
-            let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
-            for (index, (key, item)) in sorted.into_iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                write_test_canonical_json(&serde_json::Value::String(key.clone()), out)?;
-                out.push(b':');
-                write_test_canonical_json(item, out)?;
-            }
-            out.push(b'}');
-        }
-    }
-    Ok(())
-}
-
-fn sign_auth_payload(
-    signing_key: &ed25519_dalek::SigningKey,
-    request: &crate::RequestEnvelope,
-    client_id: &str,
-    challenge_id: &str,
-    nonce: &str,
-    request_timestamp: i64,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    use ed25519_dalek::Signer;
-
-    let nonce_bytes = data_encoding::BASE64URL_NOPAD.decode(nonce.as_bytes())?;
-    let canonical_hash = canonical_test_hash(request)?;
-    let mut signed = Vec::new();
-    signed.extend_from_slice(b"locket-client-auth-v1");
-    signed.extend_from_slice(client_id.as_bytes());
-    signed.extend_from_slice(challenge_id.as_bytes());
-    signed.extend_from_slice(&nonce_bytes);
-    signed.extend_from_slice(request_timestamp.to_string().as_bytes());
-    signed.extend_from_slice(request.id.as_bytes());
-    signed.extend_from_slice(&canonical_hash);
-    let signature = signing_key.sign(&signed);
-    Ok(json!({
-        "client_id": client_id,
-        "challenge_id": challenge_id,
-        "nonce": nonce,
-        "request_timestamp": request_timestamp,
-        "signature": data_encoding::BASE64URL_NOPAD.encode(&signature.to_bytes()),
-    }))
-}
-
-async fn sign_automation_request(
-    state: &crate::server::AgentSocketState,
-    request: RequestEnvelope,
-) -> Result<RequestEnvelope, Box<dyn std::error::Error>> {
-    sign_automation_request_for_client(state, request, "lk_client_auth").await
-}
-
-async fn sign_automation_request_for_client(
-    state: &crate::server::AgentSocketState,
-    mut request: RequestEnvelope,
-    client_id: &str,
-) -> Result<RequestEnvelope, Box<dyn std::error::Error>> {
-    let hello =
-        RequestEnvelope::new("hello", AgentMethod::ClientHello, json!({ "client_id": client_id }));
-    let ResponseEnvelope::Success(challenge) = crate::server::dispatch(&hello, state).await else {
-        return Err("ClientHello should succeed".into());
-    };
-    let auth = sign_auth_payload(
-        &automation_signing_key(),
-        &request,
-        client_id,
-        challenge.payload["challenge_id"].as_str().ok_or("challenge id")?,
-        challenge.payload["nonce"].as_str().ok_or("challenge nonce")?,
-        auth_now_i64(),
-    )?;
-    request.payload["auth"] = auth;
-    Ok(request)
-}
-
-fn automation_grant_request(store_path: &std::path::Path, action: &str) -> RequestEnvelope {
-    RequestEnvelope::new(
-        "signed-grant",
-        AgentMethod::RequestGrant,
-        json!({
-            "project_id": "lk_proj_auth",
-            "profile_id": "lk_prof_auth",
-            "store_path": store_path,
-            "requested_action": "run-policy",
-            "policy_name": "deploy",
-            "action": action,
-            "ttl_seconds": 30,
-            "binding": test_process_binding()
-        }),
-    )
-}
-
-fn assert_no_successful_automation_auth(
-    store: &locket_store::Store,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (nonce_count, last_used_at, success_count): (i64, Option<i64>, i64) =
-        store.connection().query_row(
-            "SELECT (SELECT COUNT(*) FROM automation_client_nonces), last_used_at,
-             (SELECT COUNT(*) FROM audit_log WHERE action = 'CLIENT_AUTH' AND status = 'SUCCESS')
-             FROM automation_clients WHERE id = 'lk_client_auth'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-    assert_eq!((nonce_count, last_used_at, success_count), (0, None, 0));
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_client_auth_rejects_reveal_grant_hidden_as_run_policy()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-
-    for policy in [None, Some("deploy")] {
-        let mut request = automation_grant_request(&store_path, "Reveal");
-        if let Some(policy) = policy {
-            request.payload["policy_name"] = json!(policy);
-        } else {
-            request.payload.as_object_mut().ok_or("payload")?.remove("policy_name");
-        }
-        let signed = sign_automation_request(&state, request).await?;
-        let response = dispatch_as_current_process(&signed, &state).await;
-        assert!(state.grants.lock().await.is_empty(), "unauthorized Reveal grant was issued");
-        assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
-        assert_no_successful_automation_auth(&store)?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_client_auth_rejects_method_mismatch_before_mutation()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-    state.grants.lock().await.insert(test_grant_record("existing", i128::MAX));
-    let grants_before = state.grants.lock().await.clone();
-    let mut request = automation_grant_request(&store_path, "RunPolicy");
-    request.kind = "Lock".to_owned();
-    let signed = sign_automation_request(&state, request).await?;
-    let response = dispatch_as_current_process(&signed, &state).await;
-    assert_eq!(*state.grants.lock().await, grants_before, "denied RPC mutated grants");
-    assert!(
-        state
-            .unlock_cache
-            .lock()
-            .await
-            .lookup("lk_proj_auth", crate::server::current_unix_nanos())
-            .is_some(),
-        "denied RPC cleared the unlock cache"
-    );
-    assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
-    assert_no_successful_automation_auth(&store)?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_client_auth_requires_policy_scope() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-    for policy in [None, Some(json!(null)), Some(json!("")), Some(json!(17))] {
-        let mut request = automation_grant_request(&store_path, "RunPolicy");
-        if let Some(policy) = policy {
-            request.payload["policy_name"] = policy;
-        } else {
-            request.payload.as_object_mut().ok_or("payload")?.remove("policy_name");
-        }
-        let signed = sign_automation_request(&state, request).await?;
-        let response = dispatch_as_current_process(&signed, &state).await;
-        assert!(state.grants.lock().await.is_empty(), "unscoped grant was issued");
-        assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
-        assert_no_successful_automation_auth(&store)?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_client_auth_rejects_unknown_method_and_actions()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-    for (method, action, requested_action) in [
-        ("UnknownMethod", "RunPolicy", "run-policy"),
-        ("Status", "RunPolicy", "run-policy"),
-        ("RequestGrant", "UnknownAction", "run-policy"),
-        ("RequestGrant", "RunPolicy", "unknown-action"),
-        ("RequestGrant", "PrepareExec", "prepare-exec"),
-        ("RequestGrant", "ScanKnownValues", "run-policy"),
-        ("RequestGrant", "Copy", "run-policy"),
-        ("RequestGrant", "Export", "run-policy"),
-        ("RequestGrant", "SetSecret", "run-policy"),
-        ("RequestGrant", "ImportDotenv", "run-policy"),
-        ("RequestGrant", "ApplyPolicy", "run-policy"),
-        ("RequestGrant", "TeamSync", "run-policy"),
-    ] {
-        let mut request = automation_grant_request(&store_path, action);
-        request.kind = method.to_owned();
-        request.payload["requested_action"] = json!(requested_action);
-        let signed = sign_automation_request(&state, request).await?;
-        let response = dispatch_as_current_process(&signed, &state).await;
-        assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
-        assert!(state.grants.lock().await.is_empty());
-        assert_no_successful_automation_auth(&store)?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_client_auth_accepts_permitted_grant_flows()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-    for (action, requested_action) in [
-        ("RunPolicy", "run-policy"),
-        ("PrepareExec", "run-policy"),
-        ("ResolveReference", "run-policy"),
-        ("ResolveReference", "resolve-reference"),
-        ("ScanKnownValues", "scan-known-values"),
-        ("ScanKnownValues", "redact"),
-        ("Redact", "redact"),
-    ] {
-        // Each control has only the permission needed for its flow.
-        store.connection().execute(
-            "UPDATE automation_clients SET allowed_actions_json = ?1 WHERE id = 'lk_client_auth'",
-            [serde_json::to_string(&[requested_action])?],
-        )?;
-        let mut request = automation_grant_request(&store_path, action);
-        request.payload["requested_action"] = json!(requested_action);
-        let signed = sign_automation_request(&state, request).await?;
-        let response = dispatch_as_current_process(&signed, &state).await;
-        let ResponseEnvelope::Success(success) = response else {
-            return Err(format!("{requested_action} / {action}: {response:?}").into());
-        };
-        let grant_id = success.payload["grant_id"].as_str().ok_or("grant id")?;
-        let grant = state.grants.lock().await.revoke(grant_id).ok_or("issued grant missing")?;
-        assert_eq!(serde_json::to_value(grant.action)?, json!(action));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_client_auth_allows_resolution_and_scanning_but_requires_grants()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-    for (method, requested_action) in [
-        (AgentMethod::ResolveReference, "run-policy"),
-        (AgentMethod::ResolveReference, "resolve-reference"),
-        (AgentMethod::ScanKnownValues, "scan-known-values"),
-        (AgentMethod::ScanKnownValues, "redact"),
-    ] {
-        store.connection().execute(
-            "UPDATE automation_clients SET allowed_actions_json = ?1 WHERE id = 'lk_client_auth'",
-            [serde_json::to_string(&[requested_action])?],
-        )?;
-        let request = RequestEnvelope::new(
-            "signed-operation",
-            method,
-            json!({
-                "project_id": "lk_proj_auth", "profile_id": "lk_prof_auth",
-                "store_path": store_path, "policy_name": "deploy",
-                "requested_action": requested_action, "reference": "lk://dev/TOKEN",
-                "require_known": true
-            }),
-        );
-        let signed = sign_automation_request(&state, request).await?;
-        let response = dispatch_as_current_process(&signed, &state).await;
-        let ResponseEnvelope::Error(error) = response else {
-            return Err("signed operation should still require a grant".into());
-        };
-        assert_eq!(error.error, "GrantRequired", "{method:?} / {requested_action}");
-        assert!(state.grants.lock().await.is_empty());
-    }
-    let successful_auths: i64 = store.connection().query_row(
-        "SELECT COUNT(*) FROM audit_log WHERE action = 'CLIENT_AUTH' AND status = 'SUCCESS'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(successful_auths, 4);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn automation_client_auth_accepts_signed_request_and_audits()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::server::{AgentSocketState, dispatch};
-
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let signing_key = automation_signing_key();
-    let verifying_key = signing_key.verifying_key();
-    seed_automation_client_store(&store_path, verifying_key.as_bytes())?;
-
-    let state = AgentSocketState::locked("test-version");
-    unlock_auth_project(&state).await;
-    let hello = RequestEnvelope::new(
-        "hello",
-        AgentMethod::ClientHello,
-        json!({ "client_id": "lk_client_auth" }),
-    );
-    let ResponseEnvelope::Success(success) = dispatch(&hello, &state).await else {
-        return Err("ClientHello should succeed".into());
-    };
-    let challenge_id = success.payload["challenge_id"].as_str().ok_or("missing challenge_id")?;
-    let nonce = success.payload["nonce"].as_str().ok_or("missing nonce")?;
-    assert_eq!(data_encoding::BASE64URL_NOPAD.decode(nonce.as_bytes())?.len(), 24);
-
-    let payload = json!({
-        "project_id": "lk_proj_auth",
-        "profile_id": "lk_prof_auth",
-        "store_path": store_path,
-        "requested_action": "run-policy",
-        "policy_name": "deploy"
-    });
-    let unsigned = RequestEnvelope::new("signed-1", AgentMethod::PrepareExec, payload.clone());
-    let mut signed_payload = payload;
-    signed_payload.as_object_mut().ok_or("payload object")?.insert(
-        "auth".to_owned(),
-        sign_auth_payload(
-            &signing_key,
-            &unsigned,
-            "lk_client_auth",
-            challenge_id,
-            nonce,
-            auth_now_i64(),
-        )?,
-    );
-    let signed = RequestEnvelope::new("signed-1", AgentMethod::PrepareExec, signed_payload);
-    let ResponseEnvelope::Success(_) = dispatch_as_current_process(&signed, &state).await else {
-        return Err("signed request should authenticate and dispatch".into());
-    };
-    let grants_before_replay = state.grants.lock().await.clone();
-    assert_eq!(grants_before_replay.len(), 1);
-    let ResponseEnvelope::Error(replay_error) = dispatch_as_current_process(&signed, &state).await
-    else {
-        return Err("reusing a signed challenge must fail".into());
-    };
-    assert_eq!(replay_error.error, "AutomationClientNotTrusted");
-    assert_eq!(*state.grants.lock().await, grants_before_replay);
-
-    let store = locket_store::Store::open(directory.path().join("store.db"))?;
-    let nonce_count: i64 = store.connection().query_row(
-        "SELECT COUNT(*) FROM automation_client_nonces WHERE client_id = 'lk_client_auth'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(nonce_count, 1);
-    let last_used_at: Option<i64> = store.connection().query_row(
-        "SELECT last_used_at FROM automation_clients WHERE id = 'lk_client_auth'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(last_used_at.is_some());
-    let metadata: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'CLIENT_AUTH'",
-        [],
-        |row| row.get(0),
-    )?;
-    let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
-    assert_eq!(metadata["status"], json!("SUCCESS"));
-    assert_eq!(metadata["client_id"], json!("lk_client_auth"));
-    assert_eq!(metadata["request_id"], json!("signed-1"));
-    assert_eq!(metadata["requested_action"], json!("run-policy"));
-    assert_eq!(metadata["requested_policy"], json!("deploy"));
-    assert_eq!(metadata["auth_result"], json!("verified"));
-    assert!(metadata.get("secret_name").is_none());
-    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3519,106 +2934,6 @@ async fn set_active_profile_locked_vault_fails_before_writing()
         |row| row.get(0),
     )?;
     assert_eq!(count, 0);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn automation_client_auth_rejects_policy_mismatch_and_replay()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::auth::IssuedChallenge;
-    use crate::server::{AgentSocketState, dispatch};
-
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let signing_key = automation_signing_key();
-    let verifying_key = signing_key.verifying_key();
-    seed_automation_client_store(&store_path, verifying_key.as_bytes())?;
-
-    let state = AgentSocketState::locked("test-version");
-    unlock_auth_project(&state).await;
-    let bad_policy_payload = json!({
-        "project_id": "lk_proj_auth",
-        "profile_id": "lk_prof_auth",
-        "store_path": store_path,
-        "requested_action": "run-policy",
-        "policy_name": "prod"
-    });
-    let bad_unsigned =
-        RequestEnvelope::new("signed-deny", AgentMethod::PrepareExec, bad_policy_payload.clone());
-    state.automation_challenges.lock().await.insert(
-        "deny-challenge".to_owned(),
-        IssuedChallenge {
-            client_id_digest: <sha2::Sha256 as sha2::Digest>::digest(b"lk_client_auth").into(),
-            nonce: [1; 24],
-            issued_at: crate::server::current_unix_nanos(),
-        },
-    );
-    let mut bad_signed_payload = bad_policy_payload;
-    bad_signed_payload.as_object_mut().ok_or("payload object")?.insert(
-        "auth".to_owned(),
-        sign_auth_payload(
-            &signing_key,
-            &bad_unsigned,
-            "lk_client_auth",
-            "deny-challenge",
-            &data_encoding::BASE64URL_NOPAD.encode(&[1; 24]),
-            auth_now_i64(),
-        )?,
-    );
-    let bad_signed =
-        RequestEnvelope::new("signed-deny", AgentMethod::PrepareExec, bad_signed_payload);
-    let ResponseEnvelope::Error(error) = dispatch(&bad_signed, &state).await else {
-        return Err("policy mismatch should fail".into());
-    };
-    assert_eq!(error.error, "AutomationClientNotTrusted");
-    assert!(state.grants.lock().await.is_empty());
-    assert_no_successful_automation_auth(&locket_store::Store::open(&store_path)?)?;
-
-    let replay_payload = json!({
-        "project_id": "lk_proj_auth",
-        "profile_id": "lk_prof_auth",
-        "store_path": directory.path().join("store.db"),
-        "requested_action": "run-policy",
-        "policy_name": "deploy"
-    });
-    let replay_unsigned =
-        RequestEnvelope::new("signed-replay", AgentMethod::PrepareExec, replay_payload.clone());
-    state.automation_challenges.lock().await.insert(
-        "replay-challenge".to_owned(),
-        IssuedChallenge {
-            client_id_digest: <sha2::Sha256 as sha2::Digest>::digest(b"lk_client_auth").into(),
-            nonce: [2; 24],
-            issued_at: crate::server::current_unix_nanos(),
-        },
-    );
-    let nonce_record = locket_store::AutomationClientNonceRecord {
-        client_id: "lk_client_auth".to_owned(),
-        nonce: [2; 24],
-        request_timestamp: auth_now_i64(),
-        seen_at: auth_now_i64(),
-        expires_at: i64::MAX,
-    };
-    let replay_store = locket_store::Store::open(directory.path().join("store.db"))?;
-    replay_store.insert_automation_client_nonce(&nonce_record)?;
-    let mut replay_signed_payload = replay_payload;
-    replay_signed_payload.as_object_mut().ok_or("payload object")?.insert(
-        "auth".to_owned(),
-        sign_auth_payload(
-            &signing_key,
-            &replay_unsigned,
-            "lk_client_auth",
-            "replay-challenge",
-            &data_encoding::BASE64URL_NOPAD.encode(&[2; 24]),
-            nonce_record.request_timestamp,
-        )?,
-    );
-    let replay_signed =
-        RequestEnvelope::new("signed-replay", AgentMethod::PrepareExec, replay_signed_payload);
-    let ResponseEnvelope::Error(error) = dispatch(&replay_signed, &state).await else {
-        return Err("replayed nonce should fail".into());
-    };
-    assert_eq!(error.error, "AutomationClientReplayDetected");
-    assert!(state.grants.lock().await.is_empty());
     Ok(())
 }
 
@@ -5130,280 +4445,6 @@ async fn register_command_policies_does_not_drop_other_projects()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn register_client_inserts_record_and_appends_audit() -> Result<(), Box<dyn std::error::Error>>
-{
-    use crate::server::{AgentSocketState, dispatch};
-
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let mut store = locket_store::Store::open(&store_path)?;
-    store.initialize_schema()?;
-    store.insert_project_if_absent("p-clients", "clients project", 1)?;
-    insert_snapshot_fixture_audit_key(&store, "p-clients")?;
-    drop(store);
-
-    let state = AgentSocketState::locked("test-version");
-    unlock_profile_test_state(&state, "p-clients").await;
-
-    let public_key = [7_u8; 32];
-    let request = RequestEnvelope::new(
-        "rc-1",
-        AgentMethod::RegisterClient,
-        json!({
-            "project_id": "p-clients",
-            "store_path": store_path,
-            "name": "ci",
-            "public_key": public_key.to_vec(),
-            "storage": "external",
-            "allowed_actions": ["run-policy"],
-            "allowed_policies": ["deploy"],
-            "created_by_locket": false,
-        }),
-    );
-    let ResponseEnvelope::Success(success) = dispatch(&request, &state).await else {
-        return Err("RegisterClient should succeed".into());
-    };
-    let client_id = success.payload["client_id"].as_str().expect("client_id").to_owned();
-    let fingerprint = success.payload["fingerprint"].as_str().expect("fingerprint").to_owned();
-    assert!(client_id.starts_with("lk_client_"));
-    assert_ne!(fingerprint, "");
-
-    let store = locket_store::Store::open(&store_path)?;
-    let row = store.get_automation_client("p-clients", &client_id)?.expect("client row written");
-    assert_eq!(row.name, "ci");
-    assert_eq!(row.public_key, public_key.to_vec());
-    assert_eq!(row.allowed_actions, vec!["run-policy".to_owned()]);
-    assert_eq!(row.allowed_policies, vec!["deploy".to_owned()]);
-    assert!(row.revoked_at.is_none());
-
-    let audit_rows = store.connection().query_row::<i64, _, _>(
-        "SELECT COUNT(*) FROM audit_log WHERE project_id = 'p-clients' AND action = 'CLIENT_ADD'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(audit_rows, 1, "CLIENT_ADD audit row should be appended");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn register_client_requires_unlock() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::server::{AgentSocketState, dispatch};
-
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let mut store = locket_store::Store::open(&store_path)?;
-    store.initialize_schema()?;
-    store.insert_project_if_absent("p-locked-clients", "locked", 1)?;
-    drop(store);
-
-    let state = AgentSocketState::locked("test-version");
-    let public_key = [1_u8; 32].to_vec();
-    let request = RequestEnvelope::new(
-        "rc-locked",
-        AgentMethod::RegisterClient,
-        json!({
-            "project_id": "p-locked-clients",
-            "store_path": store_path,
-            "name": "ci",
-            "public_key": public_key,
-            "storage": "external",
-            "allowed_actions": ["run-policy"],
-            "allowed_policies": ["deploy"],
-        }),
-    );
-    let ResponseEnvelope::Error(error) = dispatch(&request, &state).await else {
-        return Err("locked vault must reject RegisterClient".into());
-    };
-    assert_eq!(error.error, "UnlockRequired");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn register_client_rejects_invalid_metadata() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::server::{AgentSocketState, dispatch};
-
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let mut store = locket_store::Store::open(&store_path)?;
-    store.initialize_schema()?;
-    store.insert_project_if_absent("p-bad-clients", "bad", 1)?;
-    drop(store);
-
-    let state = AgentSocketState::locked("test-version");
-    unlock_profile_test_state(&state, "p-bad-clients").await;
-
-    let public_key = [1_u8; 32].to_vec();
-    let request = RequestEnvelope::new(
-        "rc-bad",
-        AgentMethod::RegisterClient,
-        json!({
-            "project_id": "p-bad-clients",
-            "store_path": store_path,
-            "name": "ci",
-            "public_key": public_key,
-            "storage": "external",
-            "allowed_actions": ["run-policy"],
-            "allowed_policies": ["deploy"],
-        }),
-    );
-    let canary = "client-request-metadata-canary";
-    for (field, invalid, message) in [
-        ("name", json!(" "), "client name cannot be empty"),
-        ("name", json!("BadName"), "client name must match ^[a-z][a-z0-9_-]{0,63}$"),
-        ("allowed_actions", json!([]), "at least one allowed_action is required"),
-        ("allowed_actions", json!(["reveal", canary]), "unsupported automation-client action"),
-        ("allowed_policies", json!([]), "at least one allowed_policy is required"),
-        ("allowed_policies", json!(["*"]), "wildcard or empty client policies are not supported"),
-        ("storage", json!(canary), "unsupported automation client private-key storage"),
-    ] {
-        let mut invalid_request = request.clone();
-        invalid_request.payload[field] = invalid;
-        assert!(matches!(dispatch(&invalid_request, &state).await,
-            ResponseEnvelope::Error(error)
-                if error.error == "MetadataInvalid" && error.message == message));
-    }
-    let store = locket_store::Store::open(&store_path)?;
-    assert_eq!(store.list_recent_audit_actions("p-bad-clients", 10)?, Vec::<String>::new());
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn revoke_client_marks_row_and_appends_audit() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::server::{AgentSocketState, dispatch};
-
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let mut store = locket_store::Store::open(&store_path)?;
-    store.initialize_schema()?;
-    store.insert_project_if_absent("p-rev", "revoke project", 1)?;
-    insert_snapshot_fixture_audit_key(&store, "p-rev")?;
-    drop(store);
-
-    let state = AgentSocketState::locked("test-version");
-    unlock_profile_test_state(&state, "p-rev").await;
-
-    let public_key = [9_u8; 32].to_vec();
-    let register = RequestEnvelope::new(
-        "reg",
-        AgentMethod::RegisterClient,
-        json!({
-            "project_id": "p-rev",
-            "store_path": store_path,
-            "name": "ci",
-            "public_key": public_key,
-            "storage": "external",
-            "allowed_actions": ["run-policy"],
-            "allowed_policies": ["deploy"],
-        }),
-    );
-    let ResponseEnvelope::Success(success) = dispatch(&register, &state).await else {
-        return Err("RegisterClient should succeed".into());
-    };
-    let client_id = success.payload["client_id"].as_str().expect("client_id").to_owned();
-
-    let revoke = RequestEnvelope::new(
-        "rev",
-        AgentMethod::RevokeClient,
-        json!({
-            "project_id": "p-rev",
-            "store_path": store_path,
-            "client": client_id.clone(),
-        }),
-    );
-    let canary = "client-selector-secret-canary";
-    let mut unknown = revoke.clone();
-    unknown.payload["client"] = json!(canary);
-    assert!(matches!(dispatch(&unknown, &state).await, ResponseEnvelope::Error(error)
-        if error.error == "PolicyNotFound" && !error.message.contains(canary)));
-
-    let db = locket_store::Store::open(&store_path)?;
-    db.connection().execute_batch(
-        "CREATE TRIGGER deny_client_revoke_audit BEFORE INSERT ON audit_log
-         WHEN NEW.action = 'CLIENT_REVOKE' BEGIN SELECT RAISE(ABORT, 'fixture denied'); END",
-    )?;
-    assert!(matches!(dispatch(&revoke, &state).await, ResponseEnvelope::Error(error)
-        if error.error == "CorruptDb"));
-    assert!(
-        db.get_automation_client("p-rev", &client_id)?
-            .ok_or("client missing")?
-            .revoked_at
-            .is_none()
-    );
-    db.connection().execute_batch("DROP TRIGGER deny_client_revoke_audit")?;
-    let ResponseEnvelope::Success(success) = dispatch(&revoke, &state).await else {
-        return Err("RevokeClient should succeed".into());
-    };
-    assert_eq!(success.payload["client_id"], serde_json::Value::String(client_id.clone()));
-    assert_eq!(success.payload["newly_revoked"], serde_json::Value::Bool(true));
-
-    let store = locket_store::Store::open(&store_path)?;
-    let row = store.get_automation_client("p-rev", &client_id)?.expect("client row");
-    assert!(row.revoked_at.is_some(), "client must be marked revoked");
-
-    let audit_rows = store.connection().query_row::<i64, _, _>(
-        "SELECT COUNT(*) FROM audit_log WHERE project_id = 'p-rev' AND action = 'CLIENT_REVOKE'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(audit_rows, 1, "CLIENT_REVOKE audit row should be appended");
-
-    // Idempotent re-revocation: second call returns newly_revoked=false and
-    // does not append an additional audit row.
-    let second = RequestEnvelope::new(
-        "rev2",
-        AgentMethod::RevokeClient,
-        json!({
-            "project_id": "p-rev",
-            "store_path": store_path,
-            "client": client_id,
-        }),
-    );
-    let ResponseEnvelope::Success(success) = dispatch(&second, &state).await else {
-        return Err("second RevokeClient should still succeed".into());
-    };
-    assert_eq!(success.payload["newly_revoked"], serde_json::Value::Bool(false));
-    let audit_rows_after = store.connection().query_row::<i64, _, _>(
-        "SELECT COUNT(*) FROM audit_log WHERE project_id = 'p-rev' AND action = 'CLIENT_REVOKE'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(audit_rows_after, 1, "CLIENT_REVOKE audit row stays at one");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn revoke_client_returns_policy_not_found_for_unknown_client()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::server::{AgentSocketState, dispatch};
-
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let mut store = locket_store::Store::open(&store_path)?;
-    store.initialize_schema()?;
-    store.insert_project_if_absent("p-missing", "missing", 1)?;
-    insert_snapshot_fixture_audit_key(&store, "p-missing")?;
-    drop(store);
-
-    let state = AgentSocketState::locked("test-version");
-    unlock_profile_test_state(&state, "p-missing").await;
-
-    let request = RequestEnvelope::new(
-        "rev-missing",
-        AgentMethod::RevokeClient,
-        json!({
-            "project_id": "p-missing",
-            "store_path": store_path,
-            "client": "lk_client_does_not_exist",
-        }),
-    );
-    let ResponseEnvelope::Error(error) = dispatch(&request, &state).await else {
-        return Err("missing client must surface PolicyNotFound".into());
-    };
-    assert_eq!(error.error, "PolicyNotFound");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn desktop_mutations_require_grants_before_reading_any_input() {
     for kind in ["ImportDotenv", "ApplyPolicy", "ApproveCommandPolicies"] {
         let state = crate::AgentSocketState::locked("test");
@@ -5501,7 +4542,6 @@ impl AgentAuditFixture {
                 }),
             )
             .await;
-        install_automation_test_policy(&fixture.state).await;
         Ok(fixture)
     }
 
@@ -5516,25 +4556,6 @@ impl AgentAuditFixture {
             ResponseEnvelope::Success(response) => response.payload,
             ResponseEnvelope::Error(error) => panic!("{} failed: {error:?}", method.as_str()),
         }
-    }
-
-    fn client_payload() -> serde_json::Value {
-        json!({
-            "name": "ci",
-            "storage": "external",
-            "public_key": automation_signing_key().verifying_key().to_bytes(),
-            "allowed_actions": ["run-policy"],
-            "allowed_policies": ["deploy"],
-        })
-    }
-
-    async fn signed_grant(
-        &self,
-        client_id: &str,
-    ) -> Result<RequestEnvelope, Box<dyn std::error::Error>> {
-        let mut grant = automation_grant_request(&self.store_path, "RunPolicy");
-        grant.payload["profile_id"] = json!("lk_prof_staging");
-        sign_automation_request_for_client(&self.state, grant, client_id).await
     }
 
     fn profile_change(&self) -> serde_json::Value {
@@ -5667,46 +4688,28 @@ async fn audit_rpcs_share_the_wrapped_project_audit_key() -> Result<(), Box<dyn 
     let fixture = AgentAuditFixture::unlocked().await?;
     fixture.success(AgentMethod::SetActiveProfile, fixture.profile_change()).await;
     fixture.success(AgentMethod::WriteConfig, fixture.config_change()).await;
-    let client: crate::RegisterClientResponse = serde_json::from_value(
-        fixture.success(AgentMethod::RegisterClient, AgentAuditFixture::client_payload()).await,
-    )?;
-    let signed_grant = fixture.signed_grant(&client.client_id).await?;
-    assert!(matches!(
-        dispatch_as_current_process(&signed_grant, &fixture.state).await,
-        ResponseEnvelope::Success(_)
-    ));
-    fixture.success(AgentMethod::RevokeClient, json!({"client": client.client_id})).await;
     fixture.success(AgentMethod::RegisterIdeEnvSession, AgentAuditFixture::ide_session()).await;
 
     let verified: VerifyAuditResponse =
         serde_json::from_value(fixture.success(AgentMethod::VerifyAudit, json!({})).await)?;
     let listed: ListAuditResponse =
         serde_json::from_value(fixture.success(AgentMethod::ListAudit, json!({})).await)?;
-    let expected = [
-        "UNLOCK",
-        "PROFILE_CHANGE",
-        "CONFIG_UPDATE",
-        "PROFILE_CHANGE",
-        "CLIENT_ADD",
-        "CLIENT_AUTH",
-        "CLIENT_REVOKE",
-        "AGENT_GRANT",
-    ];
+    let expected = ["UNLOCK", "PROFILE_CHANGE", "CONFIG_UPDATE", "PROFILE_CHANGE", "AGENT_GRANT"];
     assert_eq!(listed.rows.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(), expected);
-    assert_eq!((verified.hmac_ok, verified.rows_verified), (Some(true), 8));
-    assert_eq!((listed.chain_status.hmac_ok, listed.chain_status.rows_verified), (Some(true), 8));
+    assert_eq!((verified.hmac_ok, verified.rows_verified), (Some(true), 5));
+    assert_eq!((listed.chain_status.hmac_ok, listed.chain_status.rows_verified), (Some(true), 5));
     let mut store = locket_store::Store::open(&fixture.store_path)?;
     assert_eq!(
         store.verify_audit_chain_and_append(
             AgentAuditFixture::PROJECT,
             &AgentAuditFixture::AUDIT_KEY,
-            auth_now_i64(),
+            audit_now_i64(),
         )?,
-        8,
+        5,
     );
     let chain = store
         .verify_audit_chain_read_only(AgentAuditFixture::PROJECT, &AgentAuditFixture::AUDIT_KEY)?;
-    assert_eq!((chain.hmac_ok, chain.rows_verified), (true, 9));
+    assert_eq!((chain.hmac_ok, chain.rows_verified), (true, 6));
     Ok(())
 }
 
@@ -5714,9 +4717,6 @@ async fn audit_rpcs_share_the_wrapped_project_audit_key() -> Result<(), Box<dyn 
 async fn audit_rpcs_fail_closed_with_missing_or_invalid_project_audit_key()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = AgentAuditFixture::unlocked().await?;
-    let client: crate::RegisterClientResponse = serde_json::from_value(
-        fixture.success(AgentMethod::RegisterClient, AgentAuditFixture::client_payload()).await,
-    )?;
     let store = locket_store::Store::open(&fixture.store_path)?;
     let original_config = std::fs::read(&fixture.config_path)?;
     for (sql, reason) in [
@@ -5727,22 +4727,12 @@ async fn audit_rpcs_fail_closed_with_missing_or_invalid_project_audit_key()
         ("DELETE FROM keys", "is missing"),
     ] {
         store.connection().execute(sql, [])?;
-        let mut new_client = AgentAuditFixture::client_payload();
-        new_client["name"] = json!("other-ci");
         for request in [
             fixture.request(AgentMethod::VerifyAudit, json!({})),
             fixture.request(AgentMethod::ListAudit, json!({})),
             fixture.request(AgentMethod::SetActiveProfile, fixture.profile_change()),
             fixture.request(AgentMethod::WriteConfig, fixture.config_change()),
-            fixture.request(AgentMethod::RegisterClient, new_client),
-            fixture.request(AgentMethod::RevokeClient, json!({"client": client.client_id})),
             fixture.request(AgentMethod::RegisterIdeEnvSession, AgentAuditFixture::ide_session()),
-            fixture.signed_grant(&client.client_id).await?,
-            {
-                let mut denied = fixture.signed_grant(&client.client_id).await?;
-                denied.payload["auth"]["signature"] = json!("invalid");
-                denied
-            },
         ] {
             let ResponseEnvelope::Error(error) = crate::dispatch(&request, &fixture.state).await
             else {
@@ -5755,95 +4745,13 @@ async fn audit_rpcs_fail_closed_with_missing_or_invalid_project_audit_key()
     assert_eq!(std::fs::read(&fixture.config_path)?, original_config);
     assert!(fixture.state.ide_env_sessions.lock().await.is_empty());
     assert!(fixture.state.grants.lock().await.is_empty());
-    let (clients, revoked_at, last_used_at, nonces, audit_rows): (i64, Option<i64>, Option<i64>, i64, i64) =
-        store.connection().query_row(
-            "SELECT (SELECT COUNT(*) FROM automation_clients), revoked_at, last_used_at,
-                    (SELECT COUNT(*) FROM automation_client_nonces), (SELECT COUNT(*) FROM audit_log)
-             FROM automation_clients WHERE id = ?1",
-            [&client.client_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
-    assert_eq!((clients, revoked_at, last_used_at, nonces, audit_rows), (1, None, None, 0, 2));
+    let audit_rows: i64 =
+        store.connection().query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0))?;
+    assert_eq!(audit_rows, 1);
     let staging = store
         .get_profile_by_name(AgentAuditFixture::PROJECT, "staging")?
         .ok_or("missing staging fixture")?;
     assert!(!staging.dangerous);
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_auth_audits_an_invalid_signature() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-    let mut request =
-        sign_automation_request(&state, automation_grant_request(&store_path, "RunPolicy")).await?;
-    request.payload["auth"]["signature"] = json!(data_encoding::BASE64URL_NOPAD.encode(&[0; 64]));
-
-    let ResponseEnvelope::Error(error) = crate::dispatch(&request, &state).await else {
-        panic!("invalid signature authenticated");
-    };
-    assert_eq!(error.error, "AutomationClientNotTrusted");
-    assert_no_successful_automation_auth(&store)?;
-    assert!(state.grants.lock().await.is_empty());
-    let metadata: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'CLIENT_AUTH' AND status = 'DENIED'",
-        [],
-        |row| row.get(0),
-    )?;
-    let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
-    assert_eq!(metadata["failure_reason"], "invalid_signature");
-    assert!(
-        store.verify_audit_chain_read_only("lk_proj_auth", &AgentAuditFixture::AUDIT_KEY)?.hmac_ok
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_auth_reports_audit_storage_error_without_misclassifying_replay()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::server::AgentSocketState::locked("auth-test");
-    unlock_auth_project(&state).await;
-    let first_request =
-        sign_automation_request(&state, automation_grant_request(&store_path, "RunPolicy")).await?;
-    assert!(matches!(
-        dispatch_as_current_process(&first_request, &state).await,
-        ResponseEnvelope::Success(_)
-    ));
-    let first_used = store
-        .get_automation_client("lk_proj_auth", "lk_client_auth")?
-        .ok_or("missing client fixture")?
-        .last_used_at;
-    store.connection().execute(
-        "CREATE UNIQUE INDEX one_auth_audit ON audit_log(action) WHERE action = 'CLIENT_AUTH'",
-        [],
-    )?;
-
-    let second_request =
-        sign_automation_request(&state, automation_grant_request(&store_path, "RunPolicy")).await?;
-    let ResponseEnvelope::Error(error) = crate::dispatch(&second_request, &state).await else {
-        panic!("authentication succeeded despite failed audit write");
-    };
-    assert_eq!(error.error, "CorruptDb");
-    assert_eq!(state.grants.lock().await.len(), 1);
-    let (nonce_count, last_used_at): (i64, Option<i64>) = store.connection().query_row(
-        "SELECT (SELECT COUNT(*) FROM automation_client_nonces), last_used_at
-         FROM automation_clients WHERE id = 'lk_client_auth'",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    assert_eq!((nonce_count, last_used_at), (1, first_used));
     Ok(())
 }
 
@@ -5961,8 +4869,6 @@ async fn invalid_request_payloads_produce_typed_redacted_errors() {
         (AgentMethod::ReadConfig, json!(canary)),
         (AgentMethod::WriteConfig, json!(canary)),
         (AgentMethod::SetActiveProfile, json!(canary)),
-        (AgentMethod::RegisterClient, json!(canary)),
-        (AgentMethod::RevokeClient, json!(canary)),
         (AgentMethod::CreateProfile, json!(canary)),
         (AgentMethod::DeleteSecret, json!(canary)),
         (AgentMethod::CopySecretToShared, json!(canary)),
@@ -6112,67 +5018,6 @@ created_at = 0
         if error.error == "IntegrityFailure" && !error.message.contains(passphrase)));
     assert!(state.unlock_cache.lock().await.is_empty());
     assert!(state.grants.lock().await.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn automation_auth_rejects_stale_requests_expired_challenges_and_nonce_mismatches()
--> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempfile::tempdir()?;
-    let store_path = directory.path().join("store.db");
-    let store = seed_automation_client_store(
-        &store_path,
-        automation_signing_key().verifying_key().as_bytes(),
-    )?;
-    let state = crate::AgentSocketState::locked("challenge test");
-    unlock_auth_project(&state).await;
-    for (fault, message, reason) in [
-        ("request", "request timestamp expired", "expired"),
-        ("challenge", "challenge expired", "expired"),
-        ("nonce", "challenge mismatch", "challenge_mismatch"),
-    ] {
-        let mut request =
-            sign_automation_request(&state, automation_grant_request(&store_path, "RunPolicy"))
-                .await?;
-        let id =
-            request.payload["auth"]["challenge_id"].as_str().ok_or("challenge missing")?.to_owned();
-        let nonce = request.payload["auth"]["nonce"].as_str().ok_or("nonce missing")?.to_owned();
-        match fault {
-            "request" => request.payload["auth"]["request_timestamp"] = json!(0),
-            "challenge" => {
-                state
-                    .automation_challenges
-                    .lock()
-                    .await
-                    .get_mut(&id)
-                    .ok_or("challenge lost")?
-                    .issued_at = 0;
-            }
-            _ => {
-                request.payload["auth"]["nonce"] =
-                    json!(data_encoding::BASE64URL_NOPAD.encode(&[0; 24]));
-            }
-        }
-        let response = crate::dispatch(&request, &state).await;
-        assert!(matches!(response, ResponseEnvelope::Error(error)
-            if error.error == "AutomationClientNotTrusted"
-                && error.message.contains(message)
-                && !error.message.contains(&nonce)));
-        let audit: String = store.connection().query_row(
-            "SELECT metadata_json FROM audit_log
-             WHERE action = 'CLIENT_AUTH' AND status = 'DENIED'
-             ORDER BY sequence DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&audit)?["failure_reason"], reason);
-        assert!(!audit.contains(&nonce));
-    }
-    assert_no_successful_automation_auth(&store)?;
-    assert!(state.grants.lock().await.is_empty());
-    assert!(
-        store.verify_audit_chain_read_only("lk_proj_auth", &AgentAuditFixture::AUDIT_KEY)?.hmac_ok
-    );
     Ok(())
 }
 
@@ -6893,4 +5738,25 @@ mod unlock_batch_tests {
         assert_error(response, "MetadataInvalid");
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn retired_automation_requests_are_refused_before_local_dispatch() {
+    let state = crate::AgentSocketState::locked("test");
+    for method in ["ClientHello", "RegisterClient", "RevokeClient"] {
+        let mut request = RequestEnvelope::new("legacy", AgentMethod::Status, json!({}));
+        request.kind = method.to_owned();
+        assert!(request.method().is_err());
+        assert!(matches!(
+            crate::dispatch(&request, &state).await,
+            ResponseEnvelope::Error(error) if error.error == "ProtocolError"
+        ));
+    }
+    let mut request = RequestEnvelope::new("local", AgentMethod::Status, json!({}));
+    assert!(matches!(crate::dispatch(&request, &state).await, ResponseEnvelope::Success(_)));
+    request.payload["auth"] = json!(null);
+    assert!(matches!(
+        crate::dispatch(&request, &state).await,
+        ResponseEnvelope::Error(error) if error.error == "AccessDenied"
+    ));
 }

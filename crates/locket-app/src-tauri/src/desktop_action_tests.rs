@@ -47,7 +47,7 @@ fn mcp_snippet_preserves_command_and_arguments() -> Result<(), Box<dyn Error>> {
             "mcpServers": {"locket": {"command": snippet.command, "args": snippet.args}}
         })
     );
-    assert_eq!(snippet.args, ["mcp"]);
+    assert_eq!(snippet.args, ["ai", "mcp"]);
     Ok(())
 }
 
@@ -156,14 +156,14 @@ fn scan_launch_uses_registered_root_fixed_argv_and_returns_only_launch_metadata(
             called.set(true);
             assert_eq!(executable, cli);
             assert_eq!(root, f.root);
-            assert_eq!(args, ["scan", "--require-known"]);
+            assert_eq!(args, ["check", "scan", "--require-known"]);
             Ok(())
         },
     )?;
     assert!(called.get());
     assert_eq!(
         serde_json::to_value(response)?,
-        serde_json::json!({"launched": true, "command": "locket scan --require-known"})
+        serde_json::json!({"launched": true, "command": "locket check scan --require-known"})
     );
     Ok(())
 }
@@ -314,7 +314,7 @@ fn terminal_script_quotes_adversarial_paths_and_policy() {
 #[test]
 fn terminal_commands_pin_only_the_dev_instance() {
     let (cli, root) = (Path::new("/bin/locket"), Path::new("/project"));
-    for args in [&["run", "dev"][..], &["scan", "--require-known"][..]] {
+    for args in [&["run", "dev"][..], &["check", "scan", "--require-known"][..]] {
         let dev = terminal_command_script_for(LocketInstance::Dev, cli, root, args);
         assert!(dev.starts_with("export LOCKET_INSTANCE='dev'\n"));
         let installed = terminal_command_script_for(LocketInstance::Installed, cli, root, args);
@@ -403,10 +403,10 @@ fn scan_terminal_script_quotes_hostile_paths_and_keeps_fixed_arguments() {
     let script = terminal_script(
         Path::new("/bin/locket '$(touch nope)'"),
         Path::new("/project/a'b\n$(oops); `oops`"),
-        &["scan", "--require-known"],
+        &["check", "scan", "--require-known"],
     );
     assert!(script.starts_with(
-        "#!/bin/sh\n/bin/rm -- \"$0\"\nexport LOCKET_INSTANCE='dev'\ncd -- '/project/a'\\''b\n$(oops); `oops`' && '/bin/locket '\\''$(touch nope)'\\''' 'scan' '--require-known'\n"
+        "#!/bin/sh\n/bin/rm -- \"$0\"\nexport LOCKET_INSTANCE='dev'\ncd -- '/project/a'\\''b\n$(oops); `oops`' && '/bin/locket '\\''$(touch nope)'\\''' 'check' 'scan' '--require-known'\n"
     ));
 }
 
@@ -418,7 +418,7 @@ fn scan_terminal_launcher_passes_only_fixed_argv_in_hostile_cwd() -> Result<(), 
     let root = f.root.join("scan' $(touch unintended); `touch injected`\n");
     fs::create_dir(&root)?;
     let cli = executable(&root, "printf '%s\\n' \"$@\" > scan-args; pwd -P > scan-cwd")?;
-    let launcher = write_terminal_launcher(&cli, &root, &["scan", "--require-known"])?;
+    let launcher = write_terminal_launcher(&cli, &root, &["check", "scan", "--require-known"])?;
     assert_eq!(fs::metadata(launcher.path())?.permissions().mode() & 0o777, 0o700);
     let result = Command::new("/bin/sh")
         .arg(launcher.path())
@@ -427,7 +427,7 @@ fn scan_terminal_launcher_passes_only_fixed_argv_in_hostile_cwd() -> Result<(), 
         .status()?;
     assert!(result.success());
     assert!(!launcher.path().exists());
-    assert_eq!(fs::read_to_string(root.join("scan-args"))?, "scan\n--require-known\n");
+    assert_eq!(fs::read_to_string(root.join("scan-args"))?, "check\nscan\n--require-known\n");
     assert_eq!(fs::read_to_string(root.join("scan-cwd"))?, format!("{}\n", root.display()));
     for directory in [&f.root, &root] {
         assert!(!directory.join("unintended").exists());
@@ -445,9 +445,10 @@ fn scan_terminal_keeps_results_until_dismissed_and_preserves_exit_status()
         let f = Fixture::new()?;
         let cli =
             executable(&f.root, &format!("printf 'scan fixture result\\n'; exit {exit_code}"))?;
-        let launcher = write_terminal_launcher(&cli, &f.root, &["scan", "--require-known"])?;
+        let launcher =
+            write_terminal_launcher(&cli, &f.root, &["check", "scan", "--require-known"])?;
         let argv = if linux {
-            posix_terminal_command(&cli, &f.root, &["scan", "--require-known"])
+            posix_terminal_command(&cli, &f.root, &["check", "scan", "--require-known"])
         } else {
             vec!["/bin/sh".into(), launcher.path().as_os_str().to_owned()]
         };
@@ -480,7 +481,7 @@ fn scan_windows_terminal_encodes_paths_and_fixed_argv() -> Result<(), Box<dyn Er
     let args = windows_terminal_args(
         Path::new("C:\\cli'; write-host nope\\locket.exe"),
         Path::new("C:\\root; ' $(oops)\n`oops`"),
-        &["scan", "--require-known"],
+        &["check", "scan", "--require-known"],
     );
     assert_eq!(
         &args[..args.len() - 1],
@@ -492,7 +493,7 @@ fn scan_windows_terminal_encodes_paths_and_fixed_argv() -> Result<(), Box<dyn Er
         bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
     assert_eq!(
         String::from_utf16(&units)?,
-        "$env:LOCKET_INSTANCE = 'dev'; Set-Location -LiteralPath 'C:\\root; '' $(oops)\n`oops`' -ErrorAction Stop; & 'C:\\cli''; write-host nope\\locket.exe' 'scan' '--require-known'; $scanExit = $LASTEXITCODE; Read-Host \"Scan finished (exit $scanExit). Press Enter to close\" | Out-Null; exit $scanExit"
+        "$env:LOCKET_INSTANCE = 'dev'; Set-Location -LiteralPath 'C:\\root; '' $(oops)\n`oops`' -ErrorAction Stop; & 'C:\\cli''; write-host nope\\locket.exe' 'check' 'scan' '--require-known'; $scanExit = $LASTEXITCODE; Read-Host \"Scan finished (exit $scanExit). Press Enter to close\" | Out-Null; exit $scanExit"
     );
     Ok(())
 }

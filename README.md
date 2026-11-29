@@ -56,7 +56,7 @@ Start with a personal Global Vault (`@shared`) in one click, or connect any repo
 ## Why Locket
 
 - 🔐 **Encrypted local vault**: Your secrets stay sealed at rest and unlock only when you ask.
-- 🌐 **Global Vault (`@shared`) and MCP**: Store personal API keys once, link them under each project’s variable names, and use them from terminals and AI tools via `locket mcp`.
+- 🌐 **Global Vault (`@shared`) and MCP**: Store personal API keys once, link them under each project’s variable names, and use them from terminals and AI tools via `locket ai mcp`.
 - 🎯 **Capability-scoped delivery**: `locket run`, `locket exec`, Docker, and Compose helpers inject secrets into one child process.
 - 📋 **Explicit command policies**: Declare which secrets a command may receive, and Locket enforces the rule.
 - 🧭 **Project and profile workflows**: Keep `dev`, `staging`, and per-machine secrets cleanly separated.
@@ -118,7 +118,7 @@ Start with a personal Global Vault (`@shared`) for keys you use across projects 
 
 ```bash
 locket shared init
-locket mcp
+locket ai mcp
 ```
 
 Or initialize Locket inside an application folder and migrate your project variables:
@@ -178,7 +178,7 @@ locket get <KEY>
 locket get <KEY> --reveal
 locket rotate <KEY> [--grace-ttl <duration>]
 locket history <KEY>
-locket diff <profileA> <profileB>
+locket check diff <profileA> <profileB>
 locket profile create staging
 locket use staging
 ```
@@ -193,13 +193,13 @@ If two projects use the same RPC credential, promote one copy to your Global Vau
 
 ```bash
 locket shared init
-locket duplicates
-locket promote RPC_URL --as ALCHEMY_MAINNET_RPC --consolidate-duplicates
+locket check duplicates
+locket shared promote RPC_URL --as ALCHEMY_MAINNET_RPC --consolidate-duplicates
 locket shared usages ALCHEMY_MAINNET_RPC
 locket shared rotate ALCHEMY_MAINNET_RPC
 ```
 
-Each linked project keeps its own variable name. A command policy that requires `RPC_URL` gets the current Global Vault value on its next run. Add another project with `locket link RPC_URL @shared/ALCHEMY_MAINNET_RPC`, or remove its link with `locket unlink RPC_URL`.
+Each linked project keeps its own variable name. A command policy that requires `RPC_URL` gets the current Global Vault value on its next run. Add another project with `locket shared link RPC_URL @shared/ALCHEMY_MAINNET_RPC`, or remove its link with `locket shared unlink RPC_URL`.
 
 In the desktop app, open **Secrets** in the project environment to promote a local value or link to an existing Global Vault entry. Switch to **Global Vault** to inspect linked projects and rotate the value. Personal links and the keyed duplicate index stay on the machine where they were created. [Shared links, import options, and source precedence](docs/specs/project-cli.md#global-vault-links-and-duplicate-values)
 
@@ -307,14 +307,10 @@ locket setup agent
 locket agent invite request
 locket agent invite create <label> --device <descriptor> --profile dev --role developer [--expires-in 7d]
 locket agent invite accept -
-locket shellenv
-locket hook
-locket allow
-locket deny
 locket install-hooks
 ```
 
-The local agent backs unlock caching, live grants, shell prompts, editor status, `lk://` reference resolution, and desktop/tray workflows. `locket setup agent` prints the copy/paste handoff in the order both sides need to run it.
+The local agent backs unlock caching, live grants, editor status, `lk://` reference resolution, and desktop/tray workflows. `locket setup agent` prints the copy/paste handoff in the order both sides need to run it.
 
 For paste-friendly agent onboarding, the receiving machine runs `locket agent invite request` and sends the printed request block to a maintainer. The block includes the device descriptor plus the exact maintainer command to run. The maintainer creates a profile- and role-scoped invite with `locket agent invite create <label> --device <descriptor> --profile dev --role developer [--expires-in 7d]`, then sends the sealed invite text back. The receiver accepts it without saving an intermediate file:
 
@@ -324,19 +320,21 @@ cat <<'LOCKET_INVITE' | locket agent invite accept -
 LOCKET_INVITE
 ```
 
-### Scan And Redact
+### Checks And AI Tools
+
+Run `locket check` for a metadata-only overview of local vaults, indexed duplicates, and profile parity in the current project. Use `locket help --all` to see the full command list.
 
 ```bash
-locket scan [path]
-locket scan --staged
-locket scan --require-known [path]
-locket redact file.log
-some-command | locket redact --stdin
-locket context
-locket ai-safe -- <command> [args...]
+locket check scan [path]
+locket check scan --staged
+locket check scan --require-known [path]
+locket ai redact file.log
+some-command | locket ai redact --stdin
+locket ai context
+locket ai run -- <command> [args...]
 ```
 
-`scan` reports provider-token patterns, high-entropy strings, env-file markers, and, with `--require-known`, values already stored in the local vault. `redact` and `context` help prepare logs or project metadata before sharing them.
+`check scan` reports provider-token patterns, high-entropy strings, env-file markers, and, with `--require-known`, values already stored in the local vault. `ai redact` and `ai context` help prepare logs or project metadata before sharing them.
 
 ### Access And Recovery
 
@@ -350,6 +348,8 @@ locket recovery rotate
 `locket unlock` and `locket lock` accept repeated `--project` selectors for up to eight distinct vaults and resolve the full batch before acting. On macOS, unlocking a batch uses one Touch ID prompt that names every selected vault. Each vault has its own unlock TTL and audit entry. `--ttl` accepts 1 to 86400 seconds and defaults to `agent.unlock_ttl`. The TTL counts from the unlock, and using a vault doesn't extend it. `unlock` prints `unlocked_until: <local time>`, the earliest expiry, and `locket agent status` shows it while any vault is held. When it passes, the agent locks with `source: ttl_expired` in the audit log and writes a line to `agent.log`. `locket unlock --all` unlocks every vault with one prompt; prefer it over a long `--ttl`. If `locket fleet verify` finds a vault the agent doesn't hold, it says why, and at a terminal it offers to unlock the projects it needs in one batch.
 
 **Keychain approvals on macOS.** Builds signed without an Apple Team ID are allowed into each Keychain item by their exact build hash (cdhash), so every new build asks once for `root:local-v1` and once for each legacy per-project `master:<project_id>` item it reads, even with the same certificate. Click **Always Allow**: the agent runs from the same binary as the CLI, so one approval lets both read silently for that build. Plain **Allow** approves a single read, so the CLI's silent reads keep failing and each run falls back to the agent and a Touch ID prompt. Only Team ID signing keeps rebuilds silent. Locket Desktop never reads vault keys itself; the agent does. `locket keychain migrate` wraps every legacy vault under `root:local-v1` so later builds ask once; `locket doctor` counts the legacy items left, and `locket doctor --prune-legacy-keychain --include-unrelated --dry-run` lists them, orphans included. To rebuild every vault in a fresh store instead, set `LOCKET_HOME` to a new folder: that store never reads legacy items, and `locket init` beside each existing `locket.toml` keeps its project id. Device identity is per project, so `init` in the new home creates new device keys for each project; Locket copies no device identity between homes, and `locket doctor` there summarises the projects whose device differs from the default home's in one line (a warning only when Team Sync is configured; per-project ids in `locket doctor --json`). From the new home, `locket doctor` counts the legacy items the default home still uses instead of calling them orphans, and refuses to delete any; clean up only from the default home, after the swap, with `--old-store <old dir>`. See [storage](docs/specs/storage.md#migrating-legacy-keychain-items).
+
+Use `locket backup --sealed --recipient <device> --output <file>` to create a sealed bundle. Run `locket restore --check <file>` to verify it or `locket restore <file>` to import it.
 
 Recovery and verification flows are local-first. Keep each project's recovery code separately from its encrypted recovery files in `.locket/recovery` and back up both the recovery files and local vault. The encrypted files are excluded from Git; one project's recovery code does not recover other projects.
 
@@ -388,7 +388,7 @@ Use a shared folder, an S3-compatible bucket, or a WebDAV collection. When joini
 
 In **Team Sync**, owners can choose **Publish updates now**, and teammates can resolve held values. **Disconnect backend** stops delivery on this device and removes stored backend credentials. The owner pin and verified history stay on the device. Use `locket team sync pending` to inspect held values from the CLI.
 
-Manual `export --sealed` / `import-bundle` and the `team invite` / `team accept` commands are also available. Sealed bundles do not authenticate the issuer; use the signed team workflow for ongoing delivery.
+Manual `backup --sealed` / `restore` and the `team invite` / `team accept` commands are also available. Sealed bundles do not authenticate the issuer; use the signed team workflow for ongoing delivery.
 
 ### CI/CD
 

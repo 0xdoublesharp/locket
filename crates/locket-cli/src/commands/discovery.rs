@@ -84,6 +84,12 @@ pub enum SharedCommand {
     Rotate(RotateArgs),
     /// Tombstone a Global Vault secret source.
     Rm(SourceKeyArgs),
+    /// Move a project secret to the Global Vault and link it back.
+    Promote(secrets::links::PromoteArgs),
+    /// Link a project variable to a Global Vault secret.
+    Link(secrets::links::LinkArgs),
+    /// Remove a project link to a Global Vault secret.
+    Unlink(secrets::links::UnlinkArgs),
     /// List projects linked to a Global Vault secret.
     Usages(secrets::links::SharedUsagesArgs),
 }
@@ -373,6 +379,9 @@ pub fn shared_command(
         SharedCommand::Rm(mut args) => {
             select_global_vault(&mut args.project)?;
             return secrets::lifecycle::rm_command(context, output, &args).map(|()| 0);
+        }
+        SharedCommand::Promote(_) | SharedCommand::Link(_) | SharedCommand::Unlink(_) => {
+            unreachable!("command normalized before dispatch")
         }
         SharedCommand::Usages(args) => {
             return secrets::links::shared_usages_command(context, output, &args);

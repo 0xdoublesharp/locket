@@ -80,8 +80,6 @@ pub(crate) use commands::secrets::import::{EnvImportEntry, parse_env_import};
 #[cfg(test)]
 pub(crate) use commands::secrets::set::set_secret_value;
 #[cfg(test)]
-pub(crate) use commands::shell::SHELL_HOOK_BEGIN;
-#[cfg(test)]
 pub(crate) use commands::team::device::{device_fingerprint_hex, encode_device_descriptor};
 #[cfg(test)]
 pub(crate) use commands::vault::recovery::{
@@ -151,32 +149,7 @@ pub(crate) fn next_secret_version(current_version: u32) -> Result<u32, CliError>
     name = "locket",
     version,
     about = "Encrypted local secrets with command and path-scoped delivery",
-    after_help = r#"Quick Start
-  locket shared init     Create the shared local vault.
-  locket init            Set up Locket in a project.
-  locket status --json   See project, vault, and agent status from any directory.
-  locket policy detect   Find commands to turn into policies.
-
-Start & Vaults
-  shared init, init, status --json, unlock, lock, setup
-
-Secrets
-  list, set, import, env keys, env scan, generate, discover, get, rotate, rm
-  locket shared list|set|get|import   Work with the Global Vault (@shared).
-
-Commands & Execution
-  run, exec, policy detect, policy add, env inspect, compose
-
-AI Agents & Safety
-  mcp, scan, redact, context, ai-safe, audit
-  locket mcp config   Print a client configuration snippet.
-
-Environments, Team & Recovery
-  profile, use, team, ci, device, export, recover, agent, doctor
-
-Project files keep policy in locket.toml and values in the encrypted local vault.
-Monorepos can add [paths."relative/path"] env sets; the deepest matching
-scope extends the selected [commands.<policy>] entry when run from that subtree."#
+    after_help = "Use locket help --all to see the full command list."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -186,109 +159,145 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show metadata-only status.
+    #[command(display_order = 10)]
     Status(StatusArgs),
     /// Initialize a Locket project from a template.
+    #[command(hide = true)]
     New(NewArgs),
     /// Show metadata-only onboarding checklist.
+    #[command(hide = true)]
     Bootstrap,
     /// Show guided local-development setup steps.
+    #[command(display_order = 1)]
     Setup {
         /// Setup guide.
         #[command(subcommand)]
         command: Option<SetupCommand>,
     },
     /// Generate shell completions.
+    #[command(hide = true)]
     Completion(CompletionArgs),
     /// Run locked-safe local diagnostics.
+    #[command(display_order = 11)]
     Doctor(DoctorArgs),
     /// Fleet-wide migration batch commands.
+    #[command(hide = true)]
     Fleet {
         /// Fleet command.
         #[command(subcommand)]
         command: commands::fleet::FleetCommand,
     },
     /// Archive plaintext env files that `status --fleet` marks ready.
+    #[command(hide = true)]
     Archive(commands::fleet::archive::ArchiveArgs),
     /// Run the whole fleet migration as one guided session.
+    #[command(display_order = 14)]
     Migrate(commands::fleet::migrate::MigrateArgs),
     /// Create metadata-only debug artifacts.
+    #[command(hide = true)]
     Debug {
         /// Debug command.
         #[command(subcommand)]
         command: DebugCommand,
     },
     /// Initialize a Locket project.
+    #[command(hide = true)]
     Init(InitArgs),
     /// Store a new secret.
+    #[command(display_order = 5)]
     Set(SecretWriteArgs),
     /// Generate and store a secret without displaying its value.
+    #[command(hide = true)]
     Generate(commands::secrets::generate::GenerateArgs),
     /// Discover metadata across the local vault.
+    #[command(hide = true)]
     Discover(commands::discovery::DiscoverArgs),
     /// Manage secret metadata.
+    #[command(hide = true)]
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
     },
     /// Manage the shared local vault.
+    #[command(display_order = 12)]
     Shared {
         #[command(subcommand)]
         command: commands::discovery::SharedCommand,
     },
     /// Promote a project secret to the Global Vault (@shared) and replace it with a live link.
+    #[command(hide = true)]
     Promote(commands::secrets::links::PromoteArgs),
     /// Link a project variable name to an active Global Vault (@shared) secret.
+    #[command(hide = true)]
     Link(commands::secrets::links::LinkArgs),
     /// Remove a project link to a Global Vault (@shared) secret.
+    #[command(hide = true)]
     Unlink(commands::secrets::links::UnlinkArgs),
     /// Find duplicate secret values stored across local projects and @shared.
+    #[command(hide = true)]
     Duplicates(commands::secrets::links::DuplicatesArgs),
     /// Check profile parity and workspace plaintext drift.
+    #[command(hide = true)]
     Parity(commands::parity::ParityArgs),
     /// Serve tools over stdio using MCP.
+    #[command(hide = true)]
     Mcp(commands::mcp::McpArgs),
     /// Import secrets from an env file.
+    #[command(display_order = 4)]
     Import(ImportCommandArgs),
     /// Get secret metadata, reveal, or copy.
+    #[command(display_order = 6)]
     Get(GetArgs),
     /// Reveal a secret value to stdout (alias for `get --reveal`).
+    #[command(hide = true)]
     Reveal(RevealArgs),
     /// Copy a secret value to the clipboard (alias for `get --copy`).
-    #[command(alias = "clip")]
+    #[command(alias = "clip", hide = true)]
     Cp(CpArgs),
     /// Tombstone a secret source.
+    #[command(hide = true)]
     Rm(SourceKeyArgs),
     /// Destructively purge encrypted versions.
+    #[command(hide = true)]
     Purge(PurgeArgs),
     /// List secrets.
+    #[command(display_order = 7)]
     List(ListArgs),
     /// Execute a child process with scoped injection.
+    #[command(hide = true)]
     Exec(ExecArgs),
     /// Execute a named command policy, extended by any matching path scope.
+    #[command(display_order = 2)]
     Run(RunArgs),
     /// Inspect runtime environment decisions, including matched path scopes.
+    #[command(hide = true)]
     Env {
         /// Environment command.
         #[command(subcommand)]
         command: EnvCommand<EnvFileCommand>,
     },
     /// Execute Docker Compose with scoped policy and path injection.
+    #[command(display_order = 3)]
     Compose {
         /// Compose command.
         #[command(subcommand)]
         command: ComposeCommand,
     },
     /// Lock local agent-held keys.
+    #[command(display_order = 9)]
     Lock(LockArgs),
     /// Unlock the local vault.
+    #[command(display_order = 8)]
     Unlock(UnlockArgs),
     /// Manage how project master keys are kept in the OS Keychain.
+    #[command(hide = true)]
     Keychain {
         /// Keychain command.
         #[command(subcommand)]
         command: KeychainCommand,
     },
     /// Manage profiles.
+    #[command(hide = true)]
     Profile {
         /// Profile command.
         #[command(subcommand)]
@@ -300,113 +309,143 @@ enum Command {
                             Use them to add required/optional secret names, or a profile override,\n\
                             for commands run from a monorepo subtree."
     )]
+    #[command(hide = true)]
     Policy {
         /// Policy command.
         #[command(subcommand)]
         command: PolicyCommand,
     },
     /// Switch active profile.
+    #[command(hide = true)]
     Use(ProfileNameArgs),
     /// Manage trusted project roots.
+    #[command(hide = true)]
     Project {
         /// Project command.
         #[command(subcommand)]
         command: ProjectCommand,
     },
-    /// Emit shell rc integration.
-    Shellenv(ShellenvArgs),
-    /// Emit or install a metadata-only shell hook.
-    Hook(HookArgs),
-    /// Allow shell integration for the trusted project root and active profile.
-    Allow,
-    /// Revoke shell integration consent for the active profile or project.
-    Deny(DenyArgs),
     /// Regenerate .env.example.
+    #[command(hide = true)]
     EmitExample {
         /// Replace an unmanaged file after interactive confirmation.
         #[arg(long)]
         replace: bool,
     },
     /// Install Git hooks.
+    #[command(hide = true)]
     InstallHooks,
     /// Scan project files.
+    #[command(hide = true)]
     Scan(ScanArgs),
     /// Redact a file or stdin.
+    #[command(hide = true)]
     Redact(RedactArgs),
     /// Emit AI-safe context metadata.
+    #[command(hide = true)]
     Context(ContextArgs),
     /// Capture and redact command output.
+    #[command(hide = true)]
     AiSafe(AiSafeArgs),
     /// Rotate a secret value.
+    #[command(hide = true)]
     Rotate(RotateArgs),
     /// Update secret metadata.
+    #[command(hide = true)]
     Meta(SecretMetaArgs),
     /// Show secret version history.
+    #[command(hide = true)]
     History(HistoryArgs),
     /// Show metadata-only differences.
+    #[command(hide = true)]
     Diff(DiffArgs),
     /// Copy a secret between profiles without revealing its value.
+    #[command(hide = true)]
     Copy(CopyArgs),
     /// Audit log operations.
+    #[command(hide = true)]
     Audit {
         /// Audit command.
         #[command(subcommand)]
         command: AuditCommand,
     },
     /// Manage the local agent.
+    #[command(hide = true)]
     Agent {
         /// Agent command.
         #[command(subcommand)]
         command: AgentCommand,
     },
     /// Manage non-secret user preferences.
+    #[command(hide = true)]
     Config {
         /// Config command.
         #[command(subcommand)]
         command: ConfigCommand,
     },
     /// Manage passkey authenticators.
+    #[command(hide = true)]
     Passkey {
         /// Passkey command.
         #[command(subcommand)]
         command: PasskeyCommand,
     },
     /// Manage local/trusted devices.
+    #[command(hide = true)]
     Device {
         /// Device command.
         #[command(subcommand)]
         command: DeviceCommand,
     },
     /// Manage team metadata.
+    #[command(display_order = 13)]
     Team {
         /// Team command.
         #[command(subcommand)]
         command: TeamCommand,
     },
     /// Use a standalone CI identity to read signed team secrets.
+    #[command(hide = true)]
     Ci {
         #[command(subcommand)]
         command: commands::ci::CiCommand,
     },
-    /// Manage automation clients.
-    Client {
-        /// Automation-client command.
+    /// Create a sealed local backup.
+    #[command(display_order = 15)]
+    Backup(ExportArgs),
+    /// Restore or verify a sealed local backup.
+    #[command(hide = true)]
+    Restore(RestoreArgs),
+    /// Inspect vault metadata and check for drift or leaked secrets.
+    #[command(display_order = 16)]
+    Check {
         #[command(subcommand)]
-        command: ClientCommand,
+        command: Option<CheckCommand>,
+    },
+    /// Use MCP and redact data for AI tools.
+    #[command(display_order = 17)]
+    Ai {
+        #[command(subcommand)]
+        command: AiCommand,
     },
     /// Export a sealed local bundle.
+    #[command(hide = true)]
     Export(ExportArgs),
     /// Import a sealed local bundle.
+    #[command(hide = true)]
     ImportBundle(ImportBundleArgs),
     /// Verify sealed local bundles.
+    #[command(hide = true)]
     Bundle {
         /// Bundle command.
         #[command(subcommand)]
         command: BundleCommand,
     },
     /// Restore vault access from a recovery code.
+    #[command(hide = true)]
     Recover(RecoverArgs),
     /// Manage recovery codes.
+    #[command(hide = true)]
     Recovery {
         /// Recovery command.
         #[command(subcommand)]
@@ -429,6 +468,77 @@ enum Command {
     /// command. Writes names only, never values, to stdout.
     #[command(name = "internal-env-probe", hide = true)]
     InternalEnvProbe,
+}
+
+impl Command {
+    // Both spellings use the same dispatch path, including context-free commands.
+    fn into_dispatch(self) -> Self {
+        match self {
+            Self::Check { command: Some(command) } => match command {
+                CheckCommand::Scan(args) => Self::Scan(args),
+                CheckCommand::Duplicates(args) => Self::Duplicates(args),
+                CheckCommand::Parity(args) => Self::Parity(args),
+                CheckCommand::Diff(args) => Self::Diff(args),
+                CheckCommand::Discover(args) => Self::Discover(args),
+            },
+            Self::Ai { command } => match command {
+                AiCommand::Mcp(args) => Self::Mcp(args),
+                AiCommand::Context(args) => Self::Context(args),
+                AiCommand::Run(args) => Self::AiSafe(args),
+                AiCommand::Redact(args) => Self::Redact(args),
+            },
+            Self::Shared { command: commands::discovery::SharedCommand::Promote(args) } => {
+                Self::Promote(args)
+            }
+            Self::Shared { command: commands::discovery::SharedCommand::Link(args) } => {
+                Self::Link(args)
+            }
+            Self::Shared { command: commands::discovery::SharedCommand::Unlink(args) } => {
+                Self::Unlink(args)
+            }
+            Self::Backup(args) => Self::Export(args),
+            Self::Restore(RestoreArgs { check: false, import }) => Self::ImportBundle(import),
+            Self::Restore(RestoreArgs { check: true, import }) => Self::Bundle {
+                command: BundleCommand::Verify(BundleVerifyArgs { bundle: import.bundle }),
+            },
+            command => command,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum CheckCommand {
+    /// Scan project files for leaked secrets.
+    Scan(ScanArgs),
+    /// Find duplicate secret values across local projects and the Global Vault.
+    Duplicates(commands::secrets::links::DuplicatesArgs),
+    /// Check profile parity and workspace plaintext drift.
+    Parity(commands::parity::ParityArgs),
+    /// Show metadata-only differences.
+    Diff(DiffArgs),
+    /// Discover metadata across the local vault.
+    Discover(commands::discovery::DiscoverArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum AiCommand {
+    /// Serve tools over stdio using MCP.
+    Mcp(commands::mcp::McpArgs),
+    /// Emit AI-safe context metadata.
+    Context(ContextArgs),
+    /// Capture and redact command output.
+    Run(AiSafeArgs),
+    /// Redact a file or stdin.
+    Redact(RedactArgs),
+}
+
+#[derive(Debug, Args)]
+struct RestoreArgs {
+    /// Verify the sealed bundle without importing it.
+    #[arg(long, conflicts_with_all = ["include_audit", "accept_incoming", "accept_local"])]
+    check: bool,
+    #[command(flatten)]
+    import: ImportBundleArgs,
 }
 
 #[derive(Debug, Args)]
@@ -1042,43 +1152,6 @@ struct ProfileCreateArgs {
 struct ProfileNameArgs {
     /// Profile name.
     profile: String,
-}
-
-#[derive(Debug, Args)]
-struct ShellenvArgs {
-    /// Shell syntax to emit.
-    #[arg(long, value_enum)]
-    shell: Option<ShellArg>,
-}
-
-#[derive(Debug, Args)]
-#[command(args_conflicts_with_subcommands = true)]
-struct HookArgs {
-    #[command(subcommand)]
-    command: Option<commands::hook::HookCommand>,
-    /// Shell syntax to emit.
-    #[arg(long, value_enum)]
-    shell: Option<ShellArg>,
-    /// Describe installation status. Full agent-backed install is not available in this build.
-    #[arg(long)]
-    install: bool,
-}
-
-#[derive(Debug, Args)]
-struct DenyArgs {
-    /// Revoke every durable directory grant for this project across profiles.
-    #[arg(long)]
-    all: bool,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ShellArg {
-    /// Bourne Again Shell syntax.
-    Bash,
-    /// Z shell syntax.
-    Zsh,
-    /// Fish shell syntax.
-    Fish,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1797,58 +1870,6 @@ struct DeviceRemoveArgs {
     force: bool,
 }
 
-#[derive(Debug, Subcommand)]
-enum ClientCommand {
-    /// Create a Locket-managed automation client metadata record.
-    Create(ClientCreateArgs),
-    /// Add an externally managed automation client public key.
-    Add(ClientAddArgs),
-    /// List registered automation clients.
-    List(ClientListArgs),
-    /// Revoke an automation client.
-    Revoke {
-        /// Client name or id.
-        client: String,
-    },
-}
-
-#[derive(Debug, Args)]
-struct ClientCreateArgs {
-    /// Client display name.
-    name: String,
-    /// Locket-managed private-key storage mode metadata.
-    #[arg(long, value_enum, default_value_t = ClientStorageArg::OsKeychain)]
-    storage: ClientStorageArg,
-    /// Allowed automation action. May be repeated.
-    #[arg(long = "action")]
-    actions: Vec<String>,
-    /// Allowed command policy. May be repeated.
-    #[arg(long = "policy")]
-    policies: Vec<String>,
-}
-
-#[derive(Debug, Args)]
-struct ClientAddArgs {
-    /// Client display name.
-    name: String,
-    /// Ed25519 public key as 64 lowercase or uppercase hex characters.
-    #[arg(long)]
-    pubkey: String,
-    /// Allowed automation action. May be repeated.
-    #[arg(long = "action")]
-    actions: Vec<String>,
-    /// Allowed command policy. May be repeated.
-    #[arg(long = "policy")]
-    policies: Vec<String>,
-}
-
-#[derive(Debug, Args)]
-struct ClientListArgs {
-    /// Include revoked clients.
-    #[arg(long)]
-    all: bool,
-}
-
 // These are independent command-line opt-ins.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
@@ -1904,23 +1925,6 @@ enum BundleCommand {
 struct BundleVerifyArgs {
     /// Bundle file to verify.
     bundle: PathBuf,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ClientStorageArg {
-    /// Store client private key in the OS keychain.
-    OsKeychain,
-    /// Store a wrapped local private-key file.
-    WrappedLocalFile,
-}
-
-impl ClientStorageArg {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::OsKeychain => "os-keychain",
-            Self::WrappedLocalFile => "wrapped-local-file",
-        }
-    }
 }
 
 #[derive(Debug, Args)]
@@ -2006,7 +2010,16 @@ fn main() -> ProcessExitCode {
     commands::exec::child_signals::enable();
 
     let mut output = io::stdout();
-    let cli = match Cli::parse().command {
+    let args: Vec<_> = std::env::args_os().collect();
+    if let Some(result) =
+        commands::command_help::early_command(args.get(1..).unwrap_or_default(), &mut output)
+    {
+        return match result {
+            Ok(()) => ProcessExitCode::SUCCESS,
+            Err(error) => write_error_and_exit(&error),
+        };
+    }
+    let cli = match Cli::parse_from(args).command.map(Command::into_dispatch) {
         Some(Command::InternalEnvProbe) => {
             // The probe child needs no vault, keyring, or data directory.
             return match commands::exec::env_probe::write_report(&mut output) {
@@ -2083,11 +2096,12 @@ fn run_with_context(
     output: &mut impl Write,
 ) -> Result<u8, CliError> {
     use commands::{
-        agent, audit, config, debug, diagnostics, exec, policy, project, scan, secrets, shell,
-        team, trust, vault,
+        agent, audit, config, debug, diagnostics, exec, policy, project, scan, secrets, team,
+        trust, vault,
     };
 
-    let command = cli.command.unwrap_or_else(|| Command::Status(StatusArgs::default()));
+    let command =
+        cli.command.map_or_else(|| Command::Status(StatusArgs::default()), Command::into_dispatch);
 
     // The master-key cache is scoped to a single CLI invocation. In
     // production each invocation gets a fresh `RuntimeContext`; tests
@@ -2270,18 +2284,13 @@ fn run_with_context(
         Command::Profile { command } => trust::profile::profile_command(context, output, command)?,
         Command::Policy { command } => policy::command(context, output, command)?,
         Command::Project { command } => trust::project::project_command(context, output, command)?,
-        Command::Shellenv(args) => shell::shellenv_command(output, &args)?,
-        Command::Hook(args) => {
-            if let Some(command) = args.command {
-                commands::hook::hook_command(context, output, command)?;
-            } else {
-                shell::hook_command(context, output, &args)?;
-            }
-        }
-        Command::Allow => shell::allow_command(context, output)?,
-        Command::Deny(args) => shell::deny_command(context, output, &args)?,
         Command::Agent { command } => agent::agent_command(context, output, command)?,
         Command::Use(args) => trust::profile::use_profile_command(context, output, args)?,
+        Command::Check { command: None } => commands::check::summary(context, output)?,
+        Command::Backup(_)
+        | Command::Restore(_)
+        | Command::Ai { .. }
+        | Command::Check { command: Some(_) } => unreachable!("command normalized before dispatch"),
         Command::Scan(args) => scan::scanner::scan_command(context, output, &args)?,
         Command::Redact(args) => scan::redact::redact_command(context, output, &args)?,
         Command::Context(args) => {
@@ -2297,7 +2306,6 @@ fn run_with_context(
         Command::Device { command } => team::device::device_command(context, output, command)?,
         Command::Team { command } => team::members::team_command(context, output, command)?,
         Command::Ci { command } => return commands::ci::run(&context.cwd, output, command),
-        Command::Client { command } => team::client::client_command(context, output, command)?,
         Command::Export(args) => team::bundle::export_bundle_command(context, output, &args)?,
         Command::ImportBundle(args) => team::bundle::import_bundle_command(context, output, &args)?,
         Command::Bundle { command } => team::bundle::bundle_command(context, output, command)?,
@@ -3386,6 +3394,7 @@ fn read_project_config(path: &Path) -> Result<ProjectConfig, CliError> {
     Ok(config)
 }
 
+#[cfg(all(test, unix))]
 pub(crate) fn load_command_policy(
     resolved: &ResolvedProject,
     policy_name: &str,

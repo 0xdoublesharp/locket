@@ -32,7 +32,6 @@ with expected violations are described below.
 | --- | --- |
 | AgentUnlockGrantLifecycle | Project unlock, grant scope and revocation, expiry, and native session lock. |
 | AgentAuthzProtocol | Verified unlock, dangerous-profile confirmation, audit rollback, and grant cleanup on lock. |
-| AutomationClientAuth | Verified registration, signed prepare, invalid signature rejection, persistent nonce replay rejection, and revocation. |
 | SecretLifecycleAuditChain | Audited writes, rotation, source and version selection, purge, and tombstones. |
 | EgressProxyAndRedaction | The live broker rejects both a request without credentials and an authenticated request to a screened loopback destination. |
 | TeamSyncAndAuditWitness | Signed team publications, recipient updates, and audit witness persistence. |
@@ -59,9 +58,8 @@ declarations and placeholders, and treats TLC and Lean warnings as failures.
 
 | Model | Generated states | Distinct states | Checked behavior | Rust counterpart |
 | --- | ---: | ---: | --- | --- |
-| [AgentUnlockGrantLifecycle](tla/AgentUnlockGrantLifecycle.tla) | 2,901,926 | 33,039 | Project and native-session lock, cache expiry, grant revocation and scope, IDE session registration and use, and bounded challenge issuance and single-use authentication. | [Unlock cache](../crates/locket-agent/src/state/unlock_cache.rs), [grants](../crates/locket-agent/src/state/grant.rs), [session lock](../crates/locket-agent/src/state/session_lock.rs), [server transitions](../crates/locket-agent/src/transport/server.rs), [IDE sessions](../crates/locket-agent/src/state/ide_env_session.rs), [auth handler](../crates/locket-agent/src/handlers/auth.rs), and [persistent replay table](../crates/locket-store/src/access/runtime_session.rs). |
-| [AgentAuthzProtocol](tla/AgentAuthzProtocol.tla) | 56,899 | 2,237 | Same-UID principals, split user verification, dangerous-profile confirmation, grant rollback, policy scope, and PID reuse. | [Dispatch and grant issuance](../crates/locket-agent/src/transport/server.rs), [grant binding](../crates/locket-agent/src/state/grant.rs), [PrepareExec](../crates/locket-agent/src/handlers/prepare_exec.rs), and [ResolveReference](../crates/locket-agent/src/handlers/resolve.rs). |
-| [AutomationClientAuth](tla/AutomationClientAuth.tla) | 4,711,239 | 37,626 | Verified registration, bounded challenges, signed scope and freshness, revocation during authentication, and persistent nonce and audit transactions. | [Authentication](../crates/locket-agent/src/handlers/auth.rs), [client registry](../crates/locket-agent/src/handlers/clients.rs), and [storage transaction](../crates/locket-store/src/access/runtime_session.rs). |
+| [AgentUnlockGrantLifecycle](tla/AgentUnlockGrantLifecycle.tla) | 205,780 | 2,818 | Project and native-session lock, cache expiry, grant revocation and scope, and IDE session registration and use. | [Unlock cache](../crates/locket-agent/src/state/unlock_cache.rs), [grants](../crates/locket-agent/src/state/grant.rs), [session lock](../crates/locket-agent/src/state/session_lock.rs), [server transitions](../crates/locket-agent/src/transport/server.rs), and [IDE sessions](../crates/locket-agent/src/state/ide_env_session.rs). |
+| [AgentAuthzProtocol](tla/AgentAuthzProtocol.tla) | 29,033 | 1,607 | Same-UID principals, split user verification, dangerous-profile confirmation, grant rollback, policy scope, and PID reuse. | [Dispatch and grant issuance](../crates/locket-agent/src/transport/server.rs), [grant binding](../crates/locket-agent/src/state/grant.rs), [PrepareExec](../crates/locket-agent/src/handlers/prepare_exec.rs), and [ResolveReference](../crates/locket-agent/src/handlers/resolve.rs). |
 | [SecretLifecycleAuditChain](tla/SecretLifecycleAuditChain.tla) | 245,530 | 33,714 | One current version per active source, permanent purge and tombstones, source-first version selection, atomic audited mutation, and authenticated checkpoints that preserve earlier anchors. | [Store lifecycle](../crates/locket-store/src/secret/lifecycle.rs), [CLI purge guard](../crates/locket-cli/src/commands/secrets/lifecycle.rs), [reference resolver](../crates/locket-agent/src/handlers/resolve.rs), and [audit writer and verifier](../crates/locket-store/src/auditing/audit.rs). |
 | [EgressProxyAndRedaction](tla/EgressProxyAndRedaction.tla) | 168,413 | 64,181 | Proxy authentication and stripping, request framing and authority agreement, strict CONNECT policy, screened DNS addresses despite rebinding, host-scoped substitution, and split-independent response and redirect redaction. | [Proxy](../crates/locket-exec/src/egress_proxy.rs), [destination policy](../crates/locket-exec/src/egress_proxy/destination.rs), [HTTP forwarding](../crates/locket-exec/src/egress_proxy/http.rs), [substitution](../crates/locket-exec/src/egress_proxy/substitution.rs), [wire framing](../crates/locket-exec/src/egress_proxy/wire.rs), and [streaming redaction](../crates/locket-exec/src/streaming_redactor.rs). |
 | [TeamSyncAndAuditWitness](tla/TeamSyncAndAuditWitness.tla) | 595,429 | 21,133 | Owner-authorized membership changes, monotonic removal preservation (no silent reinstatement), revocation and profile key rotation, stale publication drafts, recipient reconciliation, ordered witness receipts, persistence, and rollback detection at restart. | [Agent handler](../crates/locket-agent/src/handlers/team_sync.rs), [snapshot publishing and application](../crates/locket-agent/src/team_sync/snapshot.rs), [team package format](../crates/locket-core/src/formats/team_package.rs), [receipt format](../crates/locket-core/src/formats/audit_witness.rs), and [witness store](../crates/locket-store/src/auditing/witness.rs). |
@@ -110,38 +108,20 @@ collision per run and leaves its probability and work factor unspecified.
 ### Model bounds
 
 The [agent configuration](tla/AgentUnlockGrantLifecycle.cfg) covers two projects,
-two profiles, two representative actions, two clients, and two single-use
-challenge identities. It tracks one representative grant and IDE session
-and uses project, client, and nonce symmetry. Within the two-tick horizon,
-deadlines beyond the last tick are equivalent. Lock and expiry are modeled as
-atomic authorization transitions. Process and execution binding, client
-policy, and signature verification are represented by their outcomes. A
-`PrepareExec` grant can satisfy a scoped `ResolveReference` request. At the
-freshness boundary the challenge is still valid. The model assumes fresh
-challenge identities and retains replay markers throughout its horizon.
+two profiles, and two representative actions. It tracks one representative grant
+and IDE session and uses project symmetry. Within the two-tick horizon, deadlines
+beyond the last tick are equivalent. Lock and expiry are atomic transitions.
+A `PrepareExec` grant can satisfy a scoped `ResolveReference` request.
 
 The [authorization configuration](tla/AgentAuthzProtocol.cfg) fixes daemon
 verification on and explores one project, one live grant at a time, two
-profiles, and two policies. Three principal types share a UID. A reconnecting
+profiles, and two policies. Local peers share a UID. A reconnecting
 local process can acquire the human process's PID with a different start-time
 token. Verification can finish or fail after a lock, unlock TTL expiry, or native
 session lock. The model invalidates unfinished ceremonies at those transitions.
 `PrepareExec` and policy-scoped `ResolveReference` grants bind the policy.
 The model uses one observed process binding for resolution and abstracts
-store pinning, policy ACLs, and child-process handoff. Signature validity is
-a Boolean outcome. The automation model checks authentication separately.
-
-The [automation configuration](tla/AutomationClientAuth.cfg) uses one registered
-key, an unrelated client identity, two challenge IDs, two nonce values, a
-one-entry challenge pool, and a two-tick clock with one-tick inclusive
-freshness. Challenge IDs and nonce values are symmetric. Deliberate nonce
-reuse exercises durable replay checks after challenge rotation and restart.
-The horizon lies within nonce retention. Signature validity is symbolic.
-Authentication is split before the durable write so revocation can occur
-between verification and commit. Database and audit failure leave the
-nonce table, `last_used_at`, and grant issuance unchanged. The model uses
-one in-flight signed request and abstracts subsequent dispatch as a grant
-outcome for `PrepareExec`.
+store pinning, policy ACLs, and child-process handoff.
 
 The [lifecycle configuration](tla/SecretLifecycleAuditChain.cfg) covers all three
 sources for one project, profile, and name, up to three versions per source,
@@ -341,27 +321,9 @@ for the same rollback guarantee.
 
 ## Rust findings and model boundaries
 
-- **Automation challenge capacity and audit keys.** `ClientHello` prunes
-  stale challenges before enforcing its 1,024-entry limit. Automation
-  authentication and IDE registration unwrap the project audit key before
-  writing audit rows. Successful authentication records the nonce, usage
-  timestamp, and audit row in one transaction. Only a duplicate nonce key
-  is classified as replay.
-  [Auth handler](../crates/locket-agent/src/handlers/auth.rs),
-  [IDE sessions](../crates/locket-agent/src/state/ide_env_session.rs), and
-  [auth transaction](../crates/locket-store/src/access/runtime_session.rs)
-- **Commit-time revocation.** Both the automation model and Rust recheck
-  `revoked_at IS NULL` inside the final authentication commit transaction,
-  rolling back the nonce and audit write if a concurrent `RevokeClient`
-  committed first. `RevokeClient` also wraps client revocation and its
-  `CLIENT_REVOKE` audit row in one atomic transaction.
-  [Auth handler](../crates/locket-agent/src/handlers/auth.rs),
-  [client registry](../crates/locket-agent/src/handlers/clients.rs), and
-  [auth transaction](../crates/locket-store/src/access/runtime_session.rs)
 - **Grant and IDE authorization.** Secret-access grant issuance checks the
   cached unlock and dangerous-profile confirmation against the pinned store.
-  With daemon verification enabled, it requires fresh local verification or
-  approved signed automation. Verification audit failure revokes the new
+  With daemon verification enabled, it requires fresh local verification. Verification audit failure revokes the new
   grant before releasing the grant-table lock. Explicit and native session
   locks now evict IDE sessions. IDE registrations remain project-scoped.
   [Grant and lock handlers](../crates/locket-agent/src/transport/server.rs),

@@ -78,7 +78,7 @@ impl LocketInstance {
         ProjectDirs::from("dev", "0xdoublesharp", self.application_name())
     }
 
-    /// Keychain service for project master keys and automation-client keys.
+    /// Keychain service for project master keys.
     #[must_use]
     pub const fn keyring_service(self) -> &'static str {
         match self {

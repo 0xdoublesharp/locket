@@ -4,10 +4,7 @@ use std::process::Command;
 use keyring_core::{Entry, Error, mock};
 use locket_crypto::KEY_LEN;
 
-use crate::{
-    AutomationClientKeyStore, KeyringAutomationClientKeyStore, KeyringMasterKeyStore,
-    LocketInstance, MasterKeyStore, PlatformError,
-};
+use crate::{KeyringMasterKeyStore, LocketInstance, MasterKeyStore, PlatformError};
 
 const KEY: [u8; KEY_LEN] = [0x42; KEY_LEN];
 
@@ -41,7 +38,6 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
     ));
     keyring_core::set_default_store(mock::Store::new()?);
     exercise_master_adapter(data_dir.path())?;
-    exercise_automation_adapter()?;
     #[cfg(target_os = "macos")]
     {
         // Constructing the native store only configures the login domain.
@@ -220,33 +216,6 @@ fn the_instance_lock_dir_ignores_locket_home_and_the_runtime_dir()
     assert_eq!(probe("side", Some("side-home"), None)?, plain);
     assert_eq!(probe("runtime", None, Some("run-a"))?, plain);
     assert_eq!(probe("both", Some("other-home"), Some("run-b"))?, plain);
-    Ok(())
-}
-
-fn exercise_automation_adapter() -> Result<(), Box<dyn std::error::Error>> {
-    let store = KeyringAutomationClientKeyStore;
-    let client = "lk_client_mock_provider";
-    let reference = store.store_client_key(client, &KEY)?;
-    assert_eq!(reference.service, LocketInstance::current().keyring_service());
-    assert_eq!(reference.account, "automation-client:lk_client_mock_provider");
-    let entry = Entry::new(&reference.service, &reference.account)?;
-    assert_eq!(entry.get_secret()?, data_encoding::BASE64URL_NOPAD.encode(&KEY).as_bytes());
-
-    inject_access_denial(&entry)?;
-    assert!(matches!(
-        store.store_client_key(client, &[1; KEY_LEN]),
-        Err(PlatformError::Keyring(Error::NoStorageAccess(_)))
-    ));
-    inject_access_denial(&entry)?;
-    assert!(matches!(
-        store.delete_client_key(client),
-        Err(PlatformError::Keyring(Error::NoStorageAccess(_)))
-    ));
-    assert_eq!(entry.get_secret()?, data_encoding::BASE64URL_NOPAD.encode(&KEY).as_bytes());
-
-    store.delete_client_key(client)?;
-    assert!(matches!(entry.get_secret(), Err(Error::NoEntry)));
-    store.delete_client_key(client)?;
     Ok(())
 }
 

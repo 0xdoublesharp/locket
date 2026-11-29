@@ -1,6 +1,4 @@
-pub mod auth;
 pub mod backup;
-pub mod clients;
 pub mod config;
 pub mod device_members;
 pub mod discovery;

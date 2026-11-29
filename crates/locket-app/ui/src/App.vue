@@ -817,7 +817,7 @@ const copyRequests = createRequestLifetime();
 async function paletteMcpJson(): Promise<string> {
   const snippet = await desktopMcpConfigSnippet();
   if (snippet.ok && typeof snippet.value?.json === 'string') return snippet.value.json;
-  return mcpClientSnippets('locket', ['mcp']).json;
+  return mcpClientSnippets('locket', ['ai', 'mcp']).json;
 }
 
 async function copyPaletteText(text: string | Promise<string>, label: string): Promise<void> {

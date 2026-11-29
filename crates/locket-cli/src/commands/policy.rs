@@ -2196,9 +2196,7 @@ fn write_policy_update(
 fn write_policy_delete_confirmation(output: &mut impl Write, name: &str) -> Result<(), CliError> {
     writeln!(output, "policy_delete: {name}")?;
     writeln!(output, "metadata_only: yes")?;
-    writeln!(output, "affected_shell_hooks: live grants revoked when available")?;
     writeln!(output, "affected_tray_actions: policy shortcuts removed")?;
-    writeln!(output, "affected_automation_clients: policy grants revoked when available")?;
     writeln!(output, "affected_vscode_tasks: policy tasks removed")?;
     writeln!(output, "type '{name}' to confirm policy delete")?;
     Ok(())

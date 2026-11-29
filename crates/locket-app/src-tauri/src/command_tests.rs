@@ -548,7 +548,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
     fs::write(
         &cli,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n'--version') echo 'locket {}';;\n'init --no-passkey'|'agent start'|'run test'|'scan --require-known') printf '%s\\n' \"$*\" >> .cli-args;;\n'shared init --json') exit 19;;\n*) exit 20;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n'--version') echo 'locket {}';;\n'init --no-passkey'|'agent start'|'run test'|'check scan --require-known') printf '%s\\n' \"$*\" >> .cli-args;;\n'shared init --json') exit 19;;\n*) exit 20;;\nesac\n",
             env!("CARGO_PKG_VERSION")
         ),
     )
@@ -558,7 +558,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
 
     let snippet = ipc.invoke("desktop_mcp_config_snippet", json!({})).expect("MCP snippet");
     assert_eq!(snippet["command"], json!(cli.canonicalize().expect("resource CLI")));
-    assert_eq!(snippet["args"], json!(["mcp"]));
+    assert_eq!(snippet["args"], json!(["ai", "mcp"]));
     assert!(ipc.invoke("desktop_copy_text_plain", json!({"text":""})).is_err());
     assert_eq!(
         ipc.invoke("desktop_copy_text_plain", json!({"text":"plain fixture"})),
@@ -609,11 +609,11 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
     );
     assert_eq!(
         ipc.ok("desktop_scan_project", json!({"project_id":vault.id})),
-        json!({"launched":true,"command":"locket scan --require-known"})
+        json!({"launched":true,"command":"locket check scan --require-known"})
     );
     assert_eq!(
         fs::read_to_string(vault.root.join(".cli-args")).expect("CLI argv log"),
-        "init --no-passkey\nagent start\nrun test\nscan --require-known\n"
+        "init --no-passkey\nagent start\nrun test\ncheck scan --require-known\n"
     );
     assert!(ipc.request("desktop_open_project", json!({"path":home.join("missing")})).is_err());
     assert!(

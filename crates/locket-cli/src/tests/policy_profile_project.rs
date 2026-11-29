@@ -590,9 +590,7 @@ fn policy_commands_update_locket_toml_without_duplicates_and_audit_metadata()
     )?;
     let delete_output = String::from_utf8(delete_output)?;
     assert!(delete_output.contains("policy_delete: dev"));
-    assert!(delete_output.contains("affected_shell_hooks:"));
     assert!(delete_output.contains("affected_tray_actions:"));
-    assert!(delete_output.contains("affected_automation_clients:"));
     assert!(delete_output.contains("affected_vscode_tasks:"));
     assert!(!delete_output.contains("pnpm"));
     let policy_text = std::fs::read_to_string(directory.path().join("locket.toml"))?;
@@ -1592,79 +1590,6 @@ fn project_root_commands_manage_trusted_roots() -> Result<(), Box<dyn std::error
     assert!(audit_actions.iter().any(|metadata| metadata.contains("\"operation\":\"refresh\"")));
     assert!(audit_actions.iter().any(|metadata| metadata.contains("\"operation\":\"untrust\"")));
     assert!(audit_actions.iter().any(|metadata| metadata.contains("\"operation\":\"trust\"")));
-    Ok(())
-}
-
-#[test]
-fn shell_snippets_are_metadata_only() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    let mut output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut output,
-    )?;
-    let args = test_secret_write_args("DATABASE_URL");
-    crate::set_secret_value(&context, &args, "postgres://localhost/app", "manual", 1_000)?;
-
-    let mut shellenv_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "shellenv", "--shell", "bash"])?,
-        &context,
-        &mut shellenv_output,
-    )?;
-    let shellenv_output = String::from_utf8(shellenv_output)?;
-    assert!(shellenv_output.contains(crate::SHELL_HOOK_BEGIN));
-    assert!(shellenv_output.contains("__LOCKET_SHELLENV_SOURCED"));
-    assert!(shellenv_output.contains("locket_prompt_segment()"));
-    assert!(shellenv_output.contains("^project: "));
-    assert!(shellenv_output.contains("^default_profile: "));
-    assert!(shellenv_output.contains("^lock_state: "));
-    assert!(shellenv_output.contains(" · "));
-    assert!(shellenv_output.contains("🔒"));
-    assert!(shellenv_output.contains("🔓"));
-    assert!(!shellenv_output.contains("project_id:"));
-    assert!(!shellenv_output.contains("postgres://localhost/app"));
-    assert!(!shellenv_output.contains("grant_id"));
-    assert!(!shellenv_output.contains("token"));
-
-    let mut fish_shellenv_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "shellenv", "--shell", "fish"])?,
-        &context,
-        &mut fish_shellenv_output,
-    )?;
-    let fish_shellenv_output = String::from_utf8(fish_shellenv_output)?;
-    assert!(fish_shellenv_output.contains("function locket_prompt_segment"));
-    assert!(fish_shellenv_output.contains("^lock_state: "));
-    assert!(fish_shellenv_output.contains(" · "));
-    assert!(!fish_shellenv_output.contains("postgres://localhost/app"));
-
-    let mut hook_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "hook", "--shell", "zsh"])?,
-        &context,
-        &mut hook_output,
-    )?;
-    let hook_output = String::from_utf8(hook_output)?;
-    assert!(hook_output.contains(crate::SHELL_HOOK_BEGIN));
-    assert!(hook_output.contains("locket.toml"));
-    assert!(!hook_output.contains("postgres://localhost/app"));
-    assert!(!hook_output.contains("grant_id"));
-    assert!(!hook_output.contains("token"));
-
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-    let mut install_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "hook", "--install"])?,
-        &context,
-        &mut install_output,
-    )?;
-    let install_output = String::from_utf8(install_output)?;
-    assert!(install_output.contains("hook install: durable directory grant present"));
-    assert!(install_output.contains("metadata_only: yes"));
-    assert!(!install_output.contains("postgres://localhost/app"));
     Ok(())
 }
 

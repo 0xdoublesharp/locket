@@ -150,7 +150,7 @@ test('scan runs the trusted CLI with known-value coverage instead of the empty R
   let calls=0;
   await command('locket.scanWorkspace',client(async()=>{calls++;return {findings:[],locked:true};}));
   assert.equal(calls,0);
-  assert.deepEqual(terminals,[{name:'Locket Scan',shellPath:project.cliPath,shellArgs:['scan','--require-known'],cwd:project.root}]);
+  assert.deepEqual(terminals,[{name:'Locket Scan',shellPath:project.cliPath,shellArgs:['check','scan','--require-known'],cwd:project.root}]);
   assert.equal(terminalShown,true);
   assert.equal(infos.some(message=>/completed|no findings/iu.test(message)),false);
 });

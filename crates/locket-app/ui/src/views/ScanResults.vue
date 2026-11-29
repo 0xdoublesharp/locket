@@ -35,11 +35,11 @@ function onScan(): void {
 
     <div class="view__callout">
       <span class="view__callout-label">Command</span>
-      <code class="view__command">locket scan --require-known</code>
+      <code class="view__command">locket check scan --require-known</code>
     </div>
 
     <p class="view__help">
-      Run <code>locket scan --require-known</code> in this project's trusted folder. The CLI uses
+      Run <code>locket check scan --require-known</code> in this project's trusted folder. The CLI uses
       the project's ignore rules, scan rules, and known values. Complete any unlock or approval in
       the terminal.
     </p>

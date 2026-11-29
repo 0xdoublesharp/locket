@@ -832,55 +832,6 @@ fn invite_validation_preserves_preexisting_output_and_pending_state()
 }
 
 #[test]
-fn client_revoke_retries_failed_private_key_cleanup() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    let setup = command_output(
-        &context,
-        &["init", "--no-device", "--no-passkey", "--name", "app", "--recovery-code"],
-    )?;
-    let code = recovery_code_from_output(&setup)?;
-    let context = context_with_recovery_code(&context, code);
-    command_output(&context, &["policy", "add", "ci", "--", "cargo", "test"])?;
-    command_output(
-        &context,
-        &[
-            "client",
-            "create",
-            "ci",
-            "--storage",
-            "wrapped-local-file",
-            "--action",
-            "redact",
-            "--policy",
-            "ci",
-        ],
-    )?;
-    let project = crate::require_project(&context)?.config.project_id;
-    let store = crate::open_store(&context)?;
-    let client = store.get_automation_client(project.as_str(), "ci")?.ok_or("client missing")?;
-    let key = directory.path().join("automation-clients").join(format!("{}.key", client.id));
-    let saved = key.with_extension("saved");
-    fs::rename(&key, &saved)?;
-    fs::create_dir(&key)?;
-
-    let revoke = ["client", "revoke", "ci"];
-    assert!(command_output(&context, &revoke).is_err());
-    assert!(store.get_automation_client_private_key_ref(&client.id)?.is_some());
-    assert!(command_output(&context, &["client", "list"])?.contains("clients: none"));
-    let audited = store.list_recent_audit_actions(project.as_str(), 10)?;
-
-    fs::remove_dir(&key)?;
-    fs::rename(saved, &key)?;
-    assert!(command_output(&context, &revoke)?.contains("status: already revoked"));
-    assert!(!key.exists());
-    assert!(store.get_automation_client_private_key_ref(&client.id)?.is_none());
-    assert_eq!(audited.iter().filter(|action| *action == "CLIENT_REVOKE").count(), 1);
-    assert_eq!(store.list_recent_audit_actions(project.as_str(), 10)?, audited);
-    Ok(())
-}
-
-#[test]
 fn device_replacement_keeps_the_active_identity_when_recovery_code_is_rejected()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
