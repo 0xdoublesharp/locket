@@ -238,7 +238,7 @@ require_agent = true
         let project = tempfile::tempdir()?;
         let root = project.path();
         let mut store = initialize_project_store(root)?;
-        let listener = UnixListener::bind(root.join("fixture.sock"))?;
+        let probe = SocketProbe::bind(&root.join("fixture.sock"))?;
         let policy = format!(
             r#"
 schema_version = 1
@@ -263,16 +263,26 @@ require_agent = true
         cache_policy(&mut store, root, &policy)?;
         fs::write(root.join(".settings"), "SERVICE_TOKEN=egress-containment-fixture\n")?;
         let _agent = start_fixture_agent(root)?;
-        for (flags, expected) in
-            [(&[][..], "socket denied"), (&["--allow-uncontained-egress"][..], "socket available")]
-        {
+        for (flags, expected, connections) in [
+            (&[][..], "socket denied", 0),
+            (&["--allow-uncontained-egress"][..], "socket available", 1),
+        ] {
             let mut run = command(root);
-            run.args(["run", "--egress-host", "SERVICE_TOKEN=example.test"])
-                .args(flags)
-                .arg("serve");
+            // Containment does not depend on TLS interception. Without it the
+            // broker never loads the native root store, which enumerates
+            // trust settings through securityd and the OS Keychain.
+            run.args([
+                "run",
+                "--egress-host",
+                "SERVICE_TOKEN=example.test",
+                "--no-egress-tls-mitm",
+            ])
+            .args(flags)
+            .arg("serve");
             let output = output_with_deadline(&mut run)?;
             let stdout = String::from_utf8(output.stdout)?;
             assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+            assert_eq!(probe.connections(), connections, "{stdout}");
         }
         let completed: u32 = store.connection().query_row(
             "SELECT COUNT(*) FROM runtime_sessions WHERE ended_at IS NOT NULL AND exit_status = 0",
@@ -280,12 +290,67 @@ require_agent = true
             |row| row.get(0),
         )?;
         assert_eq!(completed, 2);
-        listener.set_nonblocking(true)?;
-        let _connection = listener.accept()?;
-        assert!(
-            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
-        );
+        // The agent recorded each RUN_POLICY row, so no run fell back to the
+        // local audit key, whose master key lives in the OS Keychain.
+        assert!(root.join(".fixture-run-policy-record").is_file());
         Ok(())
+    }
+
+    /// A Unix socket that accepts and immediately closes each connection, so
+    /// a probe client sees end of stream at once instead of idling until its
+    /// own timeout. Counts the connections it accepted.
+    #[cfg(target_os = "macos")]
+    struct SocketProbe {
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl SocketProbe {
+        fn bind(path: &Path) -> std::io::Result<Self> {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let listener = UnixListener::bind(path)?;
+            listener.set_nonblocking(true)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker = {
+                let (accepted, stop) = (Arc::clone(&accepted), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            // Count before closing: the client can exit, and
+                            // the test read the count, as soon as it closes.
+                            Ok((connection, _)) => {
+                                accepted.fetch_add(1, Ordering::SeqCst);
+                                drop(connection);
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                })
+            };
+            Ok(Self { accepted, stop, worker: Some(worker) })
+        }
+
+        fn connections(&self) -> usize {
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for SocketProbe {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ignored = worker.join();
+            }
+        }
     }
 
     #[test]
@@ -935,16 +1000,42 @@ env_mode = "strict"
 
     fn output_with_deadline(command: &mut Command) -> Result<Output, Box<dyn std::error::Error>> {
         let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        // Drain both pipes while waiting, so a chatty child cannot block on a
+        // full pipe, and a timed-out run still reports what it printed.
+        let stdout = drain_pipe(child.stdout.take());
+        let stderr = drain_pipe(child.stderr.take());
         let start = Instant::now();
         while child.try_wait()?.is_none() {
             if start.elapsed() >= Duration::from_secs(10) {
                 child.kill()?;
                 child.wait()?;
-                return Err("CLI did not finish before its test deadline".into());
+                // A descendant may still hold a pipe open; never wait on it.
+                let printed = |pipe: &std::sync::mpsc::Receiver<Vec<u8>>| {
+                    let bytes = pipe.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                return Err(format!(
+                    "CLI did not finish before its test deadline\nstdout: {}\nstderr: {}",
+                    printed(&stdout),
+                    printed(&stderr)
+                )
+                .into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(child.wait_with_output()?)
+        Ok(Output { status: child.wait()?, stdout: stdout.recv()?, stderr: stderr.recv()? })
+    }
+
+    fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ignored = pipe.read_to_end(&mut bytes);
+            }
+            let _ignored = sender.send(bytes);
+        });
+        receiver
     }
 
     #[cfg(target_os = "macos")]
