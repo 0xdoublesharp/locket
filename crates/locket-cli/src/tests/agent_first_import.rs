@@ -238,6 +238,62 @@ fn agent_routed_archive_if_matching_keeps_a_mismatched_file()
 }
 
 #[test]
+fn agent_routed_archive_refuses_consumers_and_records_the_explicit_override()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture()?;
+    let source = fixture.project.path().join(".env.production");
+    let backups = fixture.project.path().join("backups");
+    fs::write(fixture.project.path().join("Makefile"), "include .env.production\n")?;
+    run(&fixture.local, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+    let args = [
+        "import",
+        ".env.production",
+        "--profile",
+        "prod",
+        "--archive",
+        "backups",
+        "--archive-if-matching",
+        "--json",
+    ];
+    let mut despite = args.to_vec();
+    despite.push("--archive-despite-consumers");
+
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    FixtureAgent::unlock(&fixture.agent_context)?;
+    fixture.keys.start_refusing();
+    let refused = run(&fixture.agent_context, &args);
+    let refused_rows = env_archive_rows(&fixture.local);
+    let archived = run(&fixture.agent_context, &despite);
+    let loads = fixture.keys.loads();
+    agent.stop()?;
+
+    let (code, output) = refused?;
+    assert_eq!(code, 0, "{output}");
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["delete_env"], "kept", "{report}");
+    let reason = report["archive_blocked_reason"].as_str().ok_or("missing blocked reason")?;
+    assert!(reason.contains("includes .env.production in Makefile"), "{reason}");
+    assert!(reason.contains("--archive-despite-consumers"), "{reason}");
+    assert_eq!(refused_rows?, Vec::<serde_json::Value>::new());
+
+    let (code, output) = archived?;
+    assert_eq!(code, 0, "{output}");
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert_eq!(loads, 0, "agent-routed archive must not read the keychain");
+    assert!(!source.exists());
+    assert_eq!(archived_files(&backups)?, 1);
+    let rows = env_archive_rows(&fixture.local)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["status"], "PENDING");
+    assert_eq!(rows[1]["status"], "SUCCESS");
+    for row in &rows {
+        assert_eq!(row["archive_despite_consumers"], true, "{row}");
+    }
+    Ok(())
+}
+
+#[test]
 fn agent_routed_archive_if_matching_compares_the_effective_value_under_source_precedence()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = fixture()?;

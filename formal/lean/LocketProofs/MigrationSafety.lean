@@ -351,15 +351,25 @@ theorem noninteractive_policy_mutation_never_approves (noPrompt stdinIsTty : Boo
 
 Models when `finalize_archive_action` in `crates/locket-cli/src/commands/secrets/import.rs`
 moves the dotenv source into the archive directory, and when a dry run reports
-`would-archive`. Three checks must all clear:
+`would-archive`. Four checks must all clear:
 
 * the destination check (`checkArchiveDestination` above: `validate_archive_directory` and
   `require_archive_git_ignore`, which the live path also runs inside `archive_env_source`);
-* the value check, `ImportReport::archive_blocker` (`archiveBlocker`): every key resolves at
-  runtime to the file's value. A written key must not be shadowed by a higher-precedence source
-  holding another value, nor carry an expiry its rotation kept (`unserved_names`, under any
-  archive policy); with `--archive-if-matching` every skipped key's effective value was compared
-  with the file and matched. An expired effective value never matches;
+* the value check, `ImportReport::value_blocker` (`archiveBlocker`): every key resolves at
+  runtime to the file's value. A written key (imported, overwritten, linked by `--link-shared`, or
+  promoted by `--promote-duplicates`) must not be shadowed by a higher-precedence source holding
+  another value, link to a target holding another value, nor carry an expiry its rotation or its
+  link target kept (`unserved_names`, under any archive policy); with `--archive-if-matching`
+  every skipped key's effective value was compared with the file and matched. An expired
+  effective value never matches;
+* the consumer check, the rest of `ImportReport::archive_blocker` (`requestBlocker`): once the
+  values clear, a blocking consumer warning (`ConsumerWarningKind::Blocking` in
+  `consumers.rs`: a Makefile include or recipe read, a Compose `env_file` or interpolation, a
+  script that reads, rewrites or recreates the file, a loader that throws when it is missing,
+  or an incomplete scan) not suppressed by `[import] ignore_warnings` keeps the file unless
+  `--archive-despite-consumers` is given. Advisory warnings (dependency-only notes, loaders that
+  tolerate a missing file) are reported and never read by the gate. Both modes, and each
+  `archive --fleet` plan and pre-move re-check, run it before anything moves;
 * the verification policy, when `--verify-policy` is given. The dry run only previews it
   (exists, approved, vault unlocked); the live run must also pass (`verifyPolicyAllowsArchive`).
 
@@ -370,8 +380,10 @@ successful move. The planned `locket archive --fleet` runs this per-file import 
 
 `KeyOutcome` splits the comparison by action. A written name that runtime would not serve
 as written is `writtenMismatched`; both import paths judge it from the pre-write rows (the
-local planner's `written_value_served`, the agent's `SkipVerification::served`), so a dry run
-and the real import agree. Every other mismatched or verified-matching name is a skipped name:
+local planner's `written_value_served` and its link check in `summarize`, the agent's
+`SkipVerification::served` and `link_served`), so a dry run and the real import agree. A link or
+promotion that would replace or hide an existing local value is skipped without `--overwrite`,
+so it is a skipped name. Every other mismatched or verified-matching name is a skipped name:
 the local path records that comparison only inside its `ImportAction::Skip` branch, and the
 agent's `SkipVerification::check` (`crates/locket-agent/src/handlers/mutations.rs`) runs only
 after the name is pushed to `skipped_names`. `archive_blocker` checks written mismatches first
@@ -388,8 +400,8 @@ inductive ImportArchivePolicy where
 inductive KeyOutcome where
   /-- Imported, overwritten, linked, or promoted: runtime now serves the file's value. -/
   | written
-  /-- Written, but runtime would serve another value (a higher-precedence source shadows it)
-  or refuse it as expired (`unserved_names`). -/
+  /-- Written, but runtime would serve another value (a higher-precedence source shadows it, or
+  the link target holds another value) or refuse it as expired (`unserved_names`). -/
   | writtenMismatched
   /-- Skipped as a duplicate; its value matched the vault. -/
   | skippedMatching
@@ -407,6 +419,8 @@ def KeyOutcome.isSkipped : KeyOutcome → Bool
 
 inductive ArchiveBlock where
   | filteredKeys | noKeys | skippedKeys | valuesDiffer | valuesUnverified
+  /-- An unignored blocking consumer warning, without `--archive-despite-consumers`. -/
+  | consumers
   deriving DecidableEq
 
 def outcomeCount (outcome : KeyOutcome) (keys : List KeyOutcome) : Nat :=
@@ -414,7 +428,7 @@ def outcomeCount (outcome : KeyOutcome) (keys : List KeyOutcome) : Nat :=
 
 def skippedCount (keys : List KeyOutcome) : Nat := keys.countP KeyOutcome.isSkipped
 
-/-- Mirrors `ImportReport::archive_blocker` over the per-key outcomes that produce its
+/-- Mirrors `ImportReport::value_blocker` over the per-key outcomes that produce its
 `filtered_out`, `env_names`, `skipped`, `mismatched_names`, and `verified_matching` fields. -/
 def archiveBlocker (policy : ImportArchivePolicy) (keys : List KeyOutcome) :
     Option ArchiveBlock :=
@@ -525,10 +539,43 @@ structure ArchiveRequest where
   verifyPolicy : Option VerifyPolicyInput
   /-- `--archive-without-verify`. -/
   archiveWithoutVerify : Bool
+  /-- A blocking consumer warning remains after `[import] ignore_warnings`. -/
+  blockingConsumerWarnings : Bool
+  /-- An advisory consumer warning remains (reported, never gating). -/
+  advisoryConsumerWarnings : Bool
+  /-- `--archive-despite-consumers`. -/
+  archiveDespiteConsumers : Bool
 
 /-- Clap rejects `--archive-without-verify` together with `--verify-policy`. -/
 def ArchiveRequest.flagsValid (request : ArchiveRequest) : Bool :=
   !(request.archiveWithoutVerify && request.verifyPolicy.isSome)
+
+/-- Mirrors `ImportReport::archive_blocker`: the value check first, then unignored blocking
+consumer warnings unless `--archive-despite-consumers`. Advisory warnings are not read. -/
+def requestBlocker (request : ArchiveRequest) : Option ArchiveBlock :=
+  match archiveBlocker request.policy request.keys with
+  | some block => some block
+  | none =>
+    if request.blockingConsumerWarnings && !request.archiveDespiteConsumers then some .consumers
+    else none
+
+/-- A clear request blocker means a clear value check, and no consumer warning or the flag. -/
+theorem requestBlocker_none (request : ArchiveRequest) (clear : requestBlocker request = none) :
+    archiveBlocker request.policy request.keys = none ∧
+      (request.blockingConsumerWarnings = false ∨ request.archiveDespiteConsumers = true) := by
+  unfold requestBlocker at clear
+  cases values : archiveBlocker request.policy request.keys with
+  | some block => simp [values] at clear
+  | none =>
+    refine ⟨rfl, ?_⟩
+    cases warned : request.blockingConsumerWarnings <;>
+      cases flag : request.archiveDespiteConsumers <;> simp_all
+
+/-- A value blocker is the request's blocker: the flag never waives a value check. -/
+theorem requestBlocker_of_value_block (request : ArchiveRequest) (block : ArchiveBlock)
+    (values : archiveBlocker request.policy request.keys = some block) :
+    requestBlocker request = some block := by
+  simp [requestBlocker, values]
 
 /-- The checks both paths share. -/
 def archiveGate (destination : ArchiveGate) (blocker : Option ArchiveBlock)
@@ -547,11 +594,11 @@ def policyRunClear : Option VerifyPolicyInput → Bool
 
 def dryRunWouldArchive (request : ArchiveRequest) : Bool :=
   archiveGate (dryRunArchiveGate request.destination)
-    (archiveBlocker request.policy request.keys) (policyPreviewClear request.verifyPolicy)
+    (requestBlocker request) (policyPreviewClear request.verifyPolicy)
 
 def liveArchiveMoves (request : ArchiveRequest) : Bool :=
   archiveGate (liveArchiveGate request.destination)
-    (archiveBlocker request.policy request.keys) (policyRunClear request.verifyPolicy)
+    (requestBlocker request) (policyRunClear request.verifyPolicy)
 
 /-- The live gate is the dry-run gate plus the policy run's outcome. -/
 theorem live_archive_is_dry_run_and_policy_outcome (request : ArchiveRequest) :
@@ -567,7 +614,7 @@ theorem live_archive_is_dry_run_and_policy_outcome (request : ArchiveRequest) :
     simp only [liveArchiveMoves, dryRunWouldArchive, h, policyRunClear, policyPreviewClear,
       verifyPolicyAllowsArchive, archiveGate, archive_dryrun_matches_live]
     cases (liveArchiveGate request.destination == .allow) <;>
-      cases (archiveBlocker request.policy request.keys).isNone <;> simp [Bool.and_assoc]
+      cases (requestBlocker request).isNone <;> simp [Bool.and_assoc]
 
 theorem archive_dryrun_matches_live_without_policy (request : ArchiveRequest)
     (noPolicy : request.verifyPolicy = none) :
@@ -588,7 +635,8 @@ theorem archive_moves_only_verified_values (request : ArchiveRequest)
       AllValuesMatch request.keys := by
   simp only [liveArchiveMoves, archiveGate, liveArchiveGate, Bool.and_eq_true, beq_iff_eq,
     Option.isNone_iff_eq_none] at moves
-  have ⟨nonempty, allMatch, _⟩ := archiveBlocker_none_sound _ _ moves.1.2
+  have ⟨nonempty, allMatch, _⟩ :=
+    archiveBlocker_none_sound _ _ (requestBlocker_none request moves.1.2).1
   exact ⟨moves.1.1, nonempty, allMatch⟩
 
 /-- A value mismatch keeps the file in place in both modes, whatever
@@ -597,10 +645,10 @@ theorem value_mismatch_never_moves (request : ArchiveRequest)
     (mismatch : KeyOutcome.skippedMismatched ∈ request.keys) :
     liveArchiveMoves request = false ∧ dryRunWouldArchive request = false := by
   have blocked := value_mismatch_blocks request.policy request.keys mismatch
-  have notNone : (archiveBlocker request.policy request.keys).isNone = false := by
-    cases h : archiveBlocker request.policy request.keys
-    · exact absurd h blocked
-    · rfl
+  have notNone : (requestBlocker request).isNone = false := by
+    cases h : archiveBlocker request.policy request.keys with
+    | none => exact absurd h blocked
+    | some block => simp [requestBlocker_of_value_block request block h]
   simp [liveArchiveMoves, dryRunWouldArchive, archiveGate, notNone]
 
 /-- The brief form: without the explicit flag, a mismatch never moves the file. -/
@@ -621,25 +669,71 @@ theorem without_verify_moves_on_destination_and_values (request : ArchiveRequest
     (valid : request.flagsValid = true) (flag : request.archiveWithoutVerify = true) :
     liveArchiveMoves request =
       (checkArchiveDestination request.destination == .allow &&
-        (archiveBlocker request.policy request.keys).isNone) := by
+        (requestBlocker request).isNone) := by
   have noPolicy : request.verifyPolicy = none := by
     cases h : request.verifyPolicy
     · rfl
     · simp [ArchiveRequest.flagsValid, flag, h] at valid
   simp [liveArchiveMoves, archiveGate, liveArchiveGate, noPolicy, policyRunClear]
 
+/-- Unignored blocking consumer warnings keep the file in both modes unless the user passes
+`--archive-despite-consumers`, whatever else clears. -/
+theorem consumer_warnings_never_move_without_flag (request : ArchiveRequest)
+    (warned : request.blockingConsumerWarnings = true)
+    (noFlag : request.archiveDespiteConsumers = false) :
+    liveArchiveMoves request = false ∧ dryRunWouldArchive request = false := by
+  have notNone : (requestBlocker request).isNone = false := by
+    unfold requestBlocker
+    cases archiveBlocker request.policy request.keys <;> simp [warned, noFlag]
+  simp [liveArchiveMoves, dryRunWouldArchive, archiveGate, notNone]
+
+/-- Advisory consumer warnings never gate the move: the gate is the same with or without them,
+in both modes. -/
+theorem advisory_warnings_never_block (request : ArchiveRequest) (advisory : Bool) :
+    liveArchiveMoves { request with advisoryConsumerWarnings := advisory } =
+        liveArchiveMoves request ∧
+      dryRunWouldArchive { request with advisoryConsumerWarnings := advisory } =
+        dryRunWouldArchive request := ⟨rfl, rfl⟩
+
+/-- `--archive-despite-consumers` waives only the consumer check: with it, the gate is the gate
+of the same request without blocking consumer warnings. -/
+theorem despite_consumers_waives_only_consumers (request : ArchiveRequest)
+    (flag : request.archiveDespiteConsumers = true) :
+    liveArchiveMoves request =
+        liveArchiveMoves { request with blockingConsumerWarnings := false } ∧
+      dryRunWouldArchive request =
+        dryRunWouldArchive { request with blockingConsumerWarnings := false } := by
+  have same : requestBlocker request =
+      requestBlocker { request with blockingConsumerWarnings := false } := by
+    unfold requestBlocker
+    cases archiveBlocker request.policy request.keys <;> simp [flag]
+  exact ⟨by simp only [liveArchiveMoves, same], by simp only [dryRunWouldArchive, same]⟩
+
 /-- The `ENV_ARCHIVE` metadata written after a move. -/
 structure EnvArchiveRecord where
   verifiedPolicy : Bool
   archiveWithoutVerify : Bool
+  /-- `archive_despite_consumers`, present only when the flag let the archive go ahead. -/
+  archiveDespiteConsumers : Bool
   deriving DecidableEq
 
 /-- Mirrors `EnvArchiveRecord` in `finalize_archive_action`. -/
 def envArchiveRecord (request : ArchiveRequest) : EnvArchiveRecord :=
-  ⟨request.verifyPolicy.isSome, request.archiveWithoutVerify⟩
+  ⟨request.verifyPolicy.isSome, request.archiveWithoutVerify,
+    request.blockingConsumerWarnings && request.archiveDespiteConsumers⟩
 
 theorem env_archive_record_carries_flag (request : ArchiveRequest) :
     (envArchiveRecord request).archiveWithoutVerify = request.archiveWithoutVerify := rfl
+
+/-- A moved file with an unignored blocking consumer warning records that the user archived
+despite it. -/
+theorem moved_past_consumers_is_recorded (request : ArchiveRequest)
+    (moves : liveArchiveMoves request = true) (warned : request.blockingConsumerWarnings = true) :
+    (envArchiveRecord request).archiveDespiteConsumers = true := by
+  cases flag : request.archiveDespiteConsumers
+  · have := (consumer_warnings_never_move_without_flag request warned flag).1
+    simp [this] at moves
+  · simp [envArchiveRecord, warned, flag]
 
 
 end LocketProofs.MigrationSafety

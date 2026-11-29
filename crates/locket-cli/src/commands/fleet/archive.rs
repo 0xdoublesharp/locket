@@ -15,8 +15,8 @@ use super::{
 use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
 use crate::commands::project::status::{FleetEnvFile, ReadyBy, fleet_env_file};
 use crate::commands::secrets::import::{
-    archive_consumer_warnings, archive_if_matching_grant_requests, archive_name_fragment,
-    import_and_archive_if_matching,
+    ConsumerWarning, archive_consumer_warnings, archive_if_matching_grant_requests,
+    archive_name_fragment, import_and_archive_if_matching,
 };
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, confirmation_failed_error, tty_required_error};
@@ -55,6 +55,10 @@ pub struct ArchiveTarget {
     /// Key names not in the profile yet, imported before the archive.
     pub new_keys: usize,
     pub destination: String,
+    /// Advisory consumer notes (loaders that tolerate a missing file,
+    /// dependency-only notes): shown in the review, never a reason to stay.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisory_warnings: Vec<String>,
 }
 
 /// A live env file that will stay in place.
@@ -145,10 +149,9 @@ pub fn plan_fleet_archive(
                 file: file.rel_path.clone(),
                 reason,
             };
-            if let Some(reason) = file_skip_reason(&root, file, skip_unverified) {
-                plan.skipped.push(skip(reason));
-            } else {
-                plan.targets.push(ArchiveTarget {
+            match file_check(&root, file, skip_unverified) {
+                Err(reason) => plan.skipped.push(skip(reason)),
+                Ok(advisory_warnings) => plan.targets.push(ArchiveTarget {
                     project: row.name.clone(),
                     project_id: row.project_id.clone(),
                     root: root.display().to_string(),
@@ -159,27 +162,33 @@ pub fn plan_fleet_archive(
                         && file.ready_by != Some(ReadyBy::VerifiedRun),
                     new_keys: file.missing_keys_in_profile.unwrap_or(0),
                     destination: destination.clone(),
-                });
+                    advisory_warnings,
+                }),
             }
         }
     }
     Ok(plan)
 }
 
-/// Why `file` stays, or `None` when it may be archived. `include_unverified`
-/// admits a file without readiness evidence (`--without-verify`). The plan
-/// and the re-check right before each move both decide with this.
-fn file_skip_reason(root: &Path, file: &FleetEnvFile, include_unverified: bool) -> Option<String> {
+/// Why `file` stays (`Err`), or the advisory consumer notes it may be
+/// archived with. `include_unverified` admits a file without readiness
+/// evidence (`--without-verify`). The plan and the re-check right before each
+/// move both decide with this.
+fn file_check(
+    root: &Path,
+    file: &FleetEnvFile,
+    include_unverified: bool,
+) -> Result<Vec<String>, String> {
     if file.ready_by.is_none() && !include_unverified {
-        Some("not ready; run `locket fleet verify`".to_owned())
+        Err("not ready; run `locket fleet verify`".to_owned())
     } else if file.is_non_dotenv {
-        Some("not a dotenv file".to_owned())
+        Err("not a dotenv file".to_owned())
     } else if file.target_profile_missing {
-        Some(format!("profile '{}' does not exist; create it first", file.target_profile))
+        Err(format!("profile '{}' does not exist; create it first", file.target_profile))
     } else if file.missing_keys_in_profile.is_none() {
-        Some("its key names could not be read".to_owned())
+        Err("its key names could not be read".to_owned())
     } else {
-        consumer_skip_reason(root, &file.rel_path)
+        consumer_check(root, &file.rel_path)
     }
 }
 
@@ -195,22 +204,27 @@ fn apply_skip_reason(store: &locket_store::Store, target: &ArchiveTarget) -> Opt
             format!("its target profile is now '{}'", file.target_profile)
         }
         Ok(Some(file)) => {
-            file_skip_reason(Path::new(&target.root), &file, target.archive_without_verify)?
+            file_check(Path::new(&target.root), &file, target.archive_without_verify).err()?
         }
     };
     Some(format!("{reason} (re-checked before the move)"))
 }
 
-/// Why a file stays because a Makefile, Compose file, script, or loader may
-/// still read it after the move, or `None` when nothing unignored does.
-fn consumer_skip_reason(root: &Path, rel_path: &str) -> Option<String> {
-    let warnings = archive_consumer_warnings(root, &root.join(rel_path));
-    (!warnings.is_empty()).then(|| {
-        format!(
-            "archive warnings: {}; fix them, or list each reviewed file under `[import] ignore_warnings` in locket.toml",
-            warnings.join("; ")
-        )
-    })
+/// Why a file stays because a Makefile, Compose file, script, or loader
+/// needs it or may bring it back (`Err`), or the advisory notes when nothing
+/// unignored blocks.
+fn consumer_check(root: &Path, rel_path: &str) -> Result<Vec<String>, String> {
+    let (blocking, advisory): (Vec<_>, Vec<_>) =
+        archive_consumer_warnings(root, &root.join(rel_path))
+            .into_iter()
+            .partition(ConsumerWarning::is_blocking);
+    if blocking.is_empty() {
+        return Ok(advisory.into_iter().map(|warning| warning.message).collect());
+    }
+    Err(format!(
+        "archive warnings: {}; fix them, or list each reviewed file under `[import] ignore_warnings` in locket.toml",
+        blocking.into_iter().map(|warning| warning.message).collect::<Vec<_>>().join("; ")
+    ))
 }
 
 /// `locket archive --fleet`.
@@ -256,6 +270,9 @@ pub fn archive_fleet(
             "  {}/{} [{}] -> {}/ ({basis}; archived only if values match)",
             target.project, target.file, target.profile, target.destination
         )?;
+        for note in &target.advisory_warnings {
+            writeln!(output, "    advisory: {note}")?;
+        }
     }
     if plan.targets.is_empty() {
         return Ok(None);

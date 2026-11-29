@@ -24,6 +24,35 @@ const MAX_INTERPOLATION_KEYS: usize = 12;
 const MAX_STATIC_WORD_BYTES: usize = 4096;
 const MAX_SUBST_DEPTH: usize = 4;
 
+/// Whether a consumer warning keeps an archive from moving the dotenv source.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ConsumerWarningKind {
+    /// The consumer needs the file or would bring plaintext back: a Makefile
+    /// include or recipe read, a script that reads, sources, rewrites or
+    /// recreates it, a Compose `env_file` or interpolation, a loader that
+    /// throws when it is missing, or an incomplete scan. Blocks an archive
+    /// unless ignored or overridden.
+    Blocking,
+    /// The consumer tolerates a missing file and takes the values `locket run`
+    /// injects: a dependency-only note, or a loader such as `dotenv/config`,
+    /// Python `load_dotenv`, or a framework's mode-file auto-load. Reported,
+    /// never blocks.
+    Advisory,
+}
+
+/// One metadata-only consumer warning.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ConsumerWarning {
+    pub kind: ConsumerWarningKind,
+    pub message: String,
+}
+
+impl ConsumerWarning {
+    pub const fn is_blocking(&self) -> bool {
+        matches!(self.kind, ConsumerWarningKind::Blocking)
+    }
+}
+
 /// Directories that contain tests, static assets, docs, or deep UI component trees
 /// rather than runtime dotenv consumers/loaders.
 const CONSUMER_SKIP_DIRS: &[&str] = &[
@@ -110,7 +139,7 @@ pub(super) fn detect_archive_consumers(
     source: &Path,
     root: Option<&Path>,
     env_names: &BTreeSet<String>,
-) -> Vec<String> {
+) -> Vec<ConsumerWarning> {
     let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
         return Vec::new();
     };
@@ -180,20 +209,22 @@ pub(super) fn detect_archive_consumers(
             }
             (false, false) => String::new(),
         };
-        scan.warnings.push(format!(
+        // Uninspected directories may hold blocking consumers.
+        scan.block(format!(
             "consumer scan reached its {reason}; deeper or remaining directories were not inspected — check them manually for .env loaders"
         ));
     }
-    scan.warnings.sort_unstable();
-    scan.warnings.dedup();
+    // One message keeps its strictest kind.
+    scan.warnings.sort_unstable_by(|a, b| a.message.cmp(&b.message).then(a.kind.cmp(&b.kind)));
+    scan.warnings.dedup_by(|later, first| later.message == first.message);
     group_folder_script_warnings(scan.warnings)
 }
 
 /// Filters consumer warnings against `[import] ignore_warnings = [...]` in `locket.toml`.
 pub(super) fn filter_ignored_archive_warnings(
     root: Option<&Path>,
-    warnings: Vec<String>,
-) -> Vec<String> {
+    warnings: Vec<ConsumerWarning>,
+) -> Vec<ConsumerWarning> {
     let Some(root) = root else {
         return warnings;
     };
@@ -210,20 +241,23 @@ pub(super) fn filter_ignored_archive_warnings(
     warnings
         .into_iter()
         .filter(|warning| {
-            !doc.ignore_import_warnings.iter().any(|pattern| warning.contains(pattern.as_str()))
+            !doc.ignore_import_warnings
+                .iter()
+                .any(|pattern| warning.message.contains(pattern.as_str()))
         })
         .collect()
 }
 
-/// Groups 3+ identical-category script warnings in the same directory into a single summary line.
-fn group_folder_script_warnings(warnings: Vec<String>) -> Vec<String> {
+/// Groups 3+ identical-category script warnings of one kind in the same directory into a
+/// single summary line.
+fn group_folder_script_warnings(warnings: Vec<ConsumerWarning>) -> Vec<ConsumerWarning> {
     const GROUP_THRESHOLD: usize = 3;
     const MAX_SHOWN: usize = 3;
 
-    let mut grouped: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(ConsumerWarningKind, String, String), Vec<String>> = BTreeMap::new();
     let mut ungrouped = Vec::new();
 
-    for warning in warnings {
+    for ConsumerWarning { kind, message: warning } in warnings {
         let split = warning
             .find(" loads ")
             .or_else(|| warning.find(" may still read "))
@@ -237,21 +271,21 @@ fn group_folder_script_warnings(warnings: Vec<String>) -> Vec<String> {
                 && !path_part.contains(' ')
             {
                 grouped
-                    .entry((dir.to_owned(), suffix.to_owned()))
+                    .entry((kind, dir.to_owned(), suffix.to_owned()))
                     .or_default()
                     .push(file.to_owned());
                 continue;
             }
         }
-        ungrouped.push(warning);
+        ungrouped.push(ConsumerWarning { kind, message: warning });
     }
 
-    for ((dir, suffix), mut files) in grouped {
+    for ((kind, dir, suffix), mut files) in grouped {
         files.sort_unstable();
         files.dedup();
         if files.len() < GROUP_THRESHOLD {
             for file in files {
-                ungrouped.push(format!("{dir}/{file}{suffix}"));
+                ungrouped.push(ConsumerWarning { kind, message: format!("{dir}/{file}{suffix}") });
             }
         } else {
             let shown = files.iter().take(MAX_SHOWN).cloned().collect::<Vec<_>>().join(", ");
@@ -263,11 +297,14 @@ fn group_folder_script_warnings(warnings: Vec<String>) -> Vec<String> {
             let plural_suffix = suffix
                 .strip_prefix(" loads ")
                 .map_or_else(|| suffix.clone(), |rest| format!(" load {rest}"));
-            ungrouped.push(format!("{dir}/ ({} scripts: {summary}){plural_suffix}", files.len()));
+            ungrouped.push(ConsumerWarning {
+                kind,
+                message: format!("{dir}/ ({} scripts: {summary}){plural_suffix}", files.len()),
+            });
         }
     }
 
-    ungrouped.sort_unstable();
+    ungrouped.sort_unstable_by(|a, b| a.message.cmp(&b.message));
     ungrouped
 }
 
@@ -276,7 +313,7 @@ struct ConsumerScan<'a> {
     env_names: &'a BTreeSet<String>,
     root: &'a Path,
     git_root: Option<&'a Path>,
-    warnings: Vec<String>,
+    warnings: Vec<ConsumerWarning>,
     scripts: BTreeMap<PathBuf, LocalScript>,
     reported_recreating_scripts: BTreeSet<String>,
     truncated_depth: bool,
@@ -289,6 +326,18 @@ struct LocalScript {
 }
 
 impl ConsumerScan<'_> {
+    fn warn(&mut self, kind: ConsumerWarningKind, message: String) {
+        self.warnings.push(ConsumerWarning { kind, message });
+    }
+
+    fn block(&mut self, message: String) {
+        self.warn(ConsumerWarningKind::Blocking, message);
+    }
+
+    fn advise(&mut self, message: String) {
+        self.warn(ConsumerWarningKind::Advisory, message);
+    }
+
     fn directory(&mut self, directory: &InputDirectory, dir: &Path) {
         let source = self.source;
         let source_name =
@@ -303,13 +352,16 @@ impl ConsumerScan<'_> {
             let Some(text) = read_config(directory, name, MAX_CONFIG_BYTES) else { continue };
             let path = relative_display(self.root, &dir.join(name));
             if compose_references(&text, matches_source) {
-                self.warnings.push(format!(
+                self.block(format!(
                     "{path} references {source_name} in Docker Compose env_file; replace with environment: pass-through or mark required: false"
                 ));
             } else if implicit
                 && let Some(keys) = compose_interpolation_overlap(&text, self.env_names)
             {
-                self.warnings.push(format!(
+                // Blocking although Compose tolerates a missing `.env`: a plain
+                // `docker compose up` then substitutes blank strings and starts
+                // the services with empty values instead of failing visibly.
+                self.block(format!(
                     "{path} interpolates {keys} from {source_name} through Docker Compose; run via `locket compose run --policy <name> -- ...`"
                 ));
             }
@@ -322,13 +374,13 @@ impl ConsumerScan<'_> {
             let path = relative_display(self.root, &dir.join(name));
             let (includes, reads, recreates) = makefile_references(&text, matches_source);
             if includes {
-                self.warnings.push(format!("{path} includes {source_name} in Makefile"));
+                self.block(format!("{path} includes {source_name} in Makefile"));
             }
             if reads {
-                self.warnings.push(format!("{path} recipe may still read {source_name}"));
+                self.block(format!("{path} recipe may still read {source_name}"));
             }
             if recreates {
-                self.warnings.push(format!("{path} recipe may recreate {source_name}"));
+                self.block(format!("{path} recipe may recreate {source_name}"));
             }
         }
         let found_concrete =
@@ -430,7 +482,7 @@ impl ConsumerScan<'_> {
                 let Some(text) = read_config(child_dir, file, MAX_CONFIG_BYTES) else { continue };
                 if compose_references(&text, matches_source) {
                     let path = relative_display(self.root, &child_path.join(file));
-                    self.warnings.push(format!(
+                    self.block(format!(
                         "{path} references {source_name} in Docker Compose env_file; replace with environment: pass-through or mark required: false"
                     ));
                 }
@@ -440,13 +492,13 @@ impl ConsumerScan<'_> {
                 let path = relative_display(self.root, &child_path.join(file));
                 let (includes, reads, recreates) = makefile_references(&text, matches_source);
                 if includes {
-                    self.warnings.push(format!("{path} includes {source_name} in Makefile"));
+                    self.block(format!("{path} includes {source_name} in Makefile"));
                 }
                 if reads {
-                    self.warnings.push(format!("{path} recipe may still read {source_name}"));
+                    self.block(format!("{path} recipe may still read {source_name}"));
                 }
                 if recreates {
-                    self.warnings.push(format!("{path} recipe may recreate {source_name}"));
+                    self.block(format!("{path} recipe may recreate {source_name}"));
                 }
             }
         }
@@ -586,8 +638,10 @@ impl ConsumerScan<'_> {
             let path = relative_display(self.root, &dir.join(file));
             if is_code {
                 if ext == "py" {
+                    // `load_dotenv()` returns False and `dotenv_values()` an
+                    // empty mapping when the file is missing.
                     if python_file_loads_env(&text, &matches_source, implicit_dotenv) {
-                        self.warnings.push(format!(
+                        self.advise(format!(
                             "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
                         ));
                     }
@@ -615,13 +669,16 @@ impl ConsumerScan<'_> {
         matches_source: &impl Fn(&str) -> bool,
     ) {
         if script_file_rewrites_env(text, matches_source) {
-            self.warnings.push(format!("{path} may rewrite {source_name}"));
+            self.block(format!("{path} may rewrite {source_name}"));
         } else if config_file_loads_env(text, matches_source, implicit_dotenv)
             && !js_file_guards_env_load(text)
         {
-            self.warnings.push(format!(
-                "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
-            ));
+            self.warn(
+                js_loader_kind(text, matches_source),
+                format!(
+                    "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                ),
+            );
         }
     }
 
@@ -639,7 +696,7 @@ impl ConsumerScan<'_> {
         let cwd = dir.parent().unwrap_or(dir);
         let path_ctx = StaticPathContext { cwd, script_dir: dir };
         if local_script_recreates(text, path_ctx, matches_source) {
-            self.warnings.push(format!("{path} may recreate {source_name}"));
+            self.block(format!("{path} may recreate {source_name}"));
         } else {
             let guarded_read = shell_script_guards_env_read(text);
             let mut reads = false;
@@ -657,7 +714,7 @@ impl ConsumerScan<'_> {
                 }
             }
             if reads && !guarded_read {
-                self.warnings.push(format!("{path} may still read {source_name}"));
+                self.block(format!("{path} may still read {source_name}"));
             }
         }
     }
@@ -678,9 +735,12 @@ impl ConsumerScan<'_> {
             let Some(text) = read_config(directory, file, MAX_SCRIPT_BYTES) else { continue };
             if config_file_loads_env(&text, &matches_source, implicit_dotenv) {
                 let path = relative_display(self.root, &dir.join(file));
-                self.warnings.push(format!(
-                    "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
-                ));
+                self.warn(
+                    js_loader_kind(&text, &matches_source),
+                    format!(
+                        "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                    ),
+                );
                 found = true;
             }
         }
@@ -705,7 +765,7 @@ impl ConsumerScan<'_> {
                         .is_some_and(|table| table.contains_key(dep))
                 });
             if declared {
-                self.warnings.push(format!(
+                self.advise(format!(
                     "{path} depends on {dep}; Rust code calling `{dep}::dotenv()` requires `locket run <policy>` or `locket exec` once {source_name} is archived"
                 ));
             }
@@ -744,7 +804,7 @@ impl ConsumerScan<'_> {
             if !has_concrete_dotenv_loader {
                 for dep in ["dotenv", "dotenvx", "@dotenvx/dotenvx"] {
                     if has_dep(dep) {
-                        self.warnings.push(format!(
+                        self.advise(format!(
                             "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket exec` once archived"
                         ));
                     }
@@ -754,8 +814,9 @@ impl ConsumerScan<'_> {
                 for framework in
                     ["next", "vite", "vitest", "nuxt", "astro", "@sveltejs/kit", "react-scripts"]
                 {
+                    // These frameworks load a mode file only when it exists.
                     if has_dep(framework) {
-                        self.warnings.push(format!(
+                        self.advise(format!(
                             "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
                         ));
                     }
@@ -782,10 +843,10 @@ impl ConsumerScan<'_> {
                 false
             });
             if reads {
-                self.warnings.push(format!("{path} script {name:?} may still read {source_name}"));
+                self.block(format!("{path} script {name:?} may still read {source_name}"));
             }
             if recreates {
-                self.warnings.push(format!("{path} script {name:?} may recreate {source_name}"));
+                self.block(format!("{path} script {name:?} may recreate {source_name}"));
             }
         }
         for (script, mut callers) in recreating_scripts {
@@ -793,7 +854,7 @@ impl ConsumerScan<'_> {
             callers.sort_unstable();
             match callers.as_slice() {
                 [only] => {
-                    self.warnings.push(format!(
+                    self.block(format!(
                         "{script} (invoked by {path} script {only:?}) may recreate {source_name}"
                     ));
                 }
@@ -810,7 +871,7 @@ impl ConsumerScan<'_> {
                     } else {
                         shown
                     };
-                    self.warnings.push(format!(
+                    self.block(format!(
                         "{script} (invoked by {} {path} scripts: {summary}) may recreate {source_name}",
                         many.len()
                     ));
@@ -877,6 +938,22 @@ fn has_scannable_subdir(directory: &InputDirectory, names: &[std::ffi::OsString]
             .to_str()
             .is_some_and(|name| !is_skipped_consumer_dir(name) && directory.is_directory(entry))
     })
+}
+
+/// The kind of a JS or TS loader `config_file_loads_env` found. Node's
+/// `process.loadEnvFile` and a direct `readFileSync`-style read throw when the
+/// file is missing, and `util.parseEnv` parses contents read that way, so they
+/// block. `dotenv`'s `config()`, `dotenv/config`, dotenvx, and Vite's or
+/// Next's `loadEnv` load nothing and carry on, so they are advisory.
+fn js_loader_kind(text: &str, matches_source: &impl Fn(&str) -> bool) -> ConsumerWarningKind {
+    if text.contains("loadEnvFile")
+        || text.contains("parseEnv")
+        || js_read_api_targets_env(text, matches_source)
+    {
+        ConsumerWarningKind::Blocking
+    } else {
+        ConsumerWarningKind::Advisory
+    }
 }
 
 fn js_file_guards_env_load(text: &str) -> bool {
@@ -1865,6 +1942,18 @@ mod monorepo_consumer_tests {
     use super::*;
     use std::fs;
 
+    /// Messages only; kind tests call `super::detect_archive_consumers`.
+    fn detect_archive_consumers(
+        source: &Path,
+        root: Option<&Path>,
+        env_names: &BTreeSet<String>,
+    ) -> Vec<String> {
+        super::detect_archive_consumers(source, root, env_names)
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    }
+
     #[test]
     fn root_env_archive_warns_for_workspace_subdirectory_dotenv_and_scripts()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1954,7 +2043,63 @@ mod tests {
     use std::fs;
     use std::io;
 
+    /// Messages only; kind tests call `super::detect_archive_consumers`.
+    fn detect_archive_consumers(
+        source: &Path,
+        root: Option<&Path>,
+        env_names: &BTreeSet<String>,
+    ) -> Vec<String> {
+        super::detect_archive_consumers(source, root, env_names)
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    }
+
     use super::*;
+
+    #[test]
+    fn consumer_warnings_block_only_when_the_file_is_needed() -> io::Result<()> {
+        use ConsumerWarningKind::{Advisory, Blocking};
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "TOKEN=fixture\n")?;
+        fs::write(root.join("Makefile"), "include .env\n")?;
+        fs::write(root.join("compose.yaml"), "services:\n  app:\n    env_file: .env\n")?;
+        fs::write(root.join("package.json"), r#"{"dependencies":{"dotenv":"^16.4.0"}}"#)?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\ndotenvy = \"0.15\"\n",
+        )?;
+        let scripts = root.join("scripts");
+        fs::create_dir(&scripts)?;
+        fs::write(scripts.join("seed.mjs"), "import 'dotenv/config';\n")?;
+        fs::write(scripts.join("load.py"), "from dotenv import load_dotenv\nload_dotenv()\n")?;
+        fs::write(scripts.join("strict.mjs"), "process.loadEnvFile('.env');\n")?;
+        fs::write(scripts.join("source.sh"), "#!/usr/bin/env bash\nsource ../.env\n")?;
+
+        let warnings =
+            super::detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
+        let kind_of = |prefix: &str| {
+            let matching = warnings
+                .iter()
+                .filter(|warning| warning.message.starts_with(prefix))
+                .map(|warning| warning.kind)
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 1, "{prefix}: {warnings:?}");
+            matching[0]
+        };
+        assert_eq!(kind_of("Makefile includes .env"), Blocking);
+        assert_eq!(kind_of("compose.yaml references .env in Docker Compose env_file"), Blocking);
+        assert_eq!(kind_of("scripts/strict.mjs loads .env"), Blocking);
+        assert_eq!(kind_of("scripts/source.sh may still read .env"), Blocking);
+        assert_eq!(kind_of("package.json depends on dotenv"), Advisory);
+        assert_eq!(kind_of("Cargo.toml depends on dotenvy"), Advisory);
+        assert_eq!(kind_of("scripts/seed.mjs loads .env"), Advisory);
+        assert_eq!(kind_of("scripts/load.py loads .env"), Advisory);
+        Ok(())
+    }
 
     #[test]
     fn consumer_scan_ignores_compose_without_key_overlap() -> io::Result<()> {
@@ -2446,7 +2591,13 @@ mod tests {
         assert!(grouped_py[0].contains("4 scripts: a.py, b.py, c.py, +1 more"), "{grouped_py:?}");
         assert!(raw.iter().any(|w| w.contains("compose.yaml")), "{raw:?}");
 
-        let filtered = filter_ignored_archive_warnings(Some(root), raw);
+        let filtered: Vec<String> = filter_ignored_archive_warnings(
+            Some(root),
+            super::detect_archive_consumers(&root.join(".env"), Some(root), &names),
+        )
+        .into_iter()
+        .map(|warning| warning.message)
+        .collect();
         assert!(!filtered.iter().any(|w| w.contains("compose.yaml")), "{filtered:?}");
         assert_eq!(filtered.len(), 1, "{filtered:?}");
         Ok(())

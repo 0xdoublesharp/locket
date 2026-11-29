@@ -281,6 +281,8 @@ pub struct ArchiveRowFields {
     pub verified_policy: Option<String>,
     /// Whether the archive ran without a verification policy.
     pub archive_without_verify: bool,
+    /// Whether the archive went ahead despite unignored consumer warnings.
+    pub archive_despite_consumers: bool,
     /// Archive operation id shared by the archive's rows.
     pub operation_id: String,
     /// Absolute path the source is copied to, recorded before it moves.

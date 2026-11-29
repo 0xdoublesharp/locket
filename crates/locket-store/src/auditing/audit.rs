@@ -751,6 +751,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "applied_profile_key_count",
     "applied_secret_count",
     "applied_secret_version_count",
+    "archive_despite_consumers",
     "archive_without_verify",
     "arg_count",
     "auth_result",

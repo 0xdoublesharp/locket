@@ -591,6 +591,10 @@ struct ImportSelectionArgs {
     /// Explicitly acknowledge archiving without running a verification policy (recorded in audit log).
     #[arg(long, requires = "archive", conflicts_with = "verify_policy")]
     pub archive_without_verify: bool,
+    /// Archive even though other files may still read the dotenv source (archive warnings).
+    /// Recorded in the audit log. Prefer `[import] ignore_warnings` for reviewed files.
+    #[arg(long, requires = "archive")]
+    pub archive_despite_consumers: bool,
     /// Maximum seconds to wait for `--verify-policy` before aborting archiving (1 to 600).
     #[arg(
         long = "verify-timeout",

@@ -834,6 +834,135 @@ fn import_archive_if_matching_verifies_existing_shared_aliases()
 }
 
 #[test]
+fn link_shared_archive_keeps_the_file_when_the_linked_value_differs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let file_value = "link-archive-file-fixture";
+    let vault_value = "link-archive-vault-fixture";
+    let context = RuntimeContext {
+        key_store: Arc::new(ProjectKeys::default()),
+        ..test_context_with_secret_value(&workspace, vault_value)
+    };
+    run_cli_args(&context, &["init", "--no-device", "--no-passkey"])?;
+    run_cli_args(&context, &["shared", "init"])?;
+    run_cli_args(&context, &["shared", "set", "TOKEN"])?;
+    // A stale fingerprint row claims @shared/TOKEN holds the file's value; it does not.
+    let store = crate::open_store(&context)?;
+    let (_, shared) = crate::commands::secrets::links::shared_vault_target(&store)?;
+    let target = store
+        .get_active_secret(&shared.project_id, &shared.id, "TOKEN", "user-local")?
+        .ok_or("missing shared secret")?;
+    let key = crate::commands::secrets::links::try_load_shared_fingerprint_key_non_interactive(
+        &context, &store,
+    )
+    .ok_or("missing fingerprint key")?;
+    let tag = locket_crypto::local_dedup_tag_v1(&key, file_value)?;
+    store.upsert_local_value_fingerprint(&target.id, target.current_version, &tag, 1)?;
+    let source = workspace.path().join(".env");
+    let contents = format!("LINKED={file_value}\n");
+    fs::write(&source, &contents)?;
+    let backup = outside.path().join("backups");
+    let directory = backup.to_str().ok_or("archive path must be UTF-8")?;
+
+    for dry_run in [true, false] {
+        let mut args = vec!["import", ".env", "--link-shared", "--archive", directory, "--json"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let (code, output) = run_cli_result(&context, &args)?;
+        assert_eq!(code, 0, "{output}");
+        assert!(!output.contains(file_value) && !output.contains(vault_value));
+        let report: Value = serde_json::from_str(&output)?;
+        assert_eq!(report["linked_names"], json!(["LINKED"]), "{report}");
+        assert_eq!(report["unserved_names"], json!(["LINKED"]), "{report}");
+        assert_eq!(report["mismatched_names"], json!(["LINKED"]), "{report}");
+        assert_eq!(report["delete_env"], "kept", "{report}");
+        let reason = report["archive_blocked_reason"].as_str().ok_or("missing reason")?;
+        assert!(reason.ends_with(": LINKED"), "{reason}");
+        assert!(fs::read(&source)?.as_slice().eq(contents.as_bytes()), "source changed");
+        assert!(!backup.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn link_shared_skips_a_team_managed_value_without_overwrite()
+-> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempfile::tempdir()?;
+    let value = "team-link-fixture";
+    let context = RuntimeContext {
+        key_store: Arc::new(ProjectKeys::default()),
+        ..test_context_with_secret_value(&workspace, value)
+    };
+    run_cli_args(&context, &["init", "--no-device", "--no-passkey"])?;
+    run_cli_args(&context, &["shared", "init"])?;
+    run_cli_args(&context, &["shared", "set", "TOKEN"])?;
+    run_cli_args(&context, &["set", "TEAM", "--source", "team-managed"])?;
+    fs::write(workspace.path().join(".env"), format!("TEAM={value}\n"))?;
+    let store = crate::open_store(&context)?;
+    let project_id = crate::require_project(&context)?.config.project_id.as_str().to_owned();
+    let profile = store.list_profiles(&project_id)?.into_iter().next().ok_or("missing profile")?;
+
+    for dry_run in [true, false] {
+        let mut args = vec!["import", ".env", "--link-shared", "--keep", "--json"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let report = cli_json(&context, &args, 0)?;
+        assert_eq!(report["skipped_names"], json!(["TEAM"]), "{report}");
+        assert!(report.get("linked_names").is_none(), "{report}");
+        assert!(store.get_secret_link(&project_id, &profile.id, "TEAM")?.is_none());
+    }
+    assert_eq!(run_cli_args(&context, &["get", "TEAM", "--reveal", "--force"])?.trim(), value);
+    let report =
+        cli_json(&context, &["import", ".env", "--link-shared", "--overwrite", "--json"], 0)?;
+    assert_eq!(report["linked_names"], json!(["TEAM"]), "{report}");
+    assert!(store.get_secret_link(&project_id, &profile.id, "TEAM")?.is_some());
+    assert!(store.get_active_secret(&project_id, &profile.id, "TEAM", "team-managed")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn promoted_duplicates_are_verified_for_an_archive() -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let value = "promote-archive-fixture";
+    let context = RuntimeContext {
+        key_store: Arc::new(ProjectKeys::default()),
+        ..test_context_with_secret_value(&workspace, value)
+    };
+    run_cli_args(&context, &["init", "--name", "prior-match"])?;
+    run_cli_args(&context, &["shared", "init"])?;
+    run_cli_args(&context, &["set", "SOURCE_TOKEN"])?;
+    let consumer_root = tempfile::tempdir()?;
+    let consumer = RuntimeContext { cwd: consumer_root.path().into(), ..context };
+    run_cli_args(&consumer, &["init", "--name", "consumer"])?;
+    let source = consumer_root.path().join(".env");
+    fs::write(&source, format!("NEW_TOKEN={value}\n"))?;
+    let backup = outside.path().join("backups");
+    let directory = backup.to_str().ok_or("archive path must be UTF-8")?;
+    let args = ["import", ".env", "--promote-duplicates", "--archive", directory, "--json"];
+
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    let report = cli_json(&consumer, &preview, 0)?;
+    assert_eq!(report["promoted_names"], json!(["NEW_TOKEN"]), "{report}");
+    assert!(report.get("unserved_names").is_none(), "{report}");
+    assert_eq!(report["delete_env"], "would-archive", "{report}");
+    let report = cli_json(&consumer, &args, 0)?;
+    assert_eq!(report["promoted_names"], json!(["NEW_TOKEN"]), "{report}");
+    assert!(report.get("unserved_names").is_none(), "{report}");
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert!(!source.exists());
+    assert_eq!(
+        run_cli_args(&consumer, &["get", "NEW_TOKEN", "--reveal", "--force"])?.trim(),
+        value
+    );
+    Ok(())
+}
+
+#[test]
 fn import_promotes_with_matching_preview_and_audits_both_vaults()
 -> Result<(), Box<dyn std::error::Error>> {
     let workspace = tempfile::tempdir()?;

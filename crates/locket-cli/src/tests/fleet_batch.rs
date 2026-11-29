@@ -546,6 +546,35 @@ fn archive_without_verify(fleet: &Fleet, archive_root: &Path) -> TestResult<(u8,
 }
 
 #[test]
+fn advisory_dotenv_loaders_are_shown_but_do_not_keep_the_file() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    fs::write(alpha.cwd.join("package.json"), r#"{"dependencies":{"dotenv":"^16.4.0"}}"#)?;
+    fs::create_dir(alpha.cwd.join("scripts"))?;
+    fs::write(alpha.cwd.join("scripts/seed.mjs"), "import 'dotenv/config';\n")?;
+    let archive_root = fleet.root().join("archive");
+    let root_arg = archive_root.to_str().ok_or("path")?;
+    let plan = cli(
+        &fleet.base,
+        &["archive", "--fleet", "--archive-root", root_arg, "--without-verify", "alpha", "--json"],
+    )?
+    .1;
+    let plan: serde_json::Value = serde_json::from_str(&plan)?;
+    assert_eq!(plan["skipped"], serde_json::json!([]), "{plan}");
+    let notes = plan["targets"][0]["advisory_warnings"].as_array().ok_or("advisory notes")?;
+    assert_eq!(notes.len(), 2, "{plan}");
+
+    let (code, out) = archive_without_verify(&fleet, &archive_root)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("stays: alpha/.env"), "{out}");
+    assert!(out.contains("    advisory: package.json depends on dotenv;"), "{out}");
+    assert!(out.contains("    advisory: scripts/seed.mjs loads .env;"), "{out}");
+    assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
+    assert!(!alpha.cwd.join(".env").exists());
+    Ok(())
+}
+
+#[test]
 fn a_makefile_that_includes_the_env_file_keeps_it_until_the_warning_is_ignored() -> TestResult {
     let fleet = Fleet::new()?;
     let alpha = ready_project(&fleet, "alpha")?;
