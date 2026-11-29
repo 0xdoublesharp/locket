@@ -528,6 +528,11 @@ fn check_master_key_wrapping(
     };
     let wrapping = if prune_legacy_keychain {
         check_legacy_keychain_prune(migration, dry_run)
+    } else if wrapped.is_empty() && context.key_store.side_by_side_home().is_some() {
+        DiagnosticCheck::pass(
+            "master_key_wrapping",
+            "0 wrapped project keys in master-keys.v1.json; this side-by-side home reads no legacy item, so run `locket init` in each project folder to create its key here",
+        )
     } else if wrapped.is_empty() {
         DiagnosticCheck::pass(
             "master_key_wrapping",
@@ -670,6 +675,13 @@ fn check_legacy_only(
         .count();
     if legacy_only == 0 {
         DiagnosticCheck::pass("legacy_only", "0 (every vault key is wrapped under root:local-v1)")
+    } else if context.key_store.side_by_side_home().is_some() {
+        DiagnosticCheck::warn(
+            "legacy_only",
+            format!(
+                "{legacy_only} vault(s) have no wrapped key in this side-by-side home, which reads no legacy item; run `locket init` in each project folder (with this LOCKET_HOME set) and re-import its .env files"
+            ),
+        )
     } else {
         DiagnosticCheck::warn(
             "legacy_only",

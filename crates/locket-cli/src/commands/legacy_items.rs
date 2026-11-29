@@ -247,10 +247,15 @@ pub fn prune_including_unrelated(
     )?;
     let only_key: Vec<&LegacyItemRow> =
         rows.iter().filter(|row| row.is_only_current_key()).collect();
+    let remedy = if context.key_store.side_by_side_home().is_some() {
+        "rebuild it here with `locket init` first, or keep it"
+    } else {
+        "run `locket keychain migrate` first, or keep it"
+    };
     for row in &only_key {
         writeln!(
             output,
-            "WARNING: vault {} in the current store has no wrapped key; master:{} is its only key here and deleting it makes that vault unopenable (run `locket keychain migrate` first, or keep it)",
+            "WARNING: vault {} in the current store has no wrapped key; master:{} is its only key here and deleting it makes that vault unopenable ({remedy})",
             row.project_id, row.project_id
         )?;
     }

@@ -1557,6 +1557,7 @@ dependencies = [
  "objc2-io-kit",
  "objc2-local-authentication",
  "rustix",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.1",

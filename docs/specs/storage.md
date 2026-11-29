@@ -39,7 +39,7 @@ Every writer holds an exclusive advisory lock on the sibling `master-keys.v1.loc
 - Click **Always Allow**. The agent runs from the same binary as the CLI (`locket internal-agent-serve`), so that one approval adds the build's cdhash and lets both read silently for that build.
 - Plain **Allow** approves one read only. The CLI reads local keys silently first, so after a plain Allow those silent reads keep failing: each run falls back to the agent and costs a Touch ID prompt.
 - Rebuilds stay silent only with Team ID signing, which adds a `teamid:` partition entry that later builds of that team also match. No build without one reads Keychain items silently across rebuilds.
-- Locket Desktop never reads vault keys itself; it asks the agent, so its Keychain prompts are the agent's.
+- Locket Desktop never reads vault keys itself.
 
 **Rebuilding instead of migrating.** A vault can also be re-created from its `.env` files without reading its legacy item. Running `locket init` in a folder whose `locket.toml` already exists keeps that file's `project_id`, generates a new master key, and stores it wrapped under `root:local-v1`; re-import the `.env` files afterwards. In a side-by-side `LOCKET_HOME` this never reads a legacy item, and neither do `profile create` and `import --keep` after it. In the default home it reads no legacy item only when the store holds no key rows for that `project_id` (for example, a new store) and `init` is the first command run on that project. If the store still has the vault's keys, `init` loads the existing key instead, which reads the legacy item when the vault is not wrapped yet, or reports the project as already initialized. The old vault's secrets, history, and audit rows are not carried over.
 

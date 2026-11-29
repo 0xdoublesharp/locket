@@ -238,6 +238,7 @@ fn concurrent_processes_keep_every_wrapped_entry() -> Result<(), Box<dyn std::er
 /// `LOCKET_HOME` equal to the default data directory it keeps the fallback.
 /// Children run with `HOME` and the XDG directories in a sandbox and own a
 /// process-local mock keyring.
+#[cfg(unix)]
 #[test]
 fn beside_store_turns_the_legacy_fallback_off_only_in_a_side_by_side_home()
 -> Result<(), Box<dyn std::error::Error>> {

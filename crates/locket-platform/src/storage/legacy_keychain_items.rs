@@ -91,6 +91,7 @@ impl KeychainAccountLister for NativeKeychainAccountLister {
 /// in-memory stores or a keyring-core mock, so the native search never runs
 /// in them.
 #[must_use]
+#[cfg_attr(not(target_os = "macos"), allow(clippy::missing_const_for_fn))]
 pub fn native_keychain_installed() -> bool {
     native::installed()
 }
@@ -207,6 +208,10 @@ mod tests {
     /// refuses before it can query the real Keychain.
     #[test]
     fn the_native_lister_refuses_without_the_native_store() {
+        // The opt-in host keychain test installs the native store in this process.
+        if std::env::var_os("LOCKET_KEYRING_HOST_TEST").is_some() {
+            return;
+        }
         assert!(!native_keychain_installed());
         assert!(matches!(
             NativeKeychainAccountLister.list_accounts("dev.0xdoublesharp.locket-dev"),

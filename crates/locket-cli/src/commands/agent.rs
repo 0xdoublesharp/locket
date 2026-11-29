@@ -2191,6 +2191,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn run_cli(
         context: &RuntimeContext,
         args: &[&str],
