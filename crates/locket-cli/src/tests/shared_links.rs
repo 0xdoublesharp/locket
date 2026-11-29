@@ -340,7 +340,10 @@ fn rpc_url_multi_repo_dedup_promote_rotate_import_link_and_unlink_delete()
         cli_json(&ctx_c, &["import", ".env", "--keep", "--link-shared", "--dry-run", "--json"], 0)?;
     assert_eq!(dry["dry_run"], true);
     let import_c = cli_json(&ctx_c, &["import", ".env", "--keep", "--link-shared", "--json"], 0)?;
+    // Nothing was skipped, so the preview vouches for every value.
+    assert_eq!(dry["values_compared"], true);
     dry["dry_run"] = json!(false);
+    dry.as_object_mut().ok_or("dry run report")?.remove("values_compared");
     assert_eq!(dry, import_c);
     assert_eq!(import_c["linked_names"], json!(["ETH_RPC_URL"]));
     for (repo, name) in [(&repo_a, "RPC_URL"), (&repo_c, "ETH_RPC_URL")] {
@@ -996,7 +999,9 @@ fn import_promotes_with_matching_preview_and_audits_both_vaults()
         &["import", ".env", "--promote-duplicates", "--confirm-dangerous", "default", "--json"],
         0,
     )?;
+    assert_eq!(preview["values_compared"], true);
     preview["dry_run"] = json!(false);
+    preview.as_object_mut().ok_or("preview report")?.remove("values_compared");
     assert_eq!(preview, imported);
     assert_eq!(
         run_cli_args(&consumer, &["get", "NEW_TOKEN", "--reveal", "--force"])?.trim(),
