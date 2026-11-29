@@ -3300,7 +3300,7 @@ mod client_version_tests {
     use super::*;
     use std::time::Duration;
 
-    const PROTECTED: [AgentMethod; 7] = [
+    const PROTECTED: [AgentMethod; 8] = [
         AgentMethod::ImportDotenv,
         AgentMethod::RecordEnvArchive,
         AgentMethod::CreateProfile,
@@ -3308,6 +3308,7 @@ mod client_version_tests {
         AgentMethod::RequestGrantBatch,
         AgentMethod::ReserveRunAudit,
         AgentMethod::RecordRunPolicy,
+        AgentMethod::ApproveCommandPolicies,
     ];
 
     fn error_code(response: &ResponseEnvelope) -> Option<&str> {
