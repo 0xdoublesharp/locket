@@ -1,9 +1,13 @@
 //! Compare profiles and report plaintext drift using key names and timestamps.
+//! With `--against <FILE>`, compare a dotenv file's values with one profile.
+
+#[path = "parity_against.rs"]
+mod against;
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use locket_core::dotenv::{DotenvOptions, parse_dotenv};
@@ -20,9 +24,18 @@ pub struct ParityArgs {
     /// Project id, name, or trusted root.
     #[arg(long)]
     project: Option<String>,
-    /// Profile to compare. May be repeated.
+    /// Profile to compare. May be repeated (once with --against).
     #[arg(long)]
     profile: Vec<String>,
+    /// Compare each value in this dotenv file with the value `locket run`
+    /// would serve for the profile (default: the profile the file name
+    /// implies, else the default profile). Prints key names only and exits 1
+    /// when a value differs, is missing, or has expired.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check_plaintext", "max_age_days"])]
+    against: Option<PathBuf>,
+    /// With --against, treat expansion expressions as literal data.
+    #[arg(long, requires = "against")]
+    literal: bool,
     /// Inspect the trusted workspace root for lingering dotenv files.
     #[arg(long)]
     check_plaintext: bool,
@@ -39,6 +52,9 @@ pub fn parity_command(
     output: &mut impl Write,
     args: &ParityArgs,
 ) -> Result<u8, CliError> {
+    if let Some(file) = &args.against {
+        return against::against_command(context, output, args, file);
+    }
     let result = parity_report(context, args);
     if args.json {
         return write_json_result(output, result);
