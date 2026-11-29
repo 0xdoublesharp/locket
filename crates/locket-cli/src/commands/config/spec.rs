@@ -288,12 +288,18 @@ pub fn read_user_config(runtime: &RuntimeContext) -> Result<toml::Table, CliErro
     Ok(toml::from_str::<toml::Table>(&toml_text)?)
 }
 
-pub fn write_user_config(runtime: &RuntimeContext, config: &toml::Table) -> Result<(), CliError> {
-    if let Some(parent) = runtime.config_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let toml_text = toml::to_string_pretty(config)?;
-    fs::write(&runtime.config_path, toml_text)?;
+/// Applies `edit` to `config.toml` as one read-modify-write under the
+/// cross-process lock the agent's settings writes also take, then replaces
+/// the file atomically, so neither side loses the other's edit.
+pub fn update_user_config(
+    runtime: &RuntimeContext,
+    edit: impl FnOnce(&mut toml::Table) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let file = locket_platform::LockedTextFile::lock(&runtime.config_path)?;
+    let mut config = toml::from_str::<toml::Table>(file.read()?.as_deref().unwrap_or_default())?;
+    edit(&mut config)?;
+    file.write(&toml::to_string_pretty(&config)?)?;
+    drop(file);
     Ok(())
 }
 

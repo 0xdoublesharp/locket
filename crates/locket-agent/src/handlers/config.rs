@@ -4,10 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard};
 
 use locket_core::{Duration as LocketDuration, OutputRedaction, privacy_alias};
-use locket_platform::write_user_only_file;
+use locket_platform::{LockedTextFile, read_optional_text};
 use locket_scan::{FindingKind, scan_text};
 use locket_store::{AuditWrite, RuntimeSessionSecretNameRetention, Store};
 use rusqlite::OptionalExtension as _;
@@ -91,12 +90,6 @@ const fn default_true() -> bool {
 fn default_run_redact_output() -> String {
     "auto".to_owned()
 }
-static CONFIG_WRITES: Mutex<()> = Mutex::new(());
-
-fn lock_config() -> io::Result<MutexGuard<'static, ()>> {
-    CONFIG_WRITES.lock().map_err(|_| io::Error::other("config write lock poisoned"))
-}
-
 pub fn requires_user_verification(
     user_config_path: Option<&Path>,
     store: Option<&Store>,
@@ -486,7 +479,8 @@ async fn read_settings(
     } else {
         None
     };
-    let _guard = lock_config()?;
+    // Writers replace the file atomically, so this lockless read sees one
+    // whole version.
     let config = read_config_table(&request.config_path)?;
     settings_from_config(
         &config,
@@ -514,14 +508,11 @@ async fn write_settings(
     .await?;
     let audit_key = unwrap_audit_key_with_master(&store, &request.project_id, &master_key)?;
 
-    // The user config is shared across projects. Serialize agent reads and
-    // writes across publication, audit commit, and any rollback.
-    let _guard = lock_config()?;
-    let config_path = match fs::symlink_metadata(&request.config_path) {
-        Ok(metadata) if metadata.is_symlink() => fs::canonicalize(&request.config_path)?,
-        _ => request.config_path.clone(),
-    };
-    let previous = read_config_text(&config_path)?;
+    // The user config is shared across projects and with the CLI's
+    // `config set`/`unset`. Hold its cross-process lock across the read,
+    // publication, audit commit, and any rollback.
+    let file = LockedTextFile::lock(&request.config_path)?;
+    let previous = file.read()?;
     let mut config = toml::from_str(previous.as_deref().unwrap_or_default())?;
     let mut changed_keys = apply_settings_patch(&mut config, &request.changes)?;
     let profile_change = request
@@ -537,7 +528,7 @@ async fn write_settings(
         })
         .transpose()?;
     let settings_changed = !changed_keys.is_empty();
-    let mut attempted_file_write = false;
+    let mut written = None;
     let result = store.with_atomic_write(|store| {
         for key in &changed_keys {
             append_config_update_audit(
@@ -568,18 +559,20 @@ async fn write_settings(
         )?;
         if settings_changed {
             let text = toml::to_string_pretty(&config)?;
-            attempted_file_write = true;
-            write_config_file(&config_path, &text)?;
+            file.write(&text)?;
+            written = Some(text);
         }
         Ok(WriteConfigResponse { settings, changed_keys })
     });
+    // Restore only what this write published: a writer that ignores the lock
+    // may have replaced it since, and its edit must not be overwritten.
     if let Err(error) = &result
-        && attempted_file_write
-        && read_config_text(&config_path).as_ref().ok() != Some(&previous)
-        && let Err(rollback) = restore_config_file(&config_path, previous.as_deref())
+        && let Some(written) = &written
+        && let Err(rollback) = file.restore_if_unchanged(written, previous.as_deref())
     {
         return Err(io::Error::other(format!("{error}; config rollback failed: {rollback}")).into());
     }
+    drop(file);
     result
 }
 
@@ -981,32 +974,7 @@ fn dangerous_profile_setting(
 }
 
 fn read_config_table(path: &Path) -> Result<toml::Table, ConfigRpcError> {
-    Ok(toml::from_str(read_config_text(path)?.as_deref().unwrap_or_default())?)
-}
-
-fn read_config_text(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn write_config_file(path: &Path, text: &str) -> Result<(), ConfigRpcError> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    write_user_only_file(path, text.as_bytes())?;
-    Ok(())
-}
-
-fn restore_config_file(path: &Path, previous: Option<&str>) -> Result<(), ConfigRpcError> {
-    if let Some(previous) = previous {
-        write_config_file(path, previous)
-    } else {
-        fs::remove_file(path)?;
-        Ok(())
-    }
+    Ok(toml::from_str(read_optional_text(path)?.as_deref().unwrap_or_default())?)
 }
 
 fn bool_config_value(config: &toml::Table, key: &str) -> Result<Option<bool>, ConfigRpcError> {
