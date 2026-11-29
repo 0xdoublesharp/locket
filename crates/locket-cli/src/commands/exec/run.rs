@@ -2493,7 +2493,9 @@ fn agent_invoke_endpoint_value(
         .map_err(|error| agent_exchange_error(method, operation, &error))?
     {
         ResponseEnvelope::Success(success) => Ok(success.payload),
-        ResponseEnvelope::Error(error) => Err(agent_error_to_cli(&error)),
+        ResponseEnvelope::Error(error) => {
+            Err(crate::commands::agent::agent_error_envelope_to_cli(&error))
+        }
     }
 }
 
@@ -2630,6 +2632,27 @@ mod framing_tests {
     }
 
     #[test]
+    fn a_write_the_agent_refuses_as_another_version_gets_the_restart_hint() {
+        use locket_agent::{
+            AGENT_VERSION_MISMATCH, DEFAULT_MAX_MESSAGE_SIZE, ErrorEnvelope, encode_frame,
+        };
+
+        let refusal = ErrorEnvelope::new("test", AGENT_VERSION_MISMATCH, "restart", false);
+        let frame = encode_frame(&refusal, DEFAULT_MAX_MESSAGE_SIZE).unwrap();
+        let result = with_open_peer(vec![frame], |context| {
+            super::agent_invoke_value(
+                context,
+                locket_agent::AgentMethod::ImportDotenv,
+                json!({}),
+                "import dotenv through unlocked agent",
+            )
+        });
+        let Err(error) = result else { panic!("version refusal expected") };
+        assert_eq!(error.locket_kind(), Some(locket_core::LocketError::AgentUnavailable));
+        assert!(error.to_string().contains("locket agent restart"), "{error}");
+    }
+
+    #[test]
     fn unlock_transport_timeouts_are_typed_separately_from_other_agent_errors() {
         use std::io::{Error, ErrorKind};
 
@@ -2655,11 +2678,6 @@ mod framing_tests {
         );
         assert_eq!(refused.exit_code(), LocketError::AgentUnavailable.exit_code());
     }
-}
-
-fn agent_error_to_cli(error: &locket_agent::ErrorEnvelope) -> CliError {
-    let kind = LocketError::from_code_name(&error.error).unwrap_or(LocketError::AgentUnavailable);
-    typed_cli_error(kind, format!("{}: {}", error.error, error.message))
 }
 
 #[cfg(all(test, windows))]

@@ -19,6 +19,13 @@ pub struct RequestEnvelope {
     pub kind: String,
     /// Method payload.
     pub payload: Value,
+    /// The client release this write is bound to. An agent refuses a request
+    /// whose `client_version` is not its own build version
+    /// (`AgentVersionMismatch`), so a write the CLI checked against one agent
+    /// cannot land on another agent version started after the check.
+    /// [`Self::new`] sets it on the writes that bind; other requests omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
 }
 
 impl std::fmt::Debug for RequestEnvelope {
@@ -29,6 +36,7 @@ impl std::fmt::Debug for RequestEnvelope {
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("payload", &"[redacted]")
+            .field("client_version", &self.client_version)
             .finish()
     }
 }
@@ -52,10 +60,19 @@ fn zeroize_json_value(root: &mut Value) {
 }
 
 impl RequestEnvelope {
-    /// Creates a v1 request envelope for a typed method.
+    /// Creates a v1 request envelope for a typed method. Protected writes
+    /// (see [`binds_client_version`]) carry this build's version.
     #[must_use]
     pub fn new(id: impl Into<String>, method: AgentMethod, payload: Value) -> Self {
-        Self { v: PROTOCOL_VERSION, id: id.into(), kind: method.as_str().to_owned(), payload }
+        let client_version =
+            binds_client_version(method, &payload).then(|| crate::BUILD_VERSION.to_owned());
+        Self {
+            v: PROTOCOL_VERSION,
+            id: id.into(),
+            kind: method.as_str().to_owned(),
+            payload,
+            client_version,
+        }
     }
 
     /// Returns the validated typed method.
@@ -66,6 +83,25 @@ impl RequestEnvelope {
     /// v1 method name.
     pub fn method(&self) -> Result<AgentMethod, ProtocolError> {
         self.kind.parse().map_err(ProtocolError::UnknownMethod)
+    }
+}
+
+/// Whether a `method` request with `payload` binds to the client's version.
+///
+/// These are the agent-routed writes the CLI makes after it checks the
+/// running agent's version, and `UnlockBatch` with `all`.
+#[must_use]
+pub fn binds_client_version(method: AgentMethod, payload: &Value) -> bool {
+    match method {
+        AgentMethod::ImportDotenv
+        | AgentMethod::RecordEnvArchive
+        | AgentMethod::CreateProfile
+        | AgentMethod::RequestGrant
+        | AgentMethod::RequestGrantBatch
+        | AgentMethod::ReserveRunAudit
+        | AgentMethod::RecordRunPolicy => true,
+        AgentMethod::UnlockBatch => payload.get("all").and_then(Value::as_bool) == Some(true),
+        _ => false,
     }
 }
 

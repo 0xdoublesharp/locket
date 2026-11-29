@@ -650,6 +650,7 @@ fn rejects_unknown_protocol_version() -> Result<(), ProtocolError> {
         id: "req-1".to_owned(),
         kind: AgentMethod::Status.as_str().to_owned(),
         payload: json!({}),
+        client_version: None,
     };
     let frame = encode_frame(&request, DEFAULT_MAX_MESSAGE_SIZE)?;
 
@@ -667,6 +668,7 @@ fn unknown_request_methods_decode_then_fail_method_lookup() -> Result<(), Protoc
         id: "req-1".to_owned(),
         kind: "Nope".to_owned(),
         payload: json!({}),
+        client_version: None,
     };
     let frame = encode_frame(&request, DEFAULT_MAX_MESSAGE_SIZE)?;
 
@@ -3707,6 +3709,7 @@ mod server_tests {
             id: "req-2".into(),
             kind: "DefinitelyNotAnRpc".into(),
             payload: Value::Null,
+            client_version: None,
         };
         let frame = encode_frame(&request, DEFAULT_MAX_MESSAGE_SIZE)?;
         client.write_all(&frame).await?;
@@ -5272,6 +5275,7 @@ async fn desktop_mutations_require_grants_before_reading_any_input() {
                 "overwrite": false, "literal": false, "mode": "delete", "original_name": "dev",
                 "policy": {"project_id":"project","name":"dev","command_kind":"argv","command_preview":"node","required_secrets":[],"optional_secrets":[],"allowed_secrets":[],"confirm":false,"require_user_verification":false,"require_agent":false,"allow_remote_docker":false,"ttl_seconds":30,"env_mode":"minimal","override_mode":"locket","updated_at_unix_nanos":0}
             }),
+            client_version: None,
         };
         let crate::ResponseEnvelope::Error(error) = crate::dispatch(&request, &state).await else {
             panic!("expected denial")

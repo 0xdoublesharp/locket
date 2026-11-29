@@ -1394,6 +1394,9 @@ pub fn store_open_error(
     }
 }
 
+/// Error code for a request bound to another client version.
+pub const AGENT_VERSION_MISMATCH: &str = "AgentVersionMismatch";
+
 /// Dispatches one validated agent request envelope against shared
 /// daemon state and returns a framed-response payload.
 pub async fn dispatch(envelope: &RequestEnvelope, state: &AgentSocketState) -> ResponseEnvelope {
@@ -1407,6 +1410,19 @@ pub async fn dispatch_with_peer(
     state: &AgentSocketState,
     peer: Option<PeerIdentity>,
 ) -> ResponseEnvelope {
+    // A write bound to a client version runs only on that agent version, so a
+    // version check the CLI made cannot be outlived by an agent restart.
+    if envelope.client_version.as_deref().is_some_and(|client| client != crate::BUILD_VERSION) {
+        return error_response(
+            envelope,
+            AGENT_VERSION_MISMATCH,
+            concat!(
+                "the running agent (",
+                env!("CARGO_PKG_VERSION"),
+                ") is not the version this request was checked against; restart the agent"
+            ),
+        );
+    }
     let method = envelope.method();
     // Keep store validation and key insertion ordered with session locks.
     let unlock_session = if matches!(method, Ok(AgentMethod::Unlock | AgentMethod::UnlockBatch)) {
@@ -3192,6 +3208,123 @@ async fn write_response(stream: &mut UnixStream, response: &ResponseEnvelope) ->
 #[cfg(unix)]
 pub fn socket_permission_mode(path: &Path) -> Option<u32> {
     std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(test)]
+mod client_version_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const PROTECTED: [AgentMethod; 7] = [
+        AgentMethod::ImportDotenv,
+        AgentMethod::RecordEnvArchive,
+        AgentMethod::CreateProfile,
+        AgentMethod::RequestGrant,
+        AgentMethod::RequestGrantBatch,
+        AgentMethod::ReserveRunAudit,
+        AgentMethod::RecordRunPolicy,
+    ];
+
+    fn error_code(response: &ResponseEnvelope) -> Option<&str> {
+        match response {
+            ResponseEnvelope::Error(error) => Some(error.error.as_str()),
+            ResponseEnvelope::Success(_) => None,
+        }
+    }
+
+    #[test]
+    fn protected_writes_and_unlock_all_carry_this_build_version() {
+        let payload = serde_json::json!({});
+        for method in PROTECTED {
+            let request = RequestEnvelope::new("bound", method, payload.clone());
+            assert_eq!(request.client_version.as_deref(), Some(crate::BUILD_VERSION), "{method:?}");
+        }
+        let all = RequestEnvelope::new(
+            "all",
+            AgentMethod::UnlockBatch,
+            serde_json::json!({"projects": [], "all": true}),
+        );
+        assert_eq!(all.client_version.as_deref(), Some(crate::BUILD_VERSION));
+        for (method, payload) in [
+            (AgentMethod::UnlockBatch, serde_json::json!({"projects": []})),
+            (AgentMethod::Unlock, serde_json::json!({})),
+            (AgentMethod::Status, serde_json::Value::Null),
+            (AgentMethod::SetSecret, serde_json::json!({})),
+        ] {
+            let request = RequestEnvelope::new("unbound", method, payload);
+            assert_eq!(request.client_version, None, "{method:?}");
+            // An unbound request serializes exactly as before.
+            let wire = serde_json::to_value(&request).unwrap_or_default();
+            assert!(wire.get("client_version").is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_bound_to_another_version_is_refused_before_any_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = AgentSocketState::locked("test");
+        // Held locks prove the refusal comes first: an unlock would wait on
+        // the session gate and a write on the unlock cache.
+        let session = state.session_gate.lock().await;
+        let cache = state.unlock_cache.lock().await;
+        let mut requests: Vec<_> = PROTECTED
+            .iter()
+            .map(|method| RequestEnvelope::new("bound", *method, serde_json::json!({})))
+            .collect();
+        requests.push(RequestEnvelope::new(
+            "all",
+            AgentMethod::UnlockBatch,
+            serde_json::json!({"projects": [], "all": true}),
+        ));
+        for mut request in requests {
+            request.client_version = Some("0.0.0-other".into());
+            let response =
+                tokio::time::timeout(Duration::from_secs(1), dispatch(&request, &state)).await?;
+            assert_eq!(error_code(&response), Some(AGENT_VERSION_MISMATCH), "{}", request.kind);
+        }
+        drop((session, cache));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_matching_or_absent_client_version_reaches_the_handler()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = AgentSocketState::locked("test");
+        for client_version in [Some(crate::BUILD_VERSION.to_owned()), None] {
+            for method in PROTECTED {
+                let mut request = RequestEnvelope::new("bound", method, serde_json::json!({}));
+                request.client_version.clone_from(&client_version);
+                let response = dispatch(&request, &state).await;
+                assert_ne!(error_code(&response), Some(AGENT_VERSION_MISMATCH), "{method:?}");
+            }
+            let mut unlock = RequestEnvelope::new(
+                "all",
+                AgentMethod::UnlockBatch,
+                serde_json::json!({"projects": [], "all": true}),
+            );
+            unlock.client_version.clone_from(&client_version);
+            let response = dispatch(&unlock, &state).await;
+            assert_eq!(error_code(&response), Some("MetadataInvalid"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_top_level_envelope_fields_decode_so_older_agents_ignore_the_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Agents through 0.3.21 decode `RequestEnvelope` without
+        // `deny_unknown_fields`; a field they do not know, as
+        // `client_version` is to them, is dropped rather than refused.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "v": crate::PROTOCOL_VERSION, "id": "old", "kind": "Status",
+            "payload": {}, "a_field_this_agent_does_not_know": "x",
+        }))?;
+        let mut frame = u32::try_from(body.len())?.to_le_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        let (request, _) = decode_request_frame(&frame, DEFAULT_MAX_MESSAGE_SIZE)?;
+        assert_eq!(request.kind, "Status");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

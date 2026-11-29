@@ -49,7 +49,9 @@ pub use discovery::{
     DiscoverSecretsRequest, DiscoveryError, DiscoveryFilters, ListProjectsRequest,
     discover_secrets, list_projects,
 };
-pub use envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
+pub use envelope::{
+    ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope, binds_client_version,
+};
 pub use error::ProtocolError;
 pub use framing::{decode_request_frame, decode_response_frame, encode_frame};
 pub use grant::{
@@ -80,12 +82,12 @@ pub use runtime_sessions::{
 };
 pub use scan::{ScanFinding, ScanRequest, ScanResponse};
 pub use secrets::{ListSecretsRequest, ListSecretsResponse, ListSecretsRow};
+pub use server::{AGENT_VERSION_MISMATCH, AgentSocketState, dispatch, dispatch_with_peer};
 #[cfg(unix)]
 pub use server::{
     AgentSocketConfig, ConnectionOutcome, SocketServerError, bind_socket_listener,
     handle_connection, socket_permission_mode,
 };
-pub use server::{AgentSocketState, dispatch, dispatch_with_peer};
 pub use session_lock::{
     SessionLockAudit, SessionLockOutcome, SessionLockSource, append_lock_audit, lock_audit_metadata,
 };
@@ -114,6 +116,10 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
 /// Agent protocol version supported by this crate.
 pub const PROTOCOL_VERSION: u16 = 1;
+
+/// The Locket release this crate was built as. A client that sets
+/// [`RequestEnvelope::client_version`] must name exactly this version.
+pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 #[path = "tests.rs"]

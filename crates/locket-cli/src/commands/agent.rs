@@ -933,6 +933,25 @@ pub fn exclude_agent_startup(
     })
 }
 
+/// The CLI error for an agent's error reply. A protected write the agent
+/// refused as bound to another version (`AgentVersionMismatch`) gets the
+/// restart hint: an agent of another version started after this command
+/// checked the running one.
+pub fn agent_error_envelope_to_cli(error: &locket_agent::ErrorEnvelope) -> CliError {
+    if error.error == locket_agent::AGENT_VERSION_MISMATCH {
+        let cli_version = env!("CARGO_PKG_VERSION");
+        return typed_cli_error(
+            locket_core::LocketError::AgentUnavailable,
+            format!(
+                "the running agent is not this CLI's version ({cli_version}) and refused the write; restart the agent first: locket agent restart"
+            ),
+        );
+    }
+    let kind = locket_core::LocketError::from_code_name(&error.error)
+        .unwrap_or(locket_core::LocketError::AgentUnavailable);
+    typed_cli_error(kind, format!("{}: {}", error.error, error.message))
+}
+
 /// Refuses `action` unless `agent_version` is this CLI's version. A missing
 /// version means an agent too old to report one.
 fn require_agent_version(agent_version: Option<&str>, action: &str) -> Result<(), CliError> {

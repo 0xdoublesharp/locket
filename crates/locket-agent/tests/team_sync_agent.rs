@@ -9,6 +9,7 @@ async fn locked_status_does_not_claim_verification() {
         id: "status".into(),
         kind: "TeamSyncStatus".into(),
         payload: serde_json::json!({"project_id":"project"}),
+        client_version: None,
     };
     let response = dispatch(&request, &state).await;
     assert!(
@@ -23,6 +24,7 @@ async fn sync_mutation_requires_live_grant() {
         id: "now".into(),
         kind: "TeamSyncNow".into(),
         payload: serde_json::json!({"project_id":"project"}),
+        client_version: None,
     };
     let response = dispatch(&request, &state).await;
     assert!(matches!(response,ResponseEnvelope::Error(e) if e.error=="GrantRequired"));
