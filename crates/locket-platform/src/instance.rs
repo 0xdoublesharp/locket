@@ -133,6 +133,18 @@ impl LocketInstance {
     }
 }
 
+/// The data directory `LOCKET_HOME` selects, when it is set and non-empty.
+///
+/// It replaces the instance's data and config directories for `store.db`,
+/// `master-keys.v1.json`, the passphrase-fallback envelopes, `config.toml`,
+/// and the agent's socket and logs. A relative value is taken relative to
+/// `cwd`.
+#[must_use]
+pub fn locket_home_override(cwd: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("LOCKET_HOME").filter(|home| !home.is_empty())?;
+    Some(cwd.join(home))
+}
+
 #[cfg(test)]
 mod tests {
     use super::LocketInstance;

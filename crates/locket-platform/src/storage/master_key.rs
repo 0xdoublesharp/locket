@@ -1136,10 +1136,10 @@ impl KeyringMasterKeyStore {
     /// instance's platform data directory. Returns `None` when neither resolves.
     #[must_use]
     pub fn default_location() -> Option<Self> {
-        if let Some(home) = std::env::var_os("LOCKET_HOME")
-            && !home.is_empty()
+        if let Some(home) =
+            std::env::current_dir().ok().and_then(|cwd| crate::instance::locket_home_override(&cwd))
         {
-            return Some(Self::in_data_dir(Path::new(&home)));
+            return Some(Self::in_data_dir(&home));
         }
         LocketInstance::current().project_dirs().map(|dirs| Self::in_data_dir(dirs.data_dir()))
     }

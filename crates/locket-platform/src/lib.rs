@@ -45,7 +45,7 @@ pub use device_private_key::{
 };
 pub use error::PlatformError;
 pub use fs_helpers::{publish_new_file, secure_directory, write_user_only_file};
-pub use instance::{INSTANCE_ENV, LocketInstance};
+pub use instance::{INSTANCE_ENV, LocketInstance, locket_home_override};
 pub use keychain_access::{
     CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
 };

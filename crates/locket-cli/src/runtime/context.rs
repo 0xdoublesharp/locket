@@ -101,25 +101,38 @@ impl MasterKeyCache {
 impl RuntimeContext {
     pub fn default() -> Result<Self, CliError> {
         let cwd = std::env::current_dir()?;
-        let Some(project_dirs) = LocketInstance::current().project_dirs() else {
-            return Err(corrupt_db_error("could not resolve a local data directory"));
-        };
         let Some(base_dirs) = BaseDirs::new() else {
             return Err(corrupt_db_error("could not resolve a local home directory"));
         };
-        let data_dir = project_dirs.data_dir();
-        let config_dir = project_dirs.config_dir();
+        // `LOCKET_HOME` replaces the instance's data and config directories,
+        // as it does for an agent started without a store path, and the agent
+        // socket then lives beside its store instead of at the live endpoint.
+        let locket_home = locket_platform::locket_home_override(&cwd);
+        let (data_dir, config_dir) = if let Some(home) = &locket_home {
+            (home.clone(), home.clone())
+        } else {
+            let Some(project_dirs) = LocketInstance::current().project_dirs() else {
+                return Err(corrupt_db_error("could not resolve a local data directory"));
+            };
+            (project_dirs.data_dir().to_path_buf(), project_dirs.config_dir().to_path_buf())
+        };
+        let data_dir = data_dir.as_path();
         fs::create_dir_all(data_dir)?;
         crate::set_user_only_dir_permissions(data_dir)?;
-        fs::create_dir_all(config_dir)?;
+        fs::create_dir_all(&config_dir)?;
         let store_path = data_dir.join("store.db");
+        let agent_data_dir = if locket_home.is_some() {
+            None
+        } else {
+            Some(resolve_default_agent_data_dir(base_dirs.home_dir()))
+        };
         Ok(Self {
             cwd,
             key_store: Arc::new(KeyringMasterKeyStore::beside_store(&store_path)),
             store_path,
             config_path: config_dir.join(CONFIG_TOML),
             template_dir: base_dirs.home_dir().join(".locket").join("templates"),
-            agent_data_dir: Some(resolve_default_agent_data_dir(base_dirs.home_dir())),
+            agent_data_dir,
             automation_client_key_store: Arc::new(KeyringAutomationClientKeyStore),
             passphrase_store: PassphraseFallbackMasterKeyStore::new(
                 data_dir.join("passphrase-fallback"),
@@ -204,6 +217,80 @@ mod tests {
             MasterKeySource::OsKeyStore,
         );
         assert!(cache_b.get("lk_proj_alpha").is_some());
+    }
+
+    /// `LOCKET_HOME` selects the store, wrapped keys, passphrase envelopes,
+    /// config, and agent socket, and nothing is written to the instance's own
+    /// directories. The child runs with `HOME` and the XDG directories in a
+    /// sandbox, so a stray write would land there instead of in real data.
+    #[cfg(unix)]
+    #[test]
+    fn locket_home_selects_every_data_path_and_leaves_the_instance_dirs_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use clap::Parser as _;
+
+        const CHILD: &str = "LOCKET_CLI_LOCKET_HOME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let home = std::path::PathBuf::from(
+                std::env::var_os("LOCKET_HOME").ok_or("LOCKET_HOME unset")?,
+            );
+            let context = super::RuntimeContext::default()?;
+            assert_eq!(context.store_path, home.join("store.db"));
+            assert_eq!(context.config_path, home.join(crate::CONFIG_TOML));
+            assert_eq!(context.agent_data_dir, None);
+            assert_eq!(crate::agent_socket_path(&context), home.join("agent.sock"));
+            crate::run_with_context(
+                crate::Cli::try_parse_from(["locket", "config", "set", "ui.theme", "dark"])?,
+                &context,
+                &mut Vec::new(),
+            )?;
+            let store = locket_store::Store::open(&context.store_path)?;
+            drop(store);
+            return Ok(());
+        }
+
+        let sandbox = tempfile::tempdir()?;
+        let locket_home = sandbox.path().join("chosen-home");
+        let user_home = sandbox.path().join("user");
+        std::fs::create_dir_all(&user_home)?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "runtime::context::tests::locket_home_selects_every_data_path_and_leaves_the_instance_dirs_alone",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("LOCKET_HOME", &locket_home)
+            .env("HOME", &user_home)
+            .env("XDG_DATA_HOME", user_home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", user_home.join(".config"))
+            .env("XDG_CACHE_HOME", user_home.join(".cache"))
+            .env("XDG_STATE_HOME", user_home.join(".local/state"))
+            .env("XDG_RUNTIME_DIR", user_home.join("run"))
+            .env_remove("LOCKET_AGENT_SOCKET")
+            .output()?;
+        let transcript = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{transcript}");
+        assert!(transcript.contains("1 passed"), "{transcript}");
+        assert!(locket_home.join(crate::CONFIG_TOML).is_file());
+        assert!(locket_home.join("store.db").is_file());
+        let mut stray = Vec::new();
+        let mut pending = vec![user_home];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.file_name().is_some_and(|name| {
+                    name.to_string_lossy().to_ascii_lowercase().contains("locket")
+                }) {
+                    stray.push(path.clone());
+                }
+                if path.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        assert!(stray.is_empty(), "instance directories were written: {stray:?}");
+        Ok(())
     }
 
     #[test]
