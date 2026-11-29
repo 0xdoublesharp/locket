@@ -33,6 +33,8 @@ fn utc_time_label(unix_seconds: i64) -> String {
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn unix_local_time_label(unix_seconds: i64) -> Option<String> {
+    // `time_t` is 32 bits on some targets, where the conversion can fail.
+    #[allow(clippy::useless_conversion)]
     let seconds: libc::time_t = unix_seconds.try_into().ok()?;
     // SAFETY: `tm` is plain old data, so all-zero bytes are a valid value
     // for `localtime_r` to overwrite.

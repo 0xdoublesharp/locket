@@ -350,21 +350,7 @@ pub fn fleet_verify(
     if plan.states.get("staged").is_none_or(|staged| *staged == 0) {
         return Ok(outcome);
     }
-    // Every run takes its values from the agent so the agent observes it.
-    // Check, or offer to unlock, before any run starts or grant is asked for.
-    let mut project_ids: Vec<String> = plan.runs.iter().map(|run| run.project_id.clone()).collect();
-    project_ids.sort();
-    project_ids.dedup();
-    crate::commands::vault::lock::ensure_verification_vaults_unlocked(
-        context,
-        output,
-        &crate::commands::vault::lock::VerificationVaults {
-            project_ids,
-            action: "fleet verify",
-            unlock_command: "locket unlock --all".to_owned(),
-            offer: text && super::interactive(context),
-        },
-    )?;
+    require_agent_vaults(context, output, &plan.runs, text)?;
     // One approval covers every run's agent grants.
     let grants = request_verify_grants(context, &plan.runs, args)?;
     let mut runs = plan.runs.into_iter();
@@ -429,6 +415,30 @@ pub fn fleet_verify(
         writeln!(output, "next: locket status --fleet, then locket archive --fleet")?;
     }
     Ok(outcome)
+}
+
+/// Every run takes its values from the agent so the agent observes it.
+/// Checks, or at a terminal offers to unlock, the runs' vaults before any run
+/// starts or grant is asked for.
+fn require_agent_vaults(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    runs: &[VerifyRunPlan],
+    text: bool,
+) -> Result<(), CliError> {
+    let mut project_ids: Vec<String> = runs.iter().map(|run| run.project_id.clone()).collect();
+    project_ids.sort();
+    project_ids.dedup();
+    crate::commands::vault::lock::ensure_verification_vaults_unlocked(
+        context,
+        output,
+        &crate::commands::vault::lock::VerificationVaults {
+            project_ids,
+            action: "fleet verify",
+            unlock_command: "locket unlock --all".to_owned(),
+            offer: text && super::interactive(context),
+        },
+    )
 }
 
 /// Says why nothing can run, and what to run instead; never archiving alone.

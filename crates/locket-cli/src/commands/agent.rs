@@ -667,7 +667,7 @@ pub(super) fn agent_version_mismatch_warning(agent_version: &str) -> Option<Stri
 
 /// Local wall-clock label for a Unix-seconds timestamp, such as
 /// `2026-11-28 22:07:33 PST`.
-pub(crate) fn local_time_label(unix_seconds: i64) -> String {
+pub fn local_time_label(unix_seconds: i64) -> String {
     #[cfg(any(unix, target_os = "windows"))]
     {
         locket_agent::local_time_label(unix_seconds)
@@ -680,20 +680,24 @@ pub(crate) fn local_time_label(unix_seconds: i64) -> String {
 
 /// `ttl_expired at 22:07:33 (unlocked at 21:07:33 with --ttl 3600)`-style
 /// text for a status `last_lock` object.
-pub(crate) fn describe_last_lock(last_lock: &Value) -> Option<String> {
+fn describe_last_lock(last_lock: &Value) -> Option<String> {
     let source = last_lock.get("source")?.as_str()?;
     let locked_at = last_lock.get("locked_at_unix")?.as_i64()?;
-    let mut text = format!("{source} at {}", local_time_label(locked_at));
-    if let (Some(unlocked_at), Some(ttl)) = (
+    Some(format!("{source} at {}{}", local_time_label(locked_at), ended_unlock(last_lock)))
+}
+
+/// ` (unlocked at 21:07:33 with --ttl 3600)` for a status `last_lock` object
+/// that names the unlock it ended, or nothing.
+pub fn ended_unlock(last_lock: &Value) -> String {
+    match (
         last_lock.get("unlocked_at_unix").and_then(Value::as_i64),
         last_lock.get("ttl_seconds").and_then(Value::as_u64),
     ) {
-        text.push_str(&format!(
-            " (unlocked at {} with --ttl {ttl})",
-            local_time_label(unlocked_at)
-        ));
+        (Some(unlocked_at), Some(ttl)) => {
+            format!(" (unlocked at {} with --ttl {ttl})", local_time_label(unlocked_at))
+        }
+        _ => String::new(),
     }
-    Some(text)
 }
 
 fn write_agent_status_snapshot(output: &mut impl Write, snapshot: &Value) -> Result<(), io::Error> {
@@ -1273,7 +1277,7 @@ pub fn run_internal_agent_serve(
 /// per event, with the lock reason and counts but no project ids or names.
 /// A failed write is ignored; the `LOCK` audit row still records the lock.
 #[cfg(any(unix, target_os = "windows"))]
-pub(crate) fn agent_log_lock_observer(log_path: std::path::PathBuf) -> locket_agent::LockObserver {
+pub fn agent_log_lock_observer(log_path: std::path::PathBuf) -> locket_agent::LockObserver {
     std::sync::Arc::new(move |event: &locket_agent::LockEvent| {
         let _ignored = crate::append_agent_log_entry(&log_path, lock_log_fields(event));
     })

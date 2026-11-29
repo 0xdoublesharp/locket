@@ -671,7 +671,7 @@ fn import_verify_policy_without_a_terminal_explains_the_lock_and_unlocks_nothing
     assert!(failure.contains("the vaults are locked in the agent"), "{failure}");
     assert!(failure.contains("run `locket unlock --project alpha`"), "{failure}");
     assert!(result.is_err() || result.is_ok_and(|code| code != 0), "{failure}");
-    assert!(reader.prompts().is_empty());
+    assert_eq!(reader.prompts(), Vec::<String>::new());
     assert!(alpha.cwd.join(".env").exists(), "an unverified file was archived: {out}");
     assert_eq!(audit_rows(&alpha, "UNLOCK")?.len(), 0);
     assert_eq!(
@@ -701,6 +701,7 @@ fn import_verify_policy_at_a_terminal_offers_one_unlock_before_writing() -> Test
     let (result, out) = cli_result(&context, &args)?;
     assert_eq!(result, Ok(0), "{out}");
     assert!(out.contains("Unlock the 1 project import --verify-policy needs now? [y/N] "), "{out}");
+    assert_eq!(reader.prompts().len(), 1);
     assert_eq!(audit_rows(&alpha, "UNLOCK")?.len(), 1);
     assert!(!alpha.cwd.join(".env").exists(), "verified file should be archived: {out}");
     Ok(())

@@ -823,12 +823,7 @@ impl AgentSocketState {
     pub async fn status_snapshot_for_project(&self, project_id: &str, now: i128) -> StatusPayload {
         let mut snapshot = self.status_snapshot(now).await;
         snapshot.project_id = Some(project_id.to_owned());
-        let expires_at = self
-            .unlock_cache
-            .lock()
-            .await
-            .lookup(project_id, now)
-            .map(UnlockEntry::expires_at_unix_nanos);
+        let expires_at = self.unlock_expiry(project_id, now).await;
         let remaining = expires_at
             .map(|expires_at| u64::try_from((expires_at - now) / 1_000_000_000).unwrap_or(0));
         snapshot.lock_state =
@@ -995,6 +990,15 @@ impl AgentSocketState {
                 timestamp_unix_nanos: now,
             });
         }
+    }
+
+    /// When the agent's live unlock of `project_id` expires, in Unix nanoseconds.
+    async fn unlock_expiry(&self, project_id: &str, now: i128) -> Option<i128> {
+        self.unlock_cache
+            .lock()
+            .await
+            .lookup(project_id, now)
+            .map(UnlockEntry::expires_at_unix_nanos)
     }
 
     /// Why and when `project_id` was last locked, if the agent locked it since starting.
@@ -1855,12 +1859,7 @@ async fn handle_unlock(
 
     // Execution reuses an existing authorization without re-prompting or extending
     // its lifetime. An explicit unlock still authenticates through the key store.
-    let cached_expiry = state
-        .unlock_cache
-        .lock()
-        .await
-        .lookup(&payload.project_id, now)
-        .map(UnlockEntry::expires_at_unix_nanos);
+    let cached_expiry = state.unlock_expiry(&payload.project_id, now).await;
     if payload.reuse_cached
         && !payload.verify_user
         && payload.passphrase.is_none()

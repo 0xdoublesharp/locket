@@ -382,7 +382,7 @@ impl UnlockedUntil {
     fn note(&mut self, unlocked_until_unix: Option<i64>) {
         match unlocked_until_unix {
             Some(until) => {
-                self.earliest = Some(self.earliest.map_or(until, |earliest| earliest.min(until)))
+                self.earliest = Some(self.earliest.map_or(until, |earliest| earliest.min(until)));
             }
             None => self.unreported = true,
         }
@@ -859,20 +859,20 @@ fn unlock_direct(
 
 /// What a verification command (`fleet verify`, `import --verify-policy`)
 /// needs from the agent before it runs anything.
-pub(crate) struct VerificationVaults<'a> {
+pub struct VerificationVaults<'a> {
     /// Projects whose policies run; each must be held unlocked in the agent.
-    pub(crate) project_ids: Vec<String>,
+    pub project_ids: Vec<String>,
     /// The command, for messages: `fleet verify`.
-    pub(crate) action: &'a str,
+    pub action: &'a str,
     /// What to run instead when no offer is made: `locket unlock --all`.
-    pub(crate) unlock_command: String,
+    pub unlock_command: String,
     /// Whether to offer one batch unlock: a human at a terminal, not `--json`.
-    pub(crate) offer: bool,
+    pub offer: bool,
 }
 
 /// Why the agent does not hold some vault: the most recent lock it reported
 /// among `last_locks`, or that the vaults are locked when it knows nothing.
-pub(crate) fn locked_vaults_reason(last_locks: &[&serde_json::Value]) -> String {
+fn locked_vaults_reason(last_locks: &[&serde_json::Value]) -> String {
     let label = crate::commands::agent::local_time_label;
     let latest = last_locks
         .iter()
@@ -883,14 +883,11 @@ pub(crate) fn locked_vaults_reason(last_locks: &[&serde_json::Value]) -> String 
     };
     let source = record.get("source").and_then(serde_json::Value::as_str).unwrap_or("unknown");
     if source == "ttl_expired" {
-        let mut reason = format!("the agent unlock expired at {}", label(locked_at));
-        if let (Some(unlocked_at), Some(ttl)) = (
-            record.get("unlocked_at_unix").and_then(serde_json::Value::as_i64),
-            record.get("ttl_seconds").and_then(serde_json::Value::as_u64),
-        ) {
-            reason.push_str(&format!(" (unlocked at {} with --ttl {ttl})", label(unlocked_at)));
-        }
-        reason
+        format!(
+            "the agent unlock expired at {}{}",
+            label(locked_at),
+            crate::commands::agent::ended_unlock(record)
+        )
     } else {
         format!("the agent locked the vaults at {} ({source})", label(locked_at))
     }
@@ -900,7 +897,7 @@ pub(crate) fn locked_vaults_reason(last_locks: &[&serde_json::Value]) -> String 
 /// hold every vault `vaults` names. A verification run must take its values
 /// from the agent so the agent observes it; a vault the CLI could decrypt
 /// locally does not count. Without an offer it never unlocks anything.
-pub(crate) fn ensure_verification_vaults_unlocked(
+pub fn ensure_verification_vaults_unlocked(
     context: &RuntimeContext,
     output: &mut impl Write,
     vaults: &VerificationVaults<'_>,

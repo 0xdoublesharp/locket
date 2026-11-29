@@ -67,7 +67,7 @@ impl Drop for Fixture {
 fn a_ttl_expiry_writes_a_ttl_expired_lock_row_and_an_agent_log_line() -> TestResult {
     let fixture = Fixture::new()?;
     FixtureAgent::unlock(&fixture.project)?;
-    assert!(fixture.lock_log_lines()?.is_empty());
+    assert_eq!(fixture.lock_log_lines()?, Vec::<serde_json::Value>::new());
 
     assert_eq!(fixture.agent()?.expire_all_unlocks()?, 1);
 
