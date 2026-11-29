@@ -1621,8 +1621,12 @@ fn local_keys_load_silently(
     if !shared_projects(selections).is_empty() {
         projects.insert(profile.project_id.as_str());
     }
-    projects.into_iter().all(|project| {
-        crate::runtime::key_access::load_master_key_silently(context, project).is_some()
+    // One `root:local-v1` read covers every vault; each loaded key is cached
+    // for the local value path, which then reads no keychain item again.
+    locket_platform::with_cached_root_kek(|| {
+        projects.into_iter().all(|project| {
+            crate::runtime::key_access::load_master_key_silently(context, project).is_some()
+        })
     })
 }
 

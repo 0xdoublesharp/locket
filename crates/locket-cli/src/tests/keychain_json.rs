@@ -267,3 +267,49 @@ fn doctor_never_reads_a_legacy_item_for_the_device_key_probe()
     assert_eq!(probe["status"], "skip", "{probe}");
     Ok(())
 }
+
+/// A run that delivers an `@shared` value loads the consuming vault's key
+/// and the Global Vault's key locally, under one `root:local-v1` read.
+#[test]
+fn a_run_with_shared_values_reads_the_root_once() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempdir()?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    let (keychain, context) = Keychain::context(&directory);
+    let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
+    run(&context, &["init", "--name", "app", "--profile", "dev", "--no-device", "--no-passkey"])?;
+    let writer = RuntimeContext {
+        secret_value_reader: Arc::new(StaticSecretValueReader::new(VALUE)),
+        ..context.clone()
+    };
+    run(&writer, &["shared", "init"])?;
+    run(&writer, &["set", "GLOBAL_TOKEN", "--project", "@shared"])?;
+    let script = format!("test \"$GLOBAL_TOKEN\" = {VALUE}");
+    let argv = toml::Value::try_from(vec![test_shell(), "-c", &script])?;
+    let toml_path = directory.path().join("locket.toml");
+    let source = fs::read_to_string(&toml_path)?;
+    fs::write(
+        &toml_path,
+        format!("{source}\n[commands.check]\nargv={argv}\nshared_secrets=['GLOBAL_TOKEN']\n"),
+    )?;
+    let shared_id = {
+        let store = crate::open_store(&context)?;
+        crate::commands::secrets::links::shared_vault_target(&store)?.0.id
+    };
+    let agent = FixtureAgent::start(&context)?;
+    let result = (|| -> Result<(u8, String), Box<dyn std::error::Error>> {
+        FixtureAgent::unlock(&context)?;
+        FixtureAgent::unlock_vault(&context, &shared_id)?;
+        approve_test_policy(&context, "check")?;
+        keychain.reset();
+        run(&fresh(&context), &["run", "check"])
+    })();
+    agent.stop()?;
+    let (code, text) = result?;
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains(VALUE), "{text}");
+    assert_eq!(keychain.root.loads(), 1, "one root read for both vaults: {text}");
+    assert_eq!(keychain.legacy.loads(), 0);
+    Ok(())
+}
