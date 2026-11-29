@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { DEFAULT_UNLOCK_MAX_SECONDS } from '../dashboard/health';
 import { computed, ref } from 'vue';
 import AppIcon from '../components/AppIcon.vue';
 import { formatDuration, formatTime } from '../utils/formatTime';
@@ -78,7 +79,7 @@ const vaultTone = computed(() => {
       return 'error';
   }
 });
-const unlockDuration = computed(() => formatDuration(props.settings.unlockTtlSeconds || 900));
+const unlockDuration = computed(() => formatDuration(props.settings.unlockTtlSeconds || DEFAULT_UNLOCK_MAX_SECONDS));
 const readiness = computed(() => ({
   projectId: props.projectId,
   profileId: props.profileId,
@@ -217,8 +218,8 @@ const readiness = computed(() => ({
           <dd>{{ profileLabel }}</dd>
         </div>
         <div class="dashboard__fact">
-          <dt>Unlock duration</dt>
-          <dd :title="`${settings.unlockTtlSeconds || 900} seconds`">{{ unlockDuration }}</dd>
+          <dt>Maximum unlock duration</dt>
+          <dd :title="`${settings.unlockTtlSeconds || DEFAULT_UNLOCK_MAX_SECONDS} seconds`">{{ unlockDuration }}</dd>
         </div>
       </dl>
     </section>

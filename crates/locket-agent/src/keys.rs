@@ -175,12 +175,11 @@ pub async fn open_verified_store_for_state_with(
     state: &AgentSocketState,
     project_id: &str,
     requested_path: &Path,
-    now_unix_nanos: i128,
+    _now_unix_nanos: i128,
     read_only: bool,
 ) -> Result<(Store, StoreFileIdentity), StoreIdentityError> {
     let cache = state.unlock_cache.lock().await;
-    let pin =
-        cache.lookup(project_id, now_unix_nanos).and_then(|entry| entry.store_identity.as_ref());
+    let pin = cache.lookup(project_id).and_then(|entry| entry.store_identity.as_ref());
     let opened = state.open_store(requested_path, pin, read_only);
     drop(cache);
     opened
@@ -212,13 +211,13 @@ pub fn master_key_array(bytes: &[u8]) -> Result<Zeroizing<KeyBytes>, KeyError> {
 pub async fn cached_master_key(
     state: &AgentSocketState,
     project_id: &str,
-    now_unix_nanos: i128,
+    _now_unix_nanos: i128,
 ) -> Result<Option<Zeroizing<KeyBytes>>, KeyError> {
     state
         .unlock_cache
         .lock()
         .await
-        .lookup(project_id, now_unix_nanos)
+        .lookup(project_id)
         .map(|entry| master_key_array(entry.key_bytes()))
         .transpose()
 }

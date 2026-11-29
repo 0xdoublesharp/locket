@@ -143,6 +143,7 @@ export interface SettingsState {
   agentAutostart?: boolean;
   unlockTtlSeconds: number;
   unlockTtl: string | null;
+  unlockIdle?: string | null;
   sessionSecretNameRetention?: string | null;
   revealTtl?: string | null;
   rotationMaxGraceTtl?: string | null;

@@ -265,7 +265,7 @@ pub fn handle_list_duplicates(
 pub fn shared_fingerprint_key_from_cache(
     store: &Store,
     cache: &UnlockCache,
-    now: i128,
+    _now: i128,
     store_identity: &StoreFileIdentity,
 ) -> Option<(String, String, Zeroizing<KeyBytes>)> {
     let shared = store
@@ -274,7 +274,7 @@ pub fn shared_fingerprint_key_from_cache(
         .into_iter()
         .filter(|project| project.id.starts_with("lk_proj_shared_"))
         .min_by_key(|project| project.name != "@shared")?;
-    let entry = cache.lookup(&shared.id, now)?;
+    let entry = cache.lookup(&shared.id)?;
     if entry.store_identity.as_ref().is_some_and(|pin| pin != store_identity) {
         return None;
     }

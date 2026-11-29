@@ -301,6 +301,7 @@ fn run_internal_agent_serve_listens_and_cleans_up_on_sigterm()
         crate::commands::agent::run_internal_agent_serve(
             &args,
             &args.pid_file.with_file_name("store.db"),
+            &args.pid_file.with_file_name("config.toml"),
             &args.pid_file.with_file_name("agent.log"),
         )
     });

@@ -1,7 +1,7 @@
 ----------------------- MODULE AgentUnlockGrantLifecycle -----------------------
 EXTENDS Integers, FiniteSets, TLC
 
-CONSTANTS Projects, Nonces, Clients, MaxChallenges, Horizon, Freshness, TTLs
+CONSTANTS Projects, Nonces, Clients, MaxChallenges, Horizon, Freshness, TTLs, IdleTimeout, MoveHardDeadlineOnDelivery
 
 Profiles == {"normal", "dangerous"}
 Actions == {"resolve", "prepare"}
@@ -9,15 +9,17 @@ Time == 0..Horizon
 Deadlines == 0..(Horizon + 1)
 SecretCounts == 0..1
 
-VARIABLES now, keys, sessionBlocked, grants, ideSessions,
+VARIABLES now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, grants, ideSessions,
           challenges, minted, replay, redeemed, badAccess, badGrant, badAuth
 
-vars == <<now, keys, sessionBlocked, grants, ideSessions,
+vars == <<now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, grants, ideSessions,
           challenges, minted, replay, redeemed, badAccess, badGrant, badAuth>>
 
 Init ==
     /\ now = 0
-    /\ keys = [p \in Projects |-> 0]
+    /\ hardDeadlines = [p \in Projects |-> 0]
+    /\ originalCaps = hardDeadlines
+    /\ lastDelivery = [p \in Projects |-> 0]
     /\ sessionBlocked = FALSE
     /\ grants = {}
     /\ ideSessions = {}
@@ -30,6 +32,9 @@ Init ==
     /\ badAuth = FALSE
 
 Deadline(ttl) == IF now + ttl <= Horizon THEN now + ttl ELSE Horizon + 1
+Minimum(a, b) == IF a < b THEN a ELSE b
+EffectiveDeadline(hard, delivered) == Minimum(hard, delivered + IdleTimeout)
+keys == [p \in Projects |-> EffectiveDeadline(hardDeadlines[p], lastDelivery[p])]
 KeyLive(p) == keys[p] > now
 
 Symmetry ==
@@ -44,7 +49,9 @@ ToOtherProjects(entries, p) == {e \in entries : e.project # p}
 Unlock(S, ttl) ==
     /\ ~sessionBlocked
     /\ S # {}
-    /\ keys' = [p \in Projects |-> IF p \in S THEN Deadline(ttl) ELSE keys[p]]
+    /\ hardDeadlines' = [p \in Projects |-> IF p \in S THEN Deadline(ttl) ELSE hardDeadlines[p]]
+    /\ originalCaps' = [p \in Projects |-> IF p \in S THEN Deadline(ttl) ELSE originalCaps[p]]
+    /\ lastDelivery' = [p \in Projects |-> IF p \in S THEN now ELSE lastDelivery[p]]
     /\ UNCHANGED <<now, sessionBlocked, grants, ideSessions, challenges,
                    minted, replay, redeemed, badAccess, badGrant, badAuth>>
 
@@ -53,7 +60,9 @@ UnlockBatch(S, ttl) ==
     /\ Unlock(S, ttl)
 
 LockProject(p) ==
-    /\ keys' = [keys EXCEPT ![p] = 0]
+    /\ hardDeadlines' = [hardDeadlines EXCEPT ![p] = 0]
+    /\ originalCaps' = [originalCaps EXCEPT ![p] = 0]
+    /\ lastDelivery' = [lastDelivery EXCEPT ![p] = 0]
     /\ grants' = ToOtherProjects(grants, p)
     /\ ideSessions' = ToOtherProjects(ideSessions, p)
     /\ UNCHANGED <<now, sessionBlocked, challenges, minted, replay,
@@ -61,7 +70,9 @@ LockProject(p) ==
 
 SessionLockOrSleep ==
     /\ sessionBlocked' = TRUE
-    /\ keys' = [p \in Projects |-> 0]
+    /\ hardDeadlines' = [p \in Projects |-> 0]
+    /\ originalCaps' = hardDeadlines'
+    /\ lastDelivery' = [p \in Projects |-> 0]
     /\ grants' = {}
     /\ ideSessions' = {}
     /\ UNCHANGED <<now, challenges, minted, replay, redeemed,
@@ -70,13 +81,16 @@ SessionLockOrSleep ==
 Resume ==
     /\ sessionBlocked
     /\ sessionBlocked' = FALSE
-    /\ UNCHANGED <<now, keys, grants, ideSessions, challenges, minted,
+    /\ UNCHANGED <<now, hardDeadlines, originalCaps, lastDelivery, grants, ideSessions, challenges, minted,
                    replay, redeemed, badAccess, badGrant, badAuth>>
 
 Tick ==
     /\ now < Horizon
     /\ now' = now + 1
-    /\ keys' = [p \in Projects |-> IF keys[p] > now' THEN keys[p] ELSE 0]
+    /\ LET live == {p \in Projects : keys[p] > now'} IN
+       /\ hardDeadlines' = [p \in Projects |-> IF p \in live THEN hardDeadlines[p] ELSE 0]
+       /\ originalCaps' = [p \in Projects |-> IF p \in live THEN originalCaps[p] ELSE 0]
+       /\ lastDelivery' = [p \in Projects |-> IF p \in live THEN lastDelivery[p] ELSE 0]
     /\ grants' = {g \in grants : keys'[g.project] # 0}
     /\ ideSessions' = {s \in ideSessions : keys'[s.project] # 0}
     /\ UNCHANGED <<sessionBlocked, challenges, minted, replay, redeemed,
@@ -88,7 +102,7 @@ IssueGrant(p, profile, action, ttl, confirmed) ==
     /\ profile # "dangerous" \/ confirmed
     /\ grants' = {[project |-> p, profile |-> profile, action |-> action,
                     deadline |-> Deadline(ttl), confirmed |-> (profile = "dangerous" /\ confirmed)]}
-    /\ UNCHANGED <<now, keys, sessionBlocked, ideSessions, challenges,
+    /\ UNCHANGED <<now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, ideSessions, challenges,
                    minted, replay, redeemed, badAccess, badGrant, badAuth>>
 
 \* Resolve may use an existing PrepareExec grant within its execution context.
@@ -103,7 +117,12 @@ GrantAllows(g, p, profile, request, bindingMatches) ==
     /\ g.action \in AllowedGrantActions(request)
     /\ bindingMatches
 
-UseGrant(p, profile, request, bindingMatches) ==
+Delivered(p, profile, request, bindingMatches, count) ==
+    /\ count > 0
+    /\ request = "resolve"
+    /\ \E g \in grants : GrantAllows(g, p, profile, request, bindingMatches)
+
+UseGrant(p, profile, request, bindingMatches, count) ==
     /\ badGrant' = badGrant \/
          (\E g \in grants :
             /\ GrantAllows(g, p, profile, request, bindingMatches)
@@ -112,12 +131,17 @@ UseGrant(p, profile, request, bindingMatches) ==
                  /\ bindingMatches /\ (profile = "normal" \/ g.confirmed)))
     /\ badAccess' = badAccess \/
          (~KeyLive(p) /\ (\E g \in grants : GrantAllows(g, p, profile, request, bindingMatches)))
-    /\ UNCHANGED <<now, keys, sessionBlocked, grants, ideSessions, challenges,
+    /\ LET delivered == Delivered(p, profile, request, bindingMatches, count) IN
+       /\ lastDelivery' = IF delivered THEN [lastDelivery EXCEPT ![p] = now] ELSE lastDelivery
+       /\ hardDeadlines' = IF delivered /\ MoveHardDeadlineOnDelivery
+                            THEN [hardDeadlines EXCEPT ![p] = @ + 1]
+                            ELSE hardDeadlines
+    /\ UNCHANGED <<now, originalCaps, sessionBlocked, grants, ideSessions, challenges,
                    minted, replay, redeemed, badAuth>>
 
 RevokeGrant ==
     /\ grants' = {}
-    /\ UNCHANGED <<now, keys, sessionBlocked, ideSessions, challenges, minted,
+    /\ UNCHANGED <<now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, ideSessions, challenges, minted,
                    replay, redeemed, badAccess, badGrant, badAuth>>
 
 RegisterIdeSession(p, profile, count, ttl) ==
@@ -125,7 +149,7 @@ RegisterIdeSession(p, profile, count, ttl) ==
     /\ ~sessionBlocked
     /\ ideSessions' = {[project |-> p, profile |-> profile, secretCount |-> count,
                          deadline |-> Deadline(ttl)]}
-    /\ UNCHANGED <<now, keys, sessionBlocked, grants, challenges,
+    /\ UNCHANGED <<now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, grants, challenges,
                    minted, replay, redeemed, badAccess, badGrant, badAuth>>
 
 IdeAllows(s, p, profile) ==
@@ -138,7 +162,7 @@ IdeAllows(s, p, profile) ==
 UseIdeSession(p, profile) ==
     /\ badAccess' = badAccess \/
          (~KeyLive(p) /\ (\E s \in ideSessions : IdeAllows(s, p, profile)))
-    /\ UNCHANGED <<now, keys, sessionBlocked, grants, ideSessions, challenges,
+    /\ UNCHANGED <<now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, grants, ideSessions, challenges,
                    minted, replay, redeemed, badGrant, badAuth>>
 
 Fresh(issuedAt) == now - issuedAt <= Freshness
@@ -152,7 +176,7 @@ IssueChallenge(nonce, client) ==
             /\ minted' = minted \cup {nonce}
        ELSE /\ challenges' = retained
             /\ minted' = minted
-    /\ UNCHANGED <<now, keys, sessionBlocked, grants, ideSessions, replay,
+    /\ UNCHANGED <<now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, grants, ideSessions, replay,
                    redeemed, badAccess, badGrant, badAuth>>
 
 \* A matched challenge ID is consumed even if later validation fails.
@@ -169,7 +193,7 @@ AuthWithChallenge(p, client, nonce, signatureOK) ==
                 (accepted /\ (redeemed[nonce] # 0 \/
                    ~(\E c \in offered : c.client = client /\
                                  c.issuedAt <= now /\ now <= c.issuedAt + Freshness)))
-    /\ UNCHANGED <<now, keys, sessionBlocked, grants, ideSessions,
+    /\ UNCHANGED <<now, hardDeadlines, originalCaps, lastDelivery, sessionBlocked, grants, ideSessions,
                    minted, badAccess, badGrant>>
 
 Next ==
@@ -184,8 +208,8 @@ Next ==
                         IssueGrant(p, profile, action, ttl, confirmed)
                    \/ \E count \in SecretCounts : RegisterIdeSession(p, profile, count, ttl)
          \/ \E profile \in Profiles :
-              \/ \E action \in Actions, bindingMatches \in BOOLEAN :
-                   UseGrant(p, profile, action, bindingMatches)
+              \/ \E action \in Actions, bindingMatches \in BOOLEAN, count \in SecretCounts :
+                   UseGrant(p, profile, action, bindingMatches, count)
               \/ UseIdeSession(p, profile)
          \/ \E client \in Clients, nonce \in Nonces, signatureOK \in BOOLEAN :
               AuthWithChallenge(p, client, nonce, signatureOK)
@@ -195,7 +219,9 @@ Spec == Init /\ [][Next]_vars
 
 TypeInvariant ==
     /\ now \in Time
-    /\ keys \in [Projects -> Deadlines]
+    /\ hardDeadlines \in [Projects -> Deadlines]
+    /\ originalCaps \in [Projects -> Deadlines]
+    /\ lastDelivery \in [Projects -> Time]
     /\ sessionBlocked \in BOOLEAN
     /\ grants \subseteq [project : Projects, profile : Profiles, action : Actions,
                           deadline : Deadlines, confirmed : BOOLEAN]
@@ -219,6 +245,26 @@ LockedProjectFailClosed ==
          /\ keys[p] = 0 =>
               /\ \A g \in grants : g.project # p
               /\ \A s \in ideSessions : s.project # p
+
+HardDeadlineImmutable ==
+    /\ hardDeadlines = originalCaps
+    /\ \A p \in Projects : hardDeadlines[p] = 0 \/ now < originalCaps[p]
+
+GrantsRequireUnlock ==
+    /\ \A g \in grants : KeyLive(g.project)
+    /\ \A s \in ideSessions : KeyLive(s.project)
+
+CanDeliver(p) ==
+    \E profile \in Profiles :
+        Delivered(p, profile, "resolve", TRUE, 1)
+
+RenewalStep ==
+    \A p \in Projects :
+        (lastDelivery'[p] > lastDelivery[p]) =>
+            \/ \E S \in SUBSET Projects, ttl \in TTLs : p \in S /\ Unlock(S, ttl)
+            \/ CanDeliver(p)
+
+NoRenewalWithoutDelivery == [][RenewalStep]_vars
 
 GrantScopeAndDangerousGating ==
     /\ ~badGrant

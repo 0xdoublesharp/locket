@@ -167,7 +167,7 @@ pub async fn handle_register_client(
     };
     let cache = state.unlock_cache.lock().await;
     if cache
-        .lookup(&payload.project_id, now_unix_nanos)
+        .lookup(&payload.project_id)
         .is_none_or(|entry| entry.key_bytes() != master_key.as_slice())
     {
         return unlock_required(request, "unlock required to register automation client");

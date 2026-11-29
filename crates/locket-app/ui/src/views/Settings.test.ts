@@ -32,7 +32,7 @@ it('emits a partial wire patch when a vault duration preset is selected', () => 
     const preset = findNode(view.root, (node) => node.tag === 'button' && node.text === '4h');
     expect(preset).toBeDefined();
     (preset?.props.onClick as (() => void) | undefined)?.();
-    expect(update).toHaveBeenCalledWith({ agent_unlock_ttl: '4h' });
+    expect(update).toHaveBeenCalledWith({ agent_unlock_max: '4h' });
   } finally {
     view.unmount();
   }
@@ -160,15 +160,15 @@ it('validates custom durations and persists the desktop login toggle with pendin
     expect(button(root, '15m').props.disabled).toBe(true);
     setProps({ loading: false });
     await settle();
-    const duration = control(root, 'Custom duration');
-    await input(duration, '9h');
+    const duration = control(root, 'Maximum unlock duration');
+    await input(duration, '25h');
     await submit(root);
-    expect(nodeText(root)).toContain('Enter a duration between 1s and 8h');
+    expect(nodeText(root)).toContain('Enter a duration between 1s and 24h');
     expect(duration.props['aria-invalid']).toBe('true');
     expect(onUpdate).not.toHaveBeenCalled();
     await input(duration, ' 45m ');
     await submit(root);
-    expect(onUpdate).toHaveBeenLastCalledWith({ agent_unlock_ttl: '45m' });
+    expect(onUpdate).toHaveBeenLastCalledWith({ agent_unlock_max: '45m' });
     setProps({
       state: { ...state, unlockTtl: '1h', dangerousProfileFlag: true },
       saveMessage: 'Saved.',

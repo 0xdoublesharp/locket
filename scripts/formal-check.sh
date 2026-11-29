@@ -10,6 +10,9 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 scratch=/Volumes/Scratch
 if mount | awk -v path="$scratch" '$2 == "on" && $3 == path { found = 1 } END { exit !found }'; then
     check_tmp="$scratch/locket/tmp"
+    if [[ ${TMPDIR:-} == "$check_tmp/"* ]]; then
+        check_tmp="$TMPDIR"
+    fi
 elif [[ ${CI:-} == true ]] || [[ $(uname -s) == Linux && -n ${RUNNER_TEMP:-${TMPDIR:-}} ]]; then
     check_tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/locket-check"
 else
@@ -112,6 +115,7 @@ check_violation() {
 }
 
 check_model AgentUnlockGrantLifecycle
+check_violation AgentUnlockGrantLifecycle AgentUnlockGrantLifecycleMovingHardDeadline HardDeadlineImmutable
 check_model AgentAuthzProtocol
 check_model AutomationClientAuth
 check_model SecretLifecycleAuditChain
@@ -144,4 +148,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all sixteen TLC model configurations, four negative canaries, and all sixteen Lean modules.\n'
+printf 'Formal checks passed for all sixteen TLC model configurations, five negative canaries, and all sixteen Lean modules.\n'

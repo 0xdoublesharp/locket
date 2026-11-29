@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(unix, target_os = "windows"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use locket_crypto::KeyBytes;
 use locket_platform::{
@@ -21,8 +22,7 @@ use locket_platform::{
     PassphraseFallbackMasterKeyStore, PlatformError,
 };
 use locket_store::{Store, StoreError};
-#[cfg(unix)]
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
@@ -32,7 +32,6 @@ use crate::DEFAULT_MAX_MESSAGE_SIZE;
 use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
 use crate::error::ProtocolError;
 use crate::framing::decode_request_frame;
-#[cfg(unix)]
 use crate::framing::encode_frame;
 use crate::keys::{
     KeyError, StoreFileIdentity, StoreIdentityError, cached_master_key, master_key_array,
@@ -378,6 +377,7 @@ pub struct AgentSocketState {
     pub(crate) enforce_daemon_user_verification: bool,
     user_verifier: Arc<dyn LocalUserVerifier + Send + Sync>,
     user_config_path: Option<PathBuf>,
+    unlock_config_path: Option<PathBuf>,
     /// Per-project unlock-key cache populated by `Unlock` and cleared
     /// by `Lock`. Status responses derive `lock_state` and
     /// `unlock_ttl_seconds` from the live entries here.
@@ -415,6 +415,7 @@ pub struct AgentSocketState {
     pub passphrase_store: Arc<PassphraseFallbackMasterKeyStore>,
     /// Server-side fan-out hub for `SubscribeStatus` streams.
     pub status_hub: StatusHub,
+    renewal_status_pending: Arc<std::sync::atomic::AtomicBool>,
     /// In-band shutdown notification used by daemon transports.
     pub shutdown: Arc<Notify>,
     /// Serializes native session transitions with key/grant creation. Each
@@ -513,6 +514,7 @@ impl AgentSocketState {
             enforce_daemon_user_verification: false,
             user_verifier: Arc::new(locket_platform::UnavailableLocalUserVerifier),
             user_config_path: None,
+            unlock_config_path: None,
             unlock_cache: Arc::new(Mutex::new(crate::unlock_cache::UnlockCache::default())),
             grants: Arc::new(Mutex::new(crate::grant::GrantTable::default())),
             run_audits: Arc::new(Mutex::new(crate::mutations::RunAuditReservations::default())),
@@ -525,6 +527,7 @@ impl AgentSocketState {
             master_key_store,
             passphrase_store,
             status_hub,
+            renewal_status_pending: Arc::default(),
             shutdown: Arc::new(Notify::new()),
             session_gate: Arc::new(Mutex::new(BTreeSet::new())),
             team_sync_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -562,6 +565,7 @@ impl AgentSocketState {
             enforce_daemon_user_verification: false,
             user_verifier: Arc::new(locket_platform::UnavailableLocalUserVerifier),
             user_config_path: None,
+            unlock_config_path: None,
             unlock_cache: cache,
             grants: Arc::new(Mutex::new(crate::grant::GrantTable::default())),
             run_audits: Arc::new(Mutex::new(crate::mutations::RunAuditReservations::default())),
@@ -574,6 +578,7 @@ impl AgentSocketState {
             master_key_store: memory_master_key_store(),
             passphrase_store: scratch_passphrase_store(),
             status_hub,
+            renewal_status_pending: Arc::default(),
             shutdown: Arc::new(Notify::new()),
             session_gate: Arc::new(Mutex::new(BTreeSet::new())),
             team_sync_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -634,6 +639,13 @@ impl AgentSocketState {
     #[must_use]
     pub fn with_user_config_path(mut self, path: PathBuf) -> Self {
         self.user_config_path = Some(path);
+        self
+    }
+
+    /// Supplies the daemon's trusted config file for unlock limits.
+    #[must_use]
+    pub fn with_unlock_config_path(mut self, path: PathBuf) -> Self {
+        self.unlock_config_path = Some(path);
         self
     }
 
@@ -769,11 +781,19 @@ impl AgentSocketState {
 
     /// Builds the metadata-only `Status` payload from the current
     /// unlock-cache state. The reported `unlock_ttl_seconds` is the
-    /// longest remaining TTL across live entries; the agent reports
-    /// `Locked` whenever no live entry remains.
+    /// time until the first vault locks. The agent reports `Locked` when
+    /// no live entry remains.
     pub async fn status_snapshot(&self, now_unix_nanos: i128) -> StatusPayload {
         let _ = self.expire_unlocks(now_unix_nanos).await;
-        let summary = collect_live_summary(&self.unlock_cache, now_unix_nanos).await;
+        let summary = {
+            let cache = self.unlock_cache.lock().await;
+            let now = tokio::time::Instant::now();
+            cache
+                .entries_for_status()
+                .filter(|entry| !entry.is_expired(now))
+                .min_by_key(|entry| entry.deadline())
+                .map(|entry| LiveUnlockStatus::new(entry, now))
+        };
         let grant_count = {
             let grants = self.grants.lock().await;
             grants.live_count(None, now_unix_nanos)
@@ -782,7 +802,7 @@ impl AgentSocketState {
             let sessions = self.runtime_sessions.lock().await;
             sessions.iter().filter(|session| session.ended_at.is_none()).count()
         };
-        let last_lock = if summary.any_live {
+        let last_lock = if summary.is_some() {
             None
         } else {
             self.last_locks
@@ -794,15 +814,17 @@ impl AgentSocketState {
         };
         let metrics = self.status_metrics.lock().await;
         StatusPayload {
-            lock_state: if summary.any_live { LockState::Unlocked } else { LockState::Locked },
+            lock_state: if summary.is_some() { LockState::Unlocked } else { LockState::Locked },
             project_id: None,
             profile_name: None,
             live_grant_count: u32::try_from(grant_count).unwrap_or(u32::MAX),
             agent_version: self.agent_version.clone(),
             session_monitoring: self.session_monitoring.lock().await.clone(),
             core_dump_hardening: Some(locket_platform::core_dump_hardening_state().to_string()),
-            unlock_ttl_seconds: summary.max_remaining_seconds,
-            unlocked_until_unix: summary.earliest_expiry.map(unix_seconds),
+            unlock_ttl_seconds: summary.as_ref().map(|entry| entry.remaining_seconds),
+            unlock_idle_seconds: summary.as_ref().and_then(|entry| entry.idle_seconds),
+            unlock_max_seconds: summary.as_ref().map(|entry| entry.max_seconds),
+            unlocked_until_unix: summary.map(|entry| unix_seconds(entry.expires_at)),
             last_lock,
             running_session_count: u32::try_from(running_session_count).unwrap_or(u32::MAX),
             scan_warning_count: metrics.scan_warning_count,
@@ -823,15 +845,19 @@ impl AgentSocketState {
     pub async fn status_snapshot_for_project(&self, project_id: &str, now: i128) -> StatusPayload {
         let mut snapshot = self.status_snapshot(now).await;
         snapshot.project_id = Some(project_id.to_owned());
-        let expires_at = self.unlock_expiry(project_id, now).await;
-        let remaining = expires_at
-            .map(|expires_at| u64::try_from((expires_at - now) / 1_000_000_000).unwrap_or(0));
+        let unlock = {
+            let cache = self.unlock_cache.lock().await;
+            cache
+                .lookup(project_id)
+                .map(|entry| LiveUnlockStatus::new(entry, tokio::time::Instant::now()))
+        };
         snapshot.lock_state =
-            if remaining.is_some() { LockState::Unlocked } else { LockState::Locked };
-        snapshot.unlock_ttl_seconds = remaining;
-        snapshot.unlocked_until_unix = expires_at.map(unix_seconds);
-        snapshot.last_lock =
-            if expires_at.is_some() { None } else { self.last_lock(project_id).await };
+            if unlock.is_some() { LockState::Unlocked } else { LockState::Locked };
+        snapshot.unlock_ttl_seconds = unlock.as_ref().map(|entry| entry.remaining_seconds);
+        snapshot.unlock_idle_seconds = unlock.as_ref().and_then(|entry| entry.idle_seconds);
+        snapshot.unlock_max_seconds = unlock.as_ref().map(|entry| entry.max_seconds);
+        snapshot.unlocked_until_unix = unlock.as_ref().map(|entry| unix_seconds(entry.expires_at));
+        snapshot.last_lock = if unlock.is_some() { None } else { self.last_lock(project_id).await };
         snapshot.live_grant_count =
             u32::try_from(self.grants.lock().await.live_count(Some(project_id), now))
                 .unwrap_or(u32::MAX);
@@ -945,8 +971,7 @@ impl AgentSocketState {
         Ok(outcome)
     }
 
-    /// Records why each evicted project was locked. A TTL expiry is dated at
-    /// the unlock's own expiry, not at the sweep that noticed it.
+    /// Dates expiry records at the vault's own deadline.
     async fn record_last_locks(
         &self,
         source: SessionLockSource,
@@ -958,11 +983,13 @@ impl AgentSocketState {
         }
         let mut last_locks = self.last_locks.lock().await;
         for (project_id, entry) in entries {
-            let locked_at = if source == SessionLockSource::TtlExpired {
-                entry.expires_at_unix_nanos()
-            } else {
-                now
-            };
+            let locked_at =
+                if matches!(source, SessionLockSource::IdleExpired | SessionLockSource::TtlExpired)
+                {
+                    entry.expires_at_unix_nanos()
+                } else {
+                    now
+                };
             last_locks.insert(
                 project_id.clone(),
                 LastLockStatus {
@@ -993,12 +1020,8 @@ impl AgentSocketState {
     }
 
     /// When the agent's live unlock of `project_id` expires, in Unix nanoseconds.
-    async fn unlock_expiry(&self, project_id: &str, now: i128) -> Option<i128> {
-        self.unlock_cache
-            .lock()
-            .await
-            .lookup(project_id, now)
-            .map(UnlockEntry::expires_at_unix_nanos)
+    async fn unlock_expiry(&self, project_id: &str) -> Option<i128> {
+        self.unlock_cache.lock().await.lookup(project_id).map(UnlockEntry::expires_at_unix_nanos)
     }
 
     /// Why and when `project_id` was last locked, if the agent locked it since starting.
@@ -1046,7 +1069,7 @@ impl AgentSocketState {
         outcome
     }
 
-    // Production reads wall time; unit tests inject a per-agent clock jump.
+    // Wall time is used for lock observations and audit metadata only.
     #[allow(clippy::unused_self)]
     fn expiry_now(&self) -> i128 {
         let now = current_unix_nanos();
@@ -1064,28 +1087,73 @@ impl AgentSocketState {
         #[cfg(test)]
         self.expiry_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut cache = self.unlock_cache.lock().await;
-        let entries = cache.drain_expired(now);
-        let count = entries.len();
-        if count == 0 {
-            return Ok(0);
-        }
-        let material = lock_audit_material(&entries);
-        let mut revoked = 0;
+        self.expire_cached_unlocks(&mut cache, now).await
+    }
+
+    // Keep eviction, revocation and expiry audit ordered with new unlocks.
+    async fn expire_cached_unlocks(
+        &self,
+        cache: &mut crate::unlock_cache::UnlockCache,
+        now: i128,
+    ) -> Result<usize, StoreError> {
+        let (idle, hard): (Vec<_>, Vec<_>) = cache
+            .drain_expired(tokio::time::Instant::now())
+            .into_iter()
+            .partition(|(_, entry)| entry.expiry_source() == SessionLockSource::IdleExpired);
+        let count = idle.len() + hard.len();
+        let mut result = Ok(count);
+        for (source, entries) in
+            [(SessionLockSource::IdleExpired, idle), (SessionLockSource::TtlExpired, hard)]
         {
+            if entries.is_empty() {
+                continue;
+            }
+            let material = lock_audit_material(&entries);
             let mut grants = self.grants.lock().await;
-            for (project, _) in &entries {
-                revoked += grants.revoke_for_project(project);
+            let mut sessions = self.ide_env_sessions.lock().await;
+            let live_grants_revoked = entries
+                .iter()
+                .map(|(project, _)| {
+                    sessions.revoke_project(project);
+                    grants.revoke_for_project(project)
+                })
+                .sum();
+            drop(grants);
+            drop(sessions);
+            let outcome =
+                SessionLockOutcome { cached_keys_cleared: entries.len(), live_grants_revoked };
+            self.record_last_locks(source, now, &entries).await;
+            drop(entries);
+            self.notify_lock_observer(source, outcome, now);
+            for material in material {
+                if let Err(error) =
+                    append_lock_audits(source, material.expiry, outcome, &[material])
+                {
+                    result = Err(error);
+                }
             }
         }
-        self.record_last_locks(SessionLockSource::TtlExpired, now, &entries).await;
-        drop(entries);
-        let outcome =
-            SessionLockOutcome { cached_keys_cleared: count, live_grants_revoked: revoked };
-        self.notify_lock_observer(SessionLockSource::TtlExpired, outcome, now);
-        append_lock_audits(SessionLockSource::TtlExpired, now, outcome, &material)?;
-        // A new unlock must follow both revocation and its audit event.
-        drop(cache);
-        Ok(count)
+        result
+    }
+
+    // Called after an in-process handoff or successful transport write.
+    fn renew_after_delivery(
+        &self,
+        cache: &mut crate::unlock_cache::UnlockCache,
+        delivery: &SecretDelivery,
+        delivered_at: tokio::time::Instant,
+    ) {
+        if !cache.renew_after_delivery(delivery.projects(), delivered_at) {
+            return;
+        }
+        if !self.renewal_status_pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let state = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                state.renewal_status_pending.store(false, std::sync::atomic::Ordering::Release);
+                state.publish_status_snapshot(current_unix_nanos()).await;
+            });
+        }
     }
 
     /// Runs daemon-owned key expiry independently of status subscribers.
@@ -1095,16 +1163,10 @@ impl AgentSocketState {
         tokio::spawn(async move {
             let changed = state.unlock_cache.lock().await.change_notification();
             loop {
-                let deadline = state.unlock_cache.lock().await.next_expiry_unix_nanos();
+                let deadline = state.unlock_cache.lock().await.next_expiry();
                 let wait_for_expiry = async {
                     if let Some(deadline) = deadline {
-                        let remaining = deadline.saturating_sub(state.expiry_now()).max(0);
-                        let nanos = u64::try_from(remaining).unwrap_or(u64::MAX);
-                        // Expiry timestamps also follow wall time. Recheck while
-                        // keys exist so clock jumps cannot delay physical erasure.
-                        let delay = std::time::Duration::from_nanos(nanos)
-                            .min(std::time::Duration::from_millis(100));
-                        tokio::time::sleep(delay).await;
+                        tokio::time::sleep_until(deadline).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
@@ -1125,12 +1187,57 @@ impl AgentSocketState {
     }
 }
 
+/// The authorizing vault sessions for a response built by a delivery RPC.
+pub struct SecretDelivery {
+    projects: Vec<(String, u64)>,
+}
+
+impl SecretDelivery {
+    /// Captures only the vaults that authorized the returned plaintext.
+    pub fn authorize(
+        request: &RequestEnvelope,
+        cache: &crate::unlock_cache::UnlockCache,
+        project: &str,
+        shared: Option<&str>,
+    ) -> Option<Self> {
+        if !matches!(
+            request.method(),
+            Ok(AgentMethod::ResolveReference | AgentMethod::Reveal | AgentMethod::Copy)
+        ) {
+            return None;
+        }
+        let projects = std::iter::once(project)
+            .chain(shared.filter(|shared| *shared != project))
+            .map(|id| cache.lookup(id).map(|entry| (id.to_owned(), entry.unlock_generation())))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { projects })
+    }
+
+    fn projects(&self) -> impl Iterator<Item = &str> + Clone {
+        self.projects.iter().map(|(id, _)| id.as_str())
+    }
+
+    fn deadline(&self, cache: &crate::unlock_cache::UnlockCache) -> Option<tokio::time::Instant> {
+        let mut deadline = None;
+        for (project, generation) in &self.projects {
+            let entry =
+                cache.lookup(project).filter(|entry| entry.unlock_generation() == *generation)?;
+            let expiry = entry.deadline();
+            deadline = Some(
+                deadline.map_or(expiry, |earliest: tokio::time::Instant| earliest.min(expiry)),
+            );
+        }
+        deadline
+    }
+}
+
 struct LockAuditMaterial {
     project_id: String,
     profile_id: Option<String>,
     store_path: PathBuf,
     store_identity: Option<StoreFileIdentity>,
     master_key: zeroize::Zeroizing<Vec<u8>>,
+    expiry: i128,
 }
 
 fn lock_audit_material(
@@ -1146,6 +1253,7 @@ fn lock_audit_material(
                 store_path: context.store_path.clone(),
                 store_identity: entry.store_identity.clone(),
                 master_key: zeroize::Zeroizing::new(entry.key_bytes().to_vec()),
+                expiry: entry.expires_at_unix_nanos(),
             })
         })
         .collect()
@@ -1190,33 +1298,23 @@ struct StatusMetrics {
     pinned_reference_warning_count: u32,
 }
 
-/// Snapshot of live unlock-cache state used to fill a `StatusPayload`.
-struct LiveCacheSummary {
-    any_live: bool,
-    max_remaining_seconds: Option<u64>,
-    /// Earliest live expiry, in Unix nanoseconds.
-    earliest_expiry: Option<i128>,
+struct LiveUnlockStatus {
+    remaining_seconds: u64,
+    idle_seconds: Option<u64>,
+    max_seconds: u64,
+    expires_at: i128,
 }
 
-async fn collect_live_summary(
-    unlock_cache: &Arc<Mutex<crate::unlock_cache::UnlockCache>>,
-    now_unix_nanos: i128,
-) -> LiveCacheSummary {
-    let live_expiries: Vec<i128> = {
-        let cache = unlock_cache.lock().await;
-        cache
-            .entries_for_status()
-            .filter(|entry| !entry.is_expired(now_unix_nanos))
-            .map(crate::unlock_cache::UnlockEntry::expires_at_unix_nanos)
-            .collect()
-    };
-    let any_live = !live_expiries.is_empty();
-    let earliest_expiry = live_expiries.iter().copied().min();
-    let max_remaining_seconds = live_expiries
-        .into_iter()
-        .map(|expires_at| u64::try_from((expires_at - now_unix_nanos) / 1_000_000_000).unwrap_or(0))
-        .max();
-    LiveCacheSummary { any_live, max_remaining_seconds, earliest_expiry }
+impl LiveUnlockStatus {
+    fn new(entry: &UnlockEntry, now: tokio::time::Instant) -> Self {
+        let remaining = entry.deadline().saturating_duration_since(now);
+        Self {
+            remaining_seconds: remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
+            idle_seconds: entry.idle_timeout().map(|duration| duration.as_secs()),
+            max_seconds: entry.ttl().as_secs(),
+            expires_at: entry.expires_at_unix_nanos(),
+        }
+    }
 }
 
 /// Handles a single accepted connection.
@@ -1251,8 +1349,7 @@ pub async fn handle_connection(
                 if matches!(envelope.method(), Ok(AgentMethod::SubscribeStatus)) {
                     return stream_status(stream, state, envelope.id.clone(), buffer).await;
                 }
-                let response = dispatch_with_peer(&envelope, &state, Some(peer)).await;
-                if !write_response(&mut stream, &response).await {
+                if dispatch_and_write(&envelope, &state, peer, &mut stream).await.is_err() {
                     return ConnectionOutcome::Errored;
                 }
             }
@@ -1418,7 +1515,10 @@ struct UnlockPayload {
     reuse_cached: bool,
     #[serde(default)]
     verify_user: bool,
-    ttl_seconds: u64,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default, alias = "idle_timeout_seconds")]
+    idle_seconds: Option<u64>,
     /// Hint from the client for forward-compatibility. The agent
     /// derives the actual cached method from the path it took during
     /// unwrap; this field is currently ignored.
@@ -1508,12 +1608,67 @@ pub async fn dispatch(envelope: &RequestEnvelope, state: &AgentSocketState) -> R
     dispatch_with_peer(envelope, state, None).await
 }
 
-/// Dispatches a request with the local transport's kernel-observed identity.
-#[allow(clippy::too_many_lines)]
+/// Dispatches a request for an in-process caller with a kernel-observed identity.
 pub async fn dispatch_with_peer(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     peer: Option<PeerIdentity>,
+) -> ResponseEnvelope {
+    let mut delivery = None;
+    let response = dispatch_prepared(envelope, state, peer, &mut delivery).await;
+    if let Some(delivery) = delivery {
+        let mut cache = state.unlock_cache.lock().await;
+        let deadline = delivery.deadline(&cache);
+        let delivered_at = tokio::time::Instant::now();
+        if deadline.is_none_or(|deadline| deadline <= delivered_at) {
+            return unlock_required_for_delivery(envelope);
+        }
+        state.renew_after_delivery(&mut cache, &delivery, delivered_at);
+        drop(cache);
+    }
+    response
+}
+
+pub async fn dispatch_and_write(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    peer: PeerIdentity,
+    stream: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    let mut delivery = None;
+    let response = dispatch_prepared(envelope, state, Some(peer), &mut delivery).await;
+    let Some(delivery) = delivery else { return write_rpc_response(stream, &response).await };
+    // Serialize before taking the cache lock. A stalled peer gets a short
+    // window to accept the frame so it cannot hold up a concurrent lock.
+    let frame = response_frame(&response)?;
+    let mut cache = state.unlock_cache.lock().await;
+    let Some(deadline) = delivery.deadline(&cache) else {
+        drop(cache);
+        return write_rpc_response(stream, &unlock_required_for_delivery(envelope)).await;
+    };
+    let now = tokio::time::Instant::now();
+    let deadline =
+        cache.next_expiry().unwrap_or(deadline).min(deadline).min(now + Duration::from_millis(100));
+    if deadline <= now {
+        drop(cache);
+        return write_rpc_response(stream, &unlock_required_for_delivery(envelope)).await;
+    }
+    tokio::time::timeout_at(deadline, write_frame(stream, &frame)).await??;
+    state.renew_after_delivery(&mut cache, &delivery, tokio::time::Instant::now());
+    drop(cache);
+    Ok(())
+}
+
+fn unlock_required_for_delivery(envelope: &RequestEnvelope) -> ResponseEnvelope {
+    error_response(envelope, "UnlockRequired", "unlock expired before secret delivery")
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dispatch_prepared(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    peer: Option<PeerIdentity>,
+    delivery: &mut Option<SecretDelivery>,
 ) -> ResponseEnvelope {
     // A write bound to a client version runs only on that agent version, so a
     // version check the CLI made cannot be outlived by an agent restart.
@@ -1648,10 +1803,10 @@ pub async fn dispatch_with_peer(
         Ok(AgentMethod::RevokeGrant) => handle_revoke_grant(envelope, state).await,
         Ok(AgentMethod::ExpireGrant) => handle_expire_grant(envelope, state).await,
         Ok(AgentMethod::Reveal) => {
-            crate::reveal::handle_reveal(envelope, state, current_unix_nanos()).await
+            crate::reveal::prepare_reveal(envelope, state, current_unix_nanos(), delivery).await
         }
         Ok(AgentMethod::Copy) => {
-            crate::reveal::handle_copy(envelope, state, current_unix_nanos()).await
+            crate::reveal::prepare_copy(envelope, state, current_unix_nanos(), delivery).await
         }
         Ok(AgentMethod::ScanKnownValues) => {
             crate::scan::handle_scan(envelope, state, current_unix_nanos()).await
@@ -1672,7 +1827,7 @@ pub async fn dispatch_with_peer(
             crate::backup::handle_recovery_rotate(envelope, state).await
         }
         Ok(AgentMethod::ResolveReference) => {
-            crate::resolve::handle_resolve(envelope, state, current_unix_nanos()).await
+            crate::resolve::prepare_resolve(envelope, state, current_unix_nanos(), delivery).await
         }
         Ok(AgentMethod::PrepareExec) => {
             prepare_exec_dispatch(envelope, state, peer, envelope.payload.get("auth").is_some())
@@ -1810,7 +1965,7 @@ async fn ide_env_session_dispatch(
 
 const AGENT_UNLOCK_CLIENT_KIND: &str = "agent";
 const AGENT_UNLOCK_COMMAND: &str = "unlock";
-const MAX_UNLOCK_TTL_SECONDS: u64 = 86_400;
+use crate::handlers::config::MAX_UNLOCK_TTL_SECONDS;
 const MAX_UNLOCK_BATCH_PROJECTS: usize = 8;
 const MAX_UNLOCK_ALL_PROJECTS: usize = 256;
 
@@ -1825,11 +1980,50 @@ fn validate_unlock_ttl(envelope: &RequestEnvelope, seconds: u64) -> Result<(), R
     Ok(())
 }
 
+fn apply_unlock_limits(
+    envelope: &RequestEnvelope,
+    payload: &mut UnlockPayload,
+    (maximum, idle): (u64, Option<u64>),
+) -> Result<(), ResponseEnvelope> {
+    let requested_max = payload.ttl_seconds.unwrap_or(maximum);
+    validate_unlock_ttl(envelope, requested_max)?;
+    if let Some(requested_idle) = payload.idle_seconds {
+        if !(1..=MAX_UNLOCK_TTL_SECONDS).contains(&requested_idle) {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "unlock idle timeout must be between 1 and 86400 seconds",
+            ));
+        }
+        payload.idle_seconds =
+            Some(idle.map_or(requested_idle, |configured| configured.min(requested_idle)));
+    } else {
+        payload.idle_seconds = idle;
+    }
+    payload.ttl_seconds = Some(requested_max);
+    Ok(())
+}
+
+fn configured_unlock_limits(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+) -> Result<(u64, Option<u64>), ResponseEnvelope> {
+    let path = state.unlock_config_path.as_deref().or(state.user_config_path.as_deref());
+    crate::handlers::config::unlock_limits(path).map_err(|_| {
+        error_response(
+            envelope,
+            "MetadataInvalid",
+            "could not read agent unlock limits from user config",
+        )
+    })
+}
+
 /// Server-side `Unlock` handler. The agent never trusts the client to
 /// supply key bytes; it pulls the master key from the OS keychain or
 /// the passphrase-fallback envelope itself, then derives the per-project
 /// audit key, writes the `UNLOCK` audit row, and finally caches the
 /// unwrapped master key so subsequent RPCs can reuse it.
+#[allow(clippy::too_many_lines)]
 async fn handle_unlock(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
@@ -1844,7 +2038,11 @@ async fn handle_unlock(
         Err(_) => return error_response(envelope, "ProtocolError", "invalid Unlock payload"),
     };
 
-    if let Err(response) = validate_unlock_ttl(envelope, payload.ttl_seconds) {
+    let limits = match configured_unlock_limits(envelope, state) {
+        Ok(limits) => limits,
+        Err(response) => return response,
+    };
+    if let Err(response) = apply_unlock_limits(envelope, &mut payload, limits) {
         return response;
     }
 
@@ -1859,7 +2057,7 @@ async fn handle_unlock(
 
     // Execution reuses an existing authorization without re-prompting or extending
     // its lifetime. An explicit unlock still authenticates through the key store.
-    let cached_expiry = state.unlock_expiry(&payload.project_id, now).await;
+    let cached_expiry = state.unlock_expiry(&payload.project_id).await;
     if payload.reuse_cached
         && !payload.verify_user
         && payload.passphrase.is_none()
@@ -1895,8 +2093,6 @@ async fn handle_unlock(
     } else {
         UserVerificationAudit::not_required()
     };
-    let now = current_unix_nanos();
-
     let keys = state.key_sources();
     let passphrase = payload.passphrase.take();
     let project_id = payload.project_id.clone();
@@ -1914,6 +2110,11 @@ async fn handle_unlock(
         Err(error) => return error,
     };
 
+    let mut cache = state.unlock_cache.lock().await;
+    let now = current_unix_nanos();
+    if state.expire_cached_unlocks(&mut cache, now).await.is_err() {
+        return error_response(envelope, "CorruptDb", "failed to audit expired unlock");
+    }
     let audit_context = if let Some(mut opened) = unlock_store {
         if let Err(response) = append_unlock_audit_row(
             envelope,
@@ -1931,9 +2132,10 @@ async fn handle_unlock(
     } else {
         None
     };
-    let entry = key.into_cache_entry(now, payload.ttl_seconds, audit_context);
+    let entry = key.into_cache_entry(now, &payload, audit_context);
     let expires_at = entry.expires_at_unix_nanos();
-    state.unlock_cache.lock().await.insert(payload.project_id, entry);
+    cache.insert(payload.project_id, entry);
+    drop(cache);
     drop(session);
     state.publish_status_snapshot(now).await;
     ResponseEnvelope::Success(SuccessEnvelope::new(
@@ -2004,11 +2206,11 @@ async fn handle_unlock_batch(
         UserVerificationAudit::not_required()
     };
     let now = current_unix_nanos();
+    let mut cache = state.unlock_cache.lock().await;
     state
-        .expire_unlocks(now)
+        .expire_cached_unlocks(&mut cache, now)
         .await
         .map_err(|_| error_response(envelope, "CorruptDb", "failed to audit expired unlock"))?;
-    let mut cache = state.unlock_cache.lock().await;
     let unlocked = commit_unlock_batch(envelope, batch, now, &verification, &mut cache)?;
     drop(cache);
     drop(session);
@@ -2030,7 +2232,7 @@ async fn prepare_unlock_batch(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
 ) -> Result<PreparedUnlockBatch, ResponseEnvelope> {
-    let request: UnlockBatchPayload = serde::Deserialize::deserialize(&envelope.payload)
+    let mut request: UnlockBatchPayload = serde::Deserialize::deserialize(&envelope.payload)
         .map_err(|_| error_response(envelope, "ProtocolError", "invalid UnlockBatch payload"))?;
     let batch_size = request.projects.len();
     let limit = if request.all { MAX_UNLOCK_ALL_PROJECTS } else { MAX_UNLOCK_BATCH_PROJECTS };
@@ -2046,15 +2248,16 @@ async fn prepare_unlock_batch(
         ));
     }
     let mut project_ids = BTreeSet::new();
-    for project in &request.projects {
-        if project.project_id.trim().is_empty() || !project_ids.insert(&project.project_id) {
+    let limits = configured_unlock_limits(envelope, state)?;
+    for project in &mut request.projects {
+        if project.project_id.trim().is_empty() || !project_ids.insert(project.project_id.clone()) {
             return Err(error_response(
                 envelope,
                 "MetadataInvalid",
                 "unlock batch requires nonempty, unique project IDs",
             ));
         }
-        validate_unlock_ttl(envelope, project.ttl_seconds)?;
+        apply_unlock_limits(envelope, project, limits)?;
         if request.all && project.passphrase.is_some() {
             return Err(error_response(
                 envelope,
@@ -2280,8 +2483,7 @@ fn commit_unlock_batch(
             verification,
             Some(batch_size),
         )?;
-        let entry =
-            key.into_cache_entry(now, payload.ttl_seconds, Some((identity.clone(), context)));
+        let entry = key.into_cache_entry(now, &payload, Some((identity.clone(), context)));
         unlocked.push(serde_json::json!({
             "project_id": payload.project_id,
             "ttl_seconds": payload.ttl_seconds,
@@ -2307,10 +2509,10 @@ async fn open_unlock_store(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     payload: &UnlockPayload,
-    now: i128,
+    _now: i128,
 ) -> Result<Option<OpenUnlockStore>, &'static str> {
     let cache = state.unlock_cache.lock().await;
-    let entry = cache.lookup(&payload.project_id, now);
+    let entry = cache.lookup(&payload.project_id);
     let previous_context = entry.and_then(UnlockEntry::audit_context);
     let request_path = envelope.payload.get("store_path").and_then(serde_json::Value::as_str);
     let store_path = payload
@@ -2353,13 +2555,16 @@ impl ResolvedMasterKey {
     fn into_cache_entry(
         self,
         now: i128,
-        ttl_seconds: u64,
+        limits: &UnlockPayload,
         audit: Option<(StoreFileIdentity, UnlockAuditContext)>,
     ) -> UnlockEntry {
         let mut entry = UnlockEntry::new_zeroizing(
             Zeroizing::new(self.bytes.to_vec()),
             now,
-            std::time::Duration::from_secs(ttl_seconds),
+            Duration::from_secs(
+                limits.ttl_seconds.unwrap_or(crate::handlers::config::DEFAULT_UNLOCK_MAX_SECONDS),
+            ),
+            limits.idle_seconds.map(Duration::from_secs),
             self.method,
         );
         if let Some((identity, context)) = audit {
@@ -2908,13 +3113,13 @@ async fn handle_request_grant(
     };
     let secret_grant = secret_grant_verification_actions(payload.action).is_some();
     let cache = if secret_grant { Some(state.unlock_cache.lock().await) } else { None };
-    let now = current_unix_nanos();
-    if cache.as_ref().is_some_and(|cache| cache.lookup(&payload.project_id, now).is_none()) {
-        return unlock_required_for_grant(envelope);
-    }
     let ttl_nanos = i128::from(payload.ttl_seconds).saturating_mul(1_000_000_000);
+    let now = current_unix_nanos();
     let record = {
         let mut grants = state.grants.lock().await;
+        if cache.as_ref().is_some_and(|cache| cache.lookup(&payload.project_id).is_none()) {
+            return unlock_required_for_grant(envelope);
+        }
         match grants.issue_with_peer(payload, now, now.saturating_add(ttl_nanos), peer, None) {
             Ok(record) => {
                 if let Some(mut audit) = grant_audit
@@ -3005,12 +3210,7 @@ pub async fn authorize_grant_request(
     }
     let verification_actions = secret_grant_verification_actions(payload.action);
     if verification_actions.is_some()
-        && state
-            .unlock_cache
-            .lock()
-            .await
-            .lookup(&payload.project_id, current_unix_nanos())
-            .is_none()
+        && state.unlock_cache.lock().await.lookup(&payload.project_id).is_none()
     {
         return Err(unlock_required_for_grant(envelope));
     }
@@ -3192,14 +3392,14 @@ pub async fn check_secret_grant(
     payload: &crate::grant::RequestGrantPayload,
     verification_actions: &[&str],
     authenticated_automation: bool,
-    now_unix_nanos: i128,
+    _now_unix_nanos: i128,
 ) -> Result<SecretGrantCheck, ResponseEnvelope> {
     use crate::GrantAction;
 
     let locked = || unlock_required_for_grant(envelope);
     let (store, master) = {
         let cache = state.unlock_cache.lock().await;
-        let entry = cache.lookup(&payload.project_id, now_unix_nanos).ok_or_else(locked)?;
+        let entry = cache.lookup(&payload.project_id).ok_or_else(locked)?;
         let path = envelope
             .payload
             .get("store_path")
@@ -3268,7 +3468,7 @@ pub async fn finish_secret_grant(
     let Some(verification) = verification.filter(|_| check.required) else {
         return Ok(None);
     };
-    if state.unlock_cache.lock().await.lookup(&payload.project_id, current_unix_nanos()).is_none() {
+    if state.unlock_cache.lock().await.lookup(&payload.project_id).is_none() {
         return Err(unlock_required_for_grant(envelope));
     }
     let Some(store) = check.store else { return Ok(None) };
@@ -3398,13 +3598,25 @@ enum ExpireOutcome {
     StillLive,
 }
 
+fn response_frame(response: &ResponseEnvelope) -> io::Result<Zeroizing<Vec<u8>>> {
+    encode_frame(response, DEFAULT_MAX_MESSAGE_SIZE).map(Zeroizing::new).map_err(io::Error::other)
+}
+
+async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), frame: &[u8]) -> io::Result<()> {
+    stream.write_all(frame).await?;
+    stream.flush().await
+}
+
+async fn write_rpc_response(
+    stream: &mut (impl AsyncWrite + Unpin),
+    response: &ResponseEnvelope,
+) -> io::Result<()> {
+    write_frame(stream, &response_frame(response)?).await
+}
+
 #[cfg(unix)]
 async fn write_response(stream: &mut UnixStream, response: &ResponseEnvelope) -> bool {
-    let Ok(frame) = encode_frame(response, DEFAULT_MAX_MESSAGE_SIZE) else {
-        return false;
-    };
-    let frame = Zeroizing::new(frame);
-    stream.write_all(&frame).await.is_ok() && stream.flush().await.is_ok()
+    write_rpc_response(stream, response).await.is_ok()
 }
 
 /// Returns the bound socket's filesystem permission bits.
@@ -3415,6 +3627,92 @@ async fn write_response(stream: &mut UnixStream, response: &ResponseEnvelope) ->
 #[cfg(unix)]
 pub fn socket_permission_mode(path: &Path) -> Option<u32> {
     std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(test)]
+mod delivery_authorization_tests {
+    use super::*;
+
+    #[test]
+    fn renewal_is_reserved_for_the_three_plaintext_rpcs() -> Result<(), crate::UnknownMethod> {
+        let mut cache = crate::UnlockCache::default();
+        cache.insert(
+            "vault".into(),
+            UnlockEntry::new(vec![1; 32], 0, Duration::from_secs(60), UnlockMethod::Passphrase),
+        );
+        for name in [
+            "TeamSyncStatus",
+            "TeamSyncConfigure",
+            "team_sync.clear",
+            "TeamSyncNow",
+            "team_sync.test_remote",
+            "TeamSyncReconcile",
+            "Status",
+            "Unlock",
+            "unlock_batch",
+            "Lock",
+            "Shutdown",
+            "RegisterClient",
+            "RevokeClient",
+            "RequestGrant",
+            "RequestGrantBatch",
+            "RevokeGrant",
+            "ExpireGrant",
+            "ResolveReference",
+            "PrepareExec",
+            "ScanKnownValues",
+            "ListRuntimeSessions",
+            "ListPolicies",
+            "ListDeviceMembers",
+            "Reveal",
+            "Copy",
+            "VerifyAudit",
+            "ListAudit",
+            "ReadConfig",
+            "WriteConfig",
+            "SubscribeStatus",
+            "CancelSubscription",
+            "ClientHello",
+            "ListSecrets",
+            "ListProjects",
+            "DiscoverSecrets",
+            "ListVersions",
+            "SetSecret",
+            "CreateProfile",
+            "DeleteSecret",
+            "CopySecretToShared",
+            "LinkSecret",
+            "UnlinkSecret",
+            "ListSharedUsages",
+            "ListDuplicates",
+            "ImportDotenv",
+            "CompareDotenv",
+            "RecordEnvArchive",
+            "ReserveRunAudit",
+            "RecordRunPolicy",
+            "ObserveRunChild",
+            "ApplyPolicy",
+            "ApproveCommandPolicies",
+            "SetActiveProfile",
+            "RegisterIdeEnvSession",
+            "IdeEnvSession",
+            "RegisterCommandPolicies",
+            "PolicyDoctor",
+            "ExportBundle",
+            "ImportBundle",
+            "VerifyBundle",
+            "RecoveryRotate",
+        ] {
+            let method = name.parse::<AgentMethod>()?;
+            let request = RequestEnvelope::new("delivery", method, serde_json::Value::Null);
+            assert_eq!(
+                SecretDelivery::authorize(&request, &cache, "vault", None).is_some(),
+                matches!(name, "ResolveReference" | "Reveal" | "Copy"),
+                "{name}",
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3829,7 +4127,7 @@ mod cache_status_tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn scoped_status_does_not_borrow_another_projects_unlock() {
         let cache = Arc::new(Mutex::new(UnlockCache::default()));
         cache.lock().await.insert(
@@ -3850,14 +4148,15 @@ mod cache_status_tests {
         assert!(!locked.scan_warning_count_known);
         let live = state.status_snapshot_for_project("project-a", 1_500_000_000).await;
         assert_eq!(live.lock_state, LockState::Unlocked);
-        assert_eq!(live.unlock_ttl_seconds, Some(59));
+        assert_eq!(live.unlock_ttl_seconds, Some(60));
         assert_eq!(live.profile_name, None);
+        tokio::time::advance(Duration::from_secs(60)).await;
         let expired = state.status_snapshot_for_project("project-a", 61_000_000_000).await;
         assert_eq!(expired.lock_state, LockState::Locked);
         assert_eq!(expired.unlock_ttl_seconds, None);
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn status_reports_unlocked_when_cache_has_live_entry() {
         let cache = Arc::new(Mutex::new(UnlockCache::default()));
         cache.lock().await.insert(
@@ -3878,7 +4177,7 @@ mod cache_status_tests {
         let snapshot = state.status_snapshot(1_500_000_000).await;
 
         assert_eq!(snapshot.lock_state, LockState::Unlocked);
-        assert_eq!(snapshot.unlock_ttl_seconds, Some(59));
+        assert_eq!(snapshot.unlock_ttl_seconds, Some(60));
     }
 }
 

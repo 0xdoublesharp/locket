@@ -151,9 +151,10 @@ async fn issue_batch(
     // Re-check every vault and publish all grants under the cache and grant locks.
     let cache =
         if secret_projects.is_empty() { None } else { Some(state.unlock_cache.lock().await) };
+    let mut grants = state.grants.lock().await;
     let now = current_unix_nanos();
     if let Some(cache) = &cache
-        && secret_projects.iter().any(|project| cache.lookup(project, now).is_none())
+        && secret_projects.iter().any(|project| cache.lookup(project).is_none())
     {
         return Err(error_response(
             envelope,
@@ -161,7 +162,6 @@ async fn issue_batch(
             "unlock every project in the batch before requesting grants",
         ));
     }
-    let mut grants = state.grants.lock().await;
     let mut issued: Vec<crate::grant::GrantRecord> = Vec::with_capacity(total);
     for ((payload, peer), required) in pending.into_iter().zip(required) {
         let ttl_nanos = i128::from(payload.ttl_seconds).saturating_mul(1_000_000_000);

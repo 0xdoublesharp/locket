@@ -43,7 +43,7 @@ export function statusPayloadBarPlan(status: StatusPayload, detail = 'snapshot')
   const ttl =
     status.unlock_ttl_seconds === null || status.unlock_ttl_seconds === undefined
       ? ''
-      : `, unlock TTL ${status.unlock_ttl_seconds}s`;
+      : `, locks in ${status.unlock_ttl_seconds}s`;
   switch (status.lock_state) {
     case 'unlocked':
       return {

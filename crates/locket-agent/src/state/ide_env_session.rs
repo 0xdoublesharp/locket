@@ -255,11 +255,21 @@ pub async fn handle_register_ide_env_session(
         expires_at_unix_nanos: now_unix_nanos.saturating_add(ttl_nanos),
     };
     {
+        let cache = state.unlock_cache.lock().await;
         let mut registry = state.ide_env_sessions.lock().await;
+        if cache.lookup(&payload.project_id).is_none() {
+            return error_response(
+                request,
+                "UnlockRequired",
+                "unlock required to register an IDE env session",
+            );
+        }
         // Drop expired siblings opportunistically so the registry does
         // not grow unbounded across IDE reloads.
         registry.entries.retain(|_, existing| !existing.is_expired(now_unix_nanos));
         registry.insert(payload.session_id.clone(), entry);
+        drop(registry);
+        drop(cache);
     }
 
     success_response(
@@ -288,14 +298,18 @@ pub async fn handle_ide_env_session(
     }
 
     let lookup = {
+        let cache = state.unlock_cache.lock().await;
         let mut registry = state.ide_env_sessions.lock().await;
         match registry.entries.get(&payload.session_id) {
             None => SessionLookup::NotRegistered,
-            Some(entry) if entry.is_expired(now_unix_nanos) => {
+            Some(entry) if entry.project_id != payload.project_id => SessionLookup::ProjectMismatch,
+            Some(entry)
+                if entry.is_expired(now_unix_nanos)
+                    || cache.lookup(&entry.project_id).is_none() =>
+            {
                 registry.entries.remove(&payload.session_id);
                 SessionLookup::Expired
             }
-            Some(entry) if entry.project_id != payload.project_id => SessionLookup::ProjectMismatch,
             Some(entry) => SessionLookup::Live {
                 env_names: entry.env_names.clone(),
                 ttl_seconds_remaining: entry.ttl_seconds_remaining(now_unix_nanos),

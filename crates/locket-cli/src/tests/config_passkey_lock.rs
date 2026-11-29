@@ -2,6 +2,39 @@
 use super::*;
 
 #[test]
+fn unlock_max_alias_round_trips_and_explicit_max_takes_precedence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let context = test_context(&directory);
+    let config = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut output = Vec::new();
+        run_with_context(
+            Cli::try_parse_from(["locket", "config"].into_iter().chain(args.iter().copied()))?,
+            &context,
+            &mut output,
+        )?;
+        Ok(String::from_utf8(output)?)
+    };
+    config(&["set", "agent.unlock_ttl", "8h"])?;
+    assert_eq!(config(&["get", "agent.unlock_max"])?.trim(), "8h");
+    fs::write(&context.config_path, "[agent]\nunlock_ttl='8h'\nunlock_max='4h'\n")?;
+    let list = config(&["list"])?;
+    assert_eq!(list.matches("warning:").count(), 1);
+    assert!(list.contains("agent.unlock_max=4h"));
+    assert_eq!(config(&["get", "agent.unlock_ttl"])?.trim(), "4h");
+    config(&["set", "agent.unlock_ttl", "6h"])?;
+    assert_eq!(config(&["get", "agent.unlock_max"])?.trim(), "6h");
+    assert!(!config(&["list"])?.contains("warning:"));
+    config(&["set", "agent.unlock_idle", "off"])?;
+    assert_eq!(config(&["get", "agent.unlock_idle"])?.trim(), "off");
+    assert!(config(&["set", "agent.unlock_max", "25h"]).is_err());
+    assert!(config(&["set", "agent.unlock_idle", "25h"]).is_err());
+    config(&["unset", "agent.unlock_max"])?;
+    assert!(config(&["get", "agent.unlock_ttl"]).is_err());
+    Ok(())
+}
+
+#[test]
 fn config_commands_manage_allowlisted_non_secret_preferences()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;

@@ -188,9 +188,14 @@ impl FixtureAgent {
     /// Evicts every cached unlock as if its TTL had elapsed, writing the
     /// `ttl_expired` `LOCK` rows the daemon would.
     pub(super) fn expire_all_unlocks(&self) -> Result<usize, Box<dyn std::error::Error>> {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let far_future = i128::from(i64::MAX);
-        Ok(runtime.block_on(self.state.expire_unlocks(far_future))?)
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        Ok(runtime.block_on(async {
+            tokio::time::advance(std::time::Duration::from_hours(24)).await;
+            self.state.expire_unlocks(i128::from(i64::MAX)).await
+        })?)
     }
 
     /// Live `RUN_POLICY` audit reservations the agent holds.
@@ -213,9 +218,8 @@ impl FixtureAgent {
     /// Whether the agent still holds `project_id` unlocked.
     pub(super) fn is_unlocked(&self, project_id: &str) -> Result<bool, Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        Ok(runtime.block_on(async {
-            self.state.unlock_cache.lock().await.lookup(project_id, current_nanos()).is_some()
-        }))
+        Ok(runtime
+            .block_on(async { self.state.unlock_cache.lock().await.lookup(project_id).is_some() }))
     }
 
     /// How many grants the agent still holds.
@@ -229,12 +233,6 @@ impl FixtureAgent {
         self.handle.join().map_err(|_| "agent thread panicked")??;
         Ok(())
     }
-}
-
-fn current_nanos() -> i128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX))
 }
 
 /// Answers one request per connection with a canned response, like an agent

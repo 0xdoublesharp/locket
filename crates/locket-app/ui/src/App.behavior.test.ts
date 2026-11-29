@@ -2364,7 +2364,7 @@ describe('connected desktop journeys through the preview fixture agent', () => {
       request: {
         project_id: 'acme-api',
         profile_name: 'dev',
-        changes: { agent_unlock_ttl: '4h' },
+        changes: { agent_unlock_max: '4h' },
       },
     });
     const privacy = byProp(root, 'aria-labelledby', 'settings-privacy');

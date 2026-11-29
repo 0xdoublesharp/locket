@@ -129,6 +129,12 @@ Exec audit metadata must include the command policy name where present, the argv
 
 Set the user default with `locket config set run.redact_output <auto|always|never>`. A project's `[run]` table in `locket.toml` overrides that setting. `LOCKET_REDACT_OUTPUT` overrides both and also accepts `1` and `true` for `always`, or `0` and `false` for `never`. The mutually exclusive `--redact-output` and `--no-redact-output` flags take precedence over the environment. For `locket run`, `--egress-host` always enables strict redaction. See [scan-redaction.md](scan-redaction.md) for what each mode filters.
 
+### Agent unlock lifetime
+
+A vault session ends at the earlier of the idle deadline and the monotonic maximum deadline. The idle deadline starts at unlock and restarts only when the agent successfully returns at least one secret. `ResolveReference` handles agent delivery for `run`, `exec`, and `compose`. Desktop `Reveal` and `Copy` also renew. A linked or policy-shared read renews both the authorizing project and the Global Vault. Grant issuance, status and heartbeats, team sync, IDE registration, and MCP metadata operations leave both deadlines alone. CLI paths that decrypt with silently loaded local keys leave the agent session unchanged.
+
+In the Local, no online identity authentication profile, Locket uses a two-hour idle timeout and a twelve-hour maximum by default. This deliberately replaces the old 15-minute absolute default because screen lock, sleep, and logout already end the session. The agent reads its trusted user config for `agent.unlock_idle` and `agent.unlock_max`, with `agent.unlock_ttl` as the legacy maximum key. `agent.unlock_idle = "off"` or `"0"` disables inactivity expiry. RPCs can request a shorter idle duration and can specify the unlock maximum via `ttl_seconds`. Each duration is capped at 24 hours. The hard deadline is fixed until the next authenticated unlock, regardless of wall-clock changes.
+
 CLI execution RPCs use a 15-second deadline for ordinary requests. The CLI waits up to 135 seconds for an `Unlock` RPC so the agent can report macOS LocalAuthentication's result within its 120-second deadline. The CLI prints a waiting notice to stderr when interactive prompts are enabled, including when stdin is redirected. If the socket times out during unlock, the CLI returns `UnlockRequired`. Setting `LOCKET_NO_PROMPT=1` (or `true` or `yes`, case-insensitive) makes explicit `locket unlock` return `UnlockRequired` before requesting local user verification.
 
 ## Reference URIs (`lk://`)

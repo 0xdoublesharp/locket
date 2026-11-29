@@ -638,7 +638,7 @@ impl Model {
 
     async fn check_state(&self, fixture: &Fixture) -> TestCaseResult {
         let now = crate::server::current_unix_nanos();
-        let cache_live = fixture.allow.unlock_cache.lock().await.lookup(PROJECT, now).is_some();
+        let cache_live = fixture.allow.unlock_cache.lock().await.lookup(PROJECT).is_some();
         prop_assert_eq!(cache_live, self.unlocked);
         let table = fixture.allow.grants.lock().await;
         let mut retained = 0;

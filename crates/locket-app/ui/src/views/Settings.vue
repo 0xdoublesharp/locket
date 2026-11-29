@@ -26,7 +26,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ update: [patch: WriteConfigChanges] }>();
 
-const presets = ['15m', '1h', '4h', '8h'];
+const presets = ['15m', '1h', '4h', '8h', '12h', '24h'];
 const themeOptions = [
   { value: 'system', label: 'System' },
   { value: 'light', label: 'Light' },
@@ -63,6 +63,8 @@ const verificationOptions = [
 
 const duration = ref('');
 const durationError = ref('');
+const idle = ref('');
+const idleError = ref('');
 const revealTtl = ref('');
 const revealTtlError = ref('');
 const rotationGraceTtl = ref('');
@@ -78,6 +80,14 @@ watch(
   (value) => {
     duration.value = value ?? '';
     durationError.value = '';
+  },
+  { immediate: true },
+);
+watch(
+  () => props.state.unlockIdle,
+  (value) => {
+    idle.value = value ?? '';
+    idleError.value = '';
   },
   { immediate: true },
 );
@@ -126,12 +136,28 @@ function saveDuration(value: string): void {
   const next = value.trim();
   const seconds = configuredDurationSeconds(next);
   if (seconds !== unlockTtl(seconds)) {
-    durationError.value = 'Enter a duration between 1s and 8h, such as 45m.';
+    durationError.value = 'Enter a duration between 1s and 24h, such as 45m.';
     return;
   }
   durationError.value = '';
   duration.value = next;
-  emit('update', { agent_unlock_ttl: next });
+  emit('update', { agent_unlock_max: next });
+}
+
+function saveIdle(): void {
+  const next = idle.value.trim();
+  if (!next) {
+    idleError.value = '';
+    emit('update', { unset_keys: ['agent.unlock_idle'] });
+    return;
+  }
+  const seconds = configuredDurationSeconds(next);
+  if (next !== 'off' && next !== '0' && seconds !== unlockTtl(seconds)) {
+    idleError.value = 'Enter a duration between 1s and 24h, or off.';
+    return;
+  }
+  idleError.value = '';
+  emit('update', { agent_unlock_idle: next });
 }
 
 function saveRevealTtl(): void {
@@ -360,13 +386,13 @@ async function copyAgentPrompt(): Promise<void> {
       <div class="settings__stack">
         <section class="settings__card" aria-labelledby="settings-session">
           <h3 id="settings-session"><AppIcon name="clock" /> Vault session &amp; agent</h3>
-          <p>Set how long an unlock stays valid and whether the CLI starts the agent on demand.</p>
-          <div class="settings__actions" aria-label="Session length presets">
+          <p>Receiving a secret restarts the idle timeout. The maximum is measured from unlock.</p>
+          <div class="settings__actions" aria-label="Maximum unlock duration presets">
             <button
               v-for="preset in presets"
               :key="preset"
               type="button"
-              :aria-pressed="(state.unlockTtl ?? '15m') === preset"
+              :aria-pressed="(state.unlockTtl ?? '12h') === preset"
               :disabled="loading || !canEditVault"
               @click="saveDuration(preset)"
             >
@@ -378,11 +404,11 @@ async function copyAgentPrompt(): Promise<void> {
             @submit.prevent="saveDuration(duration)"
           >
             <label class="settings__duration">
-              Custom duration
+              Maximum unlock duration
               <input
                 v-model="duration"
                 type="text"
-                placeholder="45m"
+                placeholder="12h"
                 autocomplete="off"
                 :disabled="loading || !canEditVault"
                 :aria-invalid="durationError ? 'true' : undefined"
@@ -397,6 +423,23 @@ async function copyAgentPrompt(): Promise<void> {
           <p id="settings-duration-error" class="settings__error" role="status">
             {{ durationError }}
           </p>
+          <form class="settings__actions settings__duration-form" @submit.prevent="saveIdle">
+            <label class="settings__duration">
+              Idle timeout (enter off to disable)
+              <input
+                v-model="idle"
+                type="text"
+                placeholder="2h"
+                autocomplete="off"
+                :disabled="loading || !canEditVault"
+                :aria-invalid="idleError ? 'true' : undefined"
+                aria-describedby="settings-idle-error"
+                @input="idleError = ''"
+              />
+            </label>
+            <button type="submit" :disabled="loading || !canEditVault">Save idle timeout</button>
+          </form>
+          <p id="settings-idle-error" class="settings__error" role="status">{{ idleError }}</p>
           <label class="settings__switch">
             <input
               type="checkbox"

@@ -144,7 +144,7 @@ pub async fn handle_prepare_exec_with_auth(
     // shares the same fail-closed semantics.
     let unlocked = {
         let cache = state.unlock_cache.lock().await;
-        cache.lookup(project_id, now_unix_nanos).is_some()
+        cache.lookup(project_id).is_some()
     };
     if !unlocked {
         crate::degraded_audit::record_locked_refusal(
@@ -225,16 +225,16 @@ pub async fn handle_prepare_exec_with_auth(
     let cache = state.unlock_cache.lock().await;
     let issue_now =
         if grant_audit.is_some() { crate::server::current_unix_nanos() } else { now_unix_nanos };
-    if cache.lookup(project_id, issue_now).is_none() {
-        return typed_error(
-            request,
-            ERROR_UNLOCK_REQUIRED,
-            UNLOCK_REQUIRED_MESSAGE,
-            LocketError::UnlockRequired,
-        );
-    }
     let grant_id = {
         let mut grants = state.grants.lock().await;
+        if cache.lookup(project_id).is_none() {
+            return typed_error(
+                request,
+                ERROR_UNLOCK_REQUIRED,
+                UNLOCK_REQUIRED_MESSAGE,
+                LocketError::UnlockRequired,
+            );
+        }
         if let Ok(record) = grants.issue_with_peer(
             grant_payload,
             issue_now,

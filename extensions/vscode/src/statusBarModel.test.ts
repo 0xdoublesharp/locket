@@ -31,7 +31,7 @@ test('status bar model renders locked and unlocked agent states without names', 
     unlock_ttl_seconds: 42,
   });
   assert.equal(unlocked.text, '$(key) Locket');
-  assert.match(unlocked.tooltip, /2 live grants, unlock TTL 42s/u);
+  assert.match(unlocked.tooltip, /2 live grants, locks in 42s/u);
 });
 
 test('status bar model renders stream events and unavailable state', () => {

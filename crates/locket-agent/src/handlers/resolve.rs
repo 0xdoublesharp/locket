@@ -84,11 +84,22 @@ pub struct ResolveResponse {
 }
 
 /// Handler for `ResolveReference`.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub async fn handle_resolve(
     request: &RequestEnvelope,
     state: &crate::server::AgentSocketState,
     now_unix_nanos: i128,
+) -> ResponseEnvelope {
+    prepare_resolve(request, state, now_unix_nanos, &mut None).await
+}
+
+/// Prepares a value response and the authorization used for its delivery.
+#[allow(clippy::too_many_lines)]
+pub async fn prepare_resolve(
+    request: &RequestEnvelope,
+    state: &crate::server::AgentSocketState,
+    now_unix_nanos: i128,
+    delivery: &mut Option<crate::server::SecretDelivery>,
 ) -> ResponseEnvelope {
     let Ok(typed) = serde_json::from_value::<ResolveRequest>(request.payload.clone()) else {
         return protocol_error(request, "invalid ResolveReference payload");
@@ -115,7 +126,7 @@ pub async fn handle_resolve(
     };
 
     let cache = state.unlock_cache.lock().await;
-    let entry = cache.lookup(project_id, now_unix_nanos);
+    let entry = cache.lookup(project_id);
     let grant_validation = if let Some(grant_id) = typed.grant_id.as_deref() {
         let grants = state.grants.lock().await;
         // Accept a live `PrepareExec` grant in addition to the narrower
@@ -192,7 +203,7 @@ pub async fn handle_resolve(
     let shared_unlocks = shared_candidates
         .iter()
         .filter_map(|shared_id| {
-            let entry = cache.lookup(shared_id, now_unix_nanos)?;
+            let entry = cache.lookup(shared_id)?;
             if entry.store_identity.as_ref().is_some_and(|pin| pin != &store_identity) {
                 return None;
             }
@@ -211,10 +222,26 @@ pub async fn handle_resolve(
         now_unix_nanos,
         typed.binding.as_ref(),
     );
-    drop(cache);
     match result {
-        Ok(response) => {
-            let payload = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
+        Ok(resolved) => {
+            let Ok(payload) = serde_json::to_value(resolved.response) else {
+                return protocol_error(request, "failed to serialize ResolveReference response");
+            };
+            *delivery = crate::server::SecretDelivery::authorize(
+                request,
+                &cache,
+                project_id,
+                resolved.shared_project_id.as_deref(),
+            );
+            if delivery.is_none() {
+                return typed_error(
+                    request,
+                    ERROR_UNLOCK_REQUIRED,
+                    UNLOCK_REQUIRED_MESSAGE,
+                    LocketError::UnlockRequired,
+                );
+            }
+            drop(cache);
             ResponseEnvelope::Success(crate::envelope::SuccessEnvelope::new(
                 request.id.clone(),
                 payload,
@@ -265,7 +292,7 @@ fn resolve_reference(
     shared_unlocks: &[(&str, &[u8])],
     now_unix_nanos: i128,
     binding: Option<&GrantBinding>,
-) -> Result<ResolveResponse, ResolveFailure> {
+) -> Result<ResolvedReference, ResolveFailure> {
     let master_key = master_key_array(master_key).map_err(|_| corrupt_db())?;
     match resolve_reference_inner(
         &store,
@@ -289,7 +316,7 @@ fn resolve_reference(
                 now_unix_nanos,
                 ResolveAuditOutcome::Success(&resolved.audit),
             )?;
-            Ok(resolved.response)
+            Ok(resolved)
         }
         Err(error) => {
             append_resolve_reference_audit(
@@ -412,12 +439,14 @@ fn resolve_reference_inner(
             profile_id: profile.id,
         },
         audit,
+        shared_project_id: linked_target.then_some(secret.project_id),
     })
 }
 
 struct ResolvedReference {
     response: ResolveResponse,
     audit: ResolveAuditDetails,
+    shared_project_id: Option<String>,
 }
 
 struct ResolveAuditDetails {
@@ -1155,7 +1184,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn expiry_lock_audit_uses_wrapped_project_audit_key()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
@@ -1171,6 +1200,7 @@ mod tests {
             profile_id: Some(PROFILE_ID.into()),
         });
         state.unlock_cache.lock().await.insert(PROJECT_ID.into(), entry);
+        tokio::time::advance(Duration::from_secs(2)).await;
         state.expire_unlocks(2_000_000_000).await?;
         let verification = Store::open(&fixture.store_path)?
             .verify_audit_chain_read_only(PROJECT_ID, &[10; 32])?;

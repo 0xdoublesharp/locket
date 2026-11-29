@@ -1097,10 +1097,8 @@ async fn malformed_unlock_payload_returns_protocol_error() {
     let unlock = RequestEnvelope::new(
         "req-1",
         AgentMethod::Unlock,
-        // Missing required `ttl_seconds` field.
-        json!({
-            "project_id": "p-1"
-        }),
+        // The required project selector is missing.
+        json!({"ttl_seconds": 30}),
     );
 
     let ResponseEnvelope::Error(error) = dispatch(&unlock, &state).await else {
@@ -1163,7 +1161,7 @@ async fn unlock_pulls_master_key_from_keychain_and_caches_it_for_status()
         .unlock_cache
         .lock()
         .await
-        .lookup("p-keychain", crate::server::current_unix_nanos())
+        .lookup("p-keychain")
         .map(crate::unlock_cache::UnlockEntry::method);
     assert_eq!(method, Some(crate::unlock_cache::UnlockMethod::OsKeychain));
 
@@ -1322,7 +1320,7 @@ async fn unlock_falls_back_to_passphrase_when_keychain_is_empty()
         .unlock_cache
         .lock()
         .await
-        .lookup("p-passphrase", crate::server::current_unix_nanos())
+        .lookup("p-passphrase")
         .map(crate::unlock_cache::UnlockEntry::method);
     assert_eq!(method, Some(crate::unlock_cache::UnlockMethod::Passphrase));
     Ok(())
@@ -1383,7 +1381,7 @@ async fn unlock_falls_back_to_passphrase_when_the_keychain_is_unavailable()
             .unlock_cache
             .lock()
             .await
-            .lookup("p-nokeychain", crate::server::current_unix_nanos())
+            .lookup("p-nokeychain")
             .map(crate::unlock_cache::UnlockEntry::method);
         if refused {
             assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
@@ -1559,12 +1557,12 @@ async fn policy_unlock_reuses_live_passphrase_cache_without_extending_ttl() {
     );
     let cache = state.unlock_cache.lock().await;
     assert_eq!(
-        cache.lookup("project", now).map(crate::UnlockEntry::expires_at_unix_nanos),
+        cache.lookup("project").map(crate::UnlockEntry::expires_at_unix_nanos),
         Some(expiry)
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn expired_unlock_revokes_its_grants() {
     let state = crate::server::AgentSocketState::locked("test");
     state.unlock_cache.lock().await.insert(
@@ -1594,6 +1592,7 @@ async fn expired_unlock_revokes_its_grants() {
             900_000_000_000,
         )
         .unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
     let status = state.status_snapshot(2_000_000_000).await;
     assert_eq!(status.live_grant_count, 0);
     assert!(state.unlock_cache.lock().await.is_empty());
@@ -1676,25 +1675,25 @@ async fn native_session_gate_rejects_unlock_and_grants_until_resume() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn expiry_timer_rechecks_wall_clock_while_unlocked() {
+async fn backward_wall_clock_jump_cannot_extend_unlock() {
     let state = crate::AgentSocketState::locked("test");
     state.unlock_cache.lock().await.insert(
         "project".into(),
         crate::UnlockEntry::new(
             vec![7; 32],
             crate::server::current_unix_nanos(),
-            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(20),
             crate::UnlockMethod::Passphrase,
         ),
     );
     let worker = state.spawn_unlock_expiry();
     tokio::task::yield_now().await;
-    state.test_expiry_clock_offset.store(120_000_000_000, std::sync::atomic::Ordering::Relaxed);
+    state.test_expiry_clock_offset.store(-120_000_000_000, std::sync::atomic::Ordering::Relaxed);
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     worker.abort();
     assert!(
         state.unlock_cache.lock().await.is_empty(),
-        "wall-clock expiry must physically erase keys promptly"
+        "monotonic expiry must physically erase keys despite the wall clock jump"
     );
 }
 
@@ -2126,7 +2125,7 @@ async fn list_device_members_returns_metadata_only_directory_rows()
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn status_lazily_evicts_expired_unlock_entries() {
     use crate::server::AgentSocketState;
     use crate::unlock_cache::{UnlockEntry, UnlockMethod};
@@ -2138,6 +2137,7 @@ async fn status_lazily_evicts_expired_unlock_entries() {
         UnlockEntry::new(b"k".to_vec(), 0, Duration::from_secs(1), UnlockMethod::Passphrase),
     );
 
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
     let snapshot = state.status_snapshot(2_000_000_000).await;
 
     assert_eq!(snapshot.lock_state, LockState::Locked);
@@ -3081,12 +3081,7 @@ async fn automation_client_auth_rejects_method_mismatch_before_mutation()
     let response = dispatch_as_current_process(&signed, &state).await;
     assert_eq!(*state.grants.lock().await, grants_before, "denied RPC mutated grants");
     assert!(
-        state
-            .unlock_cache
-            .lock()
-            .await
-            .lookup("lk_proj_auth", crate::server::current_unix_nanos())
-            .is_some(),
+        state.unlock_cache.lock().await.lookup("lk_proj_auth").is_some(),
         "denied RPC cleared the unlock cache"
     );
     assert!(matches!(response, ResponseEnvelope::Error(_)), "{response:?}");
@@ -4683,7 +4678,7 @@ async fn register_command_policies_replaces_project_snapshot_and_runs_prepare_ex
     unlock_profile_test_state(&state, "p-pump").await;
     {
         let mut cache = state.unlock_cache.lock().await;
-        let entry = cache.lookup("p-pump", crate::server::current_unix_nanos()).expect("entry");
+        let entry = cache.lookup("p-pump").expect("entry");
         let key = entry.key_bytes().to_vec();
         cache.insert(
             "p-pump".to_owned(),
@@ -6272,7 +6267,7 @@ fn regression_rejects_response_envelopes_whose_body_disagrees_with_the_status()
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn regression_project_expiry_keeps_cache_eviction_ordered_with_grant_revocation()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = crate::AgentSocketState::locked("test");
@@ -6286,6 +6281,7 @@ async fn regression_project_expiry_keeps_cache_eviction_ordered_with_grant_revoc
             crate::UnlockMethod::Passphrase,
         ),
     );
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let mut grants = state.grants.lock().await;
     grants.insert(test_grant_record("expiring-vault", now * 2));
     let expiry = state.expire_unlocks(now);
@@ -6316,7 +6312,7 @@ fn recording_lock_observer() -> (crate::LockObserver, RecordedLocks) {
     (observer, events)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ttl_expiry_is_reported_as_ttl_expired_with_the_unlock_times()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::session_lock::SessionLockSource;
@@ -6340,6 +6336,7 @@ async fn ttl_expiry_is_reported_as_ttl_expired_with_the_unlock_times()
     assert!(before.last_lock.is_none());
 
     // The sweep runs late; the record keeps the unlock's own expiry.
+    tokio::time::advance(std::time::Duration::from_secs(3700)).await;
     let swept_at = unlocked_at + 3_700 * 1_000_000_000;
     assert_eq!(state.expire_unlocks(swept_at).await?, 1);
     let events = events.lock().map_err(|_| "poisoned")?.clone();
@@ -6533,11 +6530,141 @@ mod unlock_batch_tests {
         assert_eq!(error.error, code, "{error:?}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mixed_unlock_expiry_audits_each_cause_once_and_revokes_grants_and_ide_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{GrantAction, GrantBinding, RequestGrantPayload, SessionLockSource};
+        use std::time::Duration;
+
+        let fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
+        let mut idle = fixture.item("one", 60);
+        idle["idle_seconds"] = json!(5);
+        let mut hard = fixture.item("two", 10);
+        hard["idle_seconds"] = json!(20);
+        let ResponseEnvelope::Success(_) = fixture.unlock(vec![idle, hard], false).await else {
+            return Err("batch unlock failed".into());
+        };
+        let now = crate::server::current_unix_nanos();
+        for (id, idle, max, remaining, source) in [
+            ("one", 5, 60, 5, SessionLockSource::IdleExpired),
+            ("two", 20, 10, 10, SessionLockSource::TtlExpired),
+        ] {
+            let status = fixture.state.status_snapshot_for_project(id, now).await;
+            assert_eq!(status.unlock_idle_seconds, Some(idle));
+            assert_eq!(status.unlock_max_seconds, Some(max));
+            assert_eq!(status.unlock_ttl_seconds, Some(remaining));
+            let cache = fixture.state.unlock_cache.lock().await;
+            assert_eq!(cache.lookup(id).unwrap().expiry_source(), source);
+            drop(cache);
+            let profile_id = format!("{id}-profile");
+            fixture.state.grants.lock().await.issue(
+                RequestGrantPayload {
+                    project_id: id.into(),
+                    profile_id: profile_id.clone(),
+                    policy_name: None,
+                    action: GrantAction::ResolveReference,
+                    confirm_dangerous: false,
+                    ttl_seconds: 60,
+                    binding: GrantBinding::new(123, "start"),
+                },
+                now,
+                now + 60_000_000_000,
+            )?;
+            let register = RequestEnvelope::new(
+                "ide",
+                AgentMethod::RegisterIdeEnvSession,
+                json!({
+                    "session_id": id, "project_id": id, "profile_id": profile_id,
+                    "env_names": ["TOKEN"], "store_path": fixture.path, "ttl_seconds": 60,
+                }),
+            );
+            assert!(matches!(
+                crate::dispatch(&register, &fixture.state).await,
+                ResponseEnvelope::Success(_)
+            ));
+        }
+        let before_idle =
+            fixture.state.status_snapshot_for_project("one", now).await.unlocked_until_unix;
+        let before_hard =
+            fixture.state.status_snapshot_for_project("two", now).await.unlocked_until_unix;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(fixture.state.expire_unlocks(now + 15_000_000_000).await?, 2);
+        assert_eq!(fixture.state.expire_unlocks(now + 15_000_000_000).await?, 0);
+        assert!(fixture.state.grants.lock().await.is_empty());
+        assert!(fixture.state.ide_env_sessions.lock().await.is_empty());
+
+        for (id, cause, deadline) in [
+            ("one", SessionLockSource::IdleExpired, before_idle),
+            ("two", SessionLockSource::TtlExpired, before_hard),
+        ] {
+            let status = fixture.state.last_lock(id).await.ok_or("last lock")?;
+            assert_eq!(status.source, cause);
+            assert_eq!(Some(status.locked_at_unix), deadline);
+            let rows: Vec<_> = fixture
+                .store
+                .list_exportable_audit_rows(id)?
+                .into_iter()
+                .filter(|row| row.action == "LOCK")
+                .collect();
+            assert_eq!(rows.len(), 1);
+            let metadata: Value = serde_json::from_str(&rows[0].metadata_json)?;
+            assert_eq!(metadata["source"], cause.as_str());
+            assert_eq!(metadata["live_grants_revoked"], 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlock_requests_can_only_shorten_the_daemons_idle_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
+        let path = fixture.path.with_file_name("config.toml");
+        fixture.state = fixture.state.with_unlock_config_path(path.clone());
+        std::fs::write(&path, "[agent]\nunlock_idle = '15m'\nunlock_ttl = '8h'\n")?;
+        let status = || {
+            fixture.state.status_snapshot_for_project("one", crate::server::current_unix_nanos())
+        };
+        for (idle_seconds, expected) in [(None, 900), (Some(1200), 900), (Some(200), 200)] {
+            let mut request = fixture.item("one", 60);
+            request.as_object_mut().unwrap().remove("ttl_seconds");
+            if let Some(idle_seconds) = idle_seconds {
+                request["idle_seconds"] = json!(idle_seconds);
+            }
+            let request = RequestEnvelope::new("unlock", AgentMethod::Unlock, request);
+            assert!(matches!(
+                crate::dispatch(&request, &fixture.state).await,
+                ResponseEnvelope::Success(_)
+            ));
+            let snapshot = status().await;
+            assert_eq!(snapshot.unlock_idle_seconds, Some(expected));
+            assert_eq!(snapshot.unlock_max_seconds, Some(28_800));
+        }
+
+        let mut invalid = fixture.item("one", 60);
+        invalid["idle_seconds"] = json!(0);
+        assert_error(fixture.unlock(vec![invalid.clone()], false).await, "MetadataInvalid");
+        let single = RequestEnvelope::new("unlock", AgentMethod::Unlock, invalid);
+        assert_error(crate::dispatch(&single, &fixture.state).await, "MetadataInvalid");
+        assert_eq!(status().await.unlock_idle_seconds, Some(200));
+
+        std::fs::write(
+            &path,
+            "[agent]\nunlock_idle = 'off'\nunlock_max = '3h'\nunlock_ttl = '8h'\n",
+        )?;
+        let mut defaults = fixture.item("one", 60);
+        defaults.as_object_mut().unwrap().remove("ttl_seconds");
+        let ResponseEnvelope::Success(_) = fixture.unlock(vec![defaults], false).await else {
+            return Err("unlock failed".into());
+        };
+        let off = status().await;
+        assert_eq!(off.unlock_idle_seconds, None);
+        assert_eq!(off.unlock_max_seconds, Some(10_800));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn verifies_three_vaults_once_and_audits_independent_deadlines()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::server::current_unix_nanos;
-
         let mut fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
         fixture.state = fixture.state.with_daemon_user_verification(true);
         let targets = [("one", 30), ("two", 120), ("three", 480)];
@@ -6560,7 +6687,7 @@ mod unlock_batch_tests {
         let mut deadlines = Vec::new();
         let mut verification_times = Vec::new();
         for (index, (id, ttl)) in targets.into_iter().enumerate() {
-            let entry = cache.lookup(id, current_unix_nanos()).unwrap();
+            let entry = cache.lookup(id).unwrap();
             let expiry = entry.expires_at_unix_nanos();
             deadlines.push(expiry);
             assert_eq!(
@@ -6596,9 +6723,9 @@ mod unlock_batch_tests {
             ResponseEnvelope::Success(_)
         ));
         let cache = fixture.state.unlock_cache.lock().await;
-        assert!(cache.lookup("one", current_unix_nanos()).is_none());
-        assert!(cache.lookup("two", current_unix_nanos()).is_some());
-        assert!(cache.lookup("three", current_unix_nanos()).is_some());
+        assert!(cache.lookup("one").is_none());
+        assert!(cache.lookup("two").is_some());
+        assert!(cache.lookup("three").is_some());
         drop(cache);
         Ok(())
     }

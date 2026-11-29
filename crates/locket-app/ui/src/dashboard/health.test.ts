@@ -25,9 +25,10 @@ describe('truthful health', () => {
     expect(scanHealth('today', false, null, 0).label).toBe('No findings');
   });
   it('defaults to fifteen minutes unless a safe TTL is set', () => {
-    expect(unlockTtl(0)).toBe(900);
-    expect(unlockTtl(1.5)).toBe(900);
-    expect(unlockTtl(28801)).toBe(900);
+    expect(unlockTtl(0)).toBe(43200);
+    expect(unlockTtl(1.5)).toBe(43200);
+    expect(unlockTtl(86400)).toBe(86400);
+    expect(unlockTtl(86401)).toBe(43200);
     expect(unlockTtl(1200)).toBe(1200);
   });
 });

@@ -36,8 +36,12 @@ export function configuredDurationSeconds(value: string | null): number {
   return Number(match[1]) * units[match[2]!]!;
 }
 
+export const DEFAULT_UNLOCK_MAX_SECONDS = 12 * 60 * 60;
+
 export function unlockTtl(configured: number): number {
-  return Number.isInteger(configured) && configured > 0 && configured <= 28800 ? configured : 900;
+  return Number.isInteger(configured) && configured > 0 && configured <= 86400
+    ? configured
+    : DEFAULT_UNLOCK_MAX_SECONDS;
 }
 
 export function projectStatusMatches(

@@ -667,11 +667,14 @@ where
             result = fetch() => result?,
         };
         let meaningful_change = previous.as_ref().is_none_or(|previous| {
-            // Countdown-only samples do not invalidate project metadata. A
-            // renewed or newly available TTL must still notify immediately.
+            // Use the stable expiry timestamp to detect renewal even when
+            // the rounded remaining seconds do not increase. Older agents
+            // may only report the relative countdown.
             let ttl_renewed_or_unavailable =
                 match (previous.unlock_ttl_seconds, status.unlock_ttl_seconds) {
-                    (Some(previous), Some(current)) => current > previous,
+                    (Some(previous_ttl), Some(current)) => {
+                        status.unlocked_until_unix.is_none() && current > previous_ttl
+                    }
                     (None, None) => false,
                     _ => true,
                 };

@@ -2318,7 +2318,12 @@ fn run_with_context(
                     "macOS PT_DENY_ATTACH debugger denial failed",
                 );
             }
-            agent::run_internal_agent_serve(&args, &context.store_path, &agent_log_path(context))?;
+            agent::run_internal_agent_serve(
+                &args,
+                &context.store_path,
+                &context.config_path,
+                &agent_log_path(context),
+            )?;
         }
         Command::InternalClipboardClear(args) => {
             secrets::get::run_internal_clipboard_clear(args.ttl_seconds)?;
