@@ -6,8 +6,7 @@ use locket_crypto::{
 };
 use locket_platform::{
     LocalDevicePrivateKeyStorage, PlatformError, RecoveryEnvelope, RecoveryKdfToml,
-    WrappedLocalFileDevicePrivateKeyStorage, load_recovery_envelope, load_recovery_kdf_toml,
-    save_recovery_envelope,
+    WrappedLocalFileDevicePrivateKeyStorage,
 };
 use locket_store::{AuditContext, AuditWrite, DeviceRecord, Store};
 use serde::{Deserialize, Serialize};
@@ -17,6 +16,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
+use crate::commands::vault::recovery::RecoveryEnvelopeSnapshot;
 use crate::runtime::error::{confirmation_failed_error, corrupt_db_error, typed_cli_error};
 use crate::runtime::user_verification::{
     UserVerificationAudit, configured_user_verification, require_user_verification,
@@ -95,6 +95,13 @@ pub(crate) fn device_init_command(
     } else {
         None
     };
+    // The recovery code was read without the lock; take it now, confirm the
+    // envelope is unchanged, and hold it until the new envelope is saved, so a
+    // concurrent change fails here before the device is replaced.
+    let recovery_lock = recovery_update
+        .as_ref()
+        .map(|update| update.snapshot.lock_unchanged(context))
+        .transpose()?;
     let storage = build_device_private_key_storage(context, project_id)?;
     storage.store(&device.id, &sealing_private_key)?;
     storage.for_signing().store(&device.fingerprint, &signing_private_key)?;
@@ -108,10 +115,9 @@ pub(crate) fn device_init_command(
             verification,
             timestamp,
         )?;
-        if let Some((directory, envelope)) = recovery_update {
-            save_recovery_envelope(&directory, &envelope).map_err(|error| {
-                metadata_invalid_error(format!("save recovery envelope: {error}"))
-            })?;
+        if let (Some(update), Some(lock)) = (recovery_update, recovery_lock) {
+            update.snapshot.save(&lock, &update.kdf, &update.envelope)?;
+            drop(lock);
         }
         // Retain the old sealing envelope for deliberate recovery of old bundles.
     } else {
@@ -950,21 +956,26 @@ fn recovery_entries_for_device(
     ])
 }
 
+/// Recovery envelope rewritten for a replacement device, with the snapshot
+/// it was built from so the save can confirm nothing changed meanwhile.
+struct ReplacementRecoveryUpdate {
+    snapshot: RecoveryEnvelopeSnapshot,
+    kdf: RecoveryKdfToml,
+    envelope: RecoveryEnvelope,
+}
+
 fn prepare_recovery_envelope_for_replacement_device(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
     device: &DeviceRecord,
     signing_private_key: &locket_crypto::KeyBytes,
     sealing_private_key: &locket_crypto::KeyBytes,
-) -> Result<Option<(PathBuf, RecoveryEnvelope)>, CliError> {
+) -> Result<Option<ReplacementRecoveryUpdate>, CliError> {
     let recovery_dir = resolved.root.join(".locket").join("recovery");
     if !recovery_dir.join("envelope.bin").exists() {
         return Ok(None);
     }
-    let kdf = load_recovery_kdf_toml(&recovery_dir)
-        .map_err(|error| metadata_invalid_error(format!("recovery/envelope.bin: {error}")))?;
-    let old_envelope = load_recovery_envelope(&recovery_dir)
-        .map_err(|error| metadata_invalid_error(format!("recovery/envelope.bin: {error}")))?;
+    let (snapshot, kdf, old_envelope) = RecoveryEnvelopeSnapshot::read(recovery_dir)?;
     let code = context.recovery_code_reader.read_recovery_code("current recovery code")?;
     let code_bytes = crate::recovery_code_decode(code.trim())?;
     let salt = kdf
@@ -1011,12 +1022,12 @@ fn prepare_recovery_envelope_for_replacement_device(
         &device.id,
         sealing_private_key,
     )?);
-    let new_envelope = RecoveryEnvelope {
-        kdf_profile_id: kdf.kdf_profile_id,
+    let envelope = RecoveryEnvelope {
+        kdf_profile_id: kdf.kdf_profile_id.clone(),
         created_at_unix_nanos: old_envelope.created_at_unix_nanos,
         entries,
     };
-    Ok(Some((recovery_dir, new_envelope)))
+    Ok(Some(ReplacementRecoveryUpdate { snapshot, kdf, envelope }))
 }
 
 fn display_bootstrap_recovery_code(

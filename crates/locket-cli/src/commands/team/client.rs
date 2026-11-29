@@ -11,16 +11,14 @@ use locket_core::ClientId;
 use locket_crypto::{
     KeyPurpose, derive_recovery_key_v1, generate_key, open_recovery_entry_v1, wrap_dek_v1,
 };
-use locket_platform::{
-    RecoveryEnvelope, load_recovery_envelope, load_recovery_kdf_toml, save_recovery_envelope,
-    secure_directory, write_user_only_file,
-};
+use locket_platform::{RecoveryEnvelope, secure_directory, write_user_only_file};
 use locket_store::{
     AuditWrite, AutomationClientPrivateKeyRefRecord, AutomationClientRecord, Store,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::commands::vault::recovery::RecoveryEnvelopeSnapshot;
 use crate::runtime::error::corrupt_db_error;
 use crate::{
     CliError, ClientAddArgs, ClientCommand, ClientCreateArgs, ResolvedProject, RuntimeContext,
@@ -384,11 +382,10 @@ fn write_client_private_key_recovery_envelope(
     private_key: &locket_crypto::KeyBytes,
 ) -> Result<(), CliError> {
     let project_id = resolved.config.project_id.as_str();
-    let recovery_dir = resolved.root.join(".locket").join("recovery");
-    let kdf = load_recovery_kdf_toml(&recovery_dir)
-        .map_err(|error| metadata_invalid_error(format!("recovery/envelope.bin: {error}")))?;
-    let envelope = load_recovery_envelope(&recovery_dir)
-        .map_err(|error| metadata_invalid_error(format!("recovery/envelope.bin: {error}")))?;
+    // Read, then prompt without the lock (a prompt can stay open for any
+    // time), then lock and write only if the envelope is still unchanged.
+    let (snapshot, kdf, envelope) =
+        RecoveryEnvelopeSnapshot::read(resolved.root.join(".locket").join("recovery"))?;
     kdf.validate()?;
     if envelope.kdf_profile_id != kdf.kdf_profile_id {
         return Err(metadata_invalid_error("recovery envelope kdf profile mismatch"));
@@ -431,12 +428,13 @@ fn write_client_private_key_recovery_envelope(
         private_key,
     )?);
     let envelope = RecoveryEnvelope {
-        kdf_profile_id: kdf.kdf_profile_id,
+        kdf_profile_id: kdf.kdf_profile_id.clone(),
         created_at_unix_nanos: envelope.created_at_unix_nanos,
         entries,
     };
-    save_recovery_envelope(&recovery_dir, &envelope)
-        .map_err(|error| metadata_invalid_error(format!("save recovery envelope: {error}")))?;
+    let lock = snapshot.lock_unchanged(context)?;
+    snapshot.save(&lock, &kdf, &envelope)?;
+    drop(lock);
     Ok(())
 }
 
