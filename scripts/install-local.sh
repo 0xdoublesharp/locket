@@ -109,6 +109,10 @@ fi
 
 if [[ "$RESTART_AGENT" == "yes" ]]; then
     "$INSTALL_CLI" agent restart
+    echo "install-local: agent restarted, so every vault is locked; run 'locket unlock --all'."
+    echo "install-local: this build's first Keychain read asks once for root:local-v1; choose Always Allow."
+elif [[ "$RESTART_AGENT" == "no" ]]; then
+    echo "install-local: agent not restarted; it keeps its unlocks but runs the previous build until 'locket agent restart'."
 fi
 
 "$INSTALL_CLI" --version
