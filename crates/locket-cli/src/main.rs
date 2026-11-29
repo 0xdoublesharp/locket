@@ -1351,7 +1351,7 @@ enum KeychainCommand {
     /// vault is wrapped; this command wraps them all in one pass.
     ///
     /// Alternative: rebuild a vault from its .env files. `locket init` beside
-    /// an existing locket.toml keeps its project_id and creates a new key
+    /// an existing `locket.toml` keeps its `project_id` and creates a new key
     /// wrapped under root:local-v1, reading no legacy item, when the store
     /// holds no keys for that project (for example a new store) and init runs
     /// before any other command on it. Then re-import the .env files.

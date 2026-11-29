@@ -52,7 +52,7 @@ impl Fixture {
         test_context_with_key_store(&self.project, self.keys.clone())
     }
 
-    fn parity(&self, context: &RuntimeContext) -> Result<(u8, Value), Box<dyn std::error::Error>> {
+    fn parity(context: &RuntimeContext) -> Result<(u8, Value), Box<dyn std::error::Error>> {
         let (code, output) = run(context, &["parity", "--against", ".env.production", "--json"])?;
         for value in [TOKEN, DB_URL, CHANGED] {
             assert!(!output.contains(value), "parity printed a value: {output}");
@@ -67,7 +67,7 @@ fn parity_against_reports_matching_values_and_exits_zero() -> Result<(), Box<dyn
     let fixture = Fixture::new()?;
     let context = fixture.fresh_local();
     let before = fixture.keys.loads();
-    let (code, report) = fixture.parity(&context)?;
+    let (code, report) = Fixture::parity(&context)?;
     assert_eq!(code, 0, "{report}");
     // The profile comes from the file name, as the fleet view maps it.
     assert_eq!(report["profile"], "prod");
@@ -87,7 +87,7 @@ fn parity_against_flags_a_changed_value_and_a_missing_name()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
     fixture.write(&format!("API_TOKEN={CHANGED}\nDB_URL={DB_URL}\nNEW_KEY={TOKEN}\n"))?;
-    let (code, report) = fixture.parity(&fixture.fresh_local())?;
+    let (code, report) = Fixture::parity(&fixture.fresh_local())?;
     assert_eq!(code, 1, "{report}");
     assert_eq!(report["matching"], json!(["DB_URL"]));
     assert_eq!(report["differs"], json!(["API_TOKEN"]));
@@ -103,7 +103,7 @@ fn parity_against_flags_a_changed_value_and_a_missing_name()
     assert!(!output.contains(CHANGED) && !output.contains(TOKEN), "{output}");
 
     // Nothing was written: the missing name is still absent.
-    let (_, report) = fixture.parity(&fixture.fresh_local())?;
+    let (_, report) = Fixture::parity(&fixture.fresh_local())?;
     assert_eq!(report["missing"], json!(["NEW_KEY"]));
     Ok(())
 }
@@ -122,7 +122,7 @@ fn parity_against_reports_an_expired_value_apart() -> Result<(), Box<dyn std::er
         locket_store::SecretExpiryPolicy { expires_at: Some(1), rotate_after_days: None },
         2,
     )?;
-    let (code, report) = fixture.parity(&fixture.fresh_local())?;
+    let (code, report) = Fixture::parity(&fixture.fresh_local())?;
     assert_eq!(code, 1, "{report}");
     assert_eq!(report["expired"], json!(["API_TOKEN"]));
     assert_eq!(report["matching"], json!(["DB_URL"]));
@@ -131,8 +131,9 @@ fn parity_against_reports_an_expired_value_apart() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn parity_against_rejects_repeated_profiles_and_check_plaintext() {
-    let fixture = Fixture::new().unwrap();
+fn parity_against_rejects_repeated_profiles_and_check_plaintext()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
     let repeated = run(
         &fixture.local,
         &["parity", "--against", ".env.production", "--profile", "prod", "--profile", "dev"],
@@ -141,6 +142,7 @@ fn parity_against_rejects_repeated_profiles_and_check_plaintext() {
     let conflicting =
         run(&fixture.local, &["parity", "--against", ".env.production", "--check-plaintext"]);
     assert!(conflicting.is_err());
+    Ok(())
 }
 
 #[test]
@@ -148,7 +150,7 @@ fn agent_unlocked_parity_reads_the_keychain_zero_times_and_matches_the_local_rep
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
     fixture.write(&format!("API_TOKEN={CHANGED}\nDB_URL={DB_URL}\nNEW_KEY={TOKEN}\n"))?;
-    let (local_code, local_report) = fixture.parity(&fixture.fresh_local())?;
+    let (local_code, local_report) = Fixture::parity(&fixture.fresh_local())?;
 
     let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
     {
@@ -160,7 +162,7 @@ fn agent_unlocked_parity_reads_the_keychain_zero_times_and_matches_the_local_rep
     let agent = FixtureAgent::start(&agent_context)?;
     FixtureAgent::unlock(&agent_context)?;
     fixture.keys.start_refusing();
-    let result = fixture.parity(&agent_context);
+    let result = Fixture::parity(&agent_context);
     let loads = fixture.keys.loads();
     agent.stop()?;
     let (code, mut report) = result?;

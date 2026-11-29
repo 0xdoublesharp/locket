@@ -110,17 +110,17 @@ fn against_report(
         } else {
             target.root.clone()
         };
-    let compared = match agent_root.filter(|_| agent_vault == AgentVaultState::Unlocked) {
-        Some(project_root) => {
-            compare_in_agent(context, &target, &profile, project_root, &path, args.literal)
-                .map(|buckets| (buckets, "agent"))
-        }
-        None => {
+    let compared = agent_root.filter(|_| agent_vault == AgentVaultState::Unlocked).map_or_else(
+        || {
             let unlock_verified = agent_vault == AgentVaultState::Unlocked;
             compare_locally(context, &store, &profile, &entries, unlock_verified)
                 .map(|buckets| (buckets, "local"))
-        }
-    };
+        },
+        |project_root| {
+            compare_in_agent(context, &target, &profile, project_root, &path, args.literal)
+                .map(|buckets| (buckets, "agent"))
+        },
+    );
     for (_, value) in &mut entries {
         value.zeroize();
     }
@@ -281,20 +281,21 @@ fn compare_in_agent(
         ttl_seconds: 60,
         binding: locket_agent::GrantBinding::new(binding.pid, binding.process_start_time),
     };
-    let grant_id = match crate::commands::grant_batch::take_preissued(context, &grant_payload) {
-        Some(grant_id) => grant_id,
-        None => {
-            let grant: Value = crate::commands::exec::run::agent_invoke(
-                context,
-                locket_agent::AgentMethod::RequestGrant,
-                &grant_payload,
-                "request parity grant",
-            )?;
-            grant["grant_id"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| metadata_invalid_error("agent returned no parity grant"))?
-        }
+    let grant_id = if let Some(grant_id) =
+        crate::commands::grant_batch::take_preissued(context, &grant_payload)
+    {
+        grant_id
+    } else {
+        let grant: Value = crate::commands::exec::run::agent_invoke(
+            context,
+            locket_agent::AgentMethod::RequestGrant,
+            &grant_payload,
+            "request parity grant",
+        )?;
+        grant["grant_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| metadata_invalid_error("agent returned no parity grant"))?
     };
     let request = locket_agent::CompareDotenvRequest {
         scope: locket_agent::MutationScope {
