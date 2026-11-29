@@ -46,6 +46,8 @@ set -euo pipefail
 #   MUTATION_AREAS     comma-separated areas (default: all, or the arguments)
 #   MUTATION_OUT_DIR   output root (default: /Volumes/Scratch/locket/mutants/<run>
 #                      when /Volumes/Scratch exists, else $TMPDIR/locket-mutants/<run>)
+#   MUTATION_TMPDIR    where mutant copies and test temp files go (default:
+#                      /Volumes/Scratch/locket/mt/<pid> when present, else $TMPDIR)
 #   MUTATION_JOBS      parallel mutant jobs (default: a third of the job budget)
 #   MUTATION_TIMEOUT   per-command timeout in seconds (default: cargo-mutants
 #                      sets it from the baseline run)
@@ -225,9 +227,24 @@ elif [[ -d /Volumes/Scratch ]]; then
 else
   out_root="${TMPDIR:-/tmp}/locket-mutants/run-$(date +%Y%m%d-%H%M%S)-$$"
 fi
-mkdir -p "${out_root}/tmp"
-# cargo-mutants copies the tree into TMPDIR, once per job.
-export TMPDIR="${out_root}/tmp"
+# cargo-mutants copies the tree into TMPDIR, once per job, and the tests
+# make their temporary homes there too. Keep it short: an agent socket under
+# <TMPDIR>/.tmpXXXXXX/Library/Application Support/locket-dev/ must fit in
+# sockaddr_un's 104 bytes, so a long TMPDIR fails the CLI tests unmutated.
+if [[ -n "${MUTATION_TMPDIR:-}" ]]; then
+  copy_root="${MUTATION_TMPDIR}"
+elif [[ -d /Volumes/Scratch ]]; then
+  copy_root="/Volumes/Scratch/locket/mt/$$"
+  # cargo-mutants removes its copies; drop the per-run directory after it.
+  trap 'rmdir "${copy_root}" 2>/dev/null || true' EXIT
+else
+  copy_root="${TMPDIR:-/tmp}"
+fi
+if [[ "${#copy_root}" -gt 40 ]]; then
+  echo "mutation: warning: TMPDIR ${copy_root} is longer than 40 bytes; agent socket paths in the tests may not fit" >&2
+fi
+mkdir -p "${out_root}" "${copy_root}"
+export TMPDIR="${copy_root}"
 
 common_args=(--jobs "${mutant_jobs}" --no-shuffle --copy-target=false)
 if [[ -n "${MUTATION_TIMEOUT:-}" ]]; then
@@ -237,7 +254,7 @@ if [[ "${offline}" == "1" ]]; then
   common_args+=(--cargo-arg=--offline)
 fi
 
-echo "mutation: output in ${out_root} (${mutant_jobs} jobs, ${per_job} build/test threads each)"
+echo "mutation: output in ${out_root}, copies in ${copy_root} (${mutant_jobs} jobs, ${per_job} build/test threads each)"
 status=0
 for entry in "${selected_areas[@]}"; do
   area="${entry%%:*}"

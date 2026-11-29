@@ -74,6 +74,7 @@ class MutationSmokeTests(unittest.TestCase):
             **os.environ,
             "MUTATION_TEST_CALLS": str(calls),
             "MUTATION_OUT_DIR": str(directory / "out"),
+            "MUTATION_TMPDIR": str(directory / "copies"),
             **(env or {}),
         }
         if mock:
@@ -186,8 +187,7 @@ class MutationSmokeTests(unittest.TestCase):
                 self.assertEqual(call["cargo"], str(real_cargo))
                 self.assertIsNone(call["target_dir"])
                 self.assertNotIn(str(proxy), call["path"].split(":"))
-                self.assertTrue(call["tmpdir"].startswith(str(directory / "out")),
-                                call["tmpdir"])
+                self.assertEqual(call["tmpdir"], str(directory / "copies"))
                 self.assertIn("--cargo-arg=--offline", call["arguments"])
 
     def test_without_a_proxy_the_first_cargo_on_path_runs(self):
