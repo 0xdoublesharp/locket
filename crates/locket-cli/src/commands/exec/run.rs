@@ -28,8 +28,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use super::auto_unlock::ExecutionUnlock;
 use super::child_signals::{ChildSignal, ChildSignalWatch, SignalTarget, send_signal};
-use crate::commands::agent::{ensure_agent_running_for_execution, request_project_status_snapshot};
+use crate::commands::agent::{
+    AgentVaultState, ensure_agent_running_for_execution, probe_agent_vault,
+    request_project_status_snapshot,
+};
 use crate::commands::config::spec::{config_get_value, read_user_config};
 use crate::commands::policy::{
     ApprovedPolicySource, read_locket_toml, require_approved_policy_source,
@@ -40,7 +44,7 @@ use crate::runtime::error::{
     external_source_unavailable_error, ide_env_session_unavailable_error, invalid_policy_error,
     metadata_invalid_error, typed_cli_error, user_verification_failed_error,
 };
-use crate::runtime::key_access::{default_profile, load_profile_key};
+use crate::runtime::key_access::{default_profile, load_profile_key, load_project_key_silently};
 use crate::support::secret_helpers::{
     PolicySecretSelection, decrypt_secret_version, policy_secret_selections,
 };
@@ -905,6 +909,9 @@ fn run_policy_status(
     } else {
         Ok(())
     };
+    let auto_unlock = !mode.verification
+        && run_args.policy == policy.name
+        && (!is_builtin_runner(&run_args.policy) || run_args.runner_args.is_empty());
     let mut prepared_policy = vault_access
         .and_then(|()| {
             prepare_policy_execution(
@@ -919,9 +926,24 @@ fn run_policy_status(
                     agent_probe,
                     agent_values_first: mode.verification,
                 },
+                auto_unlock.then_some(diagnostics as &mut dyn Write),
             )
         })
-        .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
+        .inspect_err(|error| {
+            // A refusal to unlock must not open a second Keychain or
+            // passphrase prompt just to write the denial row.
+            if error.locket_kind() != Some(LocketError::UnlockRequired)
+                || load_project_key_silently(
+                    context,
+                    &store,
+                    resolved.config.project_id.as_str(),
+                    KeyPurpose::Audit,
+                )
+                .is_some()
+            {
+                audit_denial(&mut store, denial_failure_reason(error));
+            }
+        })?;
     // An env probe runs Locket's own probe child in place of the command,
     // under the same environment, and reports names on an unredacted file.
     let mut probe_stdout = None;
@@ -1623,23 +1645,21 @@ enum AgentProbe {
 }
 
 impl AgentProbe {
-    /// Whether the agent holds `profile`'s vault unlocked.
-    fn unlocked(
+    fn vault_state(
         self,
         context: &RuntimeContext,
         resolved: &ResolvedProject,
         profile: &ProfileRecord,
-    ) -> bool {
-        use crate::commands::agent::{AgentVaultState, probe_agent_vault};
+    ) -> AgentVaultState {
         match self {
-            Self::Skip => false,
-            Self::Probe => {
-                probe_agent_vault(context, &profile.project_id) == AgentVaultState::Unlocked
+            Self::Skip => AgentVaultState::Absent,
+            Self::Known(state)
+                if state != AgentVaultState::Absent
+                    && profile.project_id == resolved.config.project_id.as_str() =>
+            {
+                state
             }
-            Self::Known(state) => {
-                state == AgentVaultState::Unlocked
-                    && profile.project_id == resolved.config.project_id.as_str()
-            }
+            Self::Known(_) | Self::Probe => probe_agent_vault(context, &profile.project_id),
         }
     }
 }
@@ -1658,6 +1678,36 @@ struct PrepareOptions {
     agent_values_first: bool,
 }
 
+impl PrepareOptions {
+    fn check_vaults(
+        self,
+        unlock: &ExecutionUnlock<'_>,
+        resolved: &ResolvedProject,
+        source: &ApprovedPolicySource,
+        diagnostics: Option<&mut dyn Write>,
+    ) -> Result<(bool, bool), CliError> {
+        let check = |after_unlock| {
+            if after_unlock {
+                source.require_current(unlock.store, resolved, &unlock.policy.name)?;
+            }
+            let probe = if after_unlock { AgentProbe::Probe } else { self.agent_probe };
+            let state = probe.vault_state(unlock.context, resolved, unlock.profile);
+            let agent_values = agent_delivers_values(
+                unlock.context,
+                unlock.profile,
+                unlock.policy,
+                unlock.selections,
+                state,
+                self.agent_values_first,
+            )?;
+            Ok((state == AgentVaultState::Unlocked, agent_values))
+        };
+        diagnostics
+            .map_or_else(|| check(false), |diagnostics| unlock.retry_if_locked(diagnostics, check))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_policy_execution(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -1666,6 +1716,7 @@ fn prepare_policy_execution(
     profile: &ProfileRecord,
     approved: &ApprovedRunPolicy,
     options: PrepareOptions,
+    diagnostics: Option<&mut dyn Write>,
 ) -> Result<PreparedPolicyExecution, CliError> {
     let protect_output = options.protect_output;
     let policy = &approved.effective.policy;
@@ -1674,9 +1725,9 @@ fn prepare_policy_execution(
     let selections = policy_secret_selections(store, resolved, profile, policy)?;
     check_policy_secret_availability(store, &selections)?;
     ensure_agent_running_for_execution(context)?;
-    let agent_unlocked = options.agent_probe.unlocked(context, resolved, profile);
-    let agent_values =
-        agent_delivers_values(context, profile, &selections, agent_unlocked, options)?;
+    let unlock = ExecutionUnlock { context, store, profile, policy, selections: &selections };
+    let (agent_unlocked, agent_values) =
+        options.check_vaults(&unlock, resolved, &approved.source, diagnostics)?;
     let parent_env = std::env::vars()
         .map(|(name, value)| (name, locket_exec::env_value(value)))
         .collect::<locket_exec::EnvMap>();
@@ -1689,7 +1740,6 @@ fn prepare_policy_execution(
         &selections,
         &parent_env,
         agent_values,
-        agent_unlocked,
     )?;
     // Every value is read while preparing; the reference grant ends with it.
     let _reference_grant = ReferenceGrant {
@@ -1780,16 +1830,11 @@ fn prepare_policy_sources(
     selections: &[PolicySecretSelection],
     parent_env: &locket_exec::EnvMap,
     agent_values: bool,
-    agent_unlocked: bool,
 ) -> Result<(Option<AgentPolicyAccess>, locket_exec::EnvMap), CliError> {
     let policy = &approved.effective.policy;
     // The IDE source needs a grant for its session map and reference lookups.
     let has_ide_source = policy_has_ide_source(policy);
-    let agent_access = if policy.require_agent
-        || policy_command_has_lk_references(policy)
-        || has_ide_source
-        || agent_values
-    {
+    let agent_access = if agent_values {
         Some(prepare_agent_policy_access(
             context,
             store,
@@ -1798,7 +1843,6 @@ fn prepare_policy_sources(
             policy,
             &approved.source,
             selections,
-            agent_unlocked,
         )?)
     } else {
         None
@@ -1816,26 +1860,57 @@ fn prepare_policy_sources(
     Ok((agent_access, external_env))
 }
 
-/// Names a locked Global Vault before any grant request or value read, then
-/// says whether the agent, which holds the vault when `agent_unlocked`,
-/// delivers the values.
+/// Checks shared vaults before any grant request or value read, then chooses
+/// agent delivery when the policy requires it or a needed local key is locked.
 fn agent_delivers_values(
     context: &RuntimeContext,
     profile: &ProfileRecord,
+    policy: &CommandPolicy,
     selections: &[PolicySecretSelection],
-    agent_unlocked: bool,
-    options: PrepareOptions,
+    state: AgentVaultState,
+    agent_values_first: bool,
 ) -> Result<bool, CliError> {
-    for project in shared_projects(selections) {
+    let shared = shared_projects(selections);
+    for project in &shared {
         require_shared_vault_unlocked(context, project)?;
     }
-    Ok(agent_unlocked
-        && (options.agent_values_first || !local_keys_load_silently(context, profile, selections)))
+    let needs_agent = policy.require_agent
+        || policy_command_has_lk_references(policy)
+        || policy_has_ide_source(policy);
+    let use_agent = match state {
+        AgentVaultState::Unlocked => {
+            needs_agent
+                || agent_values_first
+                || !local_keys_load_silently(context, profile, selections)
+        }
+        AgentVaultState::Locked => {
+            needs_agent
+                || !shared.is_empty()
+                || !local_keys_load_silently(context, profile, selections)
+        }
+        AgentVaultState::Absent | AgentVaultState::Unavailable => needs_agent,
+    };
+    if !use_agent {
+        return Ok(false);
+    }
+    match state {
+        AgentVaultState::Unlocked => Ok(true),
+        AgentVaultState::Locked => Err(execution_vault_locked(
+            context,
+            &profile.project_id,
+            "the policy's project vault",
+            "executing the policy",
+        )),
+        AgentVaultState::Absent | AgentVaultState::Unavailable => Err(typed_cli_error(
+            LocketError::AgentUnavailable,
+            "AgentUnavailable: could not verify the unlock for the policy's project vault",
+        )),
+    }
 }
 
 /// Whether every vault key the local value path needs loads without a
 /// keychain dialog. A run with no stored value needs none.
-fn local_keys_load_silently(
+pub(super) fn local_keys_load_silently(
     context: &RuntimeContext,
     profile: &ProfileRecord,
     selections: &[PolicySecretSelection],
@@ -2015,23 +2090,26 @@ pub(in crate::commands) fn require_vault_unlocked(
     if snapshot["project_id"].as_str() != Some(project_id)
         || snapshot["lock_state"].as_str() != Some("unlocked")
     {
-        let command = if project_id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
-            "locket unlock --shared".to_owned()
-        } else {
-            let store = Store::open_read_only(&context.store_path).ok();
-            let selector = crate::commands::discovery::preferred_unlock_selector(
-                store.as_ref(),
-                project_id,
-                None,
-            );
-            format!("locket unlock --project {}", crate::support::handoff::shell_quote(&selector))
-        };
-        return Err(typed_cli_error(
-            LocketError::UnlockRequired,
-            format!("unlock {vault_name} with `{command}` before {action}"),
-        ));
+        return Err(execution_vault_locked(context, project_id, vault_name, action));
     }
     Ok(())
+}
+
+fn execution_vault_locked(
+    context: &RuntimeContext,
+    project_id: &str,
+    vault_name: &str,
+    action: &str,
+) -> CliError {
+    let command = if project_id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
+        "locket unlock --shared".to_owned()
+    } else {
+        verification_unlock_command(context, project_id)
+    };
+    typed_cli_error(
+        LocketError::UnlockRequired,
+        format!("unlock {vault_name} with `{command}` before {action}"),
+    )
 }
 
 pub fn resolve_policy_external_env(
@@ -2196,8 +2274,7 @@ pub(crate) const fn ide_env_source_context_for_tests<'a>(
     IdeEnvSourceContext { context, resolved, profile, policy, agent_access }
 }
 
-/// Test-only helper that drives the same agent unlock and grant
-/// sequence the production `prepare_policy_execution` path uses.
+/// Test-only helper for the reference grant of an already unlocked policy run.
 #[cfg(all(test, unix))]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) fn prepare_agent_policy_access_for_tests(
@@ -2208,7 +2285,7 @@ pub(crate) fn prepare_agent_policy_access_for_tests(
 ) -> Result<AgentPolicyAccess, CliError> {
     let store = open_store(context)?;
     let source = require_approved_policy_source(&store, resolved, &policy.name)?;
-    prepare_agent_policy_access(context, &store, resolved, profile, policy, &source, &[], false)
+    prepare_agent_policy_access(context, &store, resolved, profile, policy, &source, &[])
 }
 
 const COMPOSE_ROUTING_ENV: &[&str] = &[
@@ -2513,13 +2590,7 @@ fn prepare_agent_policy_access(
     policy: &CommandPolicy,
     source: &ApprovedPolicySource,
     selections: &[PolicySecretSelection],
-    vault_unlocked: bool,
 ) -> Result<AgentPolicyAccess, CliError> {
-    // An agent known to hold the vault needs no unlock request, which would
-    // only announce a wait for Touch ID that never comes.
-    if !vault_unlocked {
-        unlock_agent_for_policy(context, resolved, policy)?;
-    }
     source.require_current(store, resolved, &policy.name)?;
     let binding = agent_grant_binding()?.with_execution(&policy.name, context.cwd.canonicalize()?);
     let resolve_grant_id = if needs_reference_grant(policy, selections) {
@@ -2591,51 +2662,6 @@ pub(in crate::commands) fn verification_grant_request(
         locket_agent::GrantAction::ResolveReference,
         &binding,
     )))
-}
-
-fn unlock_agent_for_policy(
-    context: &RuntimeContext,
-    resolved: &ResolvedProject,
-    policy: &CommandPolicy,
-) -> Result<(), CliError> {
-    // The agent owns the unwrap path. The CLI no longer hands raw key
-    // bytes across the socket; it asks the agent to try the OS keychain
-    // and (if the keychain is empty) the passphrase fallback. The
-    // `method` field below is a hint for the cached entry — the agent
-    // overrides it on the audit row when it actually uses the
-    // passphrase path.
-    let payload = serde_json::json!({
-        "project_id": resolved.config.project_id.as_str(),
-        "passphrase": serde_json::Value::Null,
-        "reuse_cached": true,
-        "ttl_seconds": policy.ttl.as_secs(),
-        "method": locket_agent::UnlockMethod::OsKeychain,
-    });
-    let _: serde_json::Value = agent_invoke(
-        context,
-        locket_agent::AgentMethod::Unlock,
-        &payload,
-        "unlock agent for policy execution",
-    ).map_err(|error| {
-        if let CliError::Typed { kind: LocketError::UnlockRequired, message } = error {
-            let store = Store::open_read_only(&context.store_path).ok();
-            let selector = crate::commands::discovery::preferred_unlock_selector(
-                store.as_ref(),
-                resolved.config.project_id.as_str(),
-                Some(resolved.config.name.as_str()),
-            );
-            typed_cli_error(
-                LocketError::UnlockRequired,
-                format!(
-                    "unlock the policy's project vault with `locket unlock --project {}` before executing: {message}",
-                    crate::support::handoff::shell_quote(&selector)
-                ),
-            )
-        } else {
-            error
-        }
-    })?;
-    Ok(())
 }
 
 fn agent_grant_request(
@@ -2833,7 +2859,10 @@ fn agent_invoke_endpoint_value(
     use crate::runtime::keychain_report::{record_agent_unlock_reply, record_agent_unlock_unknown};
     use locket_agent::{AgentMethod, RequestEnvelope, ResponseEnvelope};
 
-    if method == AgentMethod::Unlock && !crate::runtime::prompts::prompts_disabled() {
+    if method == AgentMethod::Unlock
+        && payload.get("reason_detail").is_none()
+        && !crate::runtime::prompts::prompts_disabled()
+    {
         let _ =
             writeln!(io::stderr(), "locket: waiting for vault unlock (Touch ID or password)...");
     }
@@ -2917,7 +2946,7 @@ fn agent_exchange_error(
     operation: &'static str,
     error: &io::Error,
 ) -> CliError {
-    if method == locket_agent::AgentMethod::Unlock
+    if matches!(method, locket_agent::AgentMethod::Unlock | locket_agent::AgentMethod::UnlockBatch)
         && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     {
         return typed_cli_error(
@@ -4240,6 +4269,7 @@ default='must-not-inject'
             &profile,
             &policy,
             PrepareOptions::default(),
+            None,
         )?;
         assert_eq!(prepared.prepared.env.get("PORT").map(|value| value.as_str()), Some("3001"));
         assert_eq!(
@@ -4308,6 +4338,7 @@ default='must-not-inject'
             &profile,
             &keep,
             PrepareOptions::default(),
+            None,
         )?;
         assert_eq!(prepared.prepared.env["PORT"].as_str(), "4000");
         let policy =
@@ -4320,6 +4351,7 @@ default='must-not-inject'
             &profile,
             &policy,
             PrepareOptions::default(),
+            None,
         );
         let Err(error) = result else {
             return Err("invalid selected value must fail before spawn".into());

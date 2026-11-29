@@ -1,5 +1,6 @@
 //! Execution commands: exec, run, env, compose.
 
+mod auto_unlock;
 pub mod child_signals;
 pub mod compose;
 pub mod docker;

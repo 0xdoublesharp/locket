@@ -645,6 +645,35 @@ impl<'a> UnlockRequest<'a> {
     }
 }
 
+/// Request the same unlock lifetime as the manual command, with mandatory
+/// local verification and no interactive passphrase fallback.
+pub(in crate::commands) fn unlock_for_execution(
+    context: &RuntimeContext,
+    profiles: &[ProfileRecord],
+    reason_detail: &str,
+) -> Result<(), CliError> {
+    use locket_agent::AgentMethod;
+
+    let ttl = unlock_ttl(context, None)?;
+    let (method, payload) = if let [profile] = profiles {
+        let request = UnlockRequest::new(context, profile, ttl, true, None);
+        let mut payload = serde_json::to_value(request)?;
+        payload["reason_detail"] = json!(reason_detail);
+        (AgentMethod::Unlock, payload)
+    } else {
+        let projects = profiles
+            .iter()
+            .map(|profile| UnlockRequest::new(context, profile, ttl, false, None))
+            .collect::<Vec<_>>();
+        (
+            AgentMethod::UnlockBatch,
+            json!({ "projects": projects, "verify_user": true, "reason_detail": reason_detail }),
+        )
+    };
+    let _: serde_json::Value = agent_invoke(context, method, &payload, "unlock for execution")?;
+    Ok(())
+}
+
 /// Result of one `Unlock` request.
 struct AgentUnlock {
     keychain: Option<KeychainAccessReport>,

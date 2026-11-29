@@ -226,6 +226,90 @@ fn add_check_policy(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn approved_run_and_compose_unlock_the_global_and_project_vaults_in_one_prompt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::agent_fixture::FixtureAgent;
+    use super::e2e_policy_run::ExecutionVerifier;
+    use crate::runtime::prompts::with_auto_unlock_gate;
+
+    let directory = tempdir()?;
+    let context = RuntimeContext {
+        key_store: Arc::new(ProjectKeys::default()),
+        ..test_context_with_secret_value(&directory, "shared-autounlock-fixture")
+    };
+    for args in [
+        &["init", "--name", "app", "--profile", "dev"][..],
+        &["shared", "init"],
+        &["shared", "set", "SHARED_TOKEN"],
+        &["link", "RPC_URL", "@shared/SHARED_TOKEN"],
+    ] {
+        run_cli_args(&context, args)?;
+    }
+    add_check_policy(&context.cwd)?;
+    approve_test_policy(&context, "check")?;
+    let project = crate::require_project(&context)?;
+    let store = crate::open_store(&context)?;
+    let global =
+        crate::commands::discovery::global_vault_project(&store)?.ok_or("Global Vault missing")?;
+    let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
+    fs::set_permissions(
+        directory.path(),
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )?;
+    let (sender, prompts) = std::sync::mpsc::channel();
+    let agent = FixtureAgent::start_with(&context, |state| {
+        state.with_user_verifier(Arc::new(ExecutionVerifier { prompts: sender, allow: true }))
+    })?;
+    agent.seed_policy_metadata(&context)?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        with_auto_unlock_gate(true, || run_cli_args(&context, &["run", "check"]))?;
+        assert_eq!(
+            fs::read_to_string(context.cwd.join("received-rpc"))?,
+            "shared-autounlock-fixture"
+        );
+        assert!(agent.is_unlocked(project.config.project_id.as_str())?);
+        assert!(agent.is_unlocked(&global.id)?);
+        let reason = prompts.try_recv()?.reason;
+        assert!(reason.contains("app (dev), Global Vault (default)"), "{reason}");
+        assert!(reason.contains("policy check"), "{reason}");
+        assert!(prompts.try_recv().is_err());
+
+        assert_eq!(agent.expire_all_unlocks()?, 2);
+        let argv = ["docker", "compose", "up"].map(str::to_owned);
+        let mut env = locket_exec::EnvMap::new();
+        env.insert(
+            "DOCKER_HOST".to_owned(),
+            locket_exec::env_value("unix:///var/run/docker.sock".to_owned()),
+        );
+        let compose = |enabled| {
+            with_auto_unlock_gate(enabled, || {
+                crate::commands::exec::docker::prepare_compose_policy_execution(
+                    &context,
+                    "check",
+                    &argv,
+                    env.clone(),
+                )
+            })
+        };
+        let error =
+            compose(false).err().ok_or("locked Compose requires an interactive terminal")?;
+        assert_eq!(error.exit_code(), LocketError::UnlockRequired.exit_code());
+        assert!(error.to_string().contains("locket unlock --shared"));
+        assert!(prompts.try_recv().is_err());
+        let plan = compose(true)?;
+        assert_eq!(plan.plan.injected_names, ["RPC_URL"]);
+        let reason = prompts.try_recv()?.reason;
+        assert!(reason.contains("app (dev), Global Vault (default)"), "{reason}");
+        assert!(reason.contains("docker compose"), "{reason}");
+        assert!(prompts.try_recv().is_err());
+        Ok(())
+    })();
+    agent.stop()?;
+    result
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // Keep the cross-project sequence in one fixture.
 fn rpc_url_multi_repo_dedup_promote_rotate_import_link_and_unlink_delete()

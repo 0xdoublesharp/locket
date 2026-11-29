@@ -57,7 +57,7 @@ Start with a personal Global Vault (`@shared`) in one click, or connect any repo
 
 - 🔐 **Encrypted local vault**: Your secrets stay sealed at rest and unlock only when you ask.
 - 🌐 **Global Vault (`@shared`) and MCP**: Store personal API keys once, link them under each project’s variable names, and use them from terminals and AI tools via `locket ai mcp`.
-- 🎯 **Capability-scoped delivery**: `locket run`, `locket exec`, Docker, and Compose helpers inject secrets into one child process.
+- 🎯 **Capability-scoped delivery**: `locket run`, Docker, and Compose helpers inject secrets into one child process.
 - 📋 **Explicit command policies**: Declare which secrets a command may receive, and Locket enforces the rule.
 - 🧭 **Project and profile workflows**: Keep `dev`, `staging`, and per-machine secrets cleanly separated.
 - 🛠️ **Shell, editor, desktop, and tray integrations**: Local status, approvals, metadata history, and `lk://` reference resolution.
@@ -126,7 +126,7 @@ Or initialize Locket inside an application folder and migrate your project varia
 ```bash
 locket init --name my-app --profile dev
 locket import .env
-locket run -- npm run dev
+locket run npm dev
 ```
 
 The first new command asks you to approve its exact arguments, working directory, and variable names. Approval saves a command in `locket.toml`. Later runs can use its saved name, for example `locket run dev`. Interactive setup can detect common package scripts; `locket setup` shows the next action for your project.
@@ -225,14 +225,15 @@ Run a saved policy or inject explicit secrets into one child process:
 ```bash
 locket run dev
 locket run npm dev
-locket run -- npm run dev
 locket env inspect --policy dev
-locket exec --secret DATABASE_URL -- <command> [args...]
+locket run --secret DATABASE_URL -- <command> [args...]
 locket env docker --policy dev -- docker run ...
 locket compose run --policy dev -- docker compose up
 ```
 
-`locket run` accepts a saved policy name, a supported runner adapter, or explicit arguments after `--`. New command access requires interactive approval; noninteractive execution uses saved authorization. For example, `locket run npm dev` expands to `npm run dev`, validates the `dev` script when `package.json` is present, and uses the command identity `npm:dev` for ACL checks and audit metadata. Other adapters include `pnpm`, `yarn`, `bun`, `cargo`, `make`, `just`, `task`, `poetry`, `uv`, and `python`.
+Use `locket run <policy>` for an approved policy. For an ad-hoc command, pass `--secret NAME` for each variable or `--all` before `--`. For example, `locket run npm dev` expands to `npm run dev`, validates the `dev` script when `package.json` is present, and uses the command identity `npm:dev` for ACL checks and audit metadata. Other adapters include `pnpm`, `yarn`, `bun`, `cargo`, `make`, `just`, `task`, `poetry`, `uv`, and `python`.
+
+When an approved named run or Compose command needs a locked vault on a non-dangerous profile, Locket can ask you to verify with Touch ID in an interactive terminal. The prompt names the vault and the recipient. Both stdin and stderr must be terminals. Setting `LOCKET_NO_PROMPT`, `LOCKET_NO_AUTO_UNLOCK`, or `CI` disables automatic unlock. Ad-hoc runs and reveal or copy commands require you to unlock the vault separately.
 
 In monorepos, path scopes extend the selected command policy by current directory:
 

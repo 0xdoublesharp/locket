@@ -12,6 +12,7 @@ use locket_crypto::KeyPurpose;
 use locket_store::{AuditWrite, ProfileRecord, Store};
 use serde_json::{Value, json};
 
+use super::auto_unlock::ExecutionUnlock;
 use crate::commands::policy::{ApprovedPolicySource, require_approved_policy_source};
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{
@@ -128,8 +129,13 @@ fn prepare_docker_helper_policy_execution(
         policy.allowed_secrets.iter().map(locket_core::SecretName::as_str),
     )
     .map_err(docker_error)?;
-    let (profile, _selections, locket_env) =
-        resolve_policy_locket_env(context, &store, &resolved, &effective, &policy)?;
+    let (profile, locket_env) = if helper_kind == DockerHelperKind::Compose {
+        resolve_compose_locket_env(context, &store, &resolved, &effective, &policy, &source)?
+    } else {
+        let (profile, _, env) =
+            resolve_policy_locket_env(context, &store, &resolved, &effective, &policy)?;
+        (profile, env)
+    };
     let request = locket_exec::ExecutionRequest {
         argv: argv.to_vec(),
         parent_env,
@@ -227,6 +233,54 @@ pub fn resolve_policy_locket_env(
     effective: &EffectiveCommandPolicy,
     policy: &CommandPolicy,
 ) -> Result<(ProfileRecord, Vec<PolicySecretSelection>, locket_exec::EnvMap), CliError> {
+    let (profile, selections) = select_policy_secrets(store, resolved, effective, policy)?;
+    super::run::require_shared_policy_vaults_unlocked(context, store, &profile, &selections)?;
+    let locket_env = decrypt_policy_selections(context, store, &selections)?;
+    Ok((profile, selections, locket_env))
+}
+
+fn resolve_compose_locket_env(
+    context: &RuntimeContext,
+    store: &Store,
+    resolved: &ResolvedProject,
+    effective: &EffectiveCommandPolicy,
+    policy: &CommandPolicy,
+    source: &ApprovedPolicySource,
+) -> Result<(ProfileRecord, locket_exec::EnvMap), CliError> {
+    let (profile, selections) = select_policy_secrets(store, resolved, effective, policy)?;
+    let has_shared =
+        selections.iter().any(|selection| selection.shared && selection.selected.is_some());
+    if has_shared || !super::run::local_keys_load_silently(context, &profile, &selections) {
+        crate::commands::agent::ensure_agent_running_for_execution(context)?;
+        ExecutionUnlock { context, store, profile: &profile, policy, selections: &selections }
+            .retry_if_locked(&mut std::io::stderr(), |_| {
+                if has_shared {
+                    super::run::require_shared_policy_vaults_unlocked(
+                        context,
+                        store,
+                        &profile,
+                        &selections,
+                    )
+                } else {
+                    super::run::require_vault_unlocked(
+                        context,
+                        &profile.project_id,
+                        "the policy's project vault",
+                        "running Compose",
+                    )
+                }
+            })?;
+        source.require_current(store, resolved, &policy.name)?;
+    }
+    Ok((profile, decrypt_policy_selections(context, store, &selections)?))
+}
+
+fn select_policy_secrets(
+    store: &Store,
+    resolved: &ResolvedProject,
+    effective: &EffectiveCommandPolicy,
+    policy: &CommandPolicy,
+) -> Result<(ProfileRecord, Vec<PolicySecretSelection>), CliError> {
     if !policy.shared_secrets.is_empty() {
         return Err(crate::runtime::error::invalid_policy_error(
             "shared_secrets are supported by locket run; Docker and Compose delivery require project secrets",
@@ -234,10 +288,16 @@ pub fn resolve_policy_locket_env(
     }
     let profile = effective_policy_profile(store, resolved, effective)?;
     let selections = policy_secret_selections(store, resolved, &profile, policy)?;
-    super::run::require_shared_policy_vaults_unlocked(context, store, &profile, &selections)?;
+    Ok((profile, selections))
+}
 
+fn decrypt_policy_selections(
+    context: &RuntimeContext,
+    store: &Store,
+    selections: &[PolicySecretSelection],
+) -> Result<locket_exec::EnvMap, CliError> {
     let mut locket_env = locket_exec::EnvMap::new();
-    for selection in &selections {
+    for selection in selections {
         if let Some(secret) = &selection.selected {
             let value = decrypt_secret_version(
                 context,
@@ -250,7 +310,7 @@ pub fn resolve_policy_locket_env(
             locket_env.insert(selection.name.clone(), value);
         }
     }
-    Ok((profile, selections, locket_env))
+    Ok(locket_env)
 }
 
 pub fn compose_argv_with_options(

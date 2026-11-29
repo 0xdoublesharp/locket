@@ -259,6 +259,7 @@ fn ide_env_source_resolves_names_through_agent_round_trip() -> Result<(), Box<dy
     let directory = tempdir()?;
     let context = fixture(&directory)?;
     let agent = IdeTestAgent::start(&context)?;
+    super::agent_fixture::FixtureAgent::unlock(&context)?;
 
     let resolved = crate::require_project(&context)?;
     let policy = crate::load_command_policy(&resolved, "ide_run")?;
@@ -294,6 +295,7 @@ fn ide_env_source_expired_session_returns_typed_error() -> Result<(), Box<dyn st
     let directory = tempdir()?;
     let context = fixture(&directory)?;
     let agent = IdeTestAgent::start(&context)?;
+    super::agent_fixture::FixtureAgent::unlock(&context)?;
 
     let resolved = crate::require_project(&context)?;
     let policy = crate::load_command_policy(&resolved, "ide_run")?;
@@ -333,6 +335,7 @@ fn ide_env_source_missing_session_id_returns_typed_error() -> Result<(), Box<dyn
     let directory = tempdir()?;
     let context = fixture(&directory)?;
     let agent = IdeTestAgent::start(&context)?;
+    super::agent_fixture::FixtureAgent::unlock(&context)?;
 
     let resolved = crate::require_project(&context)?;
     let policy = crate::load_command_policy(&resolved, "ide_run")?;
@@ -369,10 +372,6 @@ fn ide_env_source_missing_agent_returns_typed_error() -> Result<(), Box<dyn std:
     let context = fixture(&directory)?;
     tighten_directory(directory.path())?;
 
-    // Skip prepare_agent_policy_access (which would itself fail trying
-    // to unlock); construct a minimal AgentPolicyAccess so the IDE
-    // consumer reaches the IdeEnvSession RPC and surfaces the socket
-    // error directly.
     let resolved = crate::require_project(&context)?;
     let policy = crate::load_command_policy(&resolved, "ide_run")?;
     let store = crate::open_store(&context)?;
@@ -406,6 +405,7 @@ fn require_agent_run_uses_bound_grants_and_reports_no_values()
     context.agent_data_dir = Some(directory.path().to_path_buf());
 
     let agent = IdeTestAgent::start(&context)?;
+    super::agent_fixture::FixtureAgent::unlock(&context)?;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut output = Vec::new();
         let code = run_with_context(

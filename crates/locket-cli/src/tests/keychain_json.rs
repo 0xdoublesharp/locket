@@ -96,7 +96,9 @@ fn run_report_keychain_prints_one_stderr_line_with_the_agent_reads()
     let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
     // The agent takes policy snapshots only while the vault is unlocked;
     // locking it again makes the run's own unlock read the Keychain.
-    let agent = FixtureAgent::start(&context)?;
+    let agent = FixtureAgent::start_with(&context, |state| {
+        state.with_user_verifier(Arc::new(MemoryLocalUserVerifier::allowing()))
+    })?;
     FixtureAgent::unlock(&context)?;
     let (code, text) =
         run(&context, &["policy", "add", "deploy", "--", test_shell(), "-c", "exit 0"])?;
@@ -150,12 +152,14 @@ fn run_report_keychain_prints_one_stderr_line_with_the_agent_reads()
     approve_test_policy(&context, "deploy")?;
     agent.expire_all_unlocks()?;
     keychain.reset();
-    let (_, stderr) = run_with_report(&["run", "--report-keychain", "deploy"])?;
-    // One read in the agent's unlock, one in this process.
-    assert_eq!((keychain.root.loads(), keychain.legacy.loads()), (2, 0), "{stderr}");
+    let (_, stderr) = crate::runtime::prompts::with_auto_unlock_gate(true, || {
+        run_with_report(&["run", "--report-keychain", "deploy"])
+    })?;
+    // The verified unlock and the run audit both use the agent-held key.
+    assert_eq!((keychain.root.loads(), keychain.legacy.loads()), (1, 0), "{stderr}");
     assert_eq!(
         report_line(&stderr)?,
-        "keychain: reads=2 (root=2 legacy=0) migrated=0 cli=1 agent=1"
+        "keychain: reads=1 (root=1 legacy=0) migrated=0 cli=0 agent=1"
     );
 
     // A failed run still reports, and its own error wins.
