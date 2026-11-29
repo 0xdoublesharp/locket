@@ -15,11 +15,15 @@ use crate::envelope::{RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
 use crate::grant::{IssuedGrant, MAX_GRANT_BATCH, RequestGrantBatchResponse};
 
 /// Grant actions one batch approval may cover: exactly the ones the CLI
-/// batches, the per-file import and archive grants and the verification
-/// run's reference grant. `RunPolicy` never needs a verification of its own
-/// and `PrepareExec` is an umbrella grant, so neither shares an approval.
-const BATCHABLE_ACTIONS: [crate::GrantAction; 2] =
-    [crate::GrantAction::ImportDotenv, crate::GrantAction::ResolveReference];
+/// batches, the per-file import and archive grants, the verification run's
+/// reference grant, and the per-project policy approval grant. `RunPolicy`
+/// never needs a verification of its own and `PrepareExec` is an umbrella
+/// grant, so neither shares an approval.
+const BATCHABLE_ACTIONS: [crate::GrantAction; 3] = [
+    crate::GrantAction::ImportDotenv,
+    crate::GrantAction::ResolveReference,
+    crate::GrantAction::ApplyPolicy,
+];
 use crate::method::AgentMethod;
 use crate::peer_cred::PeerIdentity;
 use crate::server::{
@@ -81,15 +85,15 @@ async fn issue_batch(
     let mut held_stores = BTreeSet::new();
     let mut names = BatchNames::default();
     for (index, item) in items.iter().enumerate() {
-        // One prompt may only cover the per-file import, archive and
-        // verification grants that fleet commands use; value-revealing
+        // One prompt may only cover the per-file import, archive,
+        // verification and policy approval grants that fleet commands use; value-revealing
         // actions and project-wide bundle scopes keep their own prompt.
         if !batchable(item) {
             return Err(error_response(
                 envelope,
                 "AccessDenied",
                 &format!(
-                    "grant {} of {total} cannot be batched; only per-profile import and reference grants share one approval",
+                    "grant {} of {total} cannot be batched; only per-profile import, reference and policy approval grants share one approval",
                     index + 1
                 ),
             ));

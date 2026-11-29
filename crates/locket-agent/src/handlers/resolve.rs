@@ -175,21 +175,30 @@ pub async fn handle_resolve(
             Err(error) => return crate::server::store_open_error(request, &error),
         };
 
-    let shared_unlock = (parsed.source().is_none())
-        .then_some(&parsed)
-        .and_then(|parsed| {
-            store
-                .resolve_active_secret_link(project_id, profile_id, parsed.key().as_str())
-                .ok()
-                .flatten()
-        })
-        .and_then(|resolved| {
-            let entry = cache.lookup(&resolved.target_secret.project_id, now_unix_nanos)?;
+    // An unqualified reference may decrypt from the Global Vault: through a
+    // project link, or as one of the policy's `shared_secrets`. Only the
+    // vault the selected secret lives in is used, and only while unlocked.
+    let shared_candidates = if parsed.source().is_none() {
+        let linked = store
+            .resolve_active_secret_link(project_id, profile_id, parsed.key().as_str())
+            .ok()
+            .flatten()
+            .map(|resolved| resolved.target_secret.project_id);
+        let global = global_vault(&store).ok().flatten().map(|(project, _)| project);
+        linked.into_iter().chain(global).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let shared_unlocks = shared_candidates
+        .iter()
+        .filter_map(|shared_id| {
+            let entry = cache.lookup(shared_id, now_unix_nanos)?;
             if entry.store_identity.as_ref().is_some_and(|pin| pin != &store_identity) {
                 return None;
             }
-            Some((resolved.target_secret.project_id, entry.key_bytes()))
-        });
+            Some((shared_id.as_str(), entry.key_bytes()))
+        })
+        .collect::<Vec<_>>();
 
     let result = resolve_reference(
         &parsed,
@@ -198,7 +207,7 @@ pub async fn handle_resolve(
         policy_name,
         store,
         entry.key_bytes(),
-        shared_unlock.as_ref().map(|(id, key)| (id.as_str(), *key)),
+        &shared_unlocks,
         now_unix_nanos,
         typed.binding.as_ref(),
     );
@@ -253,7 +262,7 @@ fn resolve_reference(
     policy_name: &str,
     mut store: Store,
     master_key: &[u8],
-    shared_unlock: Option<(&str, &[u8])>,
+    shared_unlocks: &[(&str, &[u8])],
     now_unix_nanos: i128,
     binding: Option<&GrantBinding>,
 ) -> Result<ResolveResponse, ResolveFailure> {
@@ -265,7 +274,7 @@ fn resolve_reference(
         policy_name,
         parsed,
         &master_key,
-        shared_unlock,
+        shared_unlocks,
         now_unix_nanos,
         binding,
     ) {
@@ -306,11 +315,11 @@ fn resolve_reference_inner(
     policy_name: &str,
     parsed: &LkReferenceUri,
     master_key: &locket_crypto::KeyBytes,
-    shared_unlock: Option<(&str, &[u8])>,
+    shared_unlocks: &[(&str, &[u8])],
     now_unix_nanos: i128,
     binding: Option<&GrantBinding>,
 ) -> Result<ResolvedReference, ResolveFailure> {
-    authorize_policy_reference_context(
+    let policy_shared = authorize_policy_reference_context(
         store,
         project_id,
         policy_name,
@@ -335,7 +344,11 @@ fn resolve_reference_inner(
             LocketError::AccessDenied,
         ));
     }
-    let (secret, linked_target) = select_secret(store, project_id, &profile.id, parsed)?;
+    let (secret, linked_target) = if policy_shared {
+        (select_policy_shared_secret(store, parsed)?, true)
+    } else {
+        select_secret(store, project_id, &profile.id, parsed)?
+    };
     if super::secrets::secret_has_expired(store, &secret.id, now_unix_nanos)
         .map_err(|_| corrupt_db())?
     {
@@ -358,26 +371,21 @@ fn resolve_reference_inner(
     })?;
     validate_version(&secret, &version, parsed.version().is_some(), now_unix_nanos)?;
     let (decrypt_project, decrypt_profile, decrypt_master, source_label) = if linked_target {
-        let Some((shared_id, shared_key)) = shared_unlock else {
+        let Some((_, shared_key)) =
+            shared_unlocks.iter().find(|(shared_id, _)| *shared_id == secret.project_id)
+        else {
             return Err(ResolveFailure::new(
                 ERROR_UNLOCK_REQUIRED,
                 "unlock the Global Vault before resolving a linked secret",
                 LocketError::UnlockRequired,
             ));
         };
-        if shared_id != secret.project_id {
-            return Err(ResolveFailure::new(
-                ERROR_UNLOCK_REQUIRED,
-                "unlock the Global Vault before resolving a linked secret",
-                LocketError::UnlockRequired,
-            ));
-        }
         let target_master = master_key_array(shared_key).map_err(|_| corrupt_db())?;
         (
             secret.project_id.as_str(),
             secret.profile_id.as_str(),
             target_master,
-            "shared-link".to_owned(),
+            if policy_shared { GLOBAL_VAULT_SOURCE } else { "shared-link" }.to_owned(),
         )
     } else {
         (project_id, profile.id.as_str(), Zeroizing::new(*master_key), secret.source.clone())
@@ -501,6 +509,7 @@ fn authorize_policy_reference(
     secret_name: &str,
 ) -> Result<(), ResolveFailure> {
     authorize_policy_reference_context(store, project_id, policy_name, secret_name, None, None)
+        .map(|_| ())
 }
 
 fn authorize_policy_reference_context(
@@ -510,7 +519,7 @@ fn authorize_policy_reference_context(
     secret_name: &str,
     binding: Option<&GrantBinding>,
     profile_name: Option<&str>,
-) -> Result<(), ResolveFailure> {
+) -> Result<bool, ResolveFailure> {
     let execution = binding.and_then(|binding| binding.execution.as_ref());
     if execution.is_some_and(|scope| scope.policy_name != policy_name) {
         return Err(reference_access_denied());
@@ -534,12 +543,18 @@ fn authorize_policy_reference_context(
         locket_core::CommandSpec::Argv(argv) => Some(argv.as_slice()),
         locket_core::CommandSpec::Shell(_) => None,
     };
-    if !parsed.denied_secrets(policy_name, argv, relative, &effective.allowed_secrets).is_empty()
-        || !effective.allowed_secrets.iter().any(|name| name.as_str() == secret_name)
-    {
+    // As in `locket run`, a denied name in either list refuses every reference.
+    let denied = |names| !parsed.denied_secrets(policy_name, argv, relative, names).is_empty();
+    if denied(&effective.allowed_secrets) || denied(&effective.shared_secrets) {
         return Err(reference_access_denied());
     }
-    Ok(())
+    if effective.allowed_secrets.iter().any(|name| name.as_str() == secret_name) {
+        return Ok(false);
+    }
+    if effective.shared_secrets.iter().any(|name| name.as_str() == secret_name) {
+        return Ok(true);
+    }
+    Err(reference_access_denied())
 }
 
 pub fn approved_policy_document(
@@ -663,6 +678,53 @@ const fn reference_access_denied() -> ResolveFailure {
         "command or directory policy does not authorize the reference",
         LocketError::AccessDenied,
     )
+}
+
+/// Audit `source` of a value served from the policy's `shared_secrets`.
+const GLOBAL_VAULT_SOURCE: &str = "@shared";
+
+/// The Global Vault project and its `default` profile, which serve a
+/// policy's `shared_secrets`, chosen as `locket run` chooses them.
+fn global_vault(
+    store: &Store,
+) -> Result<Option<(String, locket_store::ProfileRecord)>, locket_store::StoreError> {
+    let locket_store::ProjectSelectorResolution::Found(project) =
+        store.resolve_project_selector(GLOBAL_VAULT_SOURCE)?
+    else {
+        return Ok(None);
+    };
+    if project.name != GLOBAL_VAULT_SOURCE || !super::mutations::is_shared_project_id(&project.id) {
+        return Ok(None);
+    }
+    Ok(store.get_profile_by_name(&project.id, "default")?.map(|profile| (project.id, profile)))
+}
+
+/// Selects one of the policy's `shared_secrets` from the Global Vault. Only
+/// an unqualified reference names one: a `source` would pick a project row
+/// the policy does not allow.
+fn select_policy_shared_secret(
+    store: &Store,
+    parsed: &LkReferenceUri,
+) -> Result<SecretRecord, ResolveFailure> {
+    if parsed.source().is_some() {
+        return Err(reference_access_denied());
+    }
+    let not_found = || {
+        ResolveFailure::new(ERROR_SECRET_NOT_FOUND, "secret not found", LocketError::SecretNotFound)
+    };
+    let (project_id, profile) =
+        global_vault(store).map_err(|_| corrupt_db())?.ok_or_else(not_found)?;
+    if profile.dangerous {
+        return Err(ResolveFailure::new(
+            ERROR_ACCESS_DENIED,
+            "the Global Vault default profile is marked dangerous",
+            LocketError::AccessDenied,
+        ));
+    }
+    let secrets = store
+        .list_secrets_by_name(&project_id, &profile.id, parsed.key().as_str())
+        .map_err(|_| corrupt_db())?;
+    preferred_active_secret(secrets).ok_or_else(not_found)
 }
 
 fn select_secret(
@@ -969,6 +1031,29 @@ mod tests {
             error_code(crate::dispatch_with_peer(&request, &state, Some(peer)).await)?,
             "AccessDenied"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_policy_shared_name_never_resolves_to_the_project_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The project holds a local `DATABASE_URL`, but the policy takes that
+        // name from the Global Vault, which this store does not have.
+        let fixture = build_fixture()?;
+        let source = format!(
+            "schema_version=1\nproject_id='{PROJECT_ID}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nshared_secrets=['{SECRET_NAME}']\n"
+        );
+        install_source_policy(&fixture, &source, &[])?;
+        let unqualified =
+            resolve_with_fixture(&fixture, format!("lk://{PROFILE_NAME}/{SECRET_NAME}"), 1).await?;
+        assert_eq!(error_code(unqualified)?, "SecretNotFound");
+        let qualified = resolve_with_fixture(
+            &fixture,
+            format!("lk://{PROFILE_NAME}/{SECRET_NAME}?source=user-local"),
+            1,
+        )
+        .await?;
+        assert_eq!(error_code(qualified)?, "AccessDenied");
         Ok(())
     }
 
