@@ -2951,10 +2951,10 @@ fn execute_runtime_child(
 /// deadline fired, decides the outcome. Shutdown time after Ctrl-C does not
 /// count toward the uptime rule.
 ///
-/// The handler-time flag covers an interrupt the listener has not recorded
-/// yet. Recording the handler's own instant would need `unsafe` code, so
-/// when the listener's time is missing the interrupt could have arrived at
-/// any point of the run: it is timed at the child's exit, but never later
+/// The handler-time flag covers an interrupt the listener has not dispatched
+/// yet. The listener times each signal as it wakes, but until it dispatches
+/// the interrupt that time is not available here, so the interrupt could
+/// have arrived at any point of the run: it is timed at the child's exit, but never later
 /// than just under the uptime threshold (and so before any `--verify-for`
 /// deadline). Such a run is never verified by its uptime, so a slow shutdown
 /// after an early Ctrl-C cannot pass.

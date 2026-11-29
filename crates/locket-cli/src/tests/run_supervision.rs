@@ -277,6 +277,8 @@ mod unix {
         finished_after: Duration,
         /// `RUN_POLICY` rows the run wrote.
         rows: i64,
+        /// Lines the child appended to `interrupts`, one per SIGINT it saw.
+        child_interrupts: usize,
     }
 
     /// How the fixture runs and when the parent signals it.
@@ -292,6 +294,12 @@ mod unix {
         /// File in the project root whose creation triggers the SIGINT;
         /// `ready` (written by the child) by default.
         signal_when: Option<&'a str>,
+        /// Send the SIGINT from `/bin/kill`, a sibling of the fixture rather
+        /// than its parent, so Locket does not see an ancestor as the sender.
+        from_sibling: bool,
+        /// Create `stop` in the project root this long after the SIGINT, for
+        /// children that keep running until told to stop.
+        stop_after: Option<Duration>,
     }
 
     /// Starts the fixture, waits for its child, sends SIGINT to the fixture
@@ -310,7 +318,15 @@ mod unix {
         use rustix::process::{Pid, Signal, kill_process, kill_process_group};
         use std::os::unix::process::CommandExt as _;
 
-        let FixtureOptions { whole_group, verify_for, script, env, signal_when } = *options;
+        let FixtureOptions {
+            whole_group,
+            verify_for,
+            script,
+            env,
+            signal_when,
+            from_sibling,
+            stop_after,
+        } = *options;
         let project = tempdir()?;
         let root = project.path().canonicalize()?;
         let mut fixture = TestCommand::new(std::env::current_exe()?);
@@ -348,12 +364,21 @@ mod unix {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pid = Pid::from_child(&fixture);
-        if whole_group {
+        if from_sibling {
+            let target =
+                if whole_group { format!("-{}", fixture.id()) } else { fixture.id().to_string() };
+            let sent = TestCommand::new("/bin/kill").args(["-INT", "--", &target]).status()?;
+            assert!(sent.success(), "/bin/kill failed: {sent}");
+        } else if whole_group {
             kill_process_group(pid, Signal::INT)?;
         } else {
             kill_process(pid, Signal::INT)?;
         }
         let interrupted_at = Instant::now();
+        if let Some(stop_after) = stop_after {
+            std::thread::sleep(stop_after);
+            fs::write(root.join("stop"), "")?;
+        }
         while fixture.try_wait()?.is_none() {
             if interrupted_at.elapsed() > Duration::from_secs(30) {
                 let _ignored = fixture.kill();
@@ -385,6 +410,8 @@ mod unix {
             metadata,
             finished_after,
             rows,
+            child_interrupts: fs::read_to_string(root.join("interrupts"))
+                .map_or(0, |text| text.lines().count()),
         })
     }
 
@@ -537,6 +564,72 @@ mod unix {
         assert_eq!(result.status, "FAILED", "{metadata}");
         assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
         assert_eq!(result.exit, "130");
+        Ok(())
+    }
+
+    /// A child that logs each SIGINT at once (`wait` returns on a trapped
+    /// signal) and runs until `stop` appears.
+    const COUNTING_CHILD: &str = "trap 'echo int >> interrupts' INT; : > ready; \
+        while [ ! -f stop ]; do /bin/sleep 0.05 & wait $!; done";
+
+    #[test]
+    fn a_sigint_to_locket_alone_on_a_terminal_reaches_the_child_once_unless_an_ancestor_sent_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::commands::exec::child_signals::test_seams::ASSUME_TERMINAL;
+        // `kill -INT <locket-pid>` from another shell: the terminal did not
+        // send it, so the child must get it, exactly once.
+        let sibling = run_signal_fixture_with(&FixtureOptions {
+            script: Some(COUNTING_CHILD),
+            env: &[(ASSUME_TERMINAL, "1")],
+            from_sibling: true,
+            stop_after: Some(Duration::from_millis(800)),
+            ..Default::default()
+        })?;
+        assert_eq!(sibling.child_interrupts, 1, "{}", sibling.metadata);
+        assert_eq!(sibling.rows, 1);
+        assert_eq!(sibling.metadata["ended_by"], "interrupt", "{}", sibling.metadata);
+        // The same SIGINT from an ancestor (the terminal or multiplexer that
+        // writes the pty) already reached the foreground group: not forwarded.
+        let ancestor = run_signal_fixture_with(&FixtureOptions {
+            script: Some(COUNTING_CHILD),
+            env: &[(ASSUME_TERMINAL, "1")],
+            stop_after: Some(Duration::from_millis(800)),
+            ..Default::default()
+        })?;
+        assert_eq!(ancestor.child_interrupts, 0, "{}", ancestor.metadata);
+        assert_eq!(ancestor.rows, 1);
+        assert_eq!(ancestor.metadata["ended_by"], "interrupt", "{}", ancestor.metadata);
+        // A group SIGINT from an ancestor reaches the child by itself, once.
+        let group = run_signal_fixture_with(&FixtureOptions {
+            whole_group: true,
+            script: Some(COUNTING_CHILD),
+            env: &[(ASSUME_TERMINAL, "1")],
+            stop_after: Some(Duration::from_millis(800)),
+            ..Default::default()
+        })?;
+        assert_eq!(group.child_interrupts, 1, "{}", group.metadata);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lagging_listener_still_times_the_interrupt_at_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::commands::exec::child_signals::test_seams::DISPATCH_DELAY_MS;
+        // The child shuts down 3 s after Ctrl-C, and the listener dispatches
+        // the interrupt 1.5 s late, while the child is still up. The interrupt
+        // is timed when it was delivered, not when it was dispatched.
+        let result = run_signal_fixture_with(&FixtureOptions {
+            whole_group: true,
+            script: Some(
+                "trap '/bin/sleep 3; exit 0' INT; : > ready; while :; do /bin/sleep 1; done",
+            ),
+            env: &[(DISPATCH_DELAY_MS, "1500")],
+            ..Default::default()
+        })?;
+        let metadata = &result.metadata;
+        assert_eq!(metadata["ended_by"], "interrupt", "{metadata}");
+        assert!(result.finished_after >= Duration::from_secs(2), "{metadata}");
+        assert!(metadata["uptime_ms"].as_u64().is_some_and(|uptime| uptime < 1_000), "{metadata}");
         Ok(())
     }
 
