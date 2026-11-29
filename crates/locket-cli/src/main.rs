@@ -2305,7 +2305,7 @@ fn run_with_context(
                     "macOS PT_DENY_ATTACH debugger denial failed",
                 );
             }
-            agent::run_internal_agent_serve(&args, &context.store_path)?;
+            agent::run_internal_agent_serve(&args, &context.store_path, &agent_log_path(context))?;
         }
         Command::InternalClipboardClear(args) => {
             secrets::get::run_internal_clipboard_clear(args.ttl_seconds)?;
@@ -3132,29 +3132,42 @@ fn append_agent_log(
     status: &str,
     message: &str,
 ) -> Result<(), CliError> {
-    prepare_agent_log_dir(context)?;
+    append_agent_log_entry(
+        &agent_log_path(context),
+        json!({ "action": action, "status": status, "message": message }),
+    )
+}
+
+/// Appends one metadata-only JSON line to the agent log at `log_path`,
+/// rotating the log first when it is full. `fields` are sanitized and
+/// added to the common `timestamp`, `severity` and `component` keys; a
+/// `timestamp` among them replaces the current time.
+fn append_agent_log_entry(log_path: &Path, fields: Value) -> Result<(), CliError> {
+    let data_dir = log_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(data_dir)?;
+    set_user_only_dir_permissions(data_dir)?;
     // Held across rotation and append so concurrent writers never rotate twice
     // or append to a file another writer just renamed.
-    let lock = locket_platform::ExclusiveFileLock::acquire(&locket_platform::sibling_lock_path(
-        &agent_log_path(context),
-    ))?;
-    rotate_agent_logs_if_needed(context)?;
-    let entry = json!({
+    let lock =
+        locket_platform::ExclusiveFileLock::acquire(&locket_platform::sibling_lock_path(log_path))?;
+    rotate_agent_log_file_if_needed(log_path)?;
+    let mut entry = json!({
         "timestamp": now_unix_nanos()?,
         "severity": "info",
         "component": "agent",
-        "action": action,
-        "status": status,
-        "message": sanitize_agent_log_value(Value::String(message.to_owned())),
     });
-    let log_path = agent_log_path(context);
+    if let (Some(entry), Value::Object(fields)) =
+        (entry.as_object_mut(), sanitize_agent_log_value(fields))
+    {
+        entry.extend(fields);
+    }
     let mut options = fs::OpenOptions::new();
     options.create(true).append(true);
     set_user_only_file_options(&mut options);
-    let mut file = options.open(&log_path)?;
+    let mut file = options.open(log_path)?;
     writeln!(file, "{entry}")?;
     drop(file);
-    set_user_only_file_permissions(&log_path)?;
+    set_user_only_file_permissions(log_path)?;
     drop(lock);
     Ok(())
 }
@@ -3166,31 +3179,37 @@ fn prepare_agent_log_dir(context: &RuntimeContext) -> Result<(), CliError> {
     Ok(())
 }
 
-fn rotate_agent_logs_if_needed(context: &RuntimeContext) -> Result<(), CliError> {
-    let log_path = agent_log_path(context);
-    let Ok(metadata) = fs::metadata(&log_path) else {
+/// `agent.log.N` beside the active `agent.log` at `log_path`.
+fn rotated_agent_log_file(log_path: &Path, index: u8) -> PathBuf {
+    let mut rotated = log_path.as_os_str().to_os_string();
+    rotated.push(format!(".{index}"));
+    PathBuf::from(rotated)
+}
+
+fn rotate_agent_log_file_if_needed(log_path: &Path) -> Result<(), CliError> {
+    let Ok(metadata) = fs::metadata(log_path) else {
         return Ok(());
     };
     if metadata.len() < AGENT_LOG_MAX_BYTES {
         return Ok(());
     }
-    let oldest = agent_rotated_log_path(context, AGENT_LOG_RETAINED_FILES);
+    let oldest = rotated_agent_log_file(log_path, AGENT_LOG_RETAINED_FILES);
     match fs::remove_file(oldest) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     for index in (1..AGENT_LOG_RETAINED_FILES).rev() {
-        let from = agent_rotated_log_path(context, index);
-        let to = agent_rotated_log_path(context, index + 1);
-        match fs::rename(from, to) {
-            Ok(()) => set_user_only_file_permissions(&agent_rotated_log_path(context, index + 1))?,
+        let from = rotated_agent_log_file(log_path, index);
+        let to = rotated_agent_log_file(log_path, index + 1);
+        match fs::rename(from, &to) {
+            Ok(()) => set_user_only_file_permissions(&to)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    let rotated = agent_rotated_log_path(context, 1);
-    fs::rename(&log_path, &rotated)?;
+    let rotated = rotated_agent_log_file(log_path, 1);
+    fs::rename(log_path, &rotated)?;
     set_user_only_file_permissions(&rotated)?;
     Ok(())
 }

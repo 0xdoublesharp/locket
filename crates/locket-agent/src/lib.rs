@@ -18,7 +18,8 @@ pub(crate) use handlers::{
 };
 pub(crate) use protocol::{envelope, error, framing, method};
 pub(crate) use state::{
-    grant, ide_env_session, runtime_sessions, session_lock, status, status_stream, unlock_cache,
+    grant, ide_env_session, local_time, runtime_sessions, session_lock, status, status_stream,
+    unlock_cache,
 };
 pub(crate) use transport::peer_cred;
 #[cfg(any(unix, target_os = "windows"))]
@@ -64,6 +65,7 @@ pub use ide_env_session::{
     IdeEnvSessionRequest, IdeEnvSessionResponse, MAX_IDE_ENV_SESSION_NAMES,
     MAX_IDE_ENV_SESSION_TTL_SECONDS, RegisterIdeEnvSessionRequest, RegisterIdeEnvSessionResponse,
 };
+pub use local_time::local_time_label;
 pub use method::{AgentMethod, UnknownMethod};
 pub use peer_cred::{PeerIdentity, current_process_uid};
 #[cfg(unix)]
@@ -89,7 +91,8 @@ pub use server::{
     handle_connection, socket_permission_mode,
 };
 pub use session_lock::{
-    SessionLockAudit, SessionLockOutcome, SessionLockSource, append_lock_audit, lock_audit_metadata,
+    LastLockStatus, LockEvent, LockObserver, SessionLockAudit, SessionLockOutcome,
+    SessionLockSource, append_lock_audit, lock_audit_metadata,
 };
 pub use set_secret::{
     SetSecretRequest, SetSecretResponse, SetSecretWriteRequest, has_secret_fingerprint,

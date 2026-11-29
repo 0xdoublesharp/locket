@@ -86,6 +86,13 @@ pub fn status_json(context: &RuntimeContext, scan: bool) -> Result<Value, CliErr
         "policy_names": policy_names,
         "metadata_only": true,
     });
+    if let Some(until) = project_snapshot
+        .filter(|_| vault_unlocked == Some(true))
+        .and_then(|snapshot| snapshot["unlocked_until_unix"].as_i64())
+    {
+        status["unlocked_until_unix"] = json!(until);
+        status["unlocked_until"] = json!(crate::commands::agent::local_time_label(until));
+    }
     if scan {
         status["scan_warnings"] = json!(status_scan_warning_count(&resolved.root)?);
     }
@@ -93,6 +100,17 @@ pub fn status_json(context: &RuntimeContext, scan: bool) -> Result<Value, CliErr
         store.as_ref().map(|store| env_archive_locations(store, project_id)).unwrap_or_default();
     status["archives"] = env_archive_locations_json(&archives, redact_names);
     Ok(status)
+}
+
+/// `unlocked_until: <local time>` for an unlocked project snapshot.
+fn write_unlocked_until(
+    output: &mut impl Write,
+    snapshot: Option<&serde_json::Value>,
+) -> Result<(), CliError> {
+    if let Some(until) = snapshot.and_then(|snapshot| snapshot["unlocked_until_unix"].as_i64()) {
+        writeln!(output, "unlocked_until: {}", crate::commands::agent::local_time_label(until))?;
+    }
+    Ok(())
 }
 
 pub fn status_with_scan(
@@ -174,6 +192,7 @@ pub fn status_with_scan(
     writeln!(output, "default_profile: {profile_label}")?;
     writeln!(output, "active_profile: {active_profile_label}")?;
     writeln!(output, "lock_state: {lock_state}")?;
+    write_unlocked_until(output, project_snapshot.filter(|_| lock_state == "unlocked"))?;
     let agent_state = if snapshot.is_some() { "running" } else { "unavailable" };
     writeln!(output, "agent: {agent_state}")?;
     writeln!(output, "agent_state: {agent_state}")?;

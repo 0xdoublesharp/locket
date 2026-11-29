@@ -237,16 +237,17 @@ fn unlock_vaults(
         #[cfg(not(any(unix, windows)))]
         let batch: Option<AgentBatchUnlock> = None;
         let unlocked_as_batch = batch.is_some();
+        let mut until = UnlockedUntil::new(ttl);
         if let Some(batch) = batch {
             agent = batch.keychain;
+            until.note(batch.unlocked_until_unix);
         }
         run_vault_batch(output, &targets, UNLOCK_COMMAND, "unlocked", |output, target| {
             let profile = &target.profile;
             if !unlocked_as_batch {
-                agent = merge_agent_report(
-                    agent.take(),
-                    unlock_agent(context, profile, ttl, args.verify_user)?,
-                );
+                let unlocked = unlock_agent(context, profile, ttl, args.verify_user)?;
+                agent = merge_agent_report(agent.take(), unlocked.keychain);
+                until.note(unlocked.unlocked_until_unix);
             }
             writeln!(output, "project: {}", target.name)?;
             writeln!(output, "project_id: {}", profile.project_id)?;
@@ -256,6 +257,7 @@ fn unlock_vaults(
             writeln!(output, "ttl_seconds: {ttl}")?;
             Ok(())
         })?;
+        until.write(output)?;
         return Ok(agent);
     }
 
@@ -356,7 +358,61 @@ fn unlock_all(
     writeln!(output, "unlocked: {}", targets.len() - batch.skipped.len())?;
     writeln!(output, "skipped: {}", batch.skipped.len() + unresolved.len())?;
     writeln!(output, "ttl_seconds: {ttl}")?;
+    if targets.len() > batch.skipped.len() {
+        let mut until = UnlockedUntil::new(ttl);
+        until.note(batch.unlocked_until_unix);
+        until.write(output)?;
+    }
     Ok(batch.keychain)
+}
+
+/// The earliest expiry among the vaults one `unlock` asked the agent to hold.
+struct UnlockedUntil {
+    ttl: u64,
+    earliest: Option<i64>,
+    /// An agent answered without its expiry (an older agent).
+    unreported: bool,
+}
+
+impl UnlockedUntil {
+    const fn new(ttl: u64) -> Self {
+        Self { ttl, earliest: None, unreported: false }
+    }
+
+    fn note(&mut self, unlocked_until_unix: Option<i64>) {
+        match unlocked_until_unix {
+            Some(until) => {
+                self.earliest = Some(self.earliest.map_or(until, |earliest| earliest.min(until)));
+            }
+            None => self.unreported = true,
+        }
+    }
+
+    /// Prints `unlocked_until: <local time>`. An agent that did not report
+    /// its expiry unlocked at about now, for the requested TTL.
+    fn write(&self, output: &mut impl Write) -> Result<(), CliError> {
+        let estimate = || {
+            now_unix_nanos().ok().map(|now| {
+                now.div_euclid(1_000_000_000)
+                    .saturating_add(i64::try_from(self.ttl).unwrap_or(i64::MAX))
+            })
+        };
+        let until = match (self.earliest, self.unreported) {
+            (Some(earliest), false) => Some(earliest),
+            (earliest, true) => {
+                estimate().map(|estimate| earliest.map_or(estimate, |e| e.min(estimate)))
+            }
+            (None, false) => None,
+        };
+        if let Some(until) = until {
+            writeln!(
+                output,
+                "unlocked_until: {}",
+                crate::commands::agent::local_time_label(until)
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Before an `--all` request, warns on stderr when some vaults still have only
@@ -589,17 +645,29 @@ impl<'a> UnlockRequest<'a> {
     }
 }
 
+/// Result of one `Unlock` request.
+struct AgentUnlock {
+    keychain: Option<KeychainAccessReport>,
+    /// When the unlock expires, in Unix seconds; `None` from an older agent.
+    unlocked_until_unix: Option<i64>,
+}
+
 fn unlock_agent(
     context: &RuntimeContext,
     profile: &ProfileRecord,
     ttl: u64,
     verify_user: bool,
-) -> Result<Option<KeychainAccessReport>, CliError> {
+) -> Result<AgentUnlock, CliError> {
     let invoke = |passphrase: Option<&str>| {
         let payload = UnlockRequest::new(context, profile, ttl, verify_user, passphrase);
         let response: serde_json::Value =
             agent_invoke(context, locket_agent::AgentMethod::Unlock, &payload, "unlock vault")?;
-        Ok::<_, CliError>(agent_keychain_report(&response))
+        Ok::<_, CliError>(AgentUnlock {
+            keychain: agent_keychain_report(&response),
+            unlocked_until_unix: response
+                .get("unlocked_until_unix")
+                .and_then(serde_json::Value::as_i64),
+        })
     };
     match invoke(None) {
         Err(CliError::Typed { kind: LocketError::UnlockRequired, message })
@@ -624,6 +692,9 @@ struct AgentBatchUnlock {
     keychain: Option<KeychainAccessReport>,
     /// `(project_id, reason)` for vaults `--all` skipped.
     skipped: Vec<(String, String)>,
+    /// Earliest expiry among the vaults unlocked, in Unix seconds; `None`
+    /// from an older agent or when the batch unlocked nothing.
+    unlocked_until_unix: Option<i64>,
 }
 
 // None means the existing per-vault path should handle this selection.
@@ -692,6 +763,10 @@ fn unlock_agent_batch(
             return Ok(Some(AgentBatchUnlock {
                 keychain: agent_keychain_report(&success.payload),
                 skipped,
+                unlocked_until_unix: success
+                    .payload
+                    .get("unlocked_until_unix")
+                    .and_then(serde_json::Value::as_i64),
             }));
         }
         ResponseEnvelope::Error(error) => error,
@@ -779,5 +854,182 @@ fn unlock_direct(
     writeln!(output, "agent: unavailable")?;
     writeln!(output, "cached_keys: no")?;
     writeln!(output, "verify_user: {verify_status}")?;
+    Ok(())
+}
+
+/// What a verification command (`fleet verify`, `import --verify-policy`)
+/// needs from the agent before it runs anything.
+pub struct VerificationVaults<'a> {
+    /// Projects whose policies run; each must be held unlocked in the agent.
+    pub project_ids: Vec<String>,
+    /// The command, for messages: `fleet verify`.
+    pub action: &'a str,
+    /// The command as the unlock offer names it: `verify`.
+    pub offer_name: &'a str,
+    /// What to run instead when no offer is made: `locket unlock --all`.
+    pub unlock_command: String,
+    /// Whether to offer one batch unlock: a human at a terminal, not `--json`.
+    pub offer: bool,
+}
+
+/// Why the agent does not hold some vault: the most recent lock it reported
+/// among `last_locks`, or that the vaults are locked when it knows nothing.
+fn locked_vaults_reason(last_locks: &[&serde_json::Value]) -> String {
+    let label = crate::commands::agent::local_time_label;
+    let latest = last_locks
+        .iter()
+        .filter_map(|record| Some((record.get("locked_at_unix")?.as_i64()?, *record)))
+        .max_by_key(|(locked_at, _)| *locked_at);
+    let Some((locked_at, record)) = latest else {
+        return "the vaults are locked in the agent".to_owned();
+    };
+    let source = record.get("source").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+    if source == "ttl_expired" {
+        format!(
+            "the agent unlock expired at {}{}",
+            label(locked_at),
+            crate::commands::agent::ended_unlock(record)
+        )
+    } else {
+        format!("the agent locked the vaults at {} ({source})", label(locked_at))
+    }
+}
+
+/// Refuses, or on a terminal offers one batch unlock, when the agent does not
+/// hold every vault `vaults` names. A verification run must take its values
+/// from the agent so the agent observes it; a vault the CLI could decrypt
+/// locally does not count. Without an offer it never unlocks anything.
+pub fn ensure_verification_vaults_unlocked(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    vaults: &VerificationVaults<'_>,
+) -> Result<(), CliError> {
+    if vaults.project_ids.is_empty() {
+        return Ok(());
+    }
+    crate::commands::agent::ensure_agent_running_for_execution(context)?;
+    // In-process command fixtures without an agent exercise local decryption.
+    #[cfg(test)]
+    if context.agent_data_dir.is_none() {
+        return Ok(());
+    }
+    let locked = agent_locked_vaults(context, &vaults.project_ids)?;
+    if locked.is_empty() {
+        return Ok(());
+    }
+    let last_locks: Vec<&serde_json::Value> =
+        locked.iter().filter_map(|(_, last_lock)| last_lock.as_ref()).collect();
+    let reason = locked_vaults_reason(&last_locks);
+    let needs = format!(
+        "{} needs the vaults unlocked in the agent so it can observe runs and deliver values",
+        vaults.action
+    );
+    let refusal = |command: &str| {
+        typed_cli_error(LocketError::UnlockRequired, format!("{reason}; {needs}; run `{command}`"))
+    };
+    if !vaults.offer {
+        return Err(refusal(&vaults.unlock_command));
+    }
+    let count = locked.len();
+    let projects = if count == 1 { "1 project".to_owned() } else { format!("{count} projects") };
+    writeln!(output, "{reason}; {needs}")?;
+    write!(output, "Unlock the {projects} {} needs now? [y/N] ", vaults.offer_name)?;
+    output.flush()?;
+    let answer = context.confirmation_reader.read_confirmation("unlock for verification")?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Err(refusal(&vaults.unlock_command));
+    }
+    let ids: Vec<String> = locked.into_iter().map(|(id, _)| id).collect();
+    unlock_for_verification(context, output, &ids)?;
+    let still_locked = agent_locked_vaults(context, &ids)?;
+    if still_locked.is_empty() {
+        return Ok(());
+    }
+    let store = Store::open_read_only(&context.store_path).ok();
+    let names: Vec<String> = still_locked
+        .iter()
+        .map(|(id, _)| store.as_ref().map_or_else(|| id.clone(), |store| vault_name(store, id)))
+        .collect();
+    Err(typed_cli_error(
+        LocketError::UnlockRequired,
+        format!(
+            "the agent still does not hold {}; {needs}; unlock them with `locket unlock --project <name>`",
+            names.join(", ")
+        ),
+    ))
+}
+
+/// `(project_id, last_lock)` for each of `project_ids` the agent does not
+/// hold unlocked, with the agent's record of why when it has one.
+fn agent_locked_vaults(
+    context: &RuntimeContext,
+    project_ids: &[String],
+) -> Result<Vec<(String, Option<serde_json::Value>)>, CliError> {
+    let socket = crate::agent_socket_path(context);
+    let mut locked = Vec::new();
+    for project_id in project_ids {
+        let snapshot = crate::commands::agent::request_project_status_snapshot(&socket, project_id)
+            .map_err(|error| {
+                typed_cli_error(
+                    LocketError::AgentUnavailable,
+                    format!("could not check the agent unlock: {error}"),
+                )
+            })?;
+        if snapshot["project_id"].as_str() != Some(project_id.as_str())
+            || snapshot["lock_state"].as_str() != Some("unlocked")
+        {
+            let last_lock = snapshot.get("last_lock").filter(|value| value.is_object()).cloned();
+            locked.push((project_id.clone(), last_lock));
+        }
+    }
+    Ok(locked)
+}
+
+/// One `UnlockBatch` for exactly `project_ids`, with the configured TTL: one
+/// user verification however many vaults. Sent in `--all` mode so more than
+/// eight vaults fit and a vault without an OS Keychain key is skipped, not
+/// fatal; the caller re-checks what the agent holds.
+fn unlock_for_verification(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    project_ids: &[String],
+) -> Result<(), CliError> {
+    let store = open_store(context)?;
+    let mut targets = Vec::with_capacity(project_ids.len());
+    for project_id in project_ids {
+        targets.push(VaultTarget {
+            profile: project_profile(&store, project_id)?,
+            explicit: true,
+            name: vault_name(&store, project_id),
+        });
+    }
+    let ttl = unlock_ttl(context, None)?;
+    #[cfg(any(unix, windows))]
+    let batch = unlock_agent_batch(context, &targets, ttl, false, true)?.ok_or_else(|| {
+        typed_cli_error(
+            LocketError::AgentUnavailable,
+            "the running agent does not support batch unlock; restart it with `locket agent restart`",
+        )
+    })?;
+    #[cfg(not(any(unix, windows)))]
+    let batch: AgentBatchUnlock = {
+        let _ = (ttl, &targets);
+        return Err(typed_cli_error(
+            LocketError::AgentUnavailable,
+            "unlocking for verification requires the local agent",
+        ));
+    };
+    for target in &targets {
+        let id = &target.profile.project_id;
+        if let Some((_, reason)) = batch.skipped.iter().find(|(skipped, _)| skipped == id) {
+            writeln!(output, "vault {}: skipped ({reason})", target.name)?;
+        }
+    }
+    writeln!(output, "unlocked: {}", targets.len() - batch.skipped.len())?;
+    if targets.len() > batch.skipped.len() {
+        let mut until = UnlockedUntil::new(ttl);
+        until.note(batch.unlocked_until_unix);
+        until.write(output)?;
+    }
     Ok(())
 }

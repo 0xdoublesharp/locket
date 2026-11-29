@@ -42,7 +42,8 @@ use crate::keys::{
 use crate::method::AgentMethod;
 use crate::peer_cred::PeerIdentity;
 use crate::session_lock::{
-    SessionLockAudit, SessionLockOutcome, SessionLockSource, append_lock_audit,
+    LastLockStatus, LockEvent, LockObserver, SessionLockAudit, SessionLockOutcome,
+    SessionLockSource, append_lock_audit,
 };
 use crate::status::{LockState, RecentAuditStatus, StatusPayload};
 use crate::status_stream::StatusHub;
@@ -385,7 +386,7 @@ pub struct AgentSocketState {
     /// rows, `RevokeGrant` and `ExpireGrant` remove them, and
     /// `Status` responses surface `live_grant_count` from this table.
     pub grants: Arc<Mutex<crate::grant::GrantTable>>,
-    /// Single-use `RUN_POLICY` audit reservations. They survive idle-timeout
+    /// Single-use `RUN_POLICY` audit reservations. They survive unlock TTL
     /// expiry so long runs still record their outcome, and are discarded by
     /// explicit and session locks.
     pub run_audits: Arc<Mutex<crate::mutations::RunAuditReservations>>,
@@ -422,6 +423,11 @@ pub struct AgentSocketState {
     /// Serialize configuration, disconnect, sync, and reconciliation per project.
     /// Disconnect waits for the active sync worker before clearing the backend.
     pub(crate) team_sync_locks: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
+    /// Why and when each project was last locked, metadata only. A later lock
+    /// of the same project replaces its record.
+    last_locks: Arc<Mutex<BTreeMap<String, LastLockStatus>>>,
+    /// Daemon callback run on lock events, such as the `agent.log` writer.
+    lock_observer: Option<LockObserver>,
     /// Counts expiry work for deterministic idle-work regression checks.
     #[cfg(test)]
     pub(crate) expiry_checks: Arc<std::sync::atomic::AtomicUsize>,
@@ -522,6 +528,8 @@ impl AgentSocketState {
             shutdown: Arc::new(Notify::new()),
             session_gate: Arc::new(Mutex::new(BTreeSet::new())),
             team_sync_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            last_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            lock_observer: None,
             #[cfg(test)]
             expiry_checks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -569,6 +577,8 @@ impl AgentSocketState {
             shutdown: Arc::new(Notify::new()),
             session_gate: Arc::new(Mutex::new(BTreeSet::new())),
             team_sync_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            last_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            lock_observer: None,
             expiry_checks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             test_expiry_clock_offset: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             #[cfg(unix)]
@@ -602,6 +612,14 @@ impl AgentSocketState {
         verifier: Arc<dyn LocalUserVerifier + Send + Sync>,
     ) -> Self {
         self.user_verifier = verifier;
+        self
+    }
+
+    /// Runs `observer` on each lock event that cleared a vault or grant, and
+    /// on every explicit lock. The daemon passes its `agent.log` writer.
+    #[must_use]
+    pub fn with_lock_observer(mut self, observer: LockObserver) -> Self {
+        self.lock_observer = Some(observer);
         self
     }
 
@@ -764,6 +782,16 @@ impl AgentSocketState {
             let sessions = self.runtime_sessions.lock().await;
             sessions.iter().filter(|session| session.ended_at.is_none()).count()
         };
+        let last_lock = if summary.any_live {
+            None
+        } else {
+            self.last_locks
+                .lock()
+                .await
+                .values()
+                .max_by_key(|record| record.locked_at_unix)
+                .cloned()
+        };
         let metrics = self.status_metrics.lock().await;
         StatusPayload {
             lock_state: if summary.any_live { LockState::Unlocked } else { LockState::Locked },
@@ -774,6 +802,8 @@ impl AgentSocketState {
             session_monitoring: self.session_monitoring.lock().await.clone(),
             core_dump_hardening: Some(locket_platform::core_dump_hardening_state().to_string()),
             unlock_ttl_seconds: summary.max_remaining_seconds,
+            unlocked_until_unix: summary.earliest_expiry.map(unix_seconds),
+            last_lock,
             running_session_count: u32::try_from(running_session_count).unwrap_or(u32::MAX),
             scan_warning_count: metrics.scan_warning_count,
             scan_warning_count_known: true,
@@ -793,12 +823,15 @@ impl AgentSocketState {
     pub async fn status_snapshot_for_project(&self, project_id: &str, now: i128) -> StatusPayload {
         let mut snapshot = self.status_snapshot(now).await;
         snapshot.project_id = Some(project_id.to_owned());
-        let remaining = self.unlock_cache.lock().await.lookup(project_id, now).map(|entry| {
-            u64::try_from((entry.expires_at_unix_nanos() - now) / 1_000_000_000).unwrap_or(0)
-        });
+        let expires_at = self.unlock_expiry(project_id, now).await;
+        let remaining = expires_at
+            .map(|expires_at| u64::try_from((expires_at - now) / 1_000_000_000).unwrap_or(0));
         snapshot.lock_state =
             if remaining.is_some() { LockState::Unlocked } else { LockState::Locked };
         snapshot.unlock_ttl_seconds = remaining;
+        snapshot.unlocked_until_unix = expires_at.map(unix_seconds);
+        snapshot.last_lock =
+            if expires_at.is_some() { None } else { self.last_lock(project_id).await };
         snapshot.live_grant_count =
             u32::try_from(self.grants.lock().await.live_count(Some(project_id), now))
                 .unwrap_or(u32::MAX);
@@ -873,6 +906,7 @@ impl AgentSocketState {
         };
         let cached_keys_cleared = entries.len();
         let material = lock_audit_material(&entries);
+        self.record_last_locks(source, now, &entries).await;
         drop(entries);
         let live_grants_revoked = {
             let mut grants = self.grants.lock().await;
@@ -904,8 +938,72 @@ impl AgentSocketState {
         if outcome.changed() {
             self.publish_status_snapshot(now).await;
         }
+        if outcome.changed() || source == SessionLockSource::Explicit {
+            self.notify_lock_observer(source, outcome, now);
+        }
         append_lock_audits(source, now, outcome, &material)?;
         Ok(outcome)
+    }
+
+    /// Records why each evicted project was locked. A TTL expiry is dated at
+    /// the unlock's own expiry, not at the sweep that noticed it.
+    async fn record_last_locks(
+        &self,
+        source: SessionLockSource,
+        now: i128,
+        entries: &[(String, UnlockEntry)],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut last_locks = self.last_locks.lock().await;
+        for (project_id, entry) in entries {
+            let locked_at = if source == SessionLockSource::TtlExpired {
+                entry.expires_at_unix_nanos()
+            } else {
+                now
+            };
+            last_locks.insert(
+                project_id.clone(),
+                LastLockStatus {
+                    source,
+                    locked_at_unix: unix_seconds(locked_at),
+                    unlocked_at_unix: Some(unix_seconds(entry.unlocked_at_unix_nanos())),
+                    ttl_seconds: Some(entry.ttl().as_secs()),
+                },
+            );
+        }
+    }
+
+    // Runs before the audit append, which can fail: the log line matters most then.
+    fn notify_lock_observer(
+        &self,
+        source: SessionLockSource,
+        outcome: SessionLockOutcome,
+        now: i128,
+    ) {
+        if let Some(observer) = &self.lock_observer {
+            observer(&LockEvent {
+                source,
+                vaults_cleared: outcome.cached_keys_cleared,
+                live_grants_revoked: outcome.live_grants_revoked,
+                timestamp_unix_nanos: now,
+            });
+        }
+    }
+
+    /// When the agent's live unlock of `project_id` expires, in Unix nanoseconds.
+    async fn unlock_expiry(&self, project_id: &str, now: i128) -> Option<i128> {
+        self.unlock_cache
+            .lock()
+            .await
+            .lookup(project_id, now)
+            .map(UnlockEntry::expires_at_unix_nanos)
+    }
+
+    /// Why and when `project_id` was last locked, if the agent locked it since starting.
+    pub async fn last_lock(&self, project_id: &str) -> Option<LastLockStatus> {
+        self.last_locks.lock().await.get(project_id).cloned()
     }
 
     /// Blocks new unlocks/grants throughout a native locked or suspended session.
@@ -979,13 +1077,12 @@ impl AgentSocketState {
                 revoked += grants.revoke_for_project(project);
             }
         }
+        self.record_last_locks(SessionLockSource::TtlExpired, now, &entries).await;
         drop(entries);
-        append_lock_audits(
-            SessionLockSource::IdleTimeout,
-            now,
-            SessionLockOutcome { cached_keys_cleared: count, live_grants_revoked: revoked },
-            &material,
-        )?;
+        let outcome =
+            SessionLockOutcome { cached_keys_cleared: count, live_grants_revoked: revoked };
+        self.notify_lock_observer(SessionLockSource::TtlExpired, outcome, now);
+        append_lock_audits(SessionLockSource::TtlExpired, now, outcome, &material)?;
         // A new unlock must follow both revocation and its audit event.
         drop(cache);
         Ok(count)
@@ -1097,6 +1194,8 @@ struct StatusMetrics {
 struct LiveCacheSummary {
     any_live: bool,
     max_remaining_seconds: Option<u64>,
+    /// Earliest live expiry, in Unix nanoseconds.
+    earliest_expiry: Option<i128>,
 }
 
 async fn collect_live_summary(
@@ -1112,11 +1211,12 @@ async fn collect_live_summary(
             .collect()
     };
     let any_live = !live_expiries.is_empty();
+    let earliest_expiry = live_expiries.iter().copied().min();
     let max_remaining_seconds = live_expiries
         .into_iter()
         .map(|expires_at| u64::try_from((expires_at - now_unix_nanos) / 1_000_000_000).unwrap_or(0))
         .max();
-    LiveCacheSummary { any_live, max_remaining_seconds }
+    LiveCacheSummary { any_live, max_remaining_seconds, earliest_expiry }
 }
 
 /// Handles a single accepted connection.
@@ -1377,6 +1477,11 @@ pub fn current_unix_nanos() -> i128 {
         let clamped = d.as_nanos().min(max);
         i128::from(i64::try_from(clamped).unwrap_or(0))
     })
+}
+
+/// Whole Unix seconds for a Unix-nanosecond timestamp, saturating at `i64`.
+fn unix_seconds(nanos: i128) -> i64 {
+    i64::try_from(nanos.div_euclid(1_000_000_000)).unwrap_or(i64::MAX)
 }
 
 pub fn error_response(envelope: &RequestEnvelope, error: &str, message: &str) -> ResponseEnvelope {
@@ -1754,14 +1859,15 @@ async fn handle_unlock(
 
     // Execution reuses an existing authorization without re-prompting or extending
     // its lifetime. An explicit unlock still authenticates through the key store.
+    let cached_expiry = state.unlock_expiry(&payload.project_id, now).await;
     if payload.reuse_cached
         && !payload.verify_user
         && payload.passphrase.is_none()
-        && state.unlock_cache.lock().await.lookup(&payload.project_id, now).is_some()
+        && let Some(expires_at) = cached_expiry
     {
         return ResponseEnvelope::Success(SuccessEnvelope::new(
             envelope.id.clone(),
-            unlock_response(KeychainAccessReport::default()),
+            unlock_response(KeychainAccessReport::default(), expires_at),
         ));
     }
 
@@ -1826,15 +1932,25 @@ async fn handle_unlock(
         None
     };
     let entry = key.into_cache_entry(now, payload.ttl_seconds, audit_context);
+    let expires_at = entry.expires_at_unix_nanos();
     state.unlock_cache.lock().await.insert(payload.project_id, entry);
     drop(session);
     state.publish_status_snapshot(now).await;
-    ResponseEnvelope::Success(SuccessEnvelope::new(envelope.id.clone(), unlock_response(keychain)))
+    ResponseEnvelope::Success(SuccessEnvelope::new(
+        envelope.id.clone(),
+        unlock_response(keychain, expires_at),
+    ))
 }
 
-/// `Unlock` success payload: the Keychain calls this agent made for the request.
-fn unlock_response(keychain: KeychainAccessReport) -> serde_json::Value {
-    serde_json::json!({ "keychain": keychain })
+/// `Unlock` success payload: the Keychain calls this agent made for the
+/// request, and when the unlock expires (`expires_at` in Unix nanoseconds,
+/// as `UnlockBatch` reports it, and `unlocked_until_unix` in seconds).
+fn unlock_response(keychain: KeychainAccessReport, expires_at: i128) -> serde_json::Value {
+    serde_json::json!({
+        "keychain": keychain,
+        "expires_at": expires_at,
+        "unlocked_until_unix": unix_seconds(expires_at),
+    })
 }
 
 struct PreparedBatchUnlock {
@@ -1897,11 +2013,16 @@ async fn handle_unlock_batch(
     drop(cache);
     drop(session);
     state.publish_status_snapshot(now).await;
+    let unlocked_until_unix = unlocked
+        .iter()
+        .filter_map(|item| item.get("unlocked_until_unix").and_then(serde_json::Value::as_i64))
+        .min();
     Ok(serde_json::json!({
         "batch_size": unlocked.len(),
         "unlocked": unlocked,
         "skipped": skipped,
         "keychain": keychain,
+        "unlocked_until_unix": unlocked_until_unix,
     }))
 }
 
@@ -2165,6 +2286,7 @@ fn commit_unlock_batch(
             "project_id": payload.project_id,
             "ttl_seconds": payload.ttl_seconds,
             "expires_at": entry.expires_at_unix_nanos(),
+            "unlocked_until_unix": unix_seconds(entry.expires_at_unix_nanos()),
         }));
         entries.push((payload.project_id, entry));
     }

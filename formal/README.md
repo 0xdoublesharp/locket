@@ -90,7 +90,7 @@ The [authorization configuration](tla/AgentAuthzProtocol.cfg) fixes daemon
 verification on and explores one project, one live grant at a time, two
 profiles, and two policies. Three principal types share a UID. A reconnecting
 local process can acquire the human process's PID with a different start-time
-token. Verification can finish or fail after a lock, idle expiry, or native
+token. Verification can finish or fail after a lock, unlock TTL expiry, or native
 session lock. The model invalidates unfinished ceremonies at those transitions.
 `PrepareExec` and policy-scoped `ResolveReference` grants bind the policy.
 The model uses one observed process binding for resolution and abstracts

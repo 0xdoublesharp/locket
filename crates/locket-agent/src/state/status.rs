@@ -52,6 +52,15 @@ pub struct StatusPayload {
     /// Remaining unlock TTL, in whole seconds, when an unlock cache
     /// entry is live. `None` when the agent is locked.
     pub unlock_ttl_seconds: Option<u64>,
+    /// Earliest unlock expiry among live entries, in Unix seconds: when the
+    /// first held vault locks. `None` when the agent is locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlocked_until_unix: Option<i64>,
+    /// Why and when the agent last locked, when it is locked and knows: the
+    /// project's last lock for a project-scoped status, otherwise the most
+    /// recent lock of any vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lock: Option<crate::session_lock::LastLockStatus>,
     /// Count of running runtime sessions.
     #[serde(default)]
     pub running_session_count: u32,
@@ -92,6 +101,8 @@ impl StatusPayload {
             session_monitoring: None,
             core_dump_hardening: None,
             unlock_ttl_seconds: None,
+            unlocked_until_unix: None,
+            last_lock: None,
             running_session_count: 0,
             scan_warning_count: 0,
             scan_warning_count_known: true,

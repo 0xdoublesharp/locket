@@ -508,6 +508,7 @@ mod keychain_migration;
 mod leak_canary;
 mod legacy_keychain_home;
 mod list_profile;
+mod lock_visibility;
 mod mutation_expired_versions;
 mod parity_against;
 mod parity_project_files;

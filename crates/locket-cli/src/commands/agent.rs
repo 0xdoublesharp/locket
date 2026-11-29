@@ -665,11 +665,52 @@ pub(super) fn agent_version_mismatch_warning(agent_version: &str) -> Option<Stri
     )
 }
 
+/// Local wall-clock label for a Unix-seconds timestamp, such as
+/// `2026-11-28 22:07:33 PST`.
+pub fn local_time_label(unix_seconds: i64) -> String {
+    #[cfg(any(unix, target_os = "windows"))]
+    {
+        locket_agent::local_time_label(unix_seconds)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        format!("unix {unix_seconds}")
+    }
+}
+
+/// `ttl_expired at 22:07:33 (unlocked at 21:07:33 with --ttl 3600)`-style
+/// text for a status `last_lock` object.
+fn describe_last_lock(last_lock: &Value) -> Option<String> {
+    let source = last_lock.get("source")?.as_str()?;
+    let locked_at = last_lock.get("locked_at_unix")?.as_i64()?;
+    Some(format!("{source} at {}{}", local_time_label(locked_at), ended_unlock(last_lock)))
+}
+
+/// ` (unlocked at 21:07:33 with --ttl 3600)` for a status `last_lock` object
+/// that names the unlock it ended, or nothing.
+pub fn ended_unlock(last_lock: &Value) -> String {
+    match (
+        last_lock.get("unlocked_at_unix").and_then(Value::as_i64),
+        last_lock.get("ttl_seconds").and_then(Value::as_u64),
+    ) {
+        (Some(unlocked_at), Some(ttl)) => {
+            format!(" (unlocked at {} with --ttl {ttl})", local_time_label(unlocked_at))
+        }
+        _ => String::new(),
+    }
+}
+
 fn write_agent_status_snapshot(output: &mut impl Write, snapshot: &Value) -> Result<(), io::Error> {
     let lock_state = snapshot.get("lock_state").and_then(Value::as_str).unwrap_or("unknown");
     writeln!(output, "lock_state: {lock_state}")?;
     if let Some(ttl) = snapshot.get("unlock_ttl_seconds").and_then(Value::as_u64) {
         writeln!(output, "unlock_ttl_seconds: {ttl}")?;
+    }
+    if let Some(until) = snapshot.get("unlocked_until_unix").and_then(Value::as_i64) {
+        writeln!(output, "unlocked_until: {}", local_time_label(until))?;
+    }
+    if let Some(last_lock) = snapshot.get("last_lock").and_then(describe_last_lock) {
+        writeln!(output, "last_lock: {last_lock}")?;
     }
     let live_grants = snapshot.get("live_grant_count").and_then(Value::as_u64).unwrap_or(0);
     writeln!(output, "live_grants: {live_grants}")?;
@@ -1218,6 +1259,7 @@ fn remove_stale_unix_endpoint(socket: &Path, pid_file: &Path) -> Result<bool, Cl
 pub fn run_internal_agent_serve(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    log_path: &Path,
 ) -> Result<(), CliError> {
     let args = InternalAgentServeArgs {
         socket: args.socket.clone(),
@@ -1225,15 +1267,46 @@ pub fn run_internal_agent_serve(
         require_session_monitoring: args.require_session_monitoring,
     };
     let store_path = store_path.to_path_buf();
+    let log_path = log_path.to_path_buf();
     locket_platform::run_with_native_session_loop(move || {
-        run_internal_agent_worker(&args, &store_path)
+        run_internal_agent_worker(&args, &store_path, &log_path)
     })?
+}
+
+/// The daemon's `agent.log` writer for lock events: one metadata-only line
+/// per event, with the lock reason and counts but no project ids or names.
+/// A failed write is ignored; the `LOCK` audit row still records the lock.
+#[cfg(any(unix, target_os = "windows"))]
+pub fn agent_log_lock_observer(log_path: std::path::PathBuf) -> locket_agent::LockObserver {
+    std::sync::Arc::new(move |event: &locket_agent::LockEvent| {
+        let _ignored = crate::append_agent_log_entry(&log_path, lock_log_fields(event));
+    })
+}
+
+#[cfg(any(unix, target_os = "windows"))]
+fn lock_log_fields(event: &locket_agent::LockEvent) -> Value {
+    let reason = event.source.as_str();
+    let vaults = if event.vaults_cleared == 1 {
+        "1 vault".to_owned()
+    } else {
+        format!("{} vaults", event.vaults_cleared)
+    };
+    serde_json::json!({
+        "timestamp": i64::try_from(event.timestamp_unix_nanos).unwrap_or(i64::MAX),
+        "action": "lock",
+        "status": "locked",
+        "reason": reason,
+        "vaults_cleared": event.vaults_cleared,
+        "grants_revoked": event.live_grants_revoked,
+        "message": format!("agent locked {vaults} ({reason})"),
+    })
 }
 
 #[cfg(unix)]
 fn run_internal_agent_worker(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    log_path: &Path,
 ) -> Result<(), CliError> {
     // Daemon-startup ordering invariant:
     //
@@ -1264,7 +1337,7 @@ fn run_internal_agent_worker(
             return Err(in_use());
         }
         remove_stale_unix_endpoint(&args.socket, &args.pid_file)?;
-        let (listener, state) = bind_and_record(args, store_path)?;
+        let (listener, state) = bind_and_record(args, store_path, log_path)?;
         let sync_task = locket_agent::team_sync::spawn_team_sync_poll(state.clone());
         let expiry_task = state.spawn_unlock_expiry();
         let mut owns_pid_file = false;
@@ -1291,6 +1364,7 @@ fn run_internal_agent_worker(
 fn bind_and_record(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    log_path: &Path,
 ) -> Result<(tokio::net::UnixListener, locket_agent::AgentSocketState), CliError> {
     use locket_agent::{AgentSocketConfig, AgentSocketState, bind_socket_listener};
 
@@ -1304,7 +1378,8 @@ fn bind_and_record(
     .map_err(socket_error_to_cli)?;
     let state = AgentSocketState::for_canonical_store(env!("CARGO_PKG_VERSION"), store_path)
         .with_user_verifier(locket_platform::default_local_user_verifier())
-        .with_daemon_user_verification(true);
+        .with_daemon_user_verification(true)
+        .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
     Ok((listener, state))
 }
 
@@ -1494,6 +1569,7 @@ async fn next_native_session_event(
 pub fn run_internal_agent_serve(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    log_path: &Path,
 ) -> Result<(), CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = runtime.block_on(async {
@@ -1505,7 +1581,8 @@ pub fn run_internal_agent_serve(
             store_path,
         )
         .with_user_verifier(locket_platform::default_local_user_verifier())
-        .with_daemon_user_verification(true);
+        .with_daemon_user_verification(true)
+        .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
         let mut observer = start_session_observer(&state, args.require_session_monitoring).await?;
         write_pid_file(&args.pid_file).map_err(|error| io::Error::other(error.to_string()))?;
         let sync_task = locket_agent::team_sync::spawn_team_sync_poll(state.clone());
@@ -1549,6 +1626,7 @@ pub fn run_internal_agent_serve(
 pub fn run_internal_agent_serve(
     _args: &InternalAgentServeArgs,
     _store_path: &Path,
+    _log_path: &Path,
 ) -> Result<(), CliError> {
     Err(typed_cli_error(
         locket_core::LocketError::AgentUnavailable,
@@ -2068,7 +2146,8 @@ mod tests {
         fs::write(&pid_file, &existing_pid)?;
         let args = InternalAgentServeArgs { socket, pid_file, require_session_monitoring: false };
 
-        let result = run_internal_agent_worker(&args, &context.store_path);
+        let result =
+            run_internal_agent_worker(&args, &context.store_path, &crate::agent_log_path(&context));
 
         assert!(matches!(
             result,

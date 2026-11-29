@@ -92,7 +92,7 @@ fn row_root(row: &FleetProjectRow) -> Option<PathBuf> {
 }
 
 /// Whether a human can confirm at this terminal.
-fn interactive(context: &RuntimeContext) -> bool {
+pub(super) fn interactive(context: &RuntimeContext) -> bool {
     !prompts_disabled() && context.confirmation_reader.is_interactive()
 }
 
