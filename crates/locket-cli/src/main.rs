@@ -587,6 +587,9 @@ struct StatusArgs {
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 struct DoctorArgs {
+    /// Remove retired automation client records and managed private keys.
+    #[arg(long, conflicts_with_all = ["dry_run", "include_unrelated"])]
+    fix: bool,
     /// Prune expired runtime-session secret-name metadata after reporting it.
     #[arg(long)]
     prune_runtime_session_secret_names: bool,
@@ -2153,6 +2156,7 @@ fn run_with_context(
                 context,
                 output,
                 &diagnostics::DoctorOptions {
+                    fix: args.fix,
                     prune_runtime_session_secret_names: args.prune_runtime_session_secret_names,
                     prune_legacy_keychain: args.prune_legacy_keychain,
                     dry_run: args.dry_run,

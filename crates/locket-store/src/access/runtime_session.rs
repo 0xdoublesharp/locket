@@ -3,13 +3,26 @@
 use std::str::FromStr;
 
 use locket_core::Duration as LocketDuration;
-use rusqlite::params;
 use rusqlite::types::Type;
+use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::json;
 use thiserror::Error;
 
 use crate::Store;
 use crate::error::StoreError;
+
+/// Metadata identifying a managed private key from a retired automation client.
+#[derive(Debug, Eq, PartialEq)]
+pub struct LegacyAutomationClientKeyRef {
+    /// The id used to name the key.
+    pub client_id: String,
+    /// The legacy storage backend.
+    pub storage: String,
+    /// The original Keychain service, if stored in the OS Keychain.
+    pub keychain_service: Option<String>,
+    /// The original Keychain account, if stored in the OS Keychain.
+    pub keychain_account: Option<String>,
+}
 
 /// Metadata-only runtime process/session row.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -263,5 +276,64 @@ impl Store {
         self.connection()
             .query_row("SELECT COUNT(*) FROM automation_clients", [], |row| row.get(0))
             .map_err(Into::into)
+    }
+
+    /// Removes all legacy automation client rows and returns the client count and key refs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if SQLite cannot read or remove the legacy rows.
+    pub fn purge_legacy_automation_clients(
+        &self,
+    ) -> Result<(usize, Vec<LegacyAutomationClientKeyRef>), StoreError> {
+        self.purge_legacy_automation_clients_with(|_| Ok(()))
+    }
+
+    /// Removes legacy rows, calling `delete_key` on each ref before committing.
+    ///
+    /// # Errors
+    ///
+    /// Returns SQLite or callback errors. On failure the rows are preserved for retry.
+    /// Key deletions cannot be rolled back, so the callback must tolerate missing keys.
+    pub fn purge_legacy_automation_clients_with<E: From<StoreError>>(
+        &self,
+        mut delete_key: impl FnMut(&LegacyAutomationClientKeyRef) -> Result<(), E>,
+    ) -> Result<(usize, Vec<LegacyAutomationClientKeyRef>), E> {
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)
+                .map_err(StoreError::from)?;
+        let refs = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT client_id, storage, keychain_service, keychain_account
+                 FROM automation_client_private_key_refs ORDER BY client_id",
+                )
+                .map_err(StoreError::from)?;
+            statement
+                .query_map([], |row| {
+                    Ok(LegacyAutomationClientKeyRef {
+                        client_id: row.get(0)?,
+                        storage: row.get(1)?,
+                        keychain_service: row.get(2)?,
+                        keychain_account: row.get(3)?,
+                    })
+                })
+                .map_err(StoreError::from)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)?
+        };
+        transaction
+            .execute_batch(
+                "DELETE FROM automation_client_nonces;
+             DELETE FROM automation_client_private_key_refs;",
+            )
+            .map_err(StoreError::from)?;
+        let count =
+            transaction.execute("DELETE FROM automation_clients", []).map_err(StoreError::from)?;
+        for reference in &refs {
+            delete_key(reference)?;
+        }
+        transaction.commit().map_err(StoreError::from)?;
+        Ok((count, refs))
     }
 }

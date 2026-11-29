@@ -44,7 +44,7 @@ pub use profile::{
 pub use project::{ProjectRecord, ProjectSelectorResolution, ProjectSummaryRecord};
 pub use roots::ProjectRootRecord;
 pub use runtime_session::{
-    InvalidRuntimeSessionSecretNameRetention, RuntimeSessionRecord,
+    InvalidRuntimeSessionSecretNameRetention, LegacyAutomationClientKeyRef, RuntimeSessionRecord,
     RuntimeSessionSecretNameRetention,
 };
 pub use schema::SCHEMA_VERSION;

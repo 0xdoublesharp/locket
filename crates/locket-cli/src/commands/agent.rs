@@ -1306,6 +1306,28 @@ fn lock_log_fields(event: &locket_agent::LockEvent) -> Value {
     })
 }
 
+#[cfg(any(unix, target_os = "windows"))]
+fn purge_legacy_automation_clients_at_startup(store_path: &Path, log_path: &Path) {
+    use super::legacy_automation_clients::{delete_key, purge};
+
+    let row = match purge(store_path, delete_key) {
+        Ok(counts) if counts.records == 0 && counts.keys == 0 => return,
+        Ok(counts) => serde_json::json!({
+            "action": "LEGACY_AUTOMATION_CLIENTS_PURGED",
+            "status": "success",
+            "records_removed": counts.records,
+            "stored_keys_removed": counts.keys,
+        }),
+        Err(_) => serde_json::json!({
+            "action": "LEGACY_AUTOMATION_CLIENTS_PURGE_FAILED",
+            "severity": "warn",
+            "status": "failed",
+            "message": "retry with locket doctor --fix",
+        }),
+    };
+    let _ignored = crate::append_agent_log_entry(log_path, row);
+}
+
 #[cfg(unix)]
 fn run_internal_agent_worker(
     args: &InternalAgentServeArgs,
@@ -1343,6 +1365,7 @@ fn run_internal_agent_worker(
         }
         remove_stale_unix_endpoint(&args.socket, &args.pid_file)?;
         let (listener, state) = bind_and_record(args, store_path, config_path, log_path)?;
+        purge_legacy_automation_clients_at_startup(store_path, log_path);
         let sync_task = locket_agent::team_sync::spawn_team_sync_poll(state.clone());
         let expiry_task = state.spawn_unlock_expiry();
         let mut owns_pid_file = false;
@@ -1584,6 +1607,7 @@ pub fn run_internal_agent_serve(
         let config = locket_agent::AgentPipeConfig::current_user(args.socket.clone())
             .map_err(|error| io::Error::other(error.to_string()))?;
         let mut listener = locket_agent::bind_named_pipe_listener(&config)?;
+        purge_legacy_automation_clients_at_startup(store_path, log_path);
         let state = locket_agent::AgentSocketState::for_canonical_store(
             env!("CARGO_PKG_VERSION"),
             store_path,

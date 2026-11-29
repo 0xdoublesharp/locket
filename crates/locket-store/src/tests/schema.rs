@@ -160,6 +160,19 @@ fn automation_private_key_refs_enforce_metadata_only_storage() -> Result<(), Box
     );
     assert!(bad_key_ref.is_err());
 
+    let (count, refs) = test_store.store.purge_legacy_automation_clients()?;
+    assert_eq!(count, 1);
+    assert_eq!(
+        refs,
+        [crate::LegacyAutomationClientKeyRef {
+            client_id: "lk_client_schema".to_owned(),
+            storage: "os-keychain".to_owned(),
+            keychain_service: Some("locket".to_owned()),
+            keychain_account: Some("lk_client_schema".to_owned()),
+        }]
+    );
+    assert_eq!(test_store.store.purge_legacy_automation_clients()?, (0, Vec::new()));
+
     Ok(())
 }
 

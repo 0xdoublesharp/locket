@@ -90,6 +90,7 @@ pub use recovery::{
 pub use session::{
     NativeSessionEvent, NativeSessionNotification, SessionObserver, run_with_native_session_loop,
 };
+pub use storage::automation_client_key::delete_legacy_automation_client_key;
 #[cfg(target_os = "macos")]
 pub use storage::clipboard::{clear_if_unchanged, write_concealed_secret, write_plain_text};
 pub use storage::file_lock::{

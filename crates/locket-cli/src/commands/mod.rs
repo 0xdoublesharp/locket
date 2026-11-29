@@ -14,6 +14,7 @@ pub mod exec;
 pub mod fleet;
 pub mod grant_batch;
 pub mod hook;
+mod legacy_automation_clients;
 pub mod legacy_items;
 pub mod mcp;
 pub mod parity;
