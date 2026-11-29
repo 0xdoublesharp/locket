@@ -505,6 +505,7 @@ mod ide_env_consumer;
 mod init_template_device;
 mod keychain_migration;
 mod leak_canary;
+mod legacy_keychain_home;
 mod list_profile;
 mod mutation_expired_versions;
 mod parity_against;

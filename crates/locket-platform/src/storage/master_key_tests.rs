@@ -1169,3 +1169,123 @@ fn fresh_records_carry_no_legacy_provenance() -> TestResult {
     assert!(!record.contains_key("legacy_fingerprint"));
     Ok(())
 }
+
+/// Lists fixed account names, standing in for the native Keychain search.
+struct FixedLister(Vec<String>);
+
+impl crate::KeychainAccountLister for FixedLister {
+    fn list_accounts(&self, _service: &str) -> Result<Vec<String>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn a_side_by_side_store_never_reads_copies_or_deletes_a_legacy_item() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = prune_fixture(dir.path()).without_legacy_fallback(dir.path().to_path_buf());
+    assert_eq!(store.side_by_side_home(), Some(dir.path()));
+    let legacy = store.legacy_store.inner();
+    let loads = || legacy.loads.load(std::sync::atomic::Ordering::SeqCst);
+
+    // No wrapped entry: not found, with no legacy read and no copy.
+    assert!(matches!(
+        store.load_master_key("lk_proj_reference"),
+        Err(PlatformError::MasterKeyNotFound)
+    ));
+    assert!(store.wrapped_project_ids()?.is_empty());
+    // Batch migration reads nothing either.
+    let report = store.migrate_legacy_keys(&["lk_proj_migrated".to_owned()])?;
+    assert_eq!(report.count(super::LegacyKeyMigrationStatus::Failed), 1);
+    let detail = report.outcomes[0].detail.as_deref().unwrap_or_default();
+    assert!(detail.contains("locket init") && detail.contains("LOCKET_HOME="), "{detail}");
+    assert!(store.wrapped_project_ids()?.is_empty());
+    assert_eq!(loads(), 0, "a side-by-side home read a legacy item");
+
+    // A fresh key under the same project id works; deleting it keeps the
+    // legacy item, which may be the live store's only copy.
+    store.store_master_key("lk_proj_reference", &[0x1a; KEY_LEN])?;
+    assert_eq!(*store.load_master_key("lk_proj_reference")?, [0x1a; KEY_LEN]);
+    store.delete_master_key("lk_proj_reference")?;
+    assert!(matches!(
+        store.delete_master_key("lk_proj_reference"),
+        Err(PlatformError::MasterKeyNotFound)
+    ));
+    assert!(legacy.inner.contains("lk_proj_reference"));
+    assert_eq!(loads(), 0);
+    Ok(())
+}
+
+#[test]
+fn the_default_store_keeps_the_legacy_fallback() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = prune_fixture(dir.path());
+    assert_eq!(store.side_by_side_home(), None);
+    assert_eq!(*store.load_master_key("lk_proj_lazy")?, [0x0c; KEY_LEN]);
+    assert_eq!(store.wrapped_legacy_marks()?.get("lk_proj_lazy"), Some(&true));
+    Ok(())
+}
+
+#[test]
+fn explicit_legacy_deletes_remove_exactly_the_listed_items_even_side_by_side() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = prune_fixture(dir.path()).without_legacy_fallback(dir.path().to_path_buf());
+    let report = store.delete_legacy_items(&[
+        "lk_proj_reference".to_owned(),
+        "lk_proj_gone".to_owned(),
+        "lk_proj_reference".to_owned(),
+    ])?;
+    assert_eq!(report.deleted, ["lk_proj_reference"]);
+    assert_eq!(report.already_absent, ["lk_proj_gone"]);
+    assert_eq!(report.failed, Vec::<(String, String)>::new());
+    let legacy = &store.legacy_store.inner().inner;
+    assert!(!legacy.contains("lk_proj_reference"));
+    assert!(legacy.contains("lk_proj_migrated") && legacy.contains("lk_proj_lazy"));
+    assert_eq!(store.legacy_store.inner().loads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn the_inventory_uses_the_injected_lister_and_reports_unsupported_without_one() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bare = prune_fixture(dir.path());
+    assert!(matches!(
+        bare.legacy_keychain_inventory(),
+        Err(PlatformError::KeychainEnumerationUnsupported)
+    ));
+    let store =
+        prune_fixture(dir.path()).with_account_lister(std::sync::Arc::new(FixedLister(vec![
+            "master:lk_proj_b".into(),
+            "root:local-v1".into(),
+            "master:lk_proj_a".into(),
+        ])));
+    let inventory = store.legacy_keychain_inventory()?;
+    assert!(inventory.root_present);
+    assert_eq!(
+        inventory.legacy_project_ids.into_iter().collect::<Vec<_>>(),
+        ["lk_proj_a", "lk_proj_b"]
+    );
+    Ok(())
+}
+
+#[test]
+fn wrapped_legacy_marks_read_only_the_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = prune_fixture(dir.path());
+    store.store_master_key("lk_proj_reference", &[0x1a; KEY_LEN])?;
+    store.migrate_legacy_keys(&["lk_proj_migrated".to_owned()])?;
+    let marks = store.wrapped_legacy_marks()?;
+    assert_eq!(marks.get("lk_proj_reference"), Some(&false));
+    assert_eq!(marks.get("lk_proj_migrated"), Some(&true));
+    assert_eq!(marks.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn the_side_by_side_message_quotes_a_home_with_spaces() {
+    let message =
+        super::side_by_side_missing_key_message("lk_proj_x", Path::new("/Users/me/Locket New"));
+    assert!(message.contains("project lk_proj_x"), "{message}");
+    assert!(message.contains("`LOCKET_HOME='/Users/me/Locket New' locket init`"), "{message}");
+    let plain = super::side_by_side_missing_key_message("lk_proj_x", Path::new("/tmp/new-home"));
+    assert!(plain.contains("`LOCKET_HOME=/tmp/new-home locket init`"), "{plain}");
+}

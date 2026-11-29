@@ -145,6 +145,60 @@ pub fn locket_home_override(cwd: &Path) -> Option<PathBuf> {
     Some(cwd.join(home))
 }
 
+/// The instance's default data directory, where `store.db` lives when
+/// `LOCKET_HOME` is unset.
+#[must_use]
+pub fn default_data_dir() -> Option<PathBuf> {
+    LocketInstance::current().project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
+}
+
+/// Whether `left` and `right` name the same directory. Paths that both
+/// exist compare after canonicalization; otherwise they compare as given.
+#[must_use]
+pub fn same_directory(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// What `LOCKET_HOME` selects, for `doctor` and `status`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocketHomeSelection {
+    /// The directory `LOCKET_HOME` names, relative values resolved against
+    /// the working directory.
+    pub home: PathBuf,
+    /// Whether it is the instance's default data directory.
+    pub is_default: bool,
+}
+
+impl LocketHomeSelection {
+    /// Whether this is a side-by-side home: set and not the default data
+    /// directory. Such a home never reads legacy `master:<project_id>`
+    /// Keychain items.
+    #[must_use]
+    pub const fn is_side_by_side(&self) -> bool {
+        !self.is_default
+    }
+}
+
+/// [`locket_home_override`] compared with the instance's default data
+/// directory. `None` when `LOCKET_HOME` is unset or empty.
+#[must_use]
+pub fn locket_home_selection(cwd: &Path) -> Option<LocketHomeSelection> {
+    let home = locket_home_override(cwd)?;
+    let is_default = default_data_dir().is_some_and(|default| same_directory(&home, &default));
+    Some(LocketHomeSelection { home, is_default })
+}
+
+/// The side-by-side Locket home: `LOCKET_HOME` when it is set and is not
+/// the instance's default data directory after canonicalization. A store
+/// there reads no legacy `master:<project_id>` Keychain item.
+#[must_use]
+pub fn side_by_side_locket_home(cwd: &Path) -> Option<PathBuf> {
+    locket_home_selection(cwd).filter(LocketHomeSelection::is_side_by_side).map(|s| s.home)
+}
+
 #[cfg(test)]
 mod tests {
     use super::LocketInstance;

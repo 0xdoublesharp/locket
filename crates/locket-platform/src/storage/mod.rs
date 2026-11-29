@@ -5,6 +5,7 @@ pub mod device_private_key;
 pub mod file_lock;
 pub mod fs_helpers;
 pub mod keychain_access;
+pub mod legacy_keychain_items;
 pub mod locked_vault_audit;
 pub mod master_key;
 pub mod passphrase;

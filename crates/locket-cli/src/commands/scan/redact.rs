@@ -151,9 +151,7 @@ fn write_redact_audit_if_available(
         KeyPurpose::Audit,
     ) {
         Ok(key) => key,
-        Err(CliError::Platform(locket_platform::PlatformError::MasterKeyNotFound))
-            if !coverage.known_coverage_active =>
-        {
+        Err(error) if error.is_master_key_missing() && !coverage.known_coverage_active => {
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -398,7 +396,7 @@ fn collect_ai_safe_known_secret_redactions(
     timestamp: i64,
 ) -> Result<Vec<KnownSecretRedaction>, CliError> {
     collect_known_secret_redactions(context, project, redact_names, timestamp).map_err(|error| {
-        if matches!(error, CliError::Platform(locket_platform::PlatformError::MasterKeyNotFound)) {
+        if error.is_master_key_missing() {
             crate::runtime::degraded_audit::record_locked_refusal(
                 context,
                 "REDACT",
@@ -774,7 +772,7 @@ fn write_ai_safe_audit_if_available(
         KeyPurpose::Audit,
     ) {
         Ok(key) => key,
-        Err(CliError::Platform(locket_platform::PlatformError::MasterKeyNotFound)) => return Ok(()),
+        Err(error) if error.is_master_key_missing() => return Ok(()),
         Err(error) => return Err(error),
     };
     let metadata = json!({

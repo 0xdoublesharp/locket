@@ -163,32 +163,51 @@ impl DiagnosticReport {
     }
 }
 
-#[allow(clippy::fn_params_excessive_bools)]
+/// Flags of `locket doctor`.
+#[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DoctorOptions {
+    pub prune_runtime_session_secret_names: bool,
+    pub prune_legacy_keychain: bool,
+    pub dry_run: bool,
+    /// List and delete every legacy item, not only provenance-verified ones.
+    pub include_unrelated: bool,
+    /// An old Locket home to compare legacy items against (read-only).
+    pub old_store: Option<PathBuf>,
+    pub json: bool,
+}
+
 pub fn doctor_command(
     context: &RuntimeContext,
     output: &mut impl Write,
-    prune_runtime_session_secret_names: bool,
-    prune_legacy_keychain: bool,
-    prune_dry_run: bool,
-    json: bool,
+    options: &DoctorOptions,
 ) -> Result<u8, CliError> {
     // No agent may start while legacy Keychain items are deleted.
-    let _startup = (prune_legacy_keychain && !prune_dry_run)
+    let _startup = (options.prune_legacy_keychain && !options.dry_run)
         .then(|| {
             crate::commands::agent::exclude_agent_startup(context, "prune legacy Keychain items")
         })
         .transpose()?;
+    if options.include_unrelated {
+        return crate::commands::legacy_items::prune_including_unrelated(
+            context,
+            output,
+            options.old_store.as_deref(),
+            options.dry_run,
+        );
+    }
     flush_pending_run_audits_if_available(context);
     let report = collect_diagnostics(
         context,
-        prune_runtime_session_secret_names,
-        prune_legacy_keychain,
-        prune_dry_run,
+        options.prune_runtime_session_secret_names,
+        options.prune_legacy_keychain,
+        options.dry_run,
         DetailScope::Local,
     );
     write_doctor_audit_if_available(context, &report)?;
-    if json {
+    if options.json {
         let mut value = report.as_json();
+        crate::runtime::locket_home::annotate_json(context, &mut value);
         value["exit_code"] = Value::from(report.exit_code());
         value["metadata_only"] = Value::Bool(true);
         serde_json::to_writer(&mut *output, &value)?;
@@ -482,6 +501,8 @@ fn collect_diagnostics(
     checks.push(check_degraded_audit_log(context));
     checks.push(check_pending_run_audits(context));
     checks.extend(check_master_key_wrapping(context, prune_legacy_keychain, prune_dry_run));
+    checks.extend(check_legacy_keychain_items(context));
+    checks.extend(check_locket_home(context, scope));
     checks.extend(locket_platform::windows_wrapped_keys_locations().and_then(|(old, current)| {
         wrapped_keys_location_check(&locket_platform::wrapped_keys_location_status(&old, &current))
     }));
@@ -510,6 +531,11 @@ fn check_master_key_wrapping(
     };
     let wrapping = if prune_legacy_keychain {
         check_legacy_keychain_prune(migration, dry_run)
+    } else if wrapped.is_empty() && context.key_store.side_by_side_home().is_some() {
+        DiagnosticCheck::pass(
+            "master_key_wrapping",
+            "0 wrapped project keys in master-keys.v1.json; this side-by-side home reads no legacy item, so run `locket init` in each project folder to create its key here",
+        )
     } else if wrapped.is_empty() {
         DiagnosticCheck::pass(
             "master_key_wrapping",
@@ -525,6 +551,75 @@ fn check_master_key_wrapping(
         )
     };
     vec![wrapping, check_legacy_only(context, &wrapped)]
+}
+
+/// Counts the legacy `master:<project_id>` items in the OS Keychain against
+/// the current store: all of them, those matching a current vault, those
+/// provenance prune keeps (`kept_unrelated`, by the wrapped file's mark),
+/// and orphans in neither the store nor its wrapped file. Lists account
+/// names only, so it reads no item and raises no dialog. Skipped where the
+/// items cannot be listed (Linux, Windows).
+fn check_legacy_keychain_items(context: &RuntimeContext) -> Option<DiagnosticCheck> {
+    const NAME: &str = "legacy_keychain_items";
+    let migration = context.key_store.legacy_migration()?;
+    let inventory = match migration.legacy_keychain_inventory() {
+        Ok(inventory) => inventory,
+        Err(locket_platform::PlatformError::KeychainEnumerationUnsupported) => {
+            return Some(DiagnosticCheck::skip(
+                NAME,
+                "listing legacy Keychain items is supported only on macOS, with the OS Keychain store installed",
+            ));
+        }
+        Err(error) => return Some(DiagnosticCheck::warn(NAME, error.to_string())),
+    };
+    let current = match crate::commands::legacy_items::current_store_view(context, migration) {
+        Ok(current) => current,
+        Err(error) => return Some(DiagnosticCheck::warn(NAME, error.to_string())),
+    };
+    let rows = crate::commands::legacy_items::classify(&inventory, &current, None);
+    let counts = crate::commands::legacy_items::counts(&rows);
+    let detail = format!(
+        "legacy={} matching_current_vault={} kept_unrelated={} orphans={} root_present={} (kept_unrelated uses the unverified migrated_from_legacy mark)",
+        counts.legacy,
+        counts.matching_current_vault,
+        counts.kept_unrelated,
+        counts.orphans,
+        if inventory.root_present { "yes" } else { "no" },
+    );
+    Some(if counts.legacy == 0 {
+        DiagnosticCheck::pass(NAME, detail)
+    } else {
+        DiagnosticCheck::pass(
+            NAME,
+            format!(
+                "{detail}; list or remove them with `locket doctor --prune-legacy-keychain --include-unrelated --dry-run`"
+            ),
+        )
+    })
+}
+
+/// When `LOCKET_HOME` selects this store: names the home, store, wrapped
+/// key file and agent socket, and warns when the home did not exist or is
+/// the default data directory. A shareable bundle gets hashes, not paths.
+fn check_locket_home(context: &RuntimeContext, scope: DetailScope) -> Option<DiagnosticCheck> {
+    const NAME: &str = "locket_home";
+    let report = crate::runtime::locket_home::LocketHomeReport::for_context(context)?;
+    let detail = match scope {
+        DetailScope::Local => report.detail(),
+        DetailScope::Shareable => format!(
+            "home_hash={} side_by_side={}",
+            path_hash(&report.home),
+            if report.side_by_side { "yes" } else { "no" }
+        ),
+    };
+    let warnings = report.warnings();
+    Some(if warnings.is_empty() {
+        DiagnosticCheck::pass(NAME, detail)
+    } else if scope == DetailScope::Local {
+        DiagnosticCheck::warn(NAME, format!("{detail}; {}", warnings.join("; ")))
+    } else {
+        DiagnosticCheck::warn(NAME, detail)
+    })
 }
 
 /// Reports the one-time Windows move of `master-keys.v1.json` from Local to
@@ -583,6 +678,13 @@ fn check_legacy_only(
         .count();
     if legacy_only == 0 {
         DiagnosticCheck::pass("legacy_only", "0 (every vault key is wrapped under root:local-v1)")
+    } else if context.key_store.side_by_side_home().is_some() {
+        DiagnosticCheck::warn(
+            "legacy_only",
+            format!(
+                "{legacy_only} vault(s) have no wrapped key in this side-by-side home, which reads no legacy item; run `locket init` in each project folder (with this LOCKET_HOME set) and re-import its .env files"
+            ),
+        )
     } else {
         DiagnosticCheck::warn(
             "legacy_only",

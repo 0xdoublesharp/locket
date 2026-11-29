@@ -24,6 +24,10 @@ use crate::storage::fs_helpers::{open_lock_file, write_user_only_file};
 use crate::storage::keychain_access::{
     CountingKeychainStore, KeychainItem, record_keychain_access,
 };
+use crate::storage::legacy_keychain_items::{
+    KeychainAccountLister, LegacyKeychainInventory, NativeKeychainAccountLister,
+    legacy_keychain_inventory,
+};
 
 const MASTER_KEY_ACCOUNT_PREFIX: &str = "master:";
 const ROOT_KEK_ACCOUNT: &str = "root:local-v1";
@@ -262,6 +266,11 @@ pub struct WrappedMasterKeyStore<R, L> {
     /// first use (see [`relocate_wrapped_keys_file`]).
     relocate_from: Option<PathBuf>,
     relocated: AtomicBool,
+    /// Set for a side-by-side `LOCKET_HOME`: the legacy fallback is off, so
+    /// no legacy item is read, copied, or deleted implicitly.
+    side_by_side_home: Option<PathBuf>,
+    /// Lists Keychain account names for [`LegacyKeychainMigration::legacy_keychain_inventory`].
+    account_lister: Option<Arc<dyn KeychainAccountLister>>,
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
@@ -275,7 +284,28 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             legacy_store: CountingKeychainStore::new(legacy_store, KeychainItem::Legacy),
             relocate_from: None,
             relocated: AtomicBool::new(false),
+            side_by_side_home: None,
+            account_lister: None,
         }
+    }
+
+    /// Turns the legacy `master:<project_id>` fallback off for a store in
+    /// the side-by-side Locket home `home`: a project without a wrapped
+    /// entry is [`PlatformError::MasterKeyNotFound`] without any legacy read
+    /// or copy, `delete_master_key` removes only the wrapped entry, and
+    /// `migrate_legacy_keys` reads nothing. The explicit
+    /// [`LegacyKeychainMigration::delete_legacy_items`] still works.
+    #[must_use]
+    pub fn without_legacy_fallback(mut self, home: PathBuf) -> Self {
+        self.side_by_side_home = Some(home);
+        self
+    }
+
+    /// Lists legacy items with `lister` (account names only).
+    #[must_use]
+    pub fn with_account_lister(mut self, lister: Arc<dyn KeychainAccountLister>) -> Self {
+        self.account_lister = Some(lister);
+        self
     }
 
     /// Moves a wrapped key file left at `old_file` by an earlier release into
@@ -525,6 +555,48 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             Ok(report)
         })
     }
+
+    /// Deletes exactly the legacy items of `project_ids`, under the wrapped
+    /// key lock like prune, without reading them or the wrapped file.
+    fn delete_listed_legacy(
+        &self,
+        project_ids: &[String],
+    ) -> Result<LegacyItemDeleteReport, PlatformError> {
+        let mut report = LegacyItemDeleteReport::default();
+        if project_ids.is_empty() {
+            return Ok(report);
+        }
+        if let Some(directory) = self.file_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(directory)?;
+        }
+        let lock = self.lock()?;
+        let mut seen = BTreeSet::new();
+        for project_id in project_ids {
+            if !seen.insert(project_id.as_str()) {
+                continue;
+            }
+            match self.legacy_store.delete_master_key(project_id) {
+                Ok(()) => report.deleted.push(project_id.clone()),
+                Err(PlatformError::MasterKeyNotFound) => {
+                    report.already_absent.push(project_id.clone());
+                }
+                Err(error) => report.failed.push((project_id.clone(), error.to_string())),
+            }
+        }
+        drop(lock);
+        Ok(report)
+    }
+}
+
+/// Result of [`LegacyKeychainMigration::delete_legacy_items`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LegacyItemDeleteReport {
+    /// Project ids whose `master:<project_id>` item was deleted.
+    pub deleted: Vec<String>,
+    /// Project ids whose item was already gone.
+    pub already_absent: Vec<String>,
+    /// Project ids whose delete failed, with a metadata-only reason.
+    pub failed: Vec<(String, String)>,
 }
 
 /// Checks that `record` exists and unwraps under `kek` to exactly `expected`.
@@ -843,6 +915,41 @@ pub trait LegacyKeychainMigration {
         &self,
         dry_run: bool,
     ) -> Result<LegacyKeyPruneReport, PlatformError>;
+
+    /// Whether each wrapped entry is marked as migrated from its legacy
+    /// item (`migrated_from_legacy`), by project id. Reads only the file:
+    /// the mark is not verified against `root:local-v1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the file exists but cannot be parsed.
+    fn wrapped_legacy_marks(&self) -> Result<BTreeMap<String, bool>, PlatformError>;
+
+    /// Lists the legacy `master:<project_id>` items and whether
+    /// `root:local-v1` exists, by account name only. Reads no item and
+    /// raises no dialog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError::KeychainEnumerationUnsupported`] where the
+    /// items cannot be listed (Linux, Windows, or no lister configured).
+    fn legacy_keychain_inventory(&self) -> Result<LegacyKeychainInventory, PlatformError> {
+        Err(PlatformError::KeychainEnumerationUnsupported)
+    }
+
+    /// Deletes exactly the legacy items of `project_ids`, whatever the
+    /// wrapped file holds, under the wrapped-key lock. Used by
+    /// `doctor --prune-legacy-keychain --include-unrelated` after the user
+    /// confirms the listed items; works in a side-by-side home too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the lock cannot be taken. Per-item
+    /// failures are reported in [`LegacyItemDeleteReport::failed`].
+    fn delete_legacy_items(
+        &self,
+        project_ids: &[String],
+    ) -> Result<LegacyItemDeleteReport, PlatformError>;
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> LegacyKeychainMigration for WrappedMasterKeyStore<R, L> {
@@ -880,6 +987,16 @@ impl<R: MasterKeyStore, L: MasterKeyStore> LegacyKeychainMigration for WrappedMa
         if pending.is_empty() {
             return Ok(report);
         }
+        if let Some(home) = &self.side_by_side_home {
+            // A side-by-side home never reads legacy items.
+            for index in pending {
+                report.outcomes[index].detail = Some(side_by_side_missing_key_message(
+                    &report.outcomes[index].project_id,
+                    home,
+                ));
+            }
+            return Ok(report);
+        }
         with_cached_root_kek(|| {
             // One root access before any legacy read, so its dialog comes
             // first. A new root is minted only under the lock and only while
@@ -913,6 +1030,28 @@ impl<R: MasterKeyStore, L: MasterKeyStore> LegacyKeychainMigration for WrappedMa
     ) -> Result<LegacyKeyPruneReport, PlatformError> {
         self.prune_verified(dry_run)
     }
+
+    fn wrapped_legacy_marks(&self) -> Result<BTreeMap<String, bool>, PlatformError> {
+        Ok(self
+            .read_wrapped_doc()?
+            .entries
+            .into_iter()
+            .map(|(project_id, record)| (project_id, record.migrated_from_legacy))
+            .collect())
+    }
+
+    fn legacy_keychain_inventory(&self) -> Result<LegacyKeychainInventory, PlatformError> {
+        let lister =
+            self.account_lister.as_ref().ok_or(PlatformError::KeychainEnumerationUnsupported)?;
+        legacy_keychain_inventory(lister.as_ref(), LocketInstance::current().keyring_service())
+    }
+
+    fn delete_legacy_items(
+        &self,
+        project_ids: &[String],
+    ) -> Result<LegacyItemDeleteReport, PlatformError> {
+        self.delete_listed_legacy(project_ids)
+    }
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeyStore<R, L> {
@@ -934,6 +1073,11 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
             })?;
             return unwrap_project_key(&kek, project_id, &record);
         }
+        if self.side_by_side_home.is_some() {
+            // No legacy read in a side-by-side home: callers explain how to
+            // create the key with `locket init` there.
+            return Err(PlatformError::MasterKeyNotFound);
+        }
         // Fallback for legacy pre-0.3.18 per-project Keychain items: load once and
         // auto-migrate a wrapped copy under `root:local-v1` (keeping the legacy item intact).
         // Never replace an entry another writer saved after the read above.
@@ -951,6 +1095,10 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
         Some(self)
     }
 
+    fn side_by_side_home(&self) -> Option<&Path> {
+        self.side_by_side_home.as_deref()
+    }
+
     fn delete_master_key(&self, project_id: &str) -> Result<(), PlatformError> {
         let mut deleted_any = false;
         // Without a data directory there is no wrapped file and nothing to
@@ -963,6 +1111,10 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
                 deleted_any = true;
             }
             drop(lock);
+        }
+        if self.side_by_side_home.is_some() {
+            // The legacy item may be the live store's only copy.
+            return if deleted_any { Ok(()) } else { Err(PlatformError::MasterKeyNotFound) };
         }
         // Legacy deletes can raise dialogs, so they run outside the lock.
         match self.legacy_store.delete_master_key(project_id) {
@@ -1063,6 +1215,13 @@ pub trait MasterKeyStore {
     fn legacy_migration(&self) -> Option<&dyn LegacyKeychainMigration> {
         None
     }
+
+    /// The side-by-side Locket home this store serves, when its legacy
+    /// `master:<project_id>` fallback is off (see
+    /// [`WrappedMasterKeyStore::without_legacy_fallback`]). `None` otherwise.
+    fn side_by_side_home(&self) -> Option<&Path> {
+        None
+    }
 }
 
 impl<T: MasterKeyStore + ?Sized> MasterKeyStore for Arc<T> {
@@ -1084,6 +1243,10 @@ impl<T: MasterKeyStore + ?Sized> MasterKeyStore for Arc<T> {
 
     fn legacy_migration(&self) -> Option<&dyn LegacyKeychainMigration> {
         (**self).legacy_migration()
+    }
+
+    fn side_by_side_home(&self) -> Option<&Path> {
+        (**self).side_by_side_home()
     }
 }
 
@@ -1111,6 +1274,13 @@ impl KeyringMasterKeyStore {
     /// On Windows, when `data_dir` is the instance's own data directory, a
     /// file 0.3.20 left in Local app data is moved here on first use. Any
     /// other directory (`LOCKET_HOME`, tests) never moves it.
+    ///
+    /// When `data_dir` is a side-by-side `LOCKET_HOME` (set, and not the
+    /// instance's default data directory; see
+    /// [`crate::side_by_side_locket_home`]), the legacy per-project fallback
+    /// is off, as [`WrappedMasterKeyStore::without_legacy_fallback`]
+    /// describes. The CLI and the agent it starts under that home both
+    /// build their store here.
     #[must_use]
     pub fn in_data_dir(data_dir: &Path) -> Self {
         let file_path = data_dir.join(WRAPPED_MASTER_KEYS_FILE);
@@ -1118,9 +1288,17 @@ impl KeyringMasterKeyStore {
             file_path.clone(),
             RawKeyringStore { root_mode: true },
             RawKeyringStore { root_mode: false },
-        );
+        )
+        .with_account_lister(Arc::new(NativeKeychainAccountLister));
         if let Some(old) = relocation_source_for(&file_path, windows_wrapped_keys_locations()) {
             wrapped = wrapped.with_relocation_from(old);
+        }
+        if let Some(home) = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| crate::instance::side_by_side_locket_home(&cwd))
+            .filter(|home| crate::instance::same_directory(home, data_dir))
+        {
+            wrapped = wrapped.without_legacy_fallback(home);
         }
         Self { wrapped }
     }
@@ -1170,6 +1348,10 @@ impl MasterKeyStore for KeyringMasterKeyStore {
 
     fn legacy_migration(&self) -> Option<&dyn LegacyKeychainMigration> {
         Some(&self.wrapped)
+    }
+
+    fn side_by_side_home(&self) -> Option<&Path> {
+        self.wrapped.side_by_side_home()
     }
 }
 
@@ -1337,6 +1519,32 @@ impl MasterKeyStore for MockMasterKeyStore {
             return Err(error);
         }
         self.store.delete_master_key(project_id)
+    }
+}
+
+/// The error text for a project with no wrapped key in the side-by-side
+/// Locket home `home`, where legacy Keychain items are never read.
+#[must_use]
+pub fn side_by_side_missing_key_message(project_id: &str, home: &Path) -> String {
+    format!(
+        "no wrapped key for project {project_id} in LOCKET_HOME {home}; this side-by-side home never reads the legacy Keychain item master:{project_id}. Create the vault in this home first: run `LOCKET_HOME={quoted} locket init` in the project's folder, then re-import its .env files",
+        home = home.display(),
+        quoted = shell_quote_path(home),
+    )
+}
+
+/// Quotes `path` for a POSIX shell when it holds anything beyond a plain
+/// path character.
+fn shell_quote_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | ':'))
+    {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
     }
 }
 

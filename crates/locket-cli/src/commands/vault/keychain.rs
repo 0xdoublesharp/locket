@@ -22,6 +22,20 @@ const STATUSES: [LegacyKeyMigrationStatus; 4] = [
     LegacyKeyMigrationStatus::Failed,
 ];
 
+/// A side-by-side `LOCKET_HOME` reads no legacy item, so there is nothing
+/// to migrate there.
+fn refuse_in_side_by_side_home(context: &RuntimeContext) -> Result<(), CliError> {
+    context.key_store.side_by_side_home().map_or(Ok(()), |home| {
+        Err(typed_cli_error(
+            LocketError::MetadataInvalid,
+            format!(
+                "LOCKET_HOME {} is a side-by-side home, which never reads legacy Keychain items; create each vault here with `locket init` in its folder (with this LOCKET_HOME set) and re-import its .env files",
+                home.display()
+            ),
+        ))
+    })
+}
+
 /// Runs `locket keychain migrate`. Returns exit code 1 when any vault failed.
 pub fn migrate_command(
     context: &RuntimeContext,
@@ -34,6 +48,7 @@ pub fn migrate_command(
             "this key store has no legacy per-project Keychain items to migrate",
         ));
     };
+    refuse_in_side_by_side_home(context)?;
     // No agent may start while the Keychain items are rewritten.
     let _startup = exclude_agent_startup(context, "migrate legacy Keychain items")?;
     let store = open_store(context)?;

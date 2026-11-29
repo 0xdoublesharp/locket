@@ -337,6 +337,10 @@ fn unlock_all(
 /// `master-keys.v1.json`.
 fn warn_about_unwrapped_vaults(context: &RuntimeContext, targets: &[VaultTarget]) {
     let Some(migration) = context.key_store.legacy_migration() else { return };
+    // A side-by-side home reads no legacy item, so there is no dialog to warn about.
+    if context.key_store.side_by_side_home().is_some() {
+        return;
+    }
     let Ok(wrapped) = migration.wrapped_project_ids() else { return };
     let unwrapped = targets
         .iter()

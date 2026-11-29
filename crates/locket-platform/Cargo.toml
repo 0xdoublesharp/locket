@@ -88,6 +88,7 @@ version = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
+security-framework = { version = "3.7", default-features = false }
 block2 = { version = "0.6", default-features = false, features = ["alloc"] }
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [

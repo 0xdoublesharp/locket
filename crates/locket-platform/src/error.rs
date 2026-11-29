@@ -24,6 +24,12 @@ pub enum PlatformError {
         "the OS Keychain item root:local-v1 is missing, but master-keys.v1.json still holds wrapped vault keys that only it can unwrap; restore the original root:local-v1 item (for example from a Keychain or Time Machine backup), or move master-keys.v1.json aside and then re-create each vault with `locket recover` (its recovery code) or `locket init` and a fresh import of its .env files"
     )]
     RootWrappingKeyMissing,
+    /// This platform cannot list OS Keychain items without reading them
+    /// (only macOS can), or the native Keychain store is not installed.
+    #[error(
+        "listing legacy Keychain items is supported only on macOS, with the OS Keychain store installed"
+    )]
+    KeychainEnumerationUnsupported,
     /// Stored key material was malformed.
     #[error("invalid stored master key")]
     InvalidMasterKey,

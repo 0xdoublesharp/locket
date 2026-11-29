@@ -420,7 +420,7 @@ fn record_locked_vault_refusal_if_applicable(
     action: &'static str,
     command: &'static str,
 ) {
-    if matches!(error, CliError::Platform(locket_platform::PlatformError::MasterKeyNotFound)) {
+    if error.is_master_key_missing() {
         crate::runtime::degraded_audit::record_locked_refusal(
             context,
             action,
