@@ -1012,13 +1012,13 @@ fn doctor_json_reports_every_check_the_text_report_shows() -> TestResult {
     let checks = report["checks"].as_array().ok_or("checks")?;
     assert!(!checks.is_empty(), "{report}");
     let text_checks = text.lines().filter(|line| {
-        ["pass ", "warn ", "fail ", "skip "].iter().any(|prefix| line.starts_with(prefix))
+        ["pass ", "warn ", "fail ", "skip ", "info "].iter().any(|prefix| line.starts_with(prefix))
     });
     assert_eq!(text_checks.count(), checks.len(), "{text}\n{report}");
     for check in checks {
         let name = check["name"].as_str().ok_or("name")?;
         let status = check["status"].as_str().ok_or("status")?;
-        assert!(matches!(status, "pass" | "warn" | "fail" | "skip"), "{check}");
+        assert!(matches!(status, "pass" | "warn" | "fail" | "skip" | "info"), "{check}");
         assert!(check["detail"].is_string(), "{check}");
         assert!(text.contains(&format!("{status} {name}:")), "{name} missing from {text}");
     }

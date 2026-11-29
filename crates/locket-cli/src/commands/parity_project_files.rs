@@ -32,10 +32,16 @@ pub(super) fn project_files_command(
     output: &mut impl Write,
     args: &ParityArgs,
 ) -> Result<u8, CliError> {
-    let report = match project_files_report(context, args) {
+    let (result, keychain) = crate::runtime::keychain_report::with_keychain_counts(|| {
+        project_files_report(context, args)
+    });
+    let mut report = match result {
         Ok(report) => report,
         Err(error) if args.json => {
-            return crate::commands::discovery::write_json_result(output, Err(error));
+            let mut value = crate::commands::discovery::error_json(&error);
+            value["keychain"] = keychain.to_json();
+            crate::commands::discovery::write_json_result(output, Ok(value))?;
+            return Ok(error.exit_code());
         }
         Err(error) => return Err(error),
     };
@@ -47,6 +53,7 @@ pub(super) fn project_files_command(
         0
     };
     if args.json {
+        report["keychain"] = keychain.to_json();
         serde_json::to_writer(&mut *output, &report)?;
         writeln!(output)?;
         return Ok(code);

@@ -56,6 +56,7 @@ use crate::runtime::error::{
     invalid_secret_name_error, metadata_invalid_error, profile_not_found_error,
     secret_not_found_error, typed_cli_error,
 };
+use crate::runtime::keychain_report::with_keychain_counts;
 use crate::runtime::prompts::ConfirmationReader;
 use crate::support::project_files::{ensure_gitignore, refresh_example_for_project_if_enabled};
 use crate::support::secret_helpers::{decrypt_secret_version, resolve_active_secret_in_profile};
@@ -140,15 +141,21 @@ pub fn import_selected_command(
     args: &ImportArgs,
     selection: &ImportSelectionArgs,
 ) -> Result<u8, CliError> {
-    let result =
+    let (result, keychain) = with_keychain_counts(|| {
         if selection.verify_policy.is_some() && !(1..=600).contains(&selection.verify_timeout) {
             Err(metadata_invalid_error("--verify-timeout must be between 1 and 600 seconds"))
         } else {
             import_cli(context, output, args, selection, None)
-        };
+        }
+    });
     let (report, archive_error) = match result {
         Ok(result) => result,
-        Err(error) if selection.json => return write_json_result(output, Err(error)),
+        Err(error) if selection.json => {
+            let mut value = error_json(&error);
+            value["keychain"] = keychain.to_json();
+            write_json_result(output, Ok(value))?;
+            return Ok(error.exit_code());
+        }
         Err(error) => return Err(error),
     };
     let exit_code = archive_error.as_ref().map_or(0, CliError::exit_code);
@@ -157,6 +164,7 @@ pub fn import_selected_command(
         if let Some(error) = archive_error {
             value["error"] = error_json(&error)["error"].take();
         }
+        value["keychain"] = keychain.to_json();
         write_json_result(output, Ok(value))?;
     } else {
         let path = absolutize(&context.cwd, Path::new(&args.file));

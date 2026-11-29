@@ -435,6 +435,10 @@ fn complete_init(
 ) -> Result<InitCompletion, CliError> {
     ensure_project_metadata(store, config, timestamp)?;
     let key_material = ensure_project_key_material(context, store, config, timestamp)?;
+    if key_material.generated && root.join(".locket").join("recovery").join("envelope.bin").exists()
+    {
+        write_stale_envelope_warning(output)?;
+    }
     trust_root(store, config, root, timestamp)?;
     maybe_init_device(context, output, no_device);
     let recovery_code_bytes = if recovery_code {
@@ -586,6 +590,18 @@ fn key_exists(
 struct InitKeyMaterial {
     master_key: zeroize::Zeroizing<locket_crypto::KeyBytes>,
     source: MasterKeySource,
+    /// Whether init generated this master key rather than loading one.
+    generated: bool,
+}
+
+/// Init generated a new master key, so an existing recovery envelope still
+/// holds an earlier vault's key. Init keeps the envelope unchanged.
+fn write_stale_envelope_warning(output: &mut impl Write) -> Result<(), CliError> {
+    writeln!(
+        output,
+        "warning: the existing recovery envelope (.locket/recovery/envelope.bin) belongs to a previous vault key and will not recover this vault; run `locket recovery rotate --reseal` to seal the current key under a new recovery code"
+    )?;
+    Ok(())
 }
 
 fn ensure_project_key_material(
@@ -597,14 +613,15 @@ fn ensure_project_key_material(
     let project_id = config.project_id.as_str();
     let metadata_key_exists = key_exists(store, project_id, None, KeyPurpose::ProjectMetadata)?;
     let audit_key_exists = key_exists(store, project_id, None, KeyPurpose::Audit)?;
-    let (master_key, source) = if metadata_key_exists || audit_key_exists {
-        let purpose =
-            if metadata_key_exists { KeyPurpose::ProjectMetadata } else { KeyPurpose::Audit };
-        load_master_key_verified_by_project_key(context, store, project_id, purpose)?
-    } else {
+    let generated = !(metadata_key_exists || audit_key_exists);
+    let (master_key, source) = if generated {
         let master_key = generate_key()?;
         let source = store_master_key_with_fallback(context, project_id, &master_key, timestamp)?;
         (master_key, source)
+    } else {
+        let purpose =
+            if metadata_key_exists { KeyPurpose::ProjectMetadata } else { KeyPurpose::Audit };
+        load_master_key_verified_by_project_key(context, store, project_id, purpose)?
     };
 
     ensure_wrapped_key(
@@ -633,7 +650,7 @@ fn ensure_project_key_material(
         &master_key,
         timestamp,
     )?;
-    Ok(InitKeyMaterial { master_key, source })
+    Ok(InitKeyMaterial { master_key, source, generated })
 }
 
 fn ensure_wrapped_key(
