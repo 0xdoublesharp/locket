@@ -117,6 +117,11 @@ check_model AutomationClientAuth
 check_model SecretLifecycleAuditChain
 check_model EgressProxyAndRedaction
 check_model TeamSyncAndAuditWitness
+check_model TeamPairing
+check_violation TeamPairing TeamPairingReachable NoHonestCompletion
+check_violation TeamPairing TeamPairingNoCommitment AddedDeviceConfirmed
+check_violation TeamPairing TeamPairingMultipleRequests SingleDeviceBinding
+check_violation TeamPairing TeamPairingLocalConfirmation NoTrustBeforeBothConfirmations
 check_model BackupAndRecoveryLifecycle
 check_model SharedVaultIsolation
 check_model SharedSecretLinks
@@ -144,4 +149,4 @@ printf 'Building Lean proofs\n'
     cd -- "$lean_project"
     lake --no-cache --wfail build
 )
-printf 'Formal checks passed for all sixteen TLC model configurations, four negative canaries, and all sixteen Lean modules.\n'
+printf 'Formal checks passed for all seventeen TLC model configurations, eight expected violations, and all sixteen Lean modules.\n'

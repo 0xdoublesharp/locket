@@ -75,6 +75,31 @@ So each side's phrase is uniformly random to the attacker at the moment it could
 - New `formal/tla/TeamPairing.tla`: owner, joiner and a Dolev-Yao attacker controlling the code channel and the folder. Invariants: (a) if the owner adds device `D` then the joiner holding `D` confirmed the same phrase the owner confirmed, or the phrase collided (modelled as a bounded "lucky guess" action counted separately); (b) a joiner pins `O` only if the owner holding `O` confirmed; (c) an invite binds at most one device; (d) no state change before both confirmations.
 - Update `TeamSyncAndAuditWitness.tla` for the automatic first publish.
 
+## Model findings
+
+TLC found that step 5 conflicts with the rule requiring both explicit
+confirmations before any trust change. The joiner submits an honest request,
+the owner binds and reveals, and the joiner verifies and shows the same
+phrase. The owner types `y`, adds the device, and publishes while the joiner's
+answer is still pending. This trace needs neither an attacker nor a collision.
+The joiner can still reject at that point.
+
+Proposed change for review. Have each `y` record local approval only. Define how
+finalization obtains evidence of both human approvals bound to the project,
+invite, and full pairing transcript, and specify what happens when either
+side rejects or never receives the other's approval. At finalization, recheck
+the invite's status while adding the device and consuming the invite. Publish
+automatically after that commit, and let the joiner pin after it verifies
+finalization evidence. Because the rule also applies when phrases collide,
+the confirmation mechanism needs to establish that the two real humans
+approved. An attacker who controls a candidate key can sign confirmation
+messages under that key.
+
+The passing model assumes access to the actual human decisions and checks the
+gate under that assumption. How the two clients obtain that evidence remains
+an open design decision. The [local-confirmation canary](../../../formal/tla/TeamPairingLocalConfirmation.cfg)
+checks the triggers as written.
+
 ## Open questions for review
 
 1. 4 words / 44 bits from a 2048-word list versus the existing 4-word PGP list (32 bits). The one-try bound makes 32 bits arguably enough; 44 costs nothing.
