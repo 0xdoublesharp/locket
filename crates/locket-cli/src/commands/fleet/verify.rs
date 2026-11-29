@@ -83,6 +83,9 @@ pub struct VerifyRunResult {
     pub ended_by: Option<&'static str>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// The run's audit row counts toward readiness. A `passed` uptime run the
+    /// agent did not observe is recorded but not counted.
+    pub counted: bool,
     /// The policy's child process was started. A run that errored before the
     /// spawn (locked vault, missing project) started no containers.
     #[serde(skip)]
@@ -242,6 +245,10 @@ fn starts_containers(document: &PolicyDocument, root: &std::path::Path, policy: 
     })
 }
 
+/// Why a `passed` run does not count toward readiness.
+const NOT_COUNTED: &str =
+    "not counted: the agent did not observe the run; re-run with the vault unlocked in the agent";
+
 /// `locket fleet verify`.
 pub fn fleet_verify_command(
     context: &RuntimeContext,
@@ -306,7 +313,12 @@ pub fn fleet_verify(
                 .clone()
                 .or_else(|| result.ended_by.map(|ended_by| format!("ended_by={ended_by}")))
                 .unwrap_or_default();
-            writeln!(output, "  -> {} {detail}", result.status)?;
+            let status = if result.status == "passed" && !result.counted {
+                format!("passed ({NOT_COUNTED})")
+            } else {
+                result.status.to_owned()
+            };
+            writeln!(output, "  -> {status} {detail}")?;
         }
         if run.starts_containers && result.spawned {
             outcome.docker_stacks.push(run.clone());
@@ -321,6 +333,10 @@ pub fn fleet_verify(
     if text {
         let passed = outcome.results.iter().filter(|result| result.status == "passed").count();
         writeln!(output, "passed: {passed}/{}", outcome.results.len())?;
+        let counted = outcome.results.iter().filter(|result| result.counted).count();
+        if counted != passed {
+            writeln!(output, "counted: {counted}/{} ({NOT_COUNTED})", outcome.results.len())?;
+        }
         if outcome.aborted {
             writeln!(
                 output,
@@ -370,12 +386,14 @@ fn verify_one(
         ChildLimit::VerifyFor(args.verify_for)
     };
     let spawned = std::cell::Cell::new(false);
+    let counted = std::cell::Cell::new(false);
     let result = |status, ended_by, exit_code, error| VerifyRunResult {
         run: run.clone(),
         status,
         ended_by,
         exit_code,
         error,
+        counted: counted.get(),
         spawned: spawned.get(),
     };
     let row_context = project_context(context, std::path::Path::new(&run.root));
@@ -388,6 +406,7 @@ fn verify_one(
             let ended_by = Some(verification.ended_by.as_str());
             let exit_code = verification.status.code();
             if verification.verified {
+                counted.set(verification.counted);
                 result("passed", ended_by, exit_code, None)
             } else if verification.ended_by == EndedBy::Interrupt {
                 result("interrupted", ended_by, exit_code, None)

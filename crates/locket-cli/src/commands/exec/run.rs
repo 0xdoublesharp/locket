@@ -285,6 +285,9 @@ impl ChildSupervision<'_> {
 pub(in crate::commands) struct PolicyRun {
     pub(in crate::commands) status: ExitStatus,
     pub(in crate::commands) verified: bool,
+    /// The written row counts toward fleet readiness: verified, and for an
+    /// uptime success observed by the agent.
+    pub(in crate::commands) counted: bool,
     pub(in crate::commands) ended_by: EndedBy,
     pub(in crate::commands) uptime: Duration,
     ready_after: Option<Duration>,
@@ -645,6 +648,8 @@ fn run_exit_error(status: ExitStatus) -> CliError {
 pub(in crate::commands) struct VerificationRun {
     pub(in crate::commands) status: ExitStatus,
     pub(in crate::commands) verified: bool,
+    /// See [`PolicyRun::counted`].
+    pub(in crate::commands) counted: bool,
     pub(in crate::commands) ended_by: EndedBy,
 }
 
@@ -705,6 +710,7 @@ pub(in crate::commands) fn run_verification_policy_tracked(
         _ => Ok(VerificationRun {
             status: run.status,
             verified: run.verified,
+            counted: run.counted,
             ended_by: run.ended_by,
         }),
     }
@@ -886,7 +892,13 @@ fn run_policy_status(
     let uptime = outcome.uptime;
     let status = outcome.into_status()?;
     audit?;
-    Ok(PolicyRun { status, verified, ended_by, uptime, ready_after })
+    let counted = verified
+        && crate::commands::project::status::run_counts_toward_readiness(
+            &store,
+            resolved.config.project_id.as_str(),
+            &run_id,
+        );
+    Ok(PolicyRun { status, verified, counted, ended_by, uptime, ready_after })
 }
 
 fn authorize_run_invocation(

@@ -1553,3 +1553,71 @@ fn archiving_the_parent_leaves_a_nested_duplicate_that_is_not_ready() -> TestRes
     assert_eq!(file["duplicate"], false, "{file}");
     Ok(())
 }
+
+/// Makes `ctx` `staged` with a dev server as its only policy, so `fleet
+/// verify` passes it by uptime.
+fn add_service_policy(fleet: &Fleet, ctx: &RuntimeContext) -> TestResult {
+    let (code, out) = cli(ctx, &["policy", "add", "dev", "--", "/bin/sleep", "30"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(fleet.state(&crate::require_project(ctx)?.config.name)?, "staged");
+    Ok(())
+}
+
+fn verify_service(context: &RuntimeContext) -> TestResult<(serde_json::Value, String)> {
+    let (code, out) = cli(context, &["fleet", "verify", "--verify-for", "2s", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    Ok((serde_json::from_str(&out)?, out))
+}
+
+#[test]
+fn fleet_verify_says_an_unobserved_uptime_pass_is_not_counted() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    add_service_policy(&fleet, &alpha)?;
+    // No agent: the CLI writes the row itself, so no agent observed the child.
+    let (verify, out) = verify_service(&fleet.base)?;
+    let result = &verify["results"][0];
+    assert_eq!(result["status"], "passed", "{out}");
+    assert_eq!(result["kind"], "service", "{out}");
+    assert_eq!(result["counted"], false, "{out}");
+    assert_eq!(fleet.state("alpha")?, "staged", "an unobserved uptime run must not count");
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--verify-for", "2s"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(
+            "-> passed (not counted: the agent did not observe the run; re-run with the vault unlocked in the agent)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("counted: 0/1"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn fleet_verify_counts_an_uptime_pass_the_agent_observed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fleet = Fleet::new()?;
+    let agent_dir = tempfile::Builder::new().prefix("o").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let fleet = Fleet {
+        base: RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..fleet.base },
+        workspace: fleet.workspace,
+    };
+    let alpha = fleet.project("alpha")?;
+    let agent = FixtureAgent::start(&fleet.base)?;
+    let result = (|| -> TestResult<(serde_json::Value, String)> {
+        // The agent takes policy snapshots only while the vault is unlocked.
+        FixtureAgent::unlock(&alpha)?;
+        add_service_policy(&fleet, &alpha)?;
+        verify_service(&fleet.base)
+    })();
+    agent.stop()?;
+    let (verify, out) = result?;
+    let result = &verify["results"][0];
+    assert_eq!(result["status"], "passed", "{out}");
+    assert_eq!(result["counted"], true, "{out}");
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    Ok(())
+}
