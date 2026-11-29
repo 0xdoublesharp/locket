@@ -121,7 +121,7 @@ budget out of that artifact.
 | Metadata-only CLI commands p95 < 100 ms (`list`, `profile list`, `agent status`, `project list-roots`) | `BENCH_SAMPLES=50` (cli_help, agent_status budgets hard-coded to 100 ms in `bench-smoke.sh`) | `scripts/bench-smoke.sh` |
 | `locket run <policy>` preparation overhead p95 < 150 ms | Release-runner sample required; not covered by the local smoke harness. | Pending release-runner harness |
 | `lk://` resolution through agent p95 < 25 ms | Release-runner sample required; not covered by the local smoke harness. | Pending release-runner harness |
-| `locket scan --staged` p95 < 500 ms | hard-coded 500 ms in `bench-smoke.sh` | `scripts/bench-smoke.sh` |
+| `locket check scan --staged` p95 < 500 ms | hard-coded 500 ms in `bench-smoke.sh` | `scripts/bench-smoke.sh` |
 | Full repository scan throughput >= 25 MB/s | Release-runner sample required; not covered by the local smoke harness. | Pending release-runner harness |
 | Locked-vault pattern / entropy / provider-token / `.env` scans (same throughput as full scan) | Release-runner sample required; not covered by the local smoke harness. | Pending release-runner harness |
 | Argon2id passphrase fallback p95 < 300 ms | `PERF_PASSPHRASE_BUDGET_MS=300` | `scripts/perf-passphrase-unlock.sh` |

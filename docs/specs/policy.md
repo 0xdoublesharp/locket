@@ -25,7 +25,7 @@ Behavior:
 - `policy require` marks a secret as required before spawn.
 - `policy edit` opens the configured editor on the policy file or launches the UI editor.
 - `policy refresh <name>` approves the current local command, path scopes, and secret ACLs for agent reference resolution after review and typed confirmation of the policy name. It refreshes the audited SQLite index without changing `locket.toml`, and refuses a source change during confirmation.
-- `policy delete <name>` shows a metadata-only summary of affected shell hooks, tray actions, automation clients, and VS Code tasks, requires typed confirmation of the policy name, removes the saved policy, revokes live grants for that policy, and writes a `POLICY_UPDATE` audit row with deletion metadata.
+- `policy delete <name>` shows a metadata-only summary of affected tray actions and VS Code tasks, requires typed confirmation of the policy name, removes the saved policy, revokes live grants for that policy, and writes a `POLICY_UPDATE` audit row with deletion metadata.
 - `policy doctor` validates command existence, required secrets, profile availability, dangerous-profile confirmations, and `lk://` references. If the agent is unavailable, it warns that `lk://` reference validation was skipped, lists unvalidated references, and exits with a distinct non-zero status separate from ordinary policy validation failure.
 - `policy doctor` reports existing indexes with missing or stale source approval and prints the affected `locket policy refresh <name>` commands. It never approves or refreshes a policy implicitly. Agent availability and unlock failures include the next commands to run.
 - UI policy editing must expose argv vs shell mode clearly and warn when shell mode is selected.

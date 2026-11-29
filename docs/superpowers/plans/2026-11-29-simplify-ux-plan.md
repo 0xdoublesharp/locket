@@ -31,7 +31,7 @@ Profile: **Local, no online identity**. The unlock cache is a local session hold
 - **Renewing unlock.** Idle timeout 2 h, absolute maximum 12 h from the original unlock, screen lock / sleep / logout still lock immediately. The auth policy's starting point for privileged sessions is 15–30 min inactivity; **deliberate exception**: because screen lock and sleep already lock the vault, the idle timer only runs while the user is at an unlocked machine, and the earlier absolute 8 h lifetime caused mid-session lockouts that pushed users toward longer TTLs. Both values are configurable (`agent.unlock_idle`, `agent.unlock_max`). Only user-initiated value delivery renews: grant issuance for `run`/`exec`/`compose`, `get --reveal/--copy`, desktop reveal. Status calls, the status stream, team-sync ticks, MCP metadata reads and heartbeats never renew. Renewal never moves the absolute maximum.
 - **Unlock when needed.** Only when stdin and stderr are terminals and the caller is not MCP/CI. It runs the same unlock as `locket unlock --project <this>` (same Touch ID / Keychain path, same audit row), then retries once. Without a terminal the existing `UnlockRequired` error and exit code stay unchanged, with the one-line command to run.
 - **Passkeys** stay (constraint 3).
-- **Automation clients** are deleted; the agent rejects their requests, and the store records stay readable only to report "automation clients were removed in 0.4; revoke with …" in `doctor`.
+- **Automation clients** are deleted; the agent rejects their requests, and the store records stay readable only to report "N automation client records remain from before 0.4; they no longer grant access" in `doctor`.
 
 ## Release 1: fewer prompts and dead ends
 

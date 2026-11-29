@@ -48,7 +48,7 @@ LOCKET_INVITE
 - Verify the active profile is available.
 - Verify required command policies exist.
 - Verify referenced tools are present where possible.
-- Offer to install shell hooks and Git hooks.
+- Offer to install Git hooks.
 - Generate or refresh `.env.example`.
 - Run a smoke command if one is configured. The smoke command is the name of an existing command policy, specified as `smoke_policy = "<name>"` under a `[bootstrap]` table in `locket.toml`. The named policy is run exactly as `locket run <name>` would run it, including all policy gates, confirmation prompts, and audit logging. If `smoke_policy` is not set, this step is skipped silently.
 - Print missing setup steps without printing secret values.
@@ -65,7 +65,7 @@ Team invite trust ceremony:
 - Device descriptors are encoded as `lkdev2_` followed by unpadded base64url JSON with `v` set to 2. The decoded JSON must contain `v`, `device_id`, `label`, `signing_public_key_ed25519`, `sealing_public_key_x25519`, `fingerprint_sha256`, and `safety_words`. Public keys are unpadded base64url byte strings.
 - Device identity fingerprint v1 is lowercase hex `SHA-256("locket-device-v1" || u16_le(signing_key_len) || signing_public_key_ed25519 || u16_le(sealing_key_len) || sealing_public_key_x25519)`. `device_id` and `label` are descriptor metadata and must not affect the fingerprint, so relabeling a device does not create a new identity.
 - Safety words are 4 words derived from the fingerprint by splitting the first 8 bytes of the SHA-256 fingerprint into four 2-byte windows and indexing the PGP word list (alternating even/odd columns per byte position), producing a fixed-length human-pronounceable phrase suitable for out-of-band verification.
-- `locket device add`, `locket team invite`, and `locket export --sealed --recipient` all accept the same `<device-descriptor>` format. The CLI flag name for accepting a descriptor is `--device` except export, where `--recipient` names the recipient role.
+- `locket device add`, `locket team invite`, and `locket backup --sealed --recipient` all accept the same `<device-descriptor>` format. The CLI flag name for accepting a descriptor is `--device` except export, where `--recipient` names the recipient role.
 - Maintainers must verify the recipient device fingerprint or safety words out of band before creating an invite.
 - Invite files are signed by the issuing maintainer device and include issuer member id, issuer device id, issuer signing public key, issuer sealing public key, issuer device fingerprint, recipient device fingerprint, recipient sealing public key, expiry, nonce, role, profiles, and project id. The issuer's public keys are carried in the unsealed envelope so a first-time acceptor with no prior project state can verify the signature and record the trusted device.
 - `locket team accept` shows the issuer member name, project id, profiles, role, expiry, recipient fingerprint, and the issuer device's fingerprint and safety words. The teammate must confirm the issuer fingerprint matches the value the maintainer published out of band before import. After acceptance the issuer device is recorded as a trusted member device, so subsequent invites verify against the locally stored key without re-prompting.
@@ -116,7 +116,6 @@ Authorization matrix for team-managed state:
 | Purge team-managed secrets | yes | yes for non-dangerous profiles with typed confirmation | no | no |
 | Export sealed bundles | yes | non-dangerous profiles and trusted devices | no unless explicitly granted | no |
 | Delete policies or change policy gates | yes | non-dangerous profiles by default | no | no |
-| Add/revoke automation clients | yes | non-dangerous policies by default | no | no |
 | Change security config, recovery, or dangerous profile flags | yes | no | no | no |
 
 Solo-developer projects with no `Team` record treat the local user as Owner for authorization, but still enforce typed confirmations, local user verification, audit logging, and source-selection rules.
@@ -154,9 +153,8 @@ Behavior:
 
 - Prompt for the recovery code using a secure interactive password prompt (equivalent to `rpassword`) before performing any other action. The recovery code must not be accepted as a command-line argument, positional parameter, or environment variable. Reading from stdin is allowed only when stdin is not a TTY. The prompt is displayed on stderr so it does not interfere with scripted output.
 - Rebuild the OS keychain entry (master key) and the OS keychain entry for the local device private key from the recovery code and the recovery envelope. Both the master key and device private key wrap are restored to the OS keychain, mirroring the state created by `locket device init`. The on-disk recovery envelope is not modified by `locket recover`.
-- Restore Locket-managed automation client private keys: for every `automation_client_private_key:<client_id>` entry found in the recovery envelope, restore the `OsKeychain` or `WrappedLocalFile` key material to the same storage destination recorded in `AutomationClientPrivateKeyRef`. Externally managed client keys are never restored by Locket. If a client key entry cannot be restored because the client record has been deleted or revoked, skip it with a metadata-only warning rather than failing the overall recovery.
 - Record a recovery audit event.
-- Never write recovered master key material, device private key material, or client private key material to disk outside their designated OS keychain or wrapped-local-file destinations.
+- Never write recovered master key material or device private key material to disk outside their designated OS keychain or wrapped-local-file destinations.
 - Refuse to run when the OS keychain entry is already valid unless `--force` is supplied; `--force` rotates the keychain entry and is audited as `RECOVER` with metadata indicating an intact-keychain override.
 - Refuse to run when the recovery envelope is missing or its KDF parameters cannot be parsed, returning `BackupRecoveryFailed`.
 
@@ -171,7 +169,6 @@ Recovery error mapping:
 | `recovery/envelope.bin` is missing, corrupt, truncated, or fails AAD/authentication checks | `BackupRecoveryFailed` |
 | Required `master_key`, `device_signing_private_key`, or `device_sealing_private_key` entry is missing after successful envelope parse | `LocalVaultUnrecoverable` |
 | OS keychain write fails after successful decrypt | `KeychainUnavailable` or `StorageError`, depending on backend failure |
-| Recovery succeeds for master/device keys but optional managed automation-client key restore fails | metadata-only warning; overall recovery succeeds |
 
 Recovery code rotation:
 
@@ -192,16 +189,16 @@ Behavior:
 One-user, multi-machine sync:
 
 ```bash
-locket export --sealed --recipient <device-descriptor> --profile <name> [--include-audit] [--output <path>]
-locket export --sealed --recipient <device-descriptor> --all-profiles [--include-audit] [--output <path>]
-locket import-bundle <bundle> [--include-audit] [--accept-incoming | --accept-local]
+locket backup --sealed --recipient <device-descriptor> --profile <name> [--include-audit] [--output <path>]
+locket backup --sealed --recipient <device-descriptor> --all-profiles [--include-audit] [--output <path>]
+locket restore <bundle> [--include-audit] [--accept-incoming | --accept-local]
 ```
 
 Team bundle sharing uses the same primitive:
 
 ```bash
-locket export --sealed --recipient <alice-device-descriptor> --recipient <bob-device-descriptor> --profile dev [--include-audit] [--output <path>]
-locket import-bundle <bundle> [--include-audit] [--accept-incoming | --accept-local]
+locket backup --sealed --recipient <alice-device-descriptor> --recipient <bob-device-descriptor> --profile dev [--include-audit] [--output <path>]
+locket restore <bundle> [--include-audit] [--accept-incoming | --accept-local]
 ```
 
 Export selection rules:
@@ -235,7 +232,7 @@ Sealed bundle format:
 - The plaintext manifest is intentionally minimal because sealed bundles are commonly stored in sync folders. It may include recipient fingerprints, project id, schema version, created_at, profile count, and payload digest. It must not include profile names, secret names, policy names, member names, device labels, secret values, wrapped project/profile keys, recovery material, or device private keys. Exact names belong inside the encrypted payload.
 - The encrypted payload contains a canonical JSON manifest plus binary payload sections: selected profiles, selected command policies, selected secret metadata, selected `secret_versions`, selected blobs, selected profile key material, and audit checkpoint/rows according to `--include-audit`.
 - Imported profile keys are rewrapped into the receiver's local `keys` table with the receiver's master-key-derived wrapping key. Imported blobs remain encrypted under their per-version DEKs, and those DEKs remain wrapped by the imported profile secret key.
-- `locket bundle verify <bundle>` performs a non-destructive check and never imports rows or writes secret material. Structural checks validate magic header, schema version support, manifest length bounds, required manifest fields, payload digest shape, age recipient stanza presence, and that plaintext manifest fields obey the minimization rules above. Cryptographic checks verify the age payload authentication tag by attempting decryption when the current device has a matching recipient key. If no matching recipient exists, verification reports "structurally valid but not decryptable by this device" and exits `0` because v1 verification is allowed to be structural-only for bundles addressed to other devices. When decryption succeeds, Locket parses the encrypted manifest, validates selected profile/key/blob references, checks bundle checkpoint consistency, reports counts only, and exits `0`. Malformed containers return `BundleVerificationFailed` with exit `110`; unsupported schema returns `ConfigError`; missing local device key returns a metadata-only non-decryptable result with exit `0`. `BUNDLE_VERIFY` audit rows contain bundle digest, schema version, decryptability, and counts only.
+- `locket restore --check <bundle>` performs a non-destructive check and never imports rows or writes secret material. Structural checks validate magic header, schema version support, manifest length bounds, required manifest fields, payload digest shape, age recipient stanza presence, and that plaintext manifest fields obey the minimization rules above. Cryptographic checks verify the age payload authentication tag by attempting decryption when the current device has a matching recipient key. If no matching recipient exists, verification reports "structurally valid but not decryptable by this device" and exits `0` because v1 verification is allowed to be structural-only for bundles addressed to other devices. When decryption succeeds, Locket parses the encrypted manifest, validates selected profile/key/blob references, checks bundle checkpoint consistency, reports counts only, and exits `0`. Malformed containers return `BundleVerificationFailed` with exit `110`; unsupported schema returns `ConfigError`; missing local device key returns a metadata-only non-decryptable result with exit `0`. `BUNDLE_VERIFY` audit rows contain bundle digest, schema version, decryptability, and counts only.
 
 Bundle import conflict policy:
 
@@ -244,9 +241,9 @@ Bundle import conflict policy:
 - Same profile/name with a newer incoming version imports only after showing a metadata-only summary.
 - Same profile/name with divergent local and incoming versions requires interactive resolution or explicit `--accept-incoming` / `--accept-local`.
 - Deleted locally but active incoming, or active locally but deleted incoming, requires interactive resolution.
-- Full audit rows imported with `--include-audit` remain a separate remote audit chain in `imported_audit_chains`. Locket structurally verifies the remote chain against the bundle checkpoint: sequence numbers must be monotonically increasing, each row's `prev_hmac` must match the prior row's stored `hmac`, and the final row's `hmac` must match the plaintext bundle checkpoint `hmac`. HMAC recomputation against the project audit key is not performed because audit key material is never exported in sealed bundles; structural and checkpoint consistency is the sole verification mechanism for remote chains. The encrypted remote rows are stored as imported evidence, and a local import row is appended with the bundle checkpoint rather than merging chains. `locket team accept` writes `TEAM_ACCEPT`; `locket import-bundle` always writes `BACKUP_IMPORT`, including when the bundle came from another team member.
+- Full audit rows imported with `--include-audit` remain a separate remote audit chain in `imported_audit_chains`. Locket structurally verifies the remote chain against the bundle checkpoint: sequence numbers must be monotonically increasing, each row's `prev_hmac` must match the prior row's stored `hmac`, and the final row's `hmac` must match the plaintext bundle checkpoint `hmac`. HMAC recomputation against the project audit key is not performed because audit key material is never exported in sealed bundles; structural and checkpoint consistency is the sole verification mechanism for remote chains. The encrypted remote rows are stored as imported evidence, and a local import row is appended with the bundle checkpoint rather than merging chains. `locket team accept` writes `TEAM_ACCEPT`; `locket restore` always writes `BACKUP_IMPORT`, including when the bundle came from another team member.
 
-When `import-bundle` or `team accept` imports a newer version over an existing active target, it applies the same target lifecycle as `locket rotate` with no grace window: the prior local version is marked `Deprecated`, the incoming version becomes current, and `SecretMeta.last_rotated_at` is set to the import timestamp. Importing version `1` into a missing target leaves `last_rotated_at = None`.
+When `restore` or `team accept` imports a newer version over an existing active target, it applies the same target lifecycle as `locket rotate` with no grace window: the prior local version is marked `Deprecated`, the incoming version becomes current, and `SecretMeta.last_rotated_at` is set to the import timestamp. Importing version `1` into a missing target leaves `last_rotated_at = None`.
 
 Import validates project ownership for every referenced profile, profile key,
 secret, version, and blob before applying rows. References must resolve within

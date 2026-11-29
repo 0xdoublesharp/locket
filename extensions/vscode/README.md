@@ -13,7 +13,7 @@ Unlock and audit use the project's resolved local store. Reveal and Copy ask for
 
 Run Policy lists saved policies and launches the selected command in an integrated terminal. CLI confirmations and exit status remain visible there. Create Terminal registers a names-only IDE session for that terminal. Project sessions are never installed in the global terminal environment.
 
-Scan Workspace opens `locket scan --require-known` in an integrated terminal at the resolved project root. The CLI scans files and reports redacted findings and coverage there; an unavailable vault produces an explicit error. Starting the terminal does not indicate that the scan completed.
+Scan Workspace opens `locket check scan --require-known` in an integrated terminal at the resolved project root. The CLI scans files and reports redacted findings and coverage there; an unavailable vault produces an explicit error. Starting the terminal does not indicate that the scan completed.
 
 Agent connections use the same defaults as the CLI: macOS Application Support, Linux's `XDG_RUNTIME_DIR` (falling back to `~/.locket`), or the current Windows user's SID-scoped named pipe. `LOCKET_AGENT_SOCKET` overrides discovery.
 

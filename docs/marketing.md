@@ -14,7 +14,7 @@ For CI, the owner grants a machine identity access to a team profile. A runner w
 
 ## Show the workflow
 
-Lead with either starting a personal Global Vault (`@shared`) for cross-project keys and `locket mcp`, or importing an existing project `.env` file and running one command. Link to the [README quick start](../README.md#quick-start) for the current commands. Explain variable contracts when a developer needs to configure a fresh clone, and introduce [team onboarding](team-updates.md) when they need to share values.
+Lead with either starting a personal Global Vault (`@shared`) for cross-project keys and `locket ai mcp`, or importing an existing project `.env` file and running one command. Link to the [README quick start](../README.md#quick-start) for the current commands. Explain variable contracts when a developer needs to configure a fresh clone, and introduce [team onboarding](team-updates.md) when they need to share values.
 
 The desktop opens with a focused two-choice Welcome view (Global Vault or auto-detecting project folder) and lands directly in Secrets once connected. It supports import and durable command editing through the unlocked agent, including passphrase-only vaults. Readiness explains what needs attention before execution. Advanced audit, recovery, and policy controls stay accessible without crowding the first run.
 
