@@ -71,8 +71,8 @@ pub use passkey::{
 };
 pub use passphrase::PassphraseFallbackMasterKeyStore;
 pub use process::{
-    ProcessBinding, current_process_binding, process_binding_for_pid,
-    process_binding_matches_live_process,
+    ProcessBinding, ancestor_process_ids, current_process_binding, parent_process_id,
+    process_binding_for_pid, process_binding_matches_live_process,
 };
 #[cfg(target_os = "windows")]
 pub use process::{terminate_windows_process, windows_process_is_live};

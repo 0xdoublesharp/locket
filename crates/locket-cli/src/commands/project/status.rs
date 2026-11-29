@@ -645,7 +645,11 @@ fn inspect_fleet_project(
 /// arbitrary command with no policy or revision, so it shows the profile is
 /// runnable but never verifies it. `PREPARE_EXEC` is written when a grant is
 /// issued, before the child runs, so it says nothing about the outcome and is
-/// not counted.
+/// not counted. A success that passed by uptime (`ended_by` `interrupt` or
+/// `deadline`) counts only when the agent observed the child's lifetime
+/// itself (`observed_by_agent`); a launcher-reported exit-0 success counts.
+/// Delayed rows (`delayed`, flushed from the user-writable pending spool)
+/// never count as verified.
 fn count_policy_runs_by_profile(
     store: &locket_store::Store,
     project_id: &str,
@@ -654,7 +658,11 @@ fn count_policy_runs_by_profile(
     let mut counts: std::collections::BTreeMap<String, ProfileRunCounts> =
         std::collections::BTreeMap::new();
     let Ok(mut stmt) = store.connection().prepare(
-        "SELECT COALESCE(profile_id, ''), action = 'RUN_POLICY' AND status = 'SUCCESS', \
+        "SELECT COALESCE(profile_id, ''), action = 'RUN_POLICY' AND status = 'SUCCESS' \
+         AND COALESCE(json_extract(metadata_json, '$.delayed'), 0) = 0 \
+         AND (COALESCE(json_extract(metadata_json, '$.ended_by'), 'exit') \
+              NOT IN ('interrupt', 'deadline') \
+              OR COALESCE(json_extract(metadata_json, '$.observed_by_agent'), 0) = 1), \
          json_extract(metadata_json, '$.policy'), \
          json_extract(metadata_json, '$.policy_digest'), COUNT(*) \
          FROM audit_log \

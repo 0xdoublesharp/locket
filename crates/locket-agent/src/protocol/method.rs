@@ -103,6 +103,8 @@ pub enum AgentMethod {
     ReserveRunAudit,
     /// Append a reserved `RUN_POLICY` audit row after the policy child ends.
     RecordRunPolicy,
+    /// Report the spawned policy child so the agent observes its lifetime.
+    ObserveRunChild,
     /// Persist a selected project policy edit.
     ApplyPolicy,
     /// Switch the active project profile.
@@ -178,6 +180,7 @@ impl AgentMethod {
             Self::RecordEnvArchive => "RecordEnvArchive",
             Self::ReserveRunAudit => "ReserveRunAudit",
             Self::RecordRunPolicy => "RecordRunPolicy",
+            Self::ObserveRunChild => "ObserveRunChild",
             Self::ApplyPolicy => "ApplyPolicy",
             Self::SetActiveProfile => "SetActiveProfile",
             Self::RegisterIdeEnvSession => "RegisterIdeEnvSession",
@@ -245,6 +248,7 @@ impl FromStr for AgentMethod {
             "RecordEnvArchive" => Ok(Self::RecordEnvArchive),
             "ReserveRunAudit" => Ok(Self::ReserveRunAudit),
             "RecordRunPolicy" => Ok(Self::RecordRunPolicy),
+            "ObserveRunChild" => Ok(Self::ObserveRunChild),
             "ApplyPolicy" => Ok(Self::ApplyPolicy),
             "SetActiveProfile" => Ok(Self::SetActiveProfile),
             "RegisterIdeEnvSession" => Ok(Self::RegisterIdeEnvSession),

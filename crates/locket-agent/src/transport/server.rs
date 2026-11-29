@@ -1599,6 +1599,10 @@ pub async fn dispatch_with_peer(
             crate::mutations::handle_record_run_policy(envelope, state, peer, current_unix_nanos())
                 .await
         }
+        Ok(AgentMethod::ObserveRunChild) => {
+            crate::mutations::handle_observe_run_child(envelope, state, peer, current_unix_nanos())
+                .await
+        }
         Ok(AgentMethod::ApplyPolicy) => {
             crate::mutations::handle_apply_policy(envelope, state, current_unix_nanos()).await
         }

@@ -364,6 +364,28 @@ fn current_process_binding_matches_current_process() -> Result<(), PlatformError
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn ancestry_reads_parents_of_arbitrary_processes() -> Result<(), Box<dyn std::error::Error>> {
+    use super::{ancestor_process_ids, parent_process_id};
+
+    let me = std::process::id();
+    let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+    let child_parent = parent_process_id(child.id());
+    let ancestors = ancestor_process_ids(child.id(), 32);
+    let _killed = child.kill();
+    let _reaped = child.wait();
+    assert_eq!(child_parent, Some(me));
+    assert_eq!(ancestors.first(), Some(&me));
+    assert_eq!(ancestors.get(1).copied(), parent_process_id(me));
+    assert!(ancestors.len() <= 32);
+    assert!(!ancestors.contains(&child.id()));
+    assert_eq!(ancestor_process_ids(me, 1).len(), 1);
+    assert_eq!(parent_process_id(u32::MAX), None);
+    assert_eq!(ancestor_process_ids(u32::MAX, 32), Vec::<u32>::new());
+    Ok(())
+}
+
 #[test]
 fn process_binding_rejects_start_time_mismatch() -> Result<(), PlatformError> {
     let current = current_process_binding()?;

@@ -17,11 +17,28 @@
 //! Handlers are caught rather than ignored, so the exec'd child starts with
 //! default dispositions.
 //!
-//! The listener thread learns of a signal some time after it is posted. A
+//! The listener is a dedicated thread blocked on `signal_hook`'s self-pipe
+//! (`SignalsInfo::forever`), not a task on any async runtime, and it reads
+//! the clock as soon as it wakes, before any lock or dispatch work. An
+//! interrupt is timed within microseconds of delivery, however late the rest
+//! of its dispatch runs.
+//!
+//! The listener still learns of a signal some time after it is posted. A
 //! child that handles `SIGINT` can exit and be reaped in that gap, so the
 //! signal handler itself also sets an atomic flag (`signal_hook::flag`, which
 //! is async-signal-safe). Scoring and the pre-spawn check read that flag, so
 //! an interrupt posted before the child was reaped always counts.
+//!
+//! On a terminal, Ctrl-C reaches the whole foreground group, child included,
+//! so Locket does not forward it. A `SIGINT` addressed to Locket alone (such
+//! as `kill -INT <locket-pid>` from another shell) never reaches the child by
+//! itself, and the two look alike apart from their sender. The listener reads
+//! the sender PID (`WithOrigin`) and forwards a `SIGINT` unless it came from
+//! one of Locket's ancestors: the terminal, multiplexer, `sshd` or pty host
+//! that writes the pty is an ancestor in normal setups, while another shell
+//! is not. A signal with no sender (Linux reports terminal signals as sent by
+//! the kernel) is not forwarded. The ancestor set is read once, on the first
+//! signal that needs it. See `docs/specs/project-cli.md` for the limits.
 //!
 //! Windows has no supervision: the console delivers Ctrl-C to every attached
 //! process and Locket keeps its default handling there.
@@ -97,28 +114,73 @@ struct Slot {
     finished: bool,
     /// When Locket first received `SIGINT` or `SIGTERM` during the run.
     interrupted_at: Option<Instant>,
+    /// When `attach` sent the child a `SIGINT` for an interrupt the listener
+    /// had not dispatched yet. That interrupt is not forwarded a second time.
+    missed_sent_at: Option<Instant>,
+}
+
+/// One signal as the listener received it.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+struct Delivery {
+    signal: ChildSignal,
+    /// Read as soon as the listener woke for the signal.
+    at: Instant,
+    /// PID of the sending process, when the kernel reports one.
+    sender: Option<u32>,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
 struct WatchState {
     interrupted: AtomicBool,
     forward_interrupt: bool,
+    /// Whether a PID is one of Locket's ancestors.
+    is_ancestor: fn(u32) -> bool,
     slot: Mutex<Slot>,
 }
 
 impl WatchState {
     #[cfg(unix)]
-    fn receive(&self, signal: ChildSignal) {
+    fn new(forward_interrupt: bool, is_ancestor: fn(u32) -> bool) -> Self {
+        Self {
+            interrupted: AtomicBool::new(false),
+            forward_interrupt,
+            is_ancestor,
+            slot: Mutex::new(Slot::default()),
+        }
+    }
+
+    /// Whether Locket sends this signal on to the child itself.
+    ///
+    /// The terminal never sends SIGTERM to the foreground group, so a
+    /// SIGTERM addressed to Locket is always forwarded. Otherwise
+    /// `kill <locket-pid>` could not stop the run. A SIGINT is forwarded
+    /// where the terminal does not deliver it (`forward_interrupt`), or when
+    /// its sender is not an ancestor: the terminal did not send it.
+    #[cfg(unix)]
+    fn forwards(&self, delivery: Delivery) -> bool {
+        delivery.signal == ChildSignal::Terminate
+            || self.forward_interrupt
+            || delivery.sender.is_some_and(|pid| !(self.is_ancestor)(pid))
+    }
+
+    #[cfg(unix)]
+    fn receive(&self, delivery: Delivery) {
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.finished {
             return;
         }
-        slot.interrupted_at.get_or_insert_with(Instant::now);
+        slot.interrupted_at.get_or_insert(delivery.at);
         self.interrupted.store(true, Ordering::SeqCst);
-        // The terminal never sends SIGTERM to the foreground group, so a
-        // SIGTERM addressed to Locket is always forwarded. Otherwise
-        // `kill <locket-pid>` could not stop the run.
-        if signal != ChildSignal::Terminate && !self.forward_interrupt {
+        if !self.forwards(delivery) {
+            return;
+        }
+        // `attach` already sent the child SIGINT for an interrupt delivered
+        // before it, which the listener had not dispatched yet.
+        let signal = delivery.signal;
+        if signal == ChildSignal::Interrupt
+            && slot.missed_sent_at.is_some_and(|sent| delivery.at <= sent)
+        {
             return;
         }
         match slot.target {
@@ -154,11 +216,7 @@ impl ChildSignalWatch {
             if ENABLED.load(Ordering::SeqCst) && listener::ensure_running() {
                 // A signal posted before this run belongs to an earlier one.
                 listener::clear_posted_interrupt();
-                let state = Arc::new(WatchState {
-                    interrupted: AtomicBool::new(false),
-                    forward_interrupt,
-                    slot: Mutex::new(Slot::default()),
-                });
+                let state = Arc::new(WatchState::new(forward_interrupt, listener::is_ancestor));
                 let id = listener::register(Arc::clone(&state));
                 return Self { state: Some(state), id };
             }
@@ -180,17 +238,16 @@ impl ChildSignalWatch {
     /// the child gets `SIGINT` here instead of running on unsignalled.
     pub fn attach(&self, target: SignalTarget) {
         let Some(state) = &self.state else { return };
-        let pending = {
-            let mut slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.target = Some(target);
-            std::mem::take(&mut slot.pending)
-        };
+        let mut slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.target = Some(target);
+        let pending = std::mem::take(&mut slot.pending);
         let missed = !state.forward_interrupt && pending.is_empty() && self.interrupted();
         for signal in pending {
             send_signal(target, signal);
         }
         if missed {
             send_signal(target, ChildSignal::Interrupt);
+            slot.missed_sent_at = Some(Instant::now());
         }
     }
 
@@ -243,7 +300,8 @@ mod listener {
 #[cfg(unix)]
 mod listener {
     use super::{
-        Arc, AtomicBool, AtomicU64, BTreeMap, ChildSignal, Mutex, Ordering, PoisonError, WatchState,
+        Arc, AtomicBool, AtomicU64, BTreeMap, ChildSignal, Delivery, Mutex, Ordering, PoisonError,
+        WatchState,
     };
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
@@ -294,21 +352,61 @@ mod listener {
     }
 
     fn start() -> bool {
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        use signal_hook::consts::{SIGINT, SIGTERM};
+        use signal_hook::iterator::SignalsInfo;
+        use signal_hook::iterator::exfiltrator::WithOrigin;
+
+        // Registers the handlers now; the thread only drains the self-pipe.
+        let Ok(mut signals) = SignalsInfo::<WithOrigin>::new([SIGINT, SIGTERM]) else {
+            return false;
+        };
         let spawned =
             std::thread::Builder::new().name("locket-run-signals".to_owned()).spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_io().build()
-                else {
-                    let _ignored = ready_tx.send(false);
-                    return;
-                };
-                runtime.block_on(listen(ready_tx));
+                for origin in signals.forever() {
+                    // Read the clock before anything else, so the interrupt is
+                    // timed at delivery however late the dispatch runs.
+                    let at = Instant::now();
+                    let signal = if origin.signal == SIGTERM {
+                        ChildSignal::Terminate
+                    } else {
+                        ChildSignal::Interrupt
+                    };
+                    let sender = origin
+                        .process
+                        .and_then(|process| u32::try_from(process.pid).ok())
+                        .filter(|pid| *pid != 0);
+                    #[cfg(test)]
+                    super::test_seams::delay_dispatch();
+                    dispatch(Delivery { signal, at, sender });
+                }
             });
-        let ready = spawned.is_ok() && ready_rx.recv().unwrap_or(false);
+        let ready = spawned.is_ok();
         if ready {
             register_posted_flag();
         }
         ready
+    }
+
+    /// Ancestors are walked at most this far up (terminal, multiplexer,
+    /// shells, `sshd`, and init fit well within it).
+    const MAX_ANCESTOR_DEPTH: usize = 32;
+    static ANCESTORS: OnceLock<Vec<u32>> = OnceLock::new();
+
+    /// Whether `pid` is one of Locket's ancestors. The ancestor set is read
+    /// on the first signal that needs it and kept once a walk reached PID 1.
+    /// A walk cut short (a parent that could not be read) is not kept, and
+    /// every sender then counts as an ancestor, so Locket falls back to not
+    /// forwarding rather than forwarding the terminal's own Ctrl-C.
+    pub(super) fn is_ancestor(pid: u32) -> bool {
+        if let Some(ancestors) = ANCESTORS.get() {
+            return ancestors.contains(&pid);
+        }
+        let ancestors =
+            locket_platform::ancestor_process_ids(std::process::id(), MAX_ANCESTOR_DEPTH);
+        if ancestors.last() != Some(&1) {
+            return true;
+        }
+        ANCESTORS.get_or_init(|| ancestors).contains(&pid)
     }
 
     /// Adds the handler-time flag once the listener's handlers are in place,
@@ -324,29 +422,7 @@ mod listener {
         POSTED_REGISTERED.store(registered, Ordering::SeqCst);
     }
 
-    async fn listen(ready: std::sync::mpsc::Sender<bool>) {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let (Ok(mut interrupt), Ok(mut terminate)) =
-            (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
-        else {
-            let _ignored = ready.send(false);
-            return;
-        };
-        let _ignored = ready.send(true);
-        loop {
-            let received = tokio::select! {
-                Some(()) = interrupt.recv() => ChildSignal::Interrupt,
-                Some(()) = terminate.recv() => ChildSignal::Terminate,
-                else => return,
-            };
-            #[cfg(test)]
-            super::test_seams::delay_dispatch();
-            dispatch(received);
-        }
-    }
-
-    fn dispatch(signal: ChildSignal) {
+    fn dispatch(delivery: Delivery) {
         let watches = WATCHES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -359,7 +435,7 @@ mod listener {
                 return;
             }
             // No supervised child: emulate the default terminating action.
-            let code = match signal {
+            let code = match delivery.signal {
                 ChildSignal::Interrupt => 130,
                 ChildSignal::Terminate => 143,
                 ChildSignal::Kill => 137,
@@ -367,7 +443,7 @@ mod listener {
             std::process::exit(code);
         }
         for watch in watches {
-            watch.receive(signal);
+            watch.receive(delivery);
         }
     }
 
@@ -379,14 +455,14 @@ mod listener {
     /// process's signal handling.
     #[cfg(test)]
     mod tests {
-        use super::super::{ChildSignal, SignalTarget, Slot, WatchState, send_signal};
+        use super::super::{ChildSignal, Delivery, SignalTarget, WatchState, send_signal};
         use super::{
             Instant, LAST_RELEASE, PoisonError, STALE_SIGNAL_WINDOW, WATCHES, dispatch,
             ensure_running, register, unregister,
         };
         use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
         use std::time::Duration;
 
         const FIXTURE_CASE: &str = "LOCKET_CHILD_SIGNALS_FIXTURE_CASE";
@@ -397,11 +473,12 @@ mod listener {
         type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
         fn watch_state(forward_interrupt: bool) -> Arc<WatchState> {
-            Arc::new(WatchState {
-                interrupted: AtomicBool::new(false),
-                forward_interrupt,
-                slot: Mutex::new(Slot::default()),
-            })
+            Arc::new(WatchState::new(forward_interrupt, |_| true))
+        }
+
+        /// A signal delivered now with no reported sender.
+        fn delivery(signal: ChildSignal) -> Delivery {
+            Delivery { signal, at: Instant::now(), sender: None }
         }
 
         fn last_release() -> Option<Instant> {
@@ -426,30 +503,30 @@ mod listener {
         /// Runs one case. Returning means the signal did not end the process.
         fn run_case(case: &str) -> TestResult {
             match case {
-                "never_released_interrupt" => dispatch(ChildSignal::Interrupt),
-                "never_released_terminate" => dispatch(ChildSignal::Terminate),
-                "never_released_kill" => dispatch(ChildSignal::Kill),
+                "never_released_interrupt" => dispatch(delivery(ChildSignal::Interrupt)),
+                "never_released_terminate" => dispatch(delivery(ChildSignal::Terminate)),
+                "never_released_kill" => dispatch(delivery(ChildSignal::Kill)),
                 "fresh_release" => {
                     release_a_run();
                     if last_release().is_none() {
                         return Err("unregistering the last watch must record a release".into());
                     }
-                    dispatch(ChildSignal::Interrupt);
-                    dispatch(ChildSignal::Terminate);
+                    dispatch(delivery(ChildSignal::Interrupt));
+                    dispatch(delivery(ChildSignal::Terminate));
                 }
                 "expired_release" => {
                     let expired = Instant::now()
                         .checked_sub(STALE_SIGNAL_WINDOW + Duration::from_millis(100))
                         .ok_or("monotonic clock too close to its origin")?;
                     set_last_release(Some(expired));
-                    dispatch(ChildSignal::Interrupt);
+                    dispatch(delivery(ChildSignal::Interrupt));
                 }
                 "release_inside_window" => {
                     let recent = Instant::now()
                         .checked_sub(STALE_SIGNAL_WINDOW.saturating_sub(Duration::from_millis(500)))
                         .ok_or("monotonic clock too close to its origin")?;
                     set_last_release(Some(recent));
-                    dispatch(ChildSignal::Terminate);
+                    dispatch(delivery(ChildSignal::Terminate));
                 }
                 "only_last_unregister_releases" => {
                     let first = register(watch_state(false));
@@ -466,8 +543,8 @@ mod listener {
                 "active_watch_absorbs_signals" => {
                     let state = watch_state(false);
                     let id = register(Arc::clone(&state));
-                    dispatch(ChildSignal::Interrupt);
-                    dispatch(ChildSignal::Terminate);
+                    dispatch(delivery(ChildSignal::Interrupt));
+                    dispatch(delivery(ChildSignal::Terminate));
                     let pending =
                         state.slot.lock().unwrap_or_else(PoisonError::into_inner).pending.clone();
                     if !state.interrupted.load(Ordering::SeqCst)
@@ -477,7 +554,7 @@ mod listener {
                     }
                     unregister(id);
                     // A late signal for the run that just ended is dropped.
-                    dispatch(ChildSignal::Interrupt);
+                    dispatch(delivery(ChildSignal::Interrupt));
                 }
                 "listener_drops_a_signal_right_after_a_run" => {
                     if !ensure_running() {
@@ -498,7 +575,55 @@ mod listener {
                     signal_self(ChildSignal::Terminate)?;
                     std::thread::sleep(Duration::from_secs(10));
                 }
+                "interrupt_is_timed_at_delivery_on_a_busy_runtime" => {
+                    interrupt_is_timed_at_delivery_on_a_busy_runtime()?;
+                }
                 other => return Err(format!("unknown fixture case {other}").into()),
+            }
+            Ok(())
+        }
+
+        /// Every worker of a tokio runtime spins without yielding, and the
+        /// listener's dispatch is delayed, while Locket receives SIGINT. The
+        /// interrupt is still timed within a few milliseconds of delivery.
+        fn interrupt_is_timed_at_delivery_on_a_busy_runtime() -> TestResult {
+            if !ensure_running() {
+                return Err("listener did not start".into());
+            }
+            let state = watch_state(true);
+            let id = register(Arc::clone(&state));
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).build()?;
+            let busy_until = Instant::now() + Duration::from_secs(3);
+            for _ in 0..4 {
+                runtime.spawn(async move {
+                    while Instant::now() < busy_until {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let sent = Instant::now();
+            signal_self(ChildSignal::Interrupt)?;
+            let at = loop {
+                let recorded =
+                    state.slot.lock().unwrap_or_else(PoisonError::into_inner).interrupted_at;
+                if let Some(at) = recorded {
+                    break at;
+                }
+                if sent.elapsed() > Duration::from_secs(10) {
+                    return Err("the listener never dispatched the interrupt".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let dispatched_after = sent.elapsed();
+            runtime.shutdown_background();
+            unregister(id);
+            let lag = at.saturating_duration_since(sent);
+            if dispatched_after < Duration::from_millis(400) {
+                return Err(format!("dispatch was not delayed: {dispatched_after:?}").into());
+            }
+            if lag > Duration::from_millis(50) {
+                return Err(format!("interrupt timed {lag:?} after delivery").into());
             }
             Ok(())
         }
@@ -529,9 +654,17 @@ mod listener {
         /// Runs `case` in a child test process and returns its exit code and
         /// whether the case returned. Fails unless the fixture really ran.
         fn run_fixture(case: &str) -> TestResult<(Option<i32>, bool)> {
+            run_fixture_with_env(case, &[])
+        }
+
+        fn run_fixture_with_env(
+            case: &str,
+            env: &[(&str, &str)],
+        ) -> TestResult<(Option<i32>, bool)> {
             let dir = tempfile::tempdir()?;
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", &fixture_test_path(), "--nocapture", "--test-threads", "1"])
+                .envs(env.iter().copied())
                 .env(FIXTURE_CASE, case)
                 .env(FIXTURE_DIR, dir.path())
                 .stdin(std::process::Stdio::null())
@@ -593,6 +726,19 @@ mod listener {
         }
 
         #[test]
+        fn a_busy_runtime_does_not_delay_the_interrupt_timestamp() -> TestResult {
+            use super::super::test_seams::DISPATCH_DELAY_MS;
+            assert_eq!(
+                run_fixture_with_env(
+                    "interrupt_is_timed_at_delivery_on_a_busy_runtime",
+                    &[(DISPATCH_DELAY_MS, "500")],
+                )?,
+                (Some(0), true)
+            );
+            Ok(())
+        }
+
+        #[test]
         fn the_real_listener_drops_late_signals_and_exits_on_unsupervised_ones() -> TestResult {
             assert_eq!(run_fixture("listener_drops_a_signal_right_after_a_run")?, (Some(0), true));
             assert_eq!(
@@ -609,8 +755,8 @@ mod listener {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        Arc, AtomicBool, ChildSignal, ChildSignalWatch, Mutex, Ordering, PoisonError, SignalTarget,
-        Slot, WatchState,
+        Arc, ChildSignal, ChildSignalWatch, Delivery, Ordering, PoisonError, SignalTarget,
+        WatchState,
     };
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, ExitStatus};
@@ -618,12 +764,21 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    /// The PID the tests treat as Locket's only ancestor.
+    const ANCESTOR: u32 = 1;
+
     fn watch_state(forward_interrupt: bool) -> Arc<WatchState> {
-        Arc::new(WatchState {
-            interrupted: AtomicBool::new(false),
-            forward_interrupt,
-            slot: Mutex::new(Slot::default()),
-        })
+        Arc::new(WatchState::new(forward_interrupt, |pid| pid == ANCESTOR))
+    }
+
+    /// A signal delivered now with no reported sender, as the kernel sends
+    /// a terminal's Ctrl-C on Linux.
+    fn delivery(signal: ChildSignal) -> Delivery {
+        Delivery { signal, at: Instant::now(), sender: None }
+    }
+
+    fn sent_by(signal: ChildSignal, sender: u32) -> Delivery {
+        Delivery { signal, at: Instant::now(), sender: Some(sender) }
     }
 
     fn pending(state: &WatchState) -> Vec<ChildSignal> {
@@ -692,11 +847,11 @@ mod tests {
     fn signals_before_the_child_exists_are_queued_in_order() {
         // SIGINT is queued only when Locket must forward it itself.
         let state = watch_state(true);
-        state.receive(ChildSignal::Interrupt);
+        state.receive(delivery(ChildSignal::Interrupt));
         let first = interrupted_at(&state);
         assert!(first.is_some());
-        state.receive(ChildSignal::Terminate);
-        state.receive(ChildSignal::Interrupt);
+        state.receive(delivery(ChildSignal::Terminate));
+        state.receive(delivery(ChildSignal::Interrupt));
         assert_eq!(
             pending(&state),
             [ChildSignal::Interrupt, ChildSignal::Terminate, ChildSignal::Interrupt]
@@ -708,11 +863,11 @@ mod tests {
         // The terminal already delivered SIGINT to the child; SIGTERM is
         // always forwarded so `kill <locket-pid>` can stop the run.
         let state = watch_state(false);
-        state.receive(ChildSignal::Interrupt);
+        state.receive(delivery(ChildSignal::Interrupt));
         assert_eq!(pending(&state), Vec::<ChildSignal>::new());
         assert!(state.interrupted.load(Ordering::SeqCst));
         assert!(interrupted_at(&state).is_some());
-        state.receive(ChildSignal::Terminate);
+        state.receive(delivery(ChildSignal::Terminate));
         assert_eq!(pending(&state), [ChildSignal::Terminate]);
     }
 
@@ -722,8 +877,8 @@ mod tests {
             let state = watch_state(forward_interrupt);
             let watch = watch(&state);
             watch.finish();
-            state.receive(ChildSignal::Interrupt);
-            state.receive(ChildSignal::Terminate);
+            state.receive(delivery(ChildSignal::Interrupt));
+            state.receive(delivery(ChildSignal::Terminate));
             assert!(!watch.interrupted(), "forward={forward_interrupt}");
             assert!(watch.interrupted_at().is_none(), "forward={forward_interrupt}");
             assert!(pending(&state).is_empty(), "forward={forward_interrupt}");
@@ -733,7 +888,7 @@ mod tests {
     #[test]
     fn finish_clears_the_queue_and_the_target() -> TestResult {
         let state = watch_state(true);
-        state.receive(ChildSignal::Terminate);
+        state.receive(delivery(ChildSignal::Terminate));
         let child = sleeper()?;
         {
             let mut slot = state.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -756,7 +911,7 @@ mod tests {
     fn attach_delivers_a_queued_signal_to_the_new_child() -> TestResult {
         for (signal, number) in [(ChildSignal::Terminate, 15), (ChildSignal::Interrupt, 2)] {
             let state = watch_state(true);
-            state.receive(signal);
+            state.receive(delivery(signal));
             assert_eq!(pending(&state), [signal]);
             let mut child = sleeper()?;
             let watch = watch(&state);
@@ -776,10 +931,77 @@ mod tests {
         let mut child = sleeper()?;
         let watch = watch(&state);
         watch.attach(target(&child));
-        state.receive(ChildSignal::Interrupt);
+        state.receive(delivery(ChildSignal::Interrupt));
         assert_eq!(pending(&state), Vec::<ChildSignal>::new());
         let status = wait_for_exit(&mut child, Duration::from_secs(10))?;
         assert_eq!(status.signal(), Some(2), "{status}");
+        watch.finish();
+        Ok(())
+    }
+
+    #[test]
+    fn on_a_terminal_only_an_interrupt_from_outside_the_ancestry_is_forwarded() {
+        let state = watch_state(false);
+        // The terminal (an ancestor) or the kernel sent it: not forwarded.
+        state.receive(sent_by(ChildSignal::Interrupt, ANCESTOR));
+        state.receive(delivery(ChildSignal::Interrupt));
+        assert_eq!(pending(&state), Vec::<ChildSignal>::new());
+        assert!(state.interrupted.load(Ordering::SeqCst));
+        // Another process addressed Locket alone: forwarded.
+        state.receive(sent_by(ChildSignal::Interrupt, 4242));
+        assert_eq!(pending(&state), [ChildSignal::Interrupt]);
+        // Without a terminal, every interrupt is forwarded, whoever sent it.
+        let state = watch_state(true);
+        state.receive(sent_by(ChildSignal::Interrupt, ANCESTOR));
+        state.receive(delivery(ChildSignal::Interrupt));
+        assert_eq!(pending(&state), [ChildSignal::Interrupt, ChildSignal::Interrupt]);
+        // SIGTERM is always forwarded.
+        let state = watch_state(false);
+        state.receive(sent_by(ChildSignal::Terminate, ANCESTOR));
+        assert_eq!(pending(&state), [ChildSignal::Terminate]);
+    }
+
+    #[test]
+    fn the_interrupt_is_timed_at_delivery_not_at_dispatch() {
+        let state = watch_state(false);
+        let delivered = Instant::now();
+        std::thread::sleep(Duration::from_millis(20));
+        state.receive(Delivery { signal: ChildSignal::Interrupt, at: delivered, sender: None });
+        assert_eq!(interrupted_at(&state), Some(delivered));
+    }
+
+    #[test]
+    fn an_interrupt_attach_already_sent_is_not_forwarded_again() -> TestResult {
+        let state = watch_state(false);
+        let watch = watch(&state);
+        // Delivered from outside the ancestry before the child existed; the
+        // listener has not dispatched it yet, so only the flag knows.
+        let delivered = sent_by(ChildSignal::Interrupt, 4242);
+        state.interrupted.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("interrupts");
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'echo int >> \"$0\"' INT; while :; do /bin/sleep 0.05 & wait $!; done",
+            ])
+            .arg(&log)
+            .spawn()?;
+        std::thread::sleep(Duration::from_millis(200));
+        watch.attach(target(&child));
+        // The late dispatch of the same interrupt is not forwarded again; a
+        // later one is.
+        state.receive(delivered);
+        let later = sent_by(ChildSignal::Interrupt, 4242);
+        std::thread::sleep(Duration::from_millis(300));
+        let after_attach = std::fs::read_to_string(&log).unwrap_or_default();
+        state.receive(later);
+        std::thread::sleep(Duration::from_millis(300));
+        let after_later = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ignored = child.kill();
+        let _ignored = child.wait();
+        assert_eq!(after_attach.lines().count(), 1, "{after_attach:?}");
+        assert_eq!(after_later.lines().count(), 2, "{after_later:?}");
         watch.finish();
         Ok(())
     }
@@ -790,7 +1012,7 @@ mod tests {
         let mut child = sleeper()?;
         let watch = watch(&state);
         watch.attach(target(&child));
-        state.receive(ChildSignal::Interrupt);
+        state.receive(delivery(ChildSignal::Interrupt));
         let running = still_running_after(&mut child, Duration::from_millis(200));
         if !matches!(running, Ok(true)) {
             reap(child);
@@ -798,7 +1020,7 @@ mod tests {
         }
         assert!(watch.interrupted());
         // SIGTERM is still forwarded.
-        state.receive(ChildSignal::Terminate);
+        state.receive(delivery(ChildSignal::Terminate));
         let status = wait_for_exit(&mut child, Duration::from_secs(10))?;
         assert_eq!(status.signal(), Some(15), "{status}");
         watch.finish();

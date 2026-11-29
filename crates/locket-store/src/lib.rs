@@ -26,6 +26,10 @@ pub use audit::{
     AuditListFilter, AuditLogRecord, AuditOperationState, AuditWrite, ExportableAuditRow,
     ImportedAuditChainRow, ImportedAuditChainVerification, verify_imported_audit_chain_structure,
 };
+pub use auditing::pending::{
+    PendingFlush, PendingRunAudit, RUN_AUDIT_PENDING_DIR, list_pending_run_audits,
+    run_audit_pending_dir, write_pending_run_audit,
+};
 pub use auditing::witness::AuditWitnessReceiptRecord;
 pub use command_policy::CommandPolicyIndexRecord;
 pub use device::DeviceRecord;

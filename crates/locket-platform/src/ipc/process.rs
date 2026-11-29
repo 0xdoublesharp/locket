@@ -70,6 +70,68 @@ pub fn process_binding_matches_live_process(
     }
 }
 
+/// Parent process id of `pid`, or `None` when the process is gone or the
+/// platform cannot report it. Reads `/proc/<pid>/stat` on Linux and runs
+/// `/bin/ps -o ppid= -p <pid>` on macOS. Always `None` elsewhere.
+#[must_use]
+pub fn parent_process_id(pid: u32) -> Option<u32> {
+    if pid == std::process::id() {
+        #[cfg(unix)]
+        return Some(std::os::unix::process::parent_id());
+    }
+    parent_process_id_of(pid)
+}
+
+/// Ancestors of `pid`, nearest first: its parent, the parent's parent, and so
+/// on, up to `max_depth` entries. The walk stops at PID 1 (included) or where
+/// a parent cannot be read, and never repeats a PID.
+#[must_use]
+pub fn ancestor_process_ids(pid: u32, max_depth: usize) -> Vec<u32> {
+    let mut ancestors = Vec::new();
+    let mut current = pid;
+    while ancestors.len() < max_depth {
+        let Some(parent) = parent_process_id(current).filter(|parent| *parent != 0) else {
+            break;
+        };
+        if parent == pid || ancestors.contains(&parent) {
+            break;
+        }
+        ancestors.push(parent);
+        if parent == 1 {
+            break;
+        }
+        current = parent;
+    }
+    ancestors
+}
+
+#[cfg(target_os = "linux")]
+fn parent_process_id_of(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the parenthesised command name: state, then ppid.
+    let after_name = stat.rsplit_once(") ")?.1;
+    after_name.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parent_process_id_of(pid: u32) -> Option<u32> {
+    use std::os::unix::process::CommandExt as _;
+    // Its own process group, so a terminal Ctrl-C to the caller's foreground
+    // group cannot cut the lookup short.
+    let output = Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .output();
+    let output = output.ok().filter(|output| output.status.success())?;
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const fn parent_process_id_of(_pid: u32) -> Option<u32> {
+    None
+}
+
 /// Returns whether a Windows process id currently refers to a live process.
 #[cfg(target_os = "windows")]
 #[must_use]

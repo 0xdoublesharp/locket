@@ -8,7 +8,9 @@
 \*   crates/locket-cli/src/main.rs                         (write_runtime_policy_audit_if_available)
 \*
 \* Actors: the terminal (SIGINT to the foreground group, or to Locket only), a
-\* non-TTY sender (SIGINT/SIGTERM to Locket, forwarded to the child), the child
+\* non-TTY sender (SIGINT/SIGTERM to Locket, forwarded to the child), a sender
+\* that is or is not one of Locket's ancestors (a SIGINT to Locket alone from a
+\* non-ancestor is forwarded even on a TTY), the child
 \* (exits 0/1 at any time, dies by a signal, handles SIGINT by exiting 0, or
 \* ignores SIGINT), the --verify-for deadline (SIGINT, then SIGKILL after a
 \* grace period), the asynchronous signal listener thread, and the audit write.
@@ -32,10 +34,14 @@ CONSTANTS
     SyncInterruptFlag,   \* TRUE: the signal handler sets a flag when the signal is
                          \*       posted (signal_hook::flag); FALSE: only the
                          \*       listener thread records the interrupt, later
-    SessionInsertCanFail \* TRUE: insert_runtime_session may fail after the spawn
+    SessionInsertCanFail, \* TRUE: insert_runtime_session may fail after the spawn
+    AncestorRule         \* TRUE: a SIGINT from a non-ancestor is forwarded on a TTY
 
 None == -1
 Signals == {"INT", "TERM"}
+\* Who sent a signal: one of Locket's ancestors (the terminal or multiplexer
+\* that writes the pty, or the kernel on Linux), or any other process.
+Senders == {"ancestor", "other"}
 Behaviors == {"default", "graceful", "ignore"}
 Statuses == {"none", "exit0", "exit1", "sigint", "sigterm", "sigkill"}
 Phases == {"prep", "armed", "checked", "spawned", "running",
@@ -51,7 +57,7 @@ VARIABLES
     now,
     pc,           \* Locket's main thread
     exitReason,
-    sigPending,   \* signals posted to Locket and not yet dispatched by the listener
+    sigPending,   \* <<signal, sender>> posted to Locket and not yet dispatched
     posted,       \* handler-time interrupt flag (listener::POSTED), cleared at begin()
     sent,         \* user-originated signals so far
     watch,        \* ChildSignalWatch state (WatchState + Slot)
@@ -62,10 +68,12 @@ VARIABLES
     rows,         \* RUN_POLICY rows written for this run
     lastRow,
     childIntrAt,  \* ghost: first user SIGINT/SIGTERM delivered to the child
-    preSpawnIntr  \* ghost: a Ctrl-C landed while the watch was armed and no child existed
+    preSpawnIntr, \* ghost: a Ctrl-C landed while the watch was armed and no child existed
+    outsideIntr   \* ghost: a non-ancestor sent SIGINT to Locket alone while the child ran
 
 vars == <<tty, verifyFor, behavior, now, pc, exitReason, sigPending, posted, sent, watch,
-          lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+          lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr,
+          outsideIntr>>
 
 \* forward_interrupt = own_process_group() || !stdin.is_terminal()
 Forward == verifyFor \/ ~tty
@@ -79,7 +87,7 @@ WatchLive == pc \in {"armed", "checked", "spawned", "running", "reaped", "audite
 Min(a, b) == IF a < b THEN a ELSE b
 
 NoWatch == [interrupted |-> FALSE, intrAt |-> None, attached |-> FALSE,
-            pending |-> {}, finished |-> FALSE]
+            pending |-> {}, finished |-> FALSE, covered |-> {}]
 NoChild == [state |-> "none", pend |-> {}, status |-> "none",
             spawnAt |-> None, exitAt |-> None, byHandler |-> FALSE]
 NoOutcome == [endedBy |-> "none", uptime |-> 0, verified |-> FALSE, failed |-> FALSE]
@@ -105,6 +113,7 @@ Init ==
     /\ lastRow = NoRow
     /\ childIntrAt = None
     /\ preSpawnIntr = FALSE
+    /\ outsideIntr = FALSE
 
 MarkInterrupted(w) ==
     [w EXCEPT !.interrupted = TRUE, !.intrAt = IF @ = None THEN now ELSE @]
@@ -113,12 +122,12 @@ MarkInterrupted(w) ==
 \* (the listener starts on the first watch), so the default action ends Locket.
 \* Without supervision (CatchSignals = FALSE) the default action always applies.
 \* With the handler-time flag, the handler sets `posted` as the signal is posted.
-LocketPost(sig) ==
+LocketPost(sig, from) ==
     IF ~CatchSignals \/ pc = "prep"
     THEN /\ pc' = "exited"
          /\ exitReason' = "sigdefault"
          /\ UNCHANGED <<sigPending, posted>>
-    ELSE /\ sigPending' = sigPending \cup {sig}
+    ELSE /\ sigPending' = sigPending \cup {<<sig, from>>}
          /\ posted' = (posted \/ SyncInterruptFlag)
          /\ UNCHANGED <<pc, exitReason>>
 
@@ -135,35 +144,45 @@ GroupInterrupt ==
     /\ sent < MaxSignals
     /\ pc # "exited"
     /\ sent' = sent + 1
-    /\ LocketPost("INT")
+    /\ LocketPost("INT", "ancestor")
     /\ IF ~OwnGroup /\ child.state = "alive"
        THEN PostToChild("INT")
        ELSE UNCHANGED <<child, childIntrAt>>
     /\ preSpawnIntr' = (preSpawnIntr \/ pc \in {"armed", "checked"})
     /\ UNCHANGED <<tty, verifyFor, behavior, now, watch, lastRelease, killAt, outcome, rows,
-                   lastRow>>
+                   lastRow, outsideIntr>>
 
-\* kill -INT/-TERM <locket-pid>: Locket only.
-SignalLocket(sig) ==
+\* WatchState::forwards: SIGTERM always, SIGINT without a TTY or for a child
+\* that leads its own group, or when a non-ancestor sent it.
+Forwards(sig, from) == sig = "TERM" \/ Forward \/ (AncestorRule /\ from = "other")
+
+\* kill -INT/-TERM <locket-pid>: Locket only, from an ancestor or another process.
+SignalLocket(sig, from) ==
     /\ sent < MaxSignals
     /\ pc # "exited"
     /\ sent' = sent + 1
-    /\ LocketPost(sig)
-    /\ preSpawnIntr' = (preSpawnIntr \/ (pc \in {"armed", "checked"} /\ (sig = "TERM" \/ Forward)))
+    /\ LocketPost(sig, from)
+    /\ preSpawnIntr' = (preSpawnIntr \/ (pc \in {"armed", "checked"} /\ Forwards(sig, from)))
+    /\ outsideIntr' = (outsideIntr \/ (sig = "INT" /\ from = "other"
+                                      /\ pc \in {"spawned", "running"} /\ CatchSignals))
     /\ UNCHANGED <<tty, verifyFor, behavior, now, watch, lastRelease, child, killAt, outcome,
                    rows, lastRow, childIntrAt>>
 
-\* listener::dispatch on the locket-run-signals thread.
-Dispatch(sig) ==
-    /\ sig \in sigPending
+\* listener::dispatch on the locket-run-signals thread. The listener times the
+\* signal when it wakes, which this model folds into the dispatch instant (the
+\* clock does not advance while a signal is pending). An interrupt `attach`
+\* already sent to the child (`covered`) is not forwarded again.
+Dispatch(d) ==
+    /\ d \in sigPending
     /\ pc # "exited"
-    /\ sigPending' = sigPending \ {sig}
+    /\ sigPending' = sigPending \ {d}
     /\ IF WatchLive
        THEN IF watch.finished
             \* WatchState::receive after finish(): the run already ended.
             THEN UNCHANGED <<watch, child, childIntrAt, pc, exitReason>>
-            ELSE LET marked == MarkInterrupted(watch)
-                     fwd == sig = "TERM" \/ Forward
+            ELSE LET sig == d[1]
+                     marked == [MarkInterrupted(watch) EXCEPT !.covered = @ \ {d}]
+                     fwd == Forwards(sig, d[2]) /\ ~(sig = "INT" /\ d \in watch.covered)
                  IN /\ watch' = IF fwd /\ ~watch.attached
                                 THEN [marked EXCEPT !.pending = @ \cup {sig}]
                                 ELSE marked
@@ -178,14 +197,14 @@ Dispatch(sig) ==
                     /\ exitReason' = "signal"
             /\ UNCHANGED <<watch, child, childIntrAt>>
     /\ UNCHANGED <<tty, verifyFor, behavior, now, posted, sent, lastRelease, killAt, outcome,
-                   rows, lastRow, preSpawnIntr>>
+                   rows, lastRow, preSpawnIntr, outsideIntr>>
 
 \* ChildSignalWatch::begin just before execute_runtime_child.
 Begin ==
     /\ pc = "prep"
     /\ pc' = "armed"
     /\ UNCHANGED <<tty, verifyFor, behavior, now, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* run.rs: "Ctrl-C before the child exists cancels the run" -> ChildExit(130).
 CheckInterrupted ==
@@ -196,7 +215,7 @@ CheckInterrupted ==
        ELSE /\ pc' = "checked"
             /\ UNCHANGED exitReason
     /\ UNCHANGED <<tty, verifyFor, behavior, now, sigPending, posted, sent, watch, lastRelease,
-                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* spawn_runtime_child, then attach(): signals queued before the child existed
 \* are delivered. On a terminal, an interrupt that reached Locket alone between
@@ -207,17 +226,19 @@ Spawn ==
     /\ pc' = "spawned"
     /\ child' = [state |-> "alive", pend |-> IF Missed THEN {"INT"} ELSE watch.pending,
                  status |-> "none", spawnAt |-> now, exitAt |-> None, byHandler |-> FALSE]
-    /\ watch' = [watch EXCEPT !.attached = TRUE, !.pending = {}]
+    \* Signals still undispatched were delivered before attach sent `missed`.
+    /\ watch' = [watch EXCEPT !.attached = TRUE, !.pending = {},
+                              !.covered = IF Missed THEN sigPending ELSE {}]
     /\ childIntrAt' = IF (watch.pending # {} \/ Missed) /\ childIntrAt = None
                       THEN now ELSE childIntrAt
     /\ UNCHANGED <<tty, verifyFor, behavior, now, exitReason, sigPending, posted, sent, lastRelease,
-                   killAt, outcome, rows, lastRow, preSpawnIntr>>
+                   killAt, outcome, rows, lastRow, preSpawnIntr, outsideIntr>>
 
 RecordSession ==
     /\ pc = "spawned"
     /\ pc' = "running"
     /\ UNCHANGED <<tty, verifyFor, behavior, now, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* insert_runtime_session fails: kill and reap the child, finish(), and return an
 \* outcome with failure_reason = runtime_session_insert_failed, which is never
@@ -234,14 +255,14 @@ SessionInsertFails ==
                    failed |-> TRUE]
     /\ watch' = [watch EXCEPT !.finished = TRUE, !.attached = FALSE, !.pending = {}]
     /\ UNCHANGED <<tty, verifyFor, behavior, now, exitReason, sigPending, posted, sent,
-                   lastRelease, killAt, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, killAt, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 ChildExit(code) ==
     /\ pc # "exited"
     /\ child.state = "alive"
     /\ child' = [child EXCEPT !.state = "exited", !.status = code, !.exitAt = now, !.pend = {}]
     /\ UNCHANGED <<tty, verifyFor, behavior, now, pc, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* The child's handler runs for a delivered signal.
 ChildReact(sig) ==
@@ -259,7 +280,7 @@ ChildReact(sig) ==
                               !.status = IF sig = "INT" THEN "sigint" ELSE "sigterm",
                               !.exitAt = now, !.pend = {}, !.byHandler = TRUE]
     /\ UNCHANGED <<tty, verifyFor, behavior, now, pc, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* wait_for_timed_child: SIGINT to the child's group at the deadline.
 DeadlineFires ==
@@ -271,7 +292,7 @@ DeadlineFires ==
     /\ killAt' = Min(now + KillGrace, MaxTime)
     /\ child' = [child EXCEPT !.pend = @ \cup {"INT"}]
     /\ UNCHANGED <<tty, verifyFor, behavior, now, pc, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* wait_for_timed_child: SIGKILL after the grace period.
 KillFires ==
@@ -283,7 +304,7 @@ KillFires ==
     /\ child' = [child EXCEPT !.state = "exited", !.status = "sigkill",
                               !.exitAt = now, !.pend = {}]
     /\ UNCHANGED <<tty, verifyFor, behavior, now, pc, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* wait_for_runtime_child returns; execute_runtime_child reads the handler-time
 \* flag and interrupted_at, calls finish(), and classifies the end of the run.
@@ -313,7 +334,7 @@ Reap ==
     /\ watch' = [watch EXCEPT !.finished = TRUE, !.attached = FALSE, !.pending = {}]
     /\ pc' = "reaped"
     /\ UNCHANGED <<tty, verifyFor, behavior, now, exitReason, sigPending, posted, sent, lastRelease,
-                   child, killAt, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   child, killAt, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* write_runtime_policy_audit_if_available, with the watch still alive.
 WriteAudit ==
@@ -325,7 +346,7 @@ WriteAudit ==
                    uptime |-> outcome.uptime, readyAfter |-> ReadyAfter,
                    failure |-> outcome.failed]
     /\ UNCHANGED <<tty, verifyFor, behavior, now, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, child, killAt, outcome, childIntrAt, preSpawnIntr>>
+                   lastRelease, child, killAt, outcome, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* drop(signals): listener::unregister records LAST_RELEASE.
 Release ==
@@ -333,14 +354,14 @@ Release ==
     /\ pc' = "released"
     /\ lastRelease' = now
     /\ UNCHANGED <<tty, verifyFor, behavior, now, exitReason, sigPending, posted, sent, watch,
-                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 Finish ==
     /\ pc = "released"
     /\ pc' = "exited"
     /\ exitReason' = "normal"
     /\ UNCHANGED <<tty, verifyFor, behavior, now, sigPending, posted, sent, watch, lastRelease,
-                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 \* SIGKILL to Locket. The child, if any, is orphaned.
 KillLocket ==
@@ -348,7 +369,7 @@ KillLocket ==
     /\ pc' = "exited"
     /\ exitReason' = "sigkill"
     /\ UNCHANGED <<tty, verifyFor, behavior, now, sigPending, posted, sent, watch, lastRelease,
-                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 DeadlineDue ==
     /\ verifyFor
@@ -365,11 +386,13 @@ Tick ==
     /\ ~DeadlineDue
     /\ now' = now + 1
     /\ UNCHANGED <<tty, verifyFor, behavior, pc, exitReason, sigPending, posted, sent, watch,
-                   lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr>>
+                   lastRelease, child, killAt, outcome, rows, lastRow, childIntrAt, preSpawnIntr, outsideIntr>>
 
 Next ==
     \/ GroupInterrupt
-    \/ \E sig \in Signals : SignalLocket(sig) \/ Dispatch(sig) \/ ChildReact(sig)
+    \/ \E sig \in Signals, from \in Senders : SignalLocket(sig, from)
+    \/ \E d \in sigPending : Dispatch(d)
+    \/ \E sig \in Signals : ChildReact(sig)
     \/ Begin \/ CheckInterrupted \/ Spawn \/ RecordSession \/ SessionInsertFails
     \/ \E code \in {"exit0", "exit1"} : ChildExit(code)
     \/ DeadlineFires \/ KillFires
@@ -385,11 +408,12 @@ TypeInvariant ==
     /\ now \in 0..MaxTime
     /\ pc \in Phases
     /\ exitReason \in ExitReasons
-    /\ sigPending \subseteq Signals
+    /\ sigPending \subseteq Signals \X Senders
     /\ posted \in BOOLEAN
     /\ sent \in 0..MaxSignals
     /\ watch \in [interrupted : BOOLEAN, intrAt : Times, attached : BOOLEAN,
-                  pending : SUBSET Signals, finished : BOOLEAN]
+                  pending : SUBSET Signals, finished : BOOLEAN,
+                  covered : SUBSET (Signals \X Senders)]
     /\ lastRelease \in Times
     /\ child \in [state : {"none", "alive", "exited"}, pend : SUBSET Signals,
                   status : Statuses, spawnAt : Times, exitAt : Times,
@@ -403,6 +427,7 @@ TypeInvariant ==
                     failure : BOOLEAN]
     /\ childIntrAt \in Times
     /\ preSpawnIntr \in BOOLEAN
+    /\ outsideIntr \in BOOLEAN
 
 \* Every spawned child yields exactly one RUN_POLICY row unless Locket is SIGKILLed.
 ExactlyOneRow ==
@@ -451,4 +476,8 @@ EarlyInterruptNeverVerified ==
 \* the listener has drained (also in the check-to-spawn window on a terminal).
 PreSpawnInterruptReachesChild ==
     (preSpawnIntr /\ child.state = "alive" /\ sigPending = {}) => childIntrAt # None
+\* A SIGINT a non-ancestor sent to Locket alone while the child ran reaches the
+\* child once the listener has drained, even on a terminal.
+OutsideInterruptReachesChild ==
+    (outsideIntr /\ child.state = "alive" /\ sigPending = {}) => childIntrAt # None
 =============================================================================

@@ -1358,6 +1358,7 @@ env_mode = "strict"
                 "expires_at_unix_nanos": "4000000000000000000",
                 "policy_digest": "fixture-policy-digest",
             })),
+            AgentMethod::ObserveRunChild => Ok(json!({ "observed": true })),
             AgentMethod::RecordRunPolicy => {
                 fs::write(".fixture-run-policy-record", serde_json::to_vec(&request.payload)?)?;
                 Ok(json!({ "recorded": true }))

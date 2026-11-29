@@ -176,6 +176,7 @@ pub fn doctor_command(
             crate::commands::agent::exclude_agent_startup(context, "prune legacy Keychain items")
         })
         .transpose()?;
+    flush_pending_run_audits_if_available(context);
     let report = collect_diagnostics(
         context,
         prune_runtime_session_secret_names,
@@ -469,6 +470,7 @@ fn collect_diagnostics(
     checks.push(check_degraded_audit_log_perms(context));
     checks.push(check_hardening(agent_snapshot.as_ref()));
     checks.push(check_degraded_audit_log(context));
+    checks.push(check_pending_run_audits(context));
     checks.extend(check_master_key_wrapping(context, prune_legacy_keychain, prune_dry_run));
     for check in SKIPPED_LOCKED_CHECKS {
         checks.push(DiagnosticCheck::skip(check, "locked-safe metadata-only invocation"));
@@ -632,6 +634,30 @@ fn check_degraded_audit_log(context: &RuntimeContext) -> DiagnosticCheck {
             }
         }
     }
+}
+
+/// Reports `RUN_POLICY` rows spooled because no writer could append them and
+/// still waiting after doctor tried to record the current project's rows.
+fn check_pending_run_audits(context: &RuntimeContext) -> DiagnosticCheck {
+    const NAME: &str = "run_audit_pending";
+    let pending = locket_store::list_pending_run_audits(&context.store_path);
+    if pending.is_empty() {
+        return DiagnosticCheck::pass(NAME, "none");
+    }
+    let unreadable = pending.iter().filter(|(_, row)| row.is_none()).count();
+    let projects = pending
+        .iter()
+        .filter_map(|(_, row)| row.as_ref().map(|row| row.project_id.as_str()))
+        .collect::<std::collections::BTreeSet<_>>();
+    DiagnosticCheck::warn(
+        NAME,
+        format!(
+            "{} RUN_POLICY row(s) waiting for an audit key (projects={}, unreadable={unreadable}); \
+             a `locket run` or `locket doctor` in the project with its vault unlocked records them",
+            pending.len(),
+            projects.into_iter().collect::<Vec<_>>().join(",")
+        ),
+    )
 }
 
 fn check_locket_toml(path: &Path) -> DiagnosticCheck {
@@ -1206,6 +1232,32 @@ fn check_hardening(agent_snapshot: Option<&Value>) -> DiagnosticCheck {
     } else {
         DiagnosticCheck::warn("hardening", detail)
     }
+}
+
+/// Records `RUN_POLICY` rows earlier runs of this project spooled, when the
+/// audit key loads without a keychain dialog. Best effort, before the checks,
+/// so `run_audit_pending` reports only what is still waiting.
+fn flush_pending_run_audits_if_available(context: &RuntimeContext) {
+    if locket_store::list_pending_run_audits(&context.store_path).is_empty() {
+        return;
+    }
+    let Ok(Some(project)) = resolve_project(&context.cwd) else { return };
+    let Ok(mut store) = open_store(context) else { return };
+    let project_id = project.config.project_id.as_str();
+    if !matches!(store.get_project(project_id), Ok(Some(_))) {
+        return;
+    }
+    let Ok(audit_key) = locket_platform::without_keyring_user_interaction(|| {
+        load_project_key(context, &store, project_id, KeyPurpose::Audit)
+    }) else {
+        return;
+    };
+    crate::commands::exec::run_audit::flush_pending_run_audits(
+        context,
+        &mut store,
+        project_id,
+        audit_key.as_ref(),
+    );
 }
 
 fn write_doctor_audit_if_available(

@@ -133,6 +133,7 @@ check_model FleetBatch
 check_model FleetBatch FleetBatchArchiveRow
 check_violation RunSupervision RunSupervisionNoCatch ExactlyOneRow
 check_violation RunSupervision RunSupervisionGracefulRace EarlyInterruptNeverVerified
+check_violation RunSupervision RunSupervisionNoAncestorRule OutsideInterruptReachesChild
 
 # Build the exact sources in the temporary directory to keep Lake's artifacts out of the checkout.
 lean_project="$work/formal/lean"

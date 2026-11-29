@@ -269,6 +269,8 @@ struct RunMode<'a> {
 struct ChildSupervision<'a> {
     limit: Option<ChildLimit>,
     signals: Option<&'a ChildSignalWatch>,
+    /// Called with the child's PID once it is spawned and attached.
+    on_spawn: Option<&'a dyn Fn(u32)>,
 }
 
 impl ChildSupervision<'_> {
@@ -583,7 +585,7 @@ fn write_run_verdict(diagnostics: &mut impl Write, run: &PolicyRun) -> io::Resul
     match run.ready_after {
         Some(ready_after) if run.verified => writeln!(
             diagnostics,
-            "run verified: ended_by={ended_by}, stayed up {uptime}s (needed {}s)",
+            "run verified: ended_by={ended_by}, stayed up {uptime}s (needed {}s); fleet readiness counts it only if the agent held the vault unlocked and observed the child",
             ready_after.as_secs()
         ),
         Some(ready_after) => writeln!(
@@ -788,7 +790,7 @@ fn run_policy_status(
         prepared_policy.agent_unlocked,
     )
     .inspect_err(|_| revoke_run_policy_grant(context, Some(&run_policy_grant)))?;
-    let supervision = ChildSupervision { limit: mode.limit, signals: None };
+    let supervision = ChildSupervision { limit: mode.limit, signals: None, on_spawn: None };
     // Catch Ctrl-C only once the child is about to start, so prompts above
     // still end Locket. The watch lives until the audit row is written.
     let stdin_is_terminal = io::stdin().is_terminal();
@@ -797,6 +799,8 @@ fn run_policy_status(
         stdin_is_terminal || super::child_signals::test_seams::assume_terminal();
     let forward_interrupt = supervision.own_process_group() || !stdin_is_terminal;
     let signals = ChildSignalWatch::begin(forward_interrupt);
+    // The agent observes the child's lifetime itself, from its PID.
+    let observe_child = |pid| audit_writer.observe_child(context, &run_id, pid);
     let outcome = execute_runtime_child(
         context,
         &RuntimeExecutionRequest {
@@ -812,7 +816,7 @@ fn run_policy_status(
         Some(run_policy_grant),
         protection,
         child_stdout,
-        ChildSupervision { signals: Some(&signals), ..supervision },
+        ChildSupervision { signals: Some(&signals), on_spawn: Some(&observe_child), ..supervision },
     )?;
     // `execute_runtime_child` returns `Ok` whenever the child was spawned.
     if let Some(spawned) = mode.spawned {
@@ -2514,9 +2518,15 @@ pub fn agent_rpc_deadline(method: locket_agent::AgentMethod) -> std::time::Durat
         | AgentMethod::RequestGrantBatch
         | AgentMethod::PrepareExec
         | AgentMethod::RegisterClient => USER_VERIFICATION_RPC_DEADLINE,
+        // Sent between the spawn and the wait; a slow agent must not stall
+        // supervision of the running child.
+        AgentMethod::ObserveRunChild => OBSERVE_RUN_CHILD_RPC_DEADLINE,
         _ => default_rpc_deadline(),
     }
 }
+
+/// Deadline for reporting a spawned child; the run goes on unobserved after it.
+pub const OBSERVE_RUN_CHILD_RPC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Verifier deadline (120 s) plus margin for the agent's reply.
 pub const USER_VERIFICATION_RPC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(150);
@@ -2871,6 +2881,9 @@ fn execute_runtime_child(
     if let Some(signals) = supervision.signals {
         signals.attach(target);
     }
+    if let Some(on_spawn) = supervision.on_spawn {
+        on_spawn(child.id());
+    }
     let limit = supervision.limit.map(|limit| (limit, spawned_at + limit.duration()));
     drop(command);
     let process_id = child.id();
@@ -2969,10 +2982,10 @@ fn execute_runtime_child(
 /// deadline fired, decides the outcome. Shutdown time after Ctrl-C does not
 /// count toward the uptime rule.
 ///
-/// The handler-time flag covers an interrupt the listener has not recorded
-/// yet. Recording the handler's own instant would need `unsafe` code, so
-/// when the listener's time is missing the interrupt could have arrived at
-/// any point of the run: it is timed at the child's exit, but never later
+/// The handler-time flag covers an interrupt the listener has not dispatched
+/// yet. The listener times each signal as it wakes, but until it dispatches
+/// the interrupt that time is not available here, so the interrupt could
+/// have arrived at any point of the run: it is timed at the child's exit, but never later
 /// than just under the uptime threshold (and so before any `--verify-for`
 /// deadline). Such a run is never verified by its uptime, so a slow shutdown
 /// after an early Ctrl-C cannot pass.

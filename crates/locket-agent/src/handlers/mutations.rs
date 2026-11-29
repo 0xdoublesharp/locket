@@ -10,10 +10,11 @@ pub use desktop_crud::{
     UnlinkSecretResponse,
 };
 pub use run_audit::{
-    RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordRunPolicyRequest, RecordRunPolicyResponse,
-    ReserveRunAuditRequest, ReserveRunAuditResponse, RunAuditReservations, RunCommandType,
-    RunEndAuditFields, RunEndedBy, RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus,
-    RunPolicySecretAudit, RunUserVerificationAudit, handle_record_run_policy,
+    ObserveRunChildRequest, ObserveRunChildResponse, RUN_AUDIT_RESERVATION_MAX_SECONDS,
+    RecordRunPolicyRequest, RecordRunPolicyResponse, ReserveRunAuditRequest,
+    ReserveRunAuditResponse, RunAuditReservations, RunCommandType, RunEndAuditFields, RunEndedBy,
+    RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit,
+    RunUserVerificationAudit, handle_observe_run_child, handle_record_run_policy,
     handle_reserve_run_audit,
 };
 

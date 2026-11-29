@@ -22,10 +22,10 @@ uses Python 3 to locate the built executable.
 The negative canary removes the audit row from a real secret mutation and
 requires TLC to reject the first transition.
 
-`./scripts/formal-check.sh` also runs three negative model canaries.
+`./scripts/formal-check.sh` also runs four negative model canaries.
 [MasterKeyWrappingUnlocked](tla/MasterKeyWrappingUnlocked.cfg) removes the
 cross-process lock, and the check fails unless TLC reports a `KeyRecoverable`
-violation. The two run-supervision canaries are described with their
+violation. The three run-supervision canaries are described with their
 configuration below.
 
 | Trace model | Observed behavior |
@@ -72,7 +72,7 @@ declarations and placeholders, and treats TLC and Lean warnings as failures.
 | [McpAndDesktopBoundary](tla/McpAndDesktopBoundary.tla) | 55,561 | 5,033 | Trusted-root and checked-handle (`O_NOFOLLOW`) reads against concurrent symlink TOCTOU, zero-plaintext MCP/IPC metadata boundary, transactional dangerous-profile overwrite confirmation, and privacy-mode name hiding. | [MCP server](../crates/locket-cli/src/commands/mcp.rs), [dotenv discovery](../crates/locket-cli/src/commands/secrets/env_files.rs), and [dotenv import](../crates/locket-cli/src/commands/secrets/import.rs). |
 | [MasterKeyWrapping](tla/MasterKeyWrapping.tla) | 336,097 | 148,677 | Two processes share `root:local-v1`, legacy `master:<project>` items, and `master-keys.v1.json` across new-vault store, lazy migration, `keychain migrate`, delete, prune, and first-time root creation. Checks key recoverability, no root re-mint over wrapped entries, prune safety, no lost wrapped entries, and cross-process lock exclusion. | [Wrapped master-key store](../crates/locket-platform/src/storage/master_key.rs). |
 | [PolicyLifecycleAndExecution](tla/PolicyLifecycleAndExecution.tla) | 32,309 | 2,488 | Command policy authoring (`argv` vs `shell`), opt-in `allow_extra_args`, `policy remove`/`revoke`, non-interactive approval isolation, full-argv secret ACL gating at execution, and atomic `profile create` preventing keyless orphan profiles. | [Command policy](../crates/locket-core/src/policy/command.rs), [policy CLI](../crates/locket-cli/src/commands/policy.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [profile CLI](../crates/locket-cli/src/commands/trust/profile.rs). |
-| [RunSupervision](tla/RunSupervision.tla) | 200,633 | 132,181 | `locket run` signal supervision: Ctrl-C to the foreground group or to Locket only, forwarded SIGINT/SIGTERM without a TTY, children that exit, die by a signal, exit 0 on SIGINT, or ignore it, the `--verify-for` SIGINT-then-SIGKILL deadline, the asynchronous listener and the handler-time interrupt flag, pre-spawn cancellation and post-spawn SIGINT, session-insert failure, the stale-signal window, and the `RUN_POLICY` row and its uptime scoring, with a posted interrupt the listener never timed capped just under the threshold. Two negative canaries must fail. | [Signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [run audit](../crates/locket-cli/src/main.rs). |
+| [RunSupervision](tla/RunSupervision.tla) | 555,571 | 348,063 | `locket run` signal supervision: Ctrl-C to the foreground group or to Locket only, forwarded SIGINT/SIGTERM without a TTY, a SIGINT to Locket alone forwarded on a TTY when a non-ancestor sent it, children that exit, die by a signal, exit 0 on SIGINT, or ignore it, the `--verify-for` SIGINT-then-SIGKILL deadline, the asynchronous listener and the handler-time interrupt flag, pre-spawn cancellation and post-spawn SIGINT, session-insert failure, the stale-signal window, and the `RUN_POLICY` row and its uptime scoring, with a posted interrupt the listener never timed capped just under the threshold. Three negative canaries must fail. | [Signal supervision](../crates/locket-cli/src/commands/exec/child_signals.rs), [run executor](../crates/locket-cli/src/commands/exec/run.rs), and [run audit](../crates/locket-cli/src/main.rs). |
 | [FleetBatch](tla/FleetBatch.tla) | 433,369,120 | 2,574,617 | `locket migrate --fleet` chaining `unlock --all`, `policy setup --fleet`, `fleet verify`, and `archive --fleet` over two projects with a dev and a prod file each: human-confirmed approval, non-TTY runs that write nothing, per-profile readiness, value-matched archiving with per-project `--without-verify`, declines that stop the chain, two-phase archives (an `ENV_ARCHIVE` PENDING row, then copy and unlink, then SUCCESS, or a FAILED rolled-back row when the copy fails, the source changes or the unlink fails, a PENDING row alone when Locket stops or the SUCCESS append fails, and a committed SUCCESS whose lost reply is reconciled from the audit log), and setup, verify and archive batches that survive item failures. | [Fleet verbs](../crates/locket-cli/src/commands/fleet/), [dotenv import and archive](../crates/locket-cli/src/commands/secrets/import.rs), and [fleet status](../crates/locket-cli/src/commands/project/status.rs). |
 
 The [agent configuration](tla/AgentUnlockGrantLifecycle.cfg) covers two projects,
@@ -178,13 +178,27 @@ are one tick, and every run spawns at tick 0, so exits fall before, at, and
 after the threshold. The clock does not advance while a signal awaits the
 listener, an exited child awaits reaping, or a deadline is due. Within one
 instant, every order of signal posting, listener dispatch, child reaction, and
-reaping is explored. The handler-time flag (`signal_hook::flag`) is set as a
+reaping is explored. Each signal posted to Locket carries its sender, one of
+Locket's ancestors (the terminal, or the kernel on Linux) or another process,
+and a SIGINT a non-ancestor sends to Locket alone is forwarded even on a TTY,
+as `WatchState::forwards` does. An interrupt that `attach` already sent to the
+child is not forwarded again when the listener dispatches it. The listener
+times a signal when it wakes; the model folds that into the dispatch instant,
+since the clock does not advance while a signal is pending. The
+handler-time flag (`signal_hook::flag`) is set as a
 signal is posted; the listener records the interrupt later. When only the flag
 is set at reaping, the interrupt is timed at the child's exit but no later
 than one tick under the threshold, as `classify_reaped_child` does. The audit write is
-an ordered step that succeeds. `scripts/formal-check.sh` also runs two
+an ordered step that succeeds. The launcher is honest, so the agent's
+observed-lifetime check on uptime-based successes (`ObserveRunChild`) never
+fires in the model and is not modelled; Rust tests in `locket-agent` cover it,
+including a forged success with no child. The model's pending signals are a
+set, so it cannot show a SIGINT delivered twice (a group signal from a
+non-ancestor reaches the child directly and is forwarded too). `scripts/formal-check.sh` also runs three
 negative canaries that must fail: [without signal catching](tla/RunSupervisionNoCatch.cfg)
-the row is lost (`ExactlyOneRow`), and [without the handler-time flag](tla/RunSupervisionGracefulRace.cfg)
+the row is lost (`ExactlyOneRow`), [without the ancestor rule](tla/RunSupervisionNoAncestorRule.cfg)
+a SIGINT another process sends to Locket alone on a TTY never reaches the child
+(`OutsideInterruptReachesChild`), and [without the handler-time flag](tla/RunSupervisionGracefulRace.cfg)
 a graceful child interrupted early is verified (`EarlyInterruptNeverVerified`).
 [RunSupervisionTrace](tla/traces/RunSupervisionTrace.tla) replays the
 interrupt rows that
