@@ -41,7 +41,7 @@ fn index_rows(ctx: &RuntimeContext) -> TestResult<Vec<(String, String, String)>>
 /// Rewrites the approvals of `ctx` as the earlier digest stored them: the
 /// command and `locket.toml` are unchanged, only the digest predates
 /// `default_profile` and the version tag.
-fn approve_under_earlier_digest(ctx: &RuntimeContext) -> TestResult {
+pub(super) fn approve_under_earlier_digest(ctx: &RuntimeContext) -> TestResult {
     let source = live_toml(ctx)?;
     let project_id = project_id(ctx)?;
     let mut store = locket_store::Store::open(&ctx.store_path)?;
@@ -102,7 +102,7 @@ fn set_default_profile(ctx: &RuntimeContext, profile: &str) -> TestResult {
 }
 
 /// A fleet whose projects each hold approved `dev` and `test` policies.
-fn approved_fleet(names: &[&str]) -> TestResult<(Fleet, Vec<RuntimeContext>)> {
+pub(super) fn approved_fleet(names: &[&str]) -> TestResult<(Fleet, Vec<RuntimeContext>)> {
     let fleet = Fleet::new()?;
     let projects = names.iter().map(|name| fleet.project(name)).collect::<TestResult<Vec<_>>>()?;
     let phrase = format!("approve {} policies", 2 * names.len());
@@ -345,6 +345,130 @@ fn agent_and_cli_agree_on_the_approved_digest() -> TestResult {
     })();
     agent.stop()?;
     result
+}
+
+/// Drops every approval, as a freshly rebuilt store holds none for the
+/// policies already in each `locket.toml`.
+pub(super) fn forget_approvals(ctx: &RuntimeContext) -> TestResult {
+    let store = locket_store::Store::open(&ctx.store_path)?;
+    store.connection().execute("DELETE FROM command_policies", [])?;
+    Ok(())
+}
+
+fn pending_approval_count(fleet: &Fleet) -> TestResult<u64> {
+    let (_, status) = cli(&fleet.base, &["status", "--fleet", "--json"])?;
+    let status: serde_json::Value = serde_json::from_str(&status)?;
+    status["summary"]["pending_approval"].as_u64().ok_or_else(|| "pending_approval".into())
+}
+
+const NEVER_APPROVED: &str = "approve (never approved)";
+
+#[test]
+fn never_approved_policies_in_a_fresh_store_are_approved_in_one_confirmation() -> TestResult {
+    let (fleet, projects) = approved_fleet(&["alpha", "beta"])?;
+    forget_approvals(&fleet.base)?;
+    assert_eq!(fleet.state("alpha")?, "pending_approval");
+    assert_eq!(fleet.state("beta")?, "pending_approval");
+    let tomls = projects
+        .iter()
+        .map(|ctx| fs::read(ctx.cwd.join("locket.toml")))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // The JSON plan keeps them apart from digest-only re-approvals.
+    let (code, out) = cli(&fleet.base, &["policy", "setup", "--fleet", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    let plan: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(plan["reapprovals"], json!([]), "{plan}");
+    assert_eq!(plan["skipped"], json!([]), "{plan}");
+    let never = plan["never_approved"].as_array().ok_or("never_approved")?;
+    assert_eq!(never.len(), 2, "{plan}");
+    for entry in never {
+        assert_eq!(entry["policies"], json!(["dev", "test"]), "{plan}");
+        assert_eq!(entry["default_profile"], "dev", "{plan}");
+    }
+
+    // Without a terminal: the full review, and nothing written.
+    let reader = ScriptedReader::new(&[], false);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("nothing was written"), "{out}");
+    assert!(
+        out.contains("policy_setup_fleet: 4 policies never approved, to approve across 2 projects"),
+        "{out}"
+    );
+    assert!(out.contains(&format!("policy_setup: dev ({NEVER_APPROVED})")), "{out}");
+    assert!(out.contains(&format!("policy_setup: test ({NEVER_APPROVED})")), "{out}");
+    assert!(out.contains(r#"argv: ["make","test"]"#), "{out}");
+    assert!(out.contains("optional_secret_names: API_KEY"), "{out}");
+    assert!(out.contains("default_profile: dev"), "{out}");
+    assert!(out.contains("path_scopes:"), "{out}");
+    assert!(out.contains("require_agent: false"), "{out}");
+    assert!(!out.contains("skipped:"), "{out}");
+    assert!(!out.contains("fixture-value"), "{out}");
+    assert_eq!(index_rows(&fleet.base)?, Vec::new());
+
+    // A declined confirmation writes nothing.
+    let reader = ScriptedReader::new(&["", "no", "no", "no"], true);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("nothing was written"), "{out}");
+    assert_eq!(index_rows(&fleet.base)?, Vec::new());
+    assert_eq!(pending_approval_count(&fleet)?, 2);
+
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("approved: alpha (dev, test) (never approved)"), "{out}");
+    assert!(out.contains("approved: beta (dev, test) (never approved)"), "{out}");
+    assert!(out.contains("approved_policies: 4"), "{out}");
+    assert_eq!(reader.prompts(), ["policy setup --fleet skip", "policy setup --fleet"]);
+    assert_eq!(pending_approval_count(&fleet)?, 0);
+    for (ctx, before) in projects.iter().zip(&tomls) {
+        assert_eq!(&fs::read(ctx.cwd.join("locket.toml"))?, before, "approval rewrote it");
+    }
+    assert_eq!(fleet.state("alpha")?, "staged");
+    assert_eq!(fleet.state("beta")?, "staged");
+    Ok(())
+}
+
+#[test]
+fn policy_refresh_all_fleet_approves_every_project_with_pending_policies() -> TestResult {
+    let (fleet, _projects) = approved_fleet(&["alpha", "beta"])?;
+    forget_approvals(&fleet.base)?;
+    assert_eq!(pending_approval_count(&fleet)?, 2);
+
+    // `--fleet` needs `--all` and does not mix with `--project`.
+    assert!(Cli::try_parse_from(["locket", "policy", "refresh", "--fleet"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "locket",
+            "policy",
+            "refresh",
+            "--all",
+            "--fleet",
+            "--project",
+            "alpha"
+        ])
+        .is_err()
+    );
+
+    // A declined confirmation writes nothing.
+    let reader = ScriptedReader::new(&["no", "no", "no"], true);
+    let (result, out) =
+        cli_result(&fleet.with_reader(&reader), &["policy", "refresh", "--all", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert_eq!(index_rows(&fleet.base)?, Vec::new());
+
+    // From outside any project, as the fleet commands run.
+    let reader = ScriptedReader::new(&["approve 4 policies"], true);
+    let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "refresh", "--all", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("policy_refresh_all: 4 pending across 2 project(s)"), "{out}");
+    assert!(out.contains("status: new approval"), "{out}");
+    assert!(out.contains(r#"argv: ["make","test"]"#), "{out}");
+    assert!(out.contains("approved_policies: 4"), "{out}");
+    assert_eq!(pending_approval_count(&fleet)?, 0);
+    Ok(())
 }
 
 fn run_policy_rows(ctx: &RuntimeContext) -> TestResult<Vec<(String, serde_json::Value)>> {

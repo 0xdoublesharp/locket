@@ -503,3 +503,41 @@ fn parity_project_files_over_two_profiles_verifies_once() -> TestResult {
     assert_eq!(enforced.live_grants()?, 0, "every comparison grant is spent or revoked");
     Ok(())
 }
+
+#[test]
+fn reapprovals_and_never_approved_policies_share_one_verification() -> TestResult {
+    use super::policy_digest_reapproval::approve_under_earlier_digest;
+
+    let (enforced, keys) = enforced_requiring_interaction()?;
+    let fleet = &enforced.fleet;
+    let alpha = fleet.project("alpha")?;
+    let beta = fleet.project("beta")?;
+    enforced.unlock(&[&alpha, &beta])?;
+    // Approved while keys still read silently, then made pending: `alpha`
+    // only by the digest revision, `beta` as if the store were rebuilt.
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (code, out) = cli(&fresh(&fleet.with_reader(&reader)), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    approve_under_earlier_digest(&alpha)?;
+    let beta_id = crate::require_project(&beta)?.config.project_id.to_string();
+    locket_store::Store::open(&fleet.base.store_path)?
+        .connection()
+        .execute("DELETE FROM command_policies WHERE project_id = ?1", [&beta_id])?;
+    assert_eq!(fleet.state("alpha")?, "pending_approval");
+    assert_eq!(fleet.state("beta")?, "pending_approval");
+    enforced.unlock(&[&alpha, &beta])?;
+    keys.start_requiring_interaction();
+
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (code, out) = cli(&fresh(&fleet.with_reader(&reader)), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("re-approved: alpha (dev, test)"), "{out}");
+    assert!(out.contains("approved: beta (dev, test) (never approved)"), "{out}");
+    assert_eq!(enforced.verifier.calls(), 1, "one approval for both projects: {out}");
+    assert_eq!(keys.prompted_loads(), 0, "no Keychain dialog");
+    assert_eq!(grant_rows(&enforced, "ApplyPolicy")?, 2);
+    assert_eq!(fleet.state("alpha")?, "staged");
+    assert_eq!(fleet.state("beta")?, "staged");
+    assert_eq!(enforced.live_grants()?, 0, "the batch must not outlive the command");
+    Ok(())
+}
