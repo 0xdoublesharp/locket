@@ -202,7 +202,7 @@ fn run_that_outlives_the_agent_unlock_still_writes_its_audit_row() -> TestResult
 }
 
 #[test]
-fn explicit_lock_during_a_run_discards_the_audit_reservation() -> TestResult {
+fn explicit_lock_during_a_run_spools_the_row_until_a_writer_holds_the_audit_key() -> TestResult {
     let fixture = fixture()?;
     let started = fixture.project.path().join("started");
     let release = fixture.project.path().join("release");
@@ -243,9 +243,89 @@ fn explicit_lock_during_a_run_discards_the_audit_reservation() -> TestResult {
     let result = child.join().map_err(|_| "run thread panicked")?;
     agent.stop()?;
     // The agent no longer holds the audit key, and the keychain refuses: the
-    // run reports the lost audit row instead of writing it.
+    // run reports that its row could not be written, and spools it.
     assert!(result.is_err(), "{result:?}");
     assert_eq!(run_policy_rows(&fixture.context)?, Vec::new());
+    let pending = locket_store::list_pending_run_audits(&fixture.context.store_path);
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let (path, row) = &pending[0];
+    let row = row.as_ref().ok_or("pending row unreadable")?;
+    assert_eq!(row.project_id, project_id);
+    assert_eq!(row.metadata["ended_by"], "exit");
+    assert!(!fs::read_to_string(path)?.contains("run-audit-fixture-value"));
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+    }
+
+    // Doctor reports the spooled row while the keychain still refuses.
+    let (_, report) = run(&fixture.context, &["doctor"])?;
+    assert!(report.contains("warn run_audit_pending: 1 RUN_POLICY row(s)"), "{report}");
+    assert!(path.exists());
+
+    // The next run that holds the audit key records it once, delayed, with
+    // its original timestamp, before its own row.
+    fixture.keys.stop_refusing();
+    let local = RuntimeContext { agent_data_dir: None, ..fixture.context.clone() };
+    let (code, output) = run(&local, &["run", "dev"])?;
+    assert_eq!(code, 0, "{output}");
+    assert!(!path.exists(), "the spooled row was not flushed");
+    let rows = run_policy_rows(&fixture.context)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].1["run_id"], row.run_id.as_str());
+    assert_eq!(rows[0].1["delayed"], true);
+    assert!(rows[1].1.get("delayed").is_none(), "{:?}", rows[1]);
+    let timestamp: i64 =
+        locket_store::Store::open(&fixture.context.store_path)?.connection().query_row(
+            "SELECT timestamp FROM audit_log WHERE action = 'RUN_POLICY' ORDER BY sequence LIMIT 1",
+            [],
+            |sql_row| sql_row.get(0),
+        )?;
+    assert_eq!(timestamp, row.timestamp);
+    // Flushed exactly once.
+    run(&local, &["run", "dev"])?;
+    assert_eq!(run_policy_rows(&fixture.context)?.len(), 3);
+    let (_, report) = run(&local, &["doctor"])?;
+    assert!(report.contains("pass run_audit_pending: none"), "{report}");
+    Ok(())
+}
+
+#[test]
+fn the_agent_records_a_spooled_row_when_it_next_reserves_one_for_the_project() -> TestResult {
+    let fixture = fixture()?;
+    let agent = FixtureAgent::start(&fixture.context)?;
+    FixtureAgent::unlock(&fixture.context)?;
+    run(&fixture.context, &["policy", "add", "dev", "--", "/bin/sh", "-c", "exit 0"])?;
+    let project_id = crate::require_project(&fixture.context)?.config.project_id.to_string();
+    let profile_id = crate::open_store(&fixture.context)?
+        .get_profile_by_name(&project_id, "dev")?
+        .ok_or("dev profile")?
+        .id;
+    let mut fields = run_audit_fields("lk_run_spooled_earlier");
+    fields.status = locket_agent::RunPolicyAuditStatus::Failed;
+    locket_store::write_pending_run_audit(
+        &fixture.context.store_path,
+        &locket_store::PendingRunAudit {
+            project_id,
+            profile_id,
+            run_id: fields.run_id.clone(),
+            status: "FAILED".to_owned(),
+            metadata: fields.metadata_json(),
+            timestamp: 1_000,
+        },
+    )?;
+    fixture.keys.start_refusing();
+    let result = run(&fixture.context, &["run", "dev"]);
+    let loads = fixture.keys.loads();
+    agent.stop()?;
+    let (code, output) = result?;
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(loads, 0, "the agent path read the keychain");
+    let rows = run_policy_rows(&fixture.context)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].1["run_id"], "lk_run_spooled_earlier");
+    assert_eq!(rows[0].1["delayed"], true);
+    assert_eq!(locket_store::list_pending_run_audits(&fixture.context.store_path), Vec::new());
     Ok(())
 }
 

@@ -21,6 +21,10 @@ impl RefusingKeyStore {
         self.loads.store(0, Ordering::SeqCst);
     }
 
+    pub(super) fn stop_refusing(&self) {
+        self.refuse.store(false, Ordering::SeqCst);
+    }
+
     pub(super) fn loads(&self) -> usize {
         self.loads.load(Ordering::SeqCst)
     }

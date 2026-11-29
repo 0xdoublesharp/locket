@@ -1951,3 +1951,89 @@ fn audit_reads_report_a_missing_log_instead_of_an_empty_history() -> Result<(), 
     }
     Ok(())
 }
+
+#[test]
+fn a_pending_run_audit_is_appended_once_with_its_timestamp_and_then_removed()
+-> Result<(), Box<dyn Error>> {
+    use crate::{PendingRunAudit, list_pending_run_audits, write_pending_run_audit};
+
+    let mut fixture = open_initialized_store()?;
+    insert_project_profile(&fixture.store)?;
+    let store_path = fixture.directory.path().join("store.db");
+    let key = [42; 32];
+    // A later row already in the chain: the pending row keeps its own, older time.
+    let later = json!({
+        "schema_version": 1, "action": "RUN_POLICY", "status": "FAILED",
+        "command": "run", "run_id": "lk_run_later",
+    });
+    fixture.store.append_audit(
+        &key,
+        &AuditWrite {
+            project_id: "lk_proj_test",
+            profile_id: Some("lk_prof_test"),
+            action: "RUN_POLICY",
+            status: "FAILED",
+            secret_name: None,
+            command: Some("run"),
+            metadata_json: &later,
+            timestamp: 2_000,
+        },
+    )?;
+    let pending = |run_id: &str, project_id: &str| PendingRunAudit {
+        project_id: project_id.to_owned(),
+        profile_id: "lk_prof_test".to_owned(),
+        run_id: run_id.to_owned(),
+        status: "SUCCESS".to_owned(),
+        metadata: json!({
+            "schema_version": 1, "action": "RUN_POLICY", "status": "SUCCESS",
+            "command": "run", "run_id": run_id, "policy": "dev",
+        }),
+        timestamp: 1_000,
+    };
+    let path = write_pending_run_audit(&store_path, &pending("lk_run_spooled", "lk_proj_test"))?;
+    // Writing the same run again keeps the first file.
+    assert_eq!(
+        write_pending_run_audit(&store_path, &pending("lk_run_spooled", "lk_proj_test"))?,
+        path
+    );
+    write_pending_run_audit(&store_path, &pending("lk_run_other", "lk_proj_other"))?;
+    assert!(write_pending_run_audit(&store_path, &pending("../escape", "lk_proj_test")).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let dir = path.parent().ok_or("spool dir")?;
+        assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o777, 0o700);
+    }
+    assert_eq!(list_pending_run_audits(&store_path).len(), 2);
+
+    let flushed = fixture.store.flush_pending_run_audits(&store_path, "lk_proj_test", &key);
+    assert_eq!((flushed.appended, flushed.already_recorded, flushed.kept), (1, 0, 0));
+    assert!(!path.exists());
+    // The other project's row waits for a writer holding its key.
+    assert_eq!(list_pending_run_audits(&store_path).len(), 1);
+    let (timestamp, metadata): (i64, String) = fixture.store.connection().query_row(
+        "SELECT timestamp, metadata_json FROM audit_log WHERE action = 'RUN_POLICY'
+         ORDER BY sequence DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
+    assert_eq!(timestamp, 1_000);
+    assert_eq!(metadata["delayed"], true);
+    assert_eq!(metadata["run_id"], "lk_run_spooled");
+    assert!(fixture.store.verify_audit_chain_read_only("lk_proj_test", &key)?.hmac_ok);
+
+    // A file left behind by a flush that stopped before deleting it is
+    // removed without a second row.
+    write_pending_run_audit(&store_path, &pending("lk_run_spooled", "lk_proj_test"))?;
+    let again = fixture.store.flush_pending_run_audits(&store_path, "lk_proj_test", &key);
+    assert_eq!((again.appended, again.already_recorded), (0, 1));
+    let rows: i64 = fixture.store.connection().query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, 2);
+    Ok(())
+}

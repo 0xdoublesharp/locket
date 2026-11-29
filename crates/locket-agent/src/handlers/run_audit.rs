@@ -602,6 +602,14 @@ pub async fn handle_reserve_run_audit(
         })?;
         let audit_key = unwrap_audit_key_with_master(&store, &typed.project_id, &master)
             .map_err(|_| storage())?;
+        drop(store);
+        flush_pending_run_audits(
+            state,
+            &typed.store_path,
+            &identity,
+            &typed.project_id,
+            &audit_key,
+        );
         let reservation_id = locket_core::id::GrantId::generate()
             .map_err(|_| storage())?
             .as_str()
@@ -693,6 +701,25 @@ pub async fn handle_record_run_policy(
     }
     .await;
     super::response(request, result)
+}
+
+/// Appends `RUN_POLICY` rows that earlier runs of the project spooled
+/// because neither the agent nor the CLI could write them, now that the
+/// agent holds the audit key. Best effort; a failure leaves them pending.
+fn flush_pending_run_audits(
+    state: &crate::AgentSocketState,
+    store_path: &std::path::Path,
+    identity: &StoreFileIdentity,
+    project_id: &str,
+    audit_key: &KeyBytes,
+) {
+    if locket_store::list_pending_run_audits(store_path).is_empty() {
+        return;
+    }
+    let _guard = MUTATION_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok((mut store, _)) = state.open_store(store_path, Some(identity), false) {
+        store.flush_pending_run_audits(store_path, project_id, audit_key.as_ref());
+    }
 }
 
 fn append_run_policy_row(
