@@ -101,3 +101,14 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 - Each WP lands as its own commit series on `feat/simplify-ux`, reviewed by me before merge. No version bump, push, release or `install-local` without the user.
 - Builds and tests run through `compute run` with `CARGO_TARGET_DIR=/Volumes/Scratch/locket/cargo/<worktree>`; tests never touch the real Keychain, agent socket or `~/Library/Application Support/dev.0xdoublesharp.Locket*`.
 - Per WP: focused tests plus `make clippy`. Once at the end: `make ci-local`, TLC on changed models, Lean build if a proof changed.
+
+## Status (2026-11-29)
+
+| WP | State |
+|---|---|
+| WP2 command surface + deletions | merged (`135f37b0`); `hook install/status/scan-push` (Git scanner hooks, mislabelled "shell hook" in old help) restored in `1a715745` |
+| WP2b legacy automation-client cleanup | in progress |
+| WP1 renewing unlock | in progress |
+| WP3 unlock when needed; `run --` | in progress |
+| WP4 one-step `setup` | in progress |
+| WP5 team join | design v2 + resume rule committed; v1.1 model merged; v2 model in progress; then one recheck, then implementation |
