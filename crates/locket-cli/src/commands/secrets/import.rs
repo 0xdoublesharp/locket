@@ -2384,7 +2384,8 @@ fn import_verification_unlock_required() -> CliError {
     )
 }
 
-fn equal_value_bytes(left: &[u8], right: &[u8]) -> bool {
+/// Compares two values in constant time for equal lengths.
+pub(crate) fn equal_value_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }

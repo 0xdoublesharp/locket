@@ -764,7 +764,7 @@ fn fleet_nested_env_file_redefining_a_key_of_the_same_profile_is_a_conflict() ->
     let text = fleet.text(&[])?;
     assert!(
         text.contains(
-            "packages/database/.env [conflict: DATABASE_URL also defined by another 'dev' file"
+            "packages/database/.env [conflict: DATABASE_URL defined with a different value by another 'dev' file"
         ),
         "{text}"
     );
@@ -774,5 +774,210 @@ fn fleet_nested_env_file_redefining_a_key_of_the_same_profile_is_a_conflict() ->
     );
     assert!(text.contains(&format!("next_nested_project: {nested_hint}")), "{text}");
     assert!(!text.contains("nested-value") && !text.contains("root-value"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn fleet_nested_env_file_with_equal_values_is_a_duplicate_ready_on_its_own_evidence() -> TestResult
+{
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    fs::write(ctx.cwd.join(".env"), "DATABASE_URL=same-value\nAPI_KEY=root-only\n")?;
+    cli(&ctx, &["import", ".env", "--keep"])?;
+    seed_audit(&ctx, "dev", "RUN_POLICY", "SUCCESS")?;
+    let nested = ctx.cwd.join("packages").join("database");
+    fs::create_dir_all(&nested)?;
+    fs::write(nested.join(".env"), "DATABASE_URL=same-value\n")?;
+    let changed = ctx.cwd.join("packages").join("cache");
+    fs::create_dir_all(&changed)?;
+    fs::write(changed.join(".env"), "DATABASE_URL=same-value\nAPI_KEY=other-value\n")?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    let duplicate = env_file(row, "packages/database/.env")?;
+    assert_eq!(duplicate["duplicate"], true, "{duplicate}");
+    assert_eq!(duplicate["duplicate_keys"], json!(["DATABASE_URL"]), "{duplicate}");
+    assert_eq!(duplicate["conflict"], false, "{duplicate}");
+    assert_eq!(duplicate["conflict_keys"], json!([]), "{duplicate}");
+    assert_eq!(duplicate["overlap_comparison"], "values", "{duplicate}");
+    // Its own names are in the vault and its profile has a verified run.
+    assert_eq!(duplicate["ready"], true, "{duplicate}");
+    assert_eq!(duplicate["ready_by"], "verified_run", "{duplicate}");
+    // One different value makes the whole file a conflict; the equal key is
+    // still reported as a duplicate.
+    let conflict = env_file(row, "packages/cache/.env")?;
+    assert_eq!(conflict["conflict"], true, "{conflict}");
+    assert_eq!(conflict["conflict_keys"], json!(["API_KEY"]), "{conflict}");
+    assert_eq!(conflict["duplicate_keys"], json!(["DATABASE_URL"]), "{conflict}");
+    assert_eq!(conflict["duplicate"], false, "{conflict}");
+    assert_eq!(conflict["ready"], false, "{conflict}");
+    assert_eq!(env_file(row, ".env")?["duplicate"], false, "{row}");
+
+    let text = fleet.text(&[])?;
+    assert!(
+        text.contains(
+            "packages/database/.env [ready_by verified_run, duplicate: DATABASE_URL same value as another 'dev' file (informational)"
+        ),
+        "{text}"
+    );
+    for value in ["same-value", "root-only", "other-value"] {
+        assert!(!text.contains(value), "{text}");
+        assert!(!fleet_json.to_string().contains(value), "{fleet_json}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fleet_scan_stops_at_a_git_submodule_and_lists_it_as_unmanaged() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    fs::write(ctx.cwd.join(".env"), "API_KEY=value\n")?;
+    cli(&ctx, &["import", ".env", "--keep"])?;
+    seed_audit(&ctx, "dev", "RUN_POLICY", "SUCCESS")?;
+    // A submodule checkout: `.git` is a file pointing at the parent's modules.
+    let submodule = ctx.cwd.join("vendor-lib").join("sdk");
+    fs::create_dir_all(&submodule)?;
+    fs::write(submodule.join(".git"), "gitdir: ../../.git/modules/sdk\n")?;
+    fs::write(submodule.join(".env"), "API_KEY=submodule-value\n")?;
+    fs::write(submodule.join(".env.local"), "# nothing yet\n")?;
+    let nested_dir = submodule.join("examples");
+    fs::create_dir_all(&nested_dir)?;
+    fs::write(nested_dir.join(".env"), "EXAMPLE=1\n")?;
+
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    let paths: Vec<&str> = row["env_files_on_disk"]
+        .as_array()
+        .ok_or("env_files_on_disk")?
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    // The submodule's files are not the project's, so they neither conflict
+    // nor hold the project back.
+    assert_eq!(paths, [".env"], "{row}");
+    assert_eq!(row["state"], "ready_to_archive", "{row}");
+    assert_eq!(fleet_json["summary"]["unmanaged_scanned"], false, "{fleet_json}");
+
+    let scan_root = fleet.root().canonicalize()?.display().to_string();
+    let fleet_json = fleet.json(&["--scan-unmanaged", &scan_root])?;
+    assert_eq!(fleet_json["summary"]["unmanaged_scanned"], true, "{fleet_json}");
+    let needs = fleet_json["unmanaged"]["needs_decision"].as_array().ok_or("needs_decision")?;
+    let canonical_submodule = submodule.canonicalize()?.display().to_string();
+    let entry = needs
+        .iter()
+        .find(|dir| dir["path"] == canonical_submodule.as_str())
+        .ok_or_else(|| format!("submodule missing from {fleet_json}"))?;
+    assert_eq!(entry["in_submodule"], true, "{entry}");
+    assert_eq!(entry["env_files"], json!([".env", ".env.local"]), "{entry}");
+    assert_eq!(entry["files"][0]["empty"], false, "{entry}");
+    assert_eq!(entry["files"][1]["empty"], true, "{entry}");
+    let examples = nested_dir.canonicalize()?.display().to_string();
+    assert!(
+        needs.iter().any(|dir| dir["path"] == examples.as_str() && dir["in_submodule"] == true),
+        "{fleet_json}"
+    );
+    // The parent project's own folder is still not listed.
+    let app_root = ctx.cwd.canonicalize()?.display().to_string();
+    assert!(!needs.iter().any(|dir| dir["path"] == app_root.as_str()), "{fleet_json}");
+    assert_eq!(fleet_json["summary"]["unmanaged_dirs"], 2, "{fleet_json}");
+
+    let text = fleet.text(&["--scan-unmanaged", &scan_root])?;
+    assert!(
+        text.contains(&format!(
+            "{canonical_submodule} (inside a project, past a .git boundary: a candidate for its own project) — .env, .env.local [empty (0 keys)]"
+        )),
+        "{text}"
+    );
+    // Nothing is deleted automatically.
+    assert!(submodule.join(".env.local").exists());
+    assert!(!text.contains("submodule-value"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn fleet_without_scan_unmanaged_reports_unmanaged_as_not_scanned() -> TestResult {
+    let fleet = Fleet::new()?;
+    fleet.project("app")?;
+    let fleet_json = fleet.json(&[])?;
+    let summary = &fleet_json["summary"];
+    let keys = summary.as_object().ok_or("summary")?;
+    assert!(keys.contains_key("unmanaged_dirs") && keys.contains_key("unmanaged_scanned"));
+    assert_eq!(summary["unmanaged_dirs"], serde_json::Value::Null, "{summary}");
+    assert_eq!(summary["unmanaged_scanned"], false, "{summary}");
+    let text = fleet.text(&[])?;
+    assert!(text.contains("unmanaged: not scanned"), "{text}");
+
+    let scan_root = fleet.root().canonicalize()?.display().to_string();
+    let fleet_json = fleet.json(&["--scan-unmanaged", &scan_root])?;
+    assert_eq!(fleet_json["summary"]["unmanaged_dirs"], 0, "{fleet_json}");
+    assert_eq!(fleet_json["summary"]["unmanaged_scanned"], true, "{fleet_json}");
+    let text = fleet.text(&["--scan-unmanaged", &scan_root])?;
+    assert!(text.contains("unmanaged: none found"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn archived_projects_show_where_each_file_went_or_that_it_was_not_recorded() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = fleet.project("app")?;
+    cli(&ctx, &["policy", "add", "dev", "--", "/usr/bin/true"])?;
+    // An archive from before 0.3.21: its rows carry no archive_path.
+    seed_audit_with(
+        &ctx,
+        "dev",
+        "ENV_ARCHIVE",
+        "SUCCESS",
+        &json!({"source_file": ".env", "profile_name": "dev", "operation_id": "lk_arch_old"}),
+    )?;
+    let fleet_json = fleet.json(&[])?;
+    let row = project_row(&fleet_json, "app")?;
+    assert_eq!(row["state"], "archived", "{row}");
+    assert_eq!(row["archives"][0]["file"], ".env", "{row}");
+    assert_eq!(row["archives"][0]["archive_path"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["archives"][0]["location_recorded"], false, "{row}");
+    let text = fleet.text(&[])?;
+    assert!(
+        text.contains("archived: .env [dev] archived before 0.3.21, location not recorded"),
+        "{text}"
+    );
+    let (_, status) = cli(&ctx, &["status"])?;
+    assert!(
+        status.contains("archived: .env [dev] archived before 0.3.21, location not recorded"),
+        "{status}"
+    );
+
+    // A newer archive records its path; a rolled-back or pending one does not count.
+    let archived_to = fleet.root().join("archive").join("app").join(".env.archived");
+    let path = archived_to.display().to_string();
+    seed_audit_with(
+        &ctx,
+        "dev",
+        "ENV_ARCHIVE",
+        "PENDING",
+        &json!({"source_file": ".env.local", "profile_name": "dev", "operation_id": "lk_arch_pending", "archive_path": "/nowhere/pending"}),
+    )?;
+    seed_audit_with(
+        &ctx,
+        "dev",
+        "ENV_ARCHIVE",
+        "SUCCESS",
+        &json!({"source_file": ".env", "profile_name": "dev", "operation_id": "lk_arch_new", "archive_path": path}),
+    )?;
+    let fleet_json = fleet.json(&[])?;
+    let archives = project_row(&fleet_json, "app")?["archives"].as_array().ok_or("archives")?;
+    assert_eq!(archives.len(), 2, "{archives:?}");
+    assert_eq!(archives[0]["archive_path"], path.as_str(), "{archives:?}");
+    assert_eq!(archives[0]["location_recorded"], true, "{archives:?}");
+    assert_eq!(archives[1]["location_recorded"], false, "{archives:?}");
+    let text = fleet.text(&[])?;
+    assert!(text.contains(&format!("archived: .env [dev] -> {path}")), "{text}");
+    assert!(!text.contains("/nowhere/pending"), "{text}");
+    let (_, status) = cli(&ctx, &["status", "--json"])?;
+    let status: serde_json::Value = serde_json::from_str(&status)?;
+    assert_eq!(status["archives"][0]["archive_path"], path.as_str(), "{status}");
+    let (_, text) = cli(&ctx, &["status"])?;
+    assert!(text.contains(&format!("archived: .env [dev] -> {path}")), "{text}");
     Ok(())
 }

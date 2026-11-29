@@ -245,6 +245,7 @@ fn status_json_reports_project_metadata() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         status,
         json!({
+            "archives": [],
             "has_locket_config": true,
             "project_id": project.config.project_id,
             "project_name": "app",

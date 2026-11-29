@@ -1471,3 +1471,85 @@ fn a_source_that_cannot_be_put_back_is_named_by_doctor() -> TestResult {
     assert!(!bundle.contains(&copy.display().to_string()), "{bundle}");
     Ok(())
 }
+
+fn env_file_row(fleet: &Fleet, project: &str, path: &str) -> TestResult<serde_json::Value> {
+    let status = fleet.status()?;
+    let row = status["projects"]
+        .as_array()
+        .ok_or("projects")?
+        .iter()
+        .find(|row| row["name"] == project)
+        .ok_or_else(|| format!("{project} missing from {status}"))?;
+    row["env_files_on_disk"]
+        .as_array()
+        .ok_or("env_files_on_disk")?
+        .iter()
+        .find(|file| file["path"] == path)
+        .cloned()
+        .ok_or_else(|| format!("{path} missing from {row}").into())
+}
+
+#[test]
+fn a_nested_duplicate_is_archived_only_as_its_own_target() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let nested = alpha.cwd.join("packages").join("db");
+    fs::create_dir_all(&nested)?;
+    fs::write(nested.join(".env"), "API_KEY=alpha-fixture-value\n")?;
+    cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    let file = env_file_row(&fleet, "alpha", "packages/db/.env")?;
+    assert_eq!(file["duplicate"], true, "{file}");
+    assert_eq!(file["ready"], true, "{file}");
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+
+    let archive_root = fleet.root().join("archive");
+    let reader = ScriptedReader::new(&["archive 2 files"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+    )?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("alpha/packages/db/.env: archived -> "), "{out}");
+    assert!(out.contains("archived: 2, skipped: 0, failed: 0"), "{out}");
+    assert!(!nested.join(".env").exists() && !alpha.cwd.join(".env").exists());
+    assert_eq!(fleet.state("alpha")?, "archived");
+    let status = fleet.status()?;
+    let archives = status["projects"][0]["archives"].as_array().ok_or("archives")?;
+    assert_eq!(archives.len(), 2, "{status}");
+    for entry in archives {
+        let path = entry["archive_path"].as_str().ok_or("archive_path")?;
+        assert!(Path::new(path).is_file(), "{entry}");
+    }
+    Ok(())
+}
+
+#[test]
+fn archiving_the_parent_leaves_a_nested_duplicate_that_is_not_ready() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let nested = alpha.cwd.join("packages").join("db");
+    fs::create_dir_all(&nested)?;
+    // Same API_KEY, plus a key the vault does not hold: not ready on its own.
+    let nested_text = "API_KEY=alpha-fixture-value\nNESTED_ONLY=x\n";
+    fs::write(nested.join(".env"), nested_text)?;
+    cli(&fleet.base, &["fleet", "verify", "--project", "alpha"])?;
+    let file = env_file_row(&fleet, "alpha", "packages/db/.env")?;
+    assert_eq!(file["duplicate"], true, "{file}");
+    assert_eq!(file["ready"], false, "{file}");
+
+    let archive_root = fleet.root().join("archive");
+    let reader = ScriptedReader::new(&["archive 1 file"], true);
+    let (code, out) = cli(
+        &fleet.with_reader(&reader),
+        &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+    )?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("stays: alpha/packages/db/.env (not ready"), "{out}");
+    assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
+    assert!(!alpha.cwd.join(".env").exists());
+    assert_eq!(fs::read_to_string(nested.join(".env"))?, nested_text);
+    // With the parent's copy gone, the nested file no longer overlaps.
+    let file = env_file_row(&fleet, "alpha", "packages/db/.env")?;
+    assert_eq!(file["duplicate"], false, "{file}");
+    Ok(())
+}

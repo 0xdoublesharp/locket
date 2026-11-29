@@ -89,6 +89,9 @@ pub fn status_json(context: &RuntimeContext, scan: bool) -> Result<Value, CliErr
     if scan {
         status["scan_warnings"] = json!(status_scan_warning_count(&resolved.root)?);
     }
+    let archives =
+        store.as_ref().map(|store| env_archive_locations(store, project_id)).unwrap_or_default();
+    status["archives"] = env_archive_locations_json(&archives, redact_names);
     Ok(status)
 }
 
@@ -190,6 +193,9 @@ pub fn status_with_scan(
     writeln!(output, "store: {}", if project.is_some() { "ready" } else { "partial" })?;
     writeln!(output, "trusted_root: {}", if trusted { "yes" } else { "no" })?;
     writeln!(output, "profile: {}", if profile.is_some() { "ready" } else { "missing" })?;
+    for location in env_archive_locations(&store, project_id) {
+        writeln!(output, "archived: {}", format_env_archive_location(&location, redact_names))?;
+    }
     writeln!(output, "metadata_only: yes")?;
     writeln!(output, "next_action: {next_action}")?;
     Ok(())
@@ -334,9 +340,14 @@ pub struct FleetEnvFile {
     pub ready_by: Option<ReadyBy>,
     /// A dotenv file that defines no keys: nothing to import.
     pub empty: bool,
-    /// Keys this nested file defines that a file in another folder, targeting
-    /// the same profile, also defines (names only). Never ready while set.
+    /// Keys this nested file defines with a different value than a file in
+    /// another folder targeting the same profile (names only). Never ready
+    /// while set.
     pub conflict_keys: Vec<String>,
+    /// Keys this nested file defines with the same value as a file in another
+    /// folder targeting the same profile (names only). Informational: the file
+    /// keeps its own readiness.
+    pub duplicate_keys: Vec<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -368,17 +379,25 @@ pub struct FleetProjectRow {
     /// Whether `locket.toml` already has an `[import]` table.
     pub has_import_table: bool,
     pub env_files_on_disk: Vec<FleetEnvFile>,
+    /// Successful dotenv archives, newest first.
+    pub archives: Vec<EnvArchiveLocation>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct UnmanagedEnvFile {
     name: String,
     is_non_dotenv: bool,
     is_git_tracked: bool,
+    /// A dotenv file that defines no keys. Never deleted automatically.
+    empty: bool,
 }
 
 struct UnmanagedEnvDir {
     path: String,
     env_files: Vec<UnmanagedEnvFile>,
+    /// Inside a registered project, past a `.git` boundary (a submodule or
+    /// nested checkout): a candidate for its own project.
+    in_submodule: bool,
 }
 
 impl UnmanagedEnvDir {
@@ -393,6 +412,8 @@ struct FleetSummary {
     unmanaged: Vec<UnmanagedEnvDir>,
     /// Unmanaged folders whose only `.env*` files are git-tracked.
     unmanaged_tracked_only: Vec<UnmanagedEnvDir>,
+    /// Whether `--scan-unmanaged` ran.
+    unmanaged_scanned: bool,
     archived: usize,
     ready_to_archive: usize,
     staged: usize,
@@ -415,6 +436,7 @@ fn collect_fleet_summary(
         rows: Vec::new(),
         unmanaged: Vec::new(),
         unmanaged_tracked_only: Vec::new(),
+        unmanaged_scanned: scan_unmanaged.is_some(),
         archived: 0,
         ready_to_archive: 0,
         staged: 0,
@@ -595,6 +617,7 @@ fn inspect_fleet_project(
             ignore_files: Vec::new(),
             has_import_table: false,
             env_files_on_disk: Vec::new(),
+            archives: env_archive_locations(store, &project.id),
         });
     };
 
@@ -636,6 +659,7 @@ fn inspect_fleet_project(
         ignore_files,
         has_import_table,
         env_files_on_disk,
+        archives: env_archive_locations(store, &project.id),
     })
 }
 
@@ -701,6 +725,79 @@ fn count_policy_runs_by_profile(
         }
     }
     counts
+}
+
+/// Where one successful dotenv archive put its file, from `ENV_ARCHIVE`
+/// audit metadata. Metadata only: a path, never the contents.
+pub struct EnvArchiveLocation {
+    /// Bare file name of the archived source (rows do not record its folder).
+    pub source_file: String,
+    pub profile: Option<String>,
+    /// `None` for rows written before 0.3.21, which did not record it.
+    pub archive_path: Option<String>,
+    pub archived_at_unix_nanos: i64,
+}
+
+/// Text shown for an archive whose row predates `archive_path`.
+pub const ARCHIVE_LOCATION_NOT_RECORDED: &str = "archived before 0.3.21, location not recorded";
+
+/// Every successful, not rolled back `ENV_ARCHIVE` operation of the project,
+/// newest first. Each operation's `SUCCESS` row carries its `archive_path`.
+/// Empty when the audit log cannot be read.
+pub fn env_archive_locations(
+    store: &locket_store::Store,
+    project_id: &str,
+) -> Vec<EnvArchiveLocation> {
+    let Ok(mut stmt) = store.connection().prepare(
+        "SELECT COALESCE(json_extract(metadata_json, '$.source_file'), ''), \
+         json_extract(metadata_json, '$.profile_name'), \
+         json_extract(metadata_json, '$.archive_path'), timestamp \
+         FROM audit_log \
+         WHERE project_id = ?1 AND action = 'ENV_ARCHIVE' AND status = 'SUCCESS' \
+         AND COALESCE(json_extract(metadata_json, '$.rolled_back'), 0) = 0 \
+         ORDER BY timestamp DESC, sequence DESC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![project_id], |row| {
+        Ok(EnvArchiveLocation {
+            source_file: row.get(0)?,
+            profile: row.get::<_, Option<String>>(1).ok().flatten(),
+            archive_path: row.get::<_, Option<String>>(2).ok().flatten(),
+            archived_at_unix_nanos: row.get(3)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+fn env_archive_locations_json(locations: &[EnvArchiveLocation], redact_paths: bool) -> Value {
+    Value::Array(
+        locations
+            .iter()
+            .map(|location| {
+                json!({
+                    "file": location.source_file,
+                    "profile": location.profile,
+                    "archive_path": if redact_paths { None } else { location.archive_path.as_deref() },
+                    "location_recorded": location.archive_path.is_some(),
+                    "archived_at_unix_nanos": location.archived_at_unix_nanos,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn format_env_archive_location(location: &EnvArchiveLocation, redact_paths: bool) -> String {
+    let profile =
+        location.profile.as_deref().map_or_else(String::new, |profile| format!(" [{profile}]"));
+    let place = match &location.archive_path {
+        None => ARCHIVE_LOCATION_NOT_RECORDED.to_owned(),
+        Some(_) if redact_paths => "-> (path hidden by privacy.redact_names)".to_owned(),
+        Some(path) => format!("-> {path}"),
+    };
+    format!("{}{profile} {place}", location.source_file)
 }
 
 /// The default profile is what `locket run` uses, so it is always runnable
@@ -801,12 +898,27 @@ fn world_or_group_readable_mode(_path: &Path) -> Option<u32> {
     None
 }
 
-fn list_live_env_files_recursive(
-    root: &Path,
-    default_profile: &str,
-    profile_infos: &std::collections::BTreeMap<String, FleetProfileInfo>,
-    ignore_files: &[String],
-) -> Vec<FleetEnvFile> {
+/// What the fleet scan finds under a project root.
+struct ProjectTree {
+    /// Live env files: absolute path, file name, and path relative to the root.
+    env_files: Vec<(std::path::PathBuf, String, String)>,
+    /// Subdirectories holding their own `.git` file or directory, such as a
+    /// git submodule: boundaries whose env files are not the project's.
+    git_boundaries: Vec<std::path::PathBuf>,
+}
+
+/// Whether `dir` holds a `.git` file (a submodule or worktree link) or
+/// directory (a nested checkout).
+fn has_git_entry(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|meta| meta.is_file() || meta.is_dir())
+}
+
+/// Walks a project root the way `status --fleet` attributes env files to it.
+/// Stops at nested Locket projects, which track their own env files, and at
+/// subdirectories with their own `.git`, whose files belong to another
+/// repository. `--scan-unmanaged` uses the same walk to find those
+/// boundaries, so a file is never both the project's and a candidate.
+fn walk_project_tree(root: &Path) -> ProjectTree {
     const MAX_DEPTH: usize = 4;
     const MAX_DIRS: usize = 128;
     const SKIP: &[&str] = &[
@@ -829,7 +941,7 @@ fn list_live_env_files_recursive(
         "fixtures",
         "__fixtures__",
     ];
-    let mut found = Vec::new();
+    let mut tree = ProjectTree { env_files: Vec::new(), git_boundaries: Vec::new() };
     let mut stack = vec![(root.to_path_buf(), 0_usize)];
     let mut visited = 0_usize;
     while let Some((dir, depth)) = stack.pop() {
@@ -847,8 +959,11 @@ fn list_live_env_files_recursive(
                 if depth + 1 >= MAX_DEPTH || visited >= MAX_DIRS {
                     continue;
                 }
-                // Stop at nested Locket projects: they track their own env files.
-                if path != root && path.join(LOCKET_TOML).is_file() {
+                if path.join(LOCKET_TOML).is_file() {
+                    continue;
+                }
+                if has_git_entry(&path) {
+                    tree.git_boundaries.push(path);
                     continue;
                 }
                 visited += 1;
@@ -857,52 +972,104 @@ fn list_live_env_files_recursive(
                 let rel_path = path
                     .strip_prefix(root)
                     .map_or_else(|_| name.to_owned(), |p| p.display().to_string());
-                if ignore_files.iter().any(|pat| pat == &rel_path || pat == name) {
-                    continue;
-                }
-                let file = classify_env_file(&path, name, rel_path, default_profile, profile_infos);
-                let names = if file.is_non_dotenv { None } else { env_key_names(&path) };
-                found.push((file, names));
+                tree.env_files.push((path.clone(), name.to_owned(), rel_path));
             }
         }
     }
-    mark_empty_and_conflicting_files(&mut found);
+    tree.git_boundaries.sort_unstable();
+    tree
+}
+
+fn list_live_env_files_recursive(
+    root: &Path,
+    default_profile: &str,
+    profile_infos: &std::collections::BTreeMap<String, FleetProfileInfo>,
+    ignore_files: &[String],
+) -> Vec<FleetEnvFile> {
+    let mut found = Vec::new();
+    for (path, name, rel_path) in walk_project_tree(root).env_files {
+        if ignore_files.iter().any(|pat| pat == &rel_path || pat == &name) {
+            continue;
+        }
+        let file = classify_env_file(&path, &name, rel_path, default_profile, profile_infos);
+        let values = if file.is_non_dotenv { None } else { env_values(&path) };
+        found.push((file, values));
+    }
+    mark_empty_and_nested_overlaps(&mut found);
     let mut found: Vec<FleetEnvFile> = found.into_iter().map(|(file, _)| file).collect();
     found.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     found
 }
 
-/// Marks dotenv files that define no keys as `empty`, and nested files that
-/// define a key another folder's file for the same profile also defines as
-/// conflicting. Compares key names only. Neither kind is ready: an empty file
-/// has nothing to import, and a conflicting one probably belongs to a nested
-/// project with its own values.
-fn mark_empty_and_conflicting_files(
-    found: &mut [(FleetEnvFile, Option<std::collections::BTreeSet<String>>)],
-) {
+/// Parsed dotenv values, kept in memory only to compare two files. Parsed in
+/// literal mode, as the names scan is, so expansion syntax is compared as
+/// written and never resolved. `None` when the file cannot be inspected or
+/// has a syntax error.
+type EnvValues = std::collections::BTreeMap<String, zeroize::Zeroizing<String>>;
+
+fn env_values(path: &Path) -> Option<EnvValues> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let text = zeroize::Zeroizing::new(std::fs::read_to_string(path).ok()?);
+    let document = locket_core::dotenv::parse_dotenv(
+        &text,
+        locket_core::dotenv::DotenvOptions { literal: true },
+    );
+    let ok = document.errors.is_empty();
+    let values: EnvValues = document
+        .entries
+        .into_iter()
+        .map(|entry| (entry.key, zeroize::Zeroizing::new(entry.value)))
+        .collect();
+    ok.then_some(values)
+}
+
+/// Marks dotenv files that define no keys as `empty`, and compares each
+/// nested file with the files of other folders that target the same profile.
+/// For each key both define, the values are compared in memory in constant
+/// time and only `same` or `different` is kept: a different value makes the
+/// file a `conflict` (never ready; it probably belongs to its own project),
+/// and only equal values make it a `duplicate`, which is informational: the
+/// file keeps its own readiness and evidence.
+fn mark_empty_and_nested_overlaps(found: &mut [(FleetEnvFile, Option<EnvValues>)]) {
     let folder = |file: &FleetEnvFile| {
         Path::new(&file.rel_path).parent().map(Path::to_path_buf).unwrap_or_default()
     };
-    let mut conflicts = vec![std::collections::BTreeSet::new(); found.len()];
-    for (index, (file, names)) in found.iter().enumerate() {
-        let Some(names) = names else { continue };
-        let nested = folder(file).components().next().is_some();
-        if !nested {
+    let mut different = vec![std::collections::BTreeSet::new(); found.len()];
+    let mut same = vec![std::collections::BTreeSet::new(); found.len()];
+    for (index, (file, values)) in found.iter().enumerate() {
+        let Some(values) = values else { continue };
+        if folder(file).components().next().is_none() {
             continue;
         }
-        for (other, other_names) in
-            found.iter().filter_map(|(other, names)| Some((other, names.as_ref()?)))
+        for (other, other_values) in
+            found.iter().filter_map(|(other, values)| Some((other, values.as_ref()?)))
         {
-            if other.target_profile.eq_ignore_ascii_case(&file.target_profile)
-                && folder(other) != folder(file)
+            if !other.target_profile.eq_ignore_ascii_case(&file.target_profile)
+                || folder(other) == folder(file)
             {
-                conflicts[index].extend(names.intersection(other_names).cloned());
+                continue;
+            }
+            for (key, value) in values {
+                let Some(other_value) = other_values.get(key) else { continue };
+                if crate::commands::secrets::import::equal_value_bytes(
+                    value.as_bytes(),
+                    other_value.as_bytes(),
+                ) {
+                    same[index].insert(key.clone());
+                } else {
+                    different[index].insert(key.clone());
+                }
             }
         }
     }
-    for ((file, names), conflict) in found.iter_mut().zip(conflicts) {
-        file.empty = names.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
-        file.conflict_keys = conflict.into_iter().collect();
+    for (((file, values), different), mut same) in found.iter_mut().zip(different).zip(same) {
+        file.empty = values.as_ref().is_some_and(std::collections::BTreeMap::is_empty);
+        same.retain(|key| !different.contains(key));
+        file.conflict_keys = different.into_iter().collect();
+        file.duplicate_keys = same.into_iter().collect();
         if file.empty || !file.conflict_keys.is_empty() {
             file.ready_by = None;
         }
@@ -955,6 +1122,7 @@ fn classify_env_file(
         ready_by: None,
         empty: false,
         conflict_keys: Vec::new(),
+        duplicate_keys: Vec::new(),
     };
     file.ready_by = file_ready_by(&file);
     file
@@ -993,11 +1161,23 @@ fn find_unmanaged_env_dirs(
         "ios",
     ];
     let mut found = Vec::new();
-    let mut queue = std::collections::VecDeque::from([(scan_root.to_path_buf(), 0_usize)]);
+    let mut queue = std::collections::VecDeque::from([(scan_root.to_path_buf(), 0_usize, false)]);
     let mut visited = 0_usize;
-    while let Some((dir, depth)) = queue.pop_front() {
+    while let Some((dir, depth, in_submodule)) = queue.pop_front() {
+        if ignore_paths.iter().any(|pattern| pattern.matches(&dir)) {
+            continue;
+        }
         let is_registered = registered_roots.contains(&dir) || dir.join(LOCKET_TOML).is_file();
-        if is_registered || ignore_paths.iter().any(|pattern| pattern.matches(&dir)) {
+        if is_registered {
+            // A registered project's own files are tracked by `status --fleet`;
+            // only folders past a `.git` boundary inside it are candidates.
+            for boundary in walk_project_tree(&dir).git_boundaries {
+                if visited >= MAX_DIRS {
+                    break;
+                }
+                visited += 1;
+                queue.push_back((boundary, depth + 1, true));
+            }
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -1008,10 +1188,13 @@ fn find_unmanaged_env_dirs(
             let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
             if meta.is_file() && is_live_env_filename(name) {
+                let is_non_dotenv = is_non_dotenv_env_filename(name);
                 env_files.push(UnmanagedEnvFile {
                     name: name.to_owned(),
-                    is_non_dotenv: is_non_dotenv_env_filename(name),
+                    is_non_dotenv,
                     is_git_tracked: false,
+                    empty: !is_non_dotenv
+                        && env_key_names(&path).is_some_and(|names| names.is_empty()),
                 });
             } else if meta.is_dir() && !name.starts_with('.') && !SKIP.contains(&name) {
                 subdirs.push(path);
@@ -1023,7 +1206,11 @@ fn find_unmanaged_env_dirs(
                 file.is_git_tracked = tracked.contains(&file.name);
             }
             env_files.sort_by(|left, right| left.name.cmp(&right.name));
-            found.push(UnmanagedEnvDir { path: dir.display().to_string(), env_files });
+            found.push(UnmanagedEnvDir {
+                path: dir.display().to_string(),
+                env_files,
+                in_submodule,
+            });
         }
         if depth < MAX_DEPTH {
             subdirs.sort_unstable();
@@ -1032,7 +1219,7 @@ fn find_unmanaged_env_dirs(
                     break;
                 }
                 visited += 1;
-                queue.push_back((sub, depth + 1));
+                queue.push_back((sub, depth + 1, in_submodule));
             }
         }
     }
@@ -1340,10 +1527,16 @@ fn unmanaged_dir_json(entry: &UnmanagedEnvDir) -> Value {
                 "name": f.name,
                 "format": if f.is_non_dotenv { "non_dotenv" } else { "dotenv" },
                 "git_tracked": f.is_git_tracked,
+                "empty": f.empty,
             })
         })
         .collect();
-    json!({ "path": entry.path, "env_files": names, "files": details })
+    json!({
+        "path": entry.path,
+        "env_files": names,
+        "files": details,
+        "in_submodule": entry.in_submodule,
+    })
 }
 
 pub fn fleet_status_json(
@@ -1377,6 +1570,9 @@ pub fn fleet_status_json(
                         "empty": file.empty,
                         "conflict": !file.conflict_keys.is_empty(),
                         "conflict_keys": file.conflict_keys,
+                        "duplicate": file.conflict_keys.is_empty() && !file.duplicate_keys.is_empty(),
+                        "duplicate_keys": file.duplicate_keys,
+                        "overlap_comparison": "values",
                         "world_or_group_readable_mode": file.world_or_group_readable_mode.map(|m| format!("{m:04o}")),
                     })
                 })
@@ -1392,6 +1588,7 @@ pub fn fleet_status_json(
                 "pending_policies": row.pending_policies,
                 "broken_profiles": row.broken_profiles,
                 "env_files_on_disk": env_files,
+                "archives": env_archive_locations_json(&row.archives, false),
             })
         })
         .collect();
@@ -1424,8 +1621,10 @@ pub fn fleet_status_json(
             "broken_profiles": summary.broken_profiles,
             "needs_policy": summary.needs_policy,
             "missing_root": summary.missing_root,
-            "unmanaged_dirs": summary.unmanaged.len(),
-            "unmanaged_tracked_templates_only": summary.unmanaged_tracked_only.len(),
+            "unmanaged_dirs": summary.unmanaged_scanned.then_some(summary.unmanaged.len()),
+            "unmanaged_tracked_templates_only":
+                summary.unmanaged_scanned.then_some(summary.unmanaged_tracked_only.len()),
+            "unmanaged_scanned": summary.unmanaged_scanned,
         },
         "projects": projects,
         "unmanaged": {
@@ -1457,7 +1656,7 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
                     .parent()
                     .map_or_else(String::new, |folder| folder.display().to_string());
                 tags.push(format!(
-                    "conflict: {} also defined by another '{}' file; run `locket init --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
+                    "conflict: {} defined with a different value by another '{}' file; run `locket init --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
                     file.conflict_keys.join(", "),
                     file.target_profile,
                     crate::support::handoff::shell_quote(&file.rel_path),
@@ -1482,6 +1681,13 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
                 tags.push("key names not checked (unreadable or over 256 KiB)".to_owned());
             } else {
                 tags.push(format!("profile '{}': 0 verified runs", file.target_profile));
+            }
+            if file.conflict_keys.is_empty() && !file.duplicate_keys.is_empty() {
+                tags.push(format!(
+                    "duplicate: {} same value as another '{}' file (informational)",
+                    file.duplicate_keys.join(", "),
+                    file.target_profile,
+                ));
             }
             if let Some(mode) = file.world_or_group_readable_mode {
                 tags.push(format!("mode {mode:04o}"));
@@ -1580,8 +1786,23 @@ pub fn fleet_status_text(
             "  [{:16}] {} ({} secrets) — {detail}",
             row.state, row.name, row.active_secrets
         )?;
+        if row.state == "archived" {
+            // One line per archive operation, newest first: the rows record a
+            // bare file name, so two folders' `.env` files stay apart.
+            for location in &row.archives {
+                writeln!(
+                    output,
+                    "      archived: {}",
+                    format_env_archive_location(location, false)
+                )?;
+            }
+        }
     }
-    if !summary.unmanaged.is_empty() {
+    if !summary.unmanaged_scanned {
+        writeln!(output, "unmanaged: not scanned (pass --scan-unmanaged <DIR> to look for them)")?;
+    } else if summary.unmanaged.is_empty() {
+        writeln!(output, "unmanaged: none found")?;
+    } else {
         writeln!(output, "unmanaged plaintext ({} directories):", summary.unmanaged.len())?;
         for entry in &summary.unmanaged {
             let formatted = entry
@@ -1589,6 +1810,9 @@ pub fn fleet_status_text(
                 .iter()
                 .map(|file| {
                     let mut tags = Vec::new();
+                    if file.empty {
+                        tags.push("empty (0 keys)");
+                    }
                     if file.is_non_dotenv {
                         tags.push("not dotenv format, cannot be imported");
                     }
@@ -1603,7 +1827,12 @@ pub fn fleet_status_text(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            writeln!(output, "  {} — {formatted}", entry.path)?;
+            let submodule = if entry.in_submodule {
+                " (inside a project, past a .git boundary: a candidate for its own project)"
+            } else {
+                ""
+            };
+            writeln!(output, "  {}{submodule} — {formatted}", entry.path)?;
         }
     }
     if !summary.unmanaged_tracked_only.is_empty() {
@@ -1803,6 +2032,7 @@ mod tests {
             ready_by: None,
             empty: false,
             conflict_keys: Vec::new(),
+            duplicate_keys: Vec::new(),
         };
         (runnable_locally, file_ready_by(&file).map(ReadyBy::as_str))
     }
@@ -1954,6 +2184,7 @@ mod tests {
                     ready_by: None,
                     empty: false,
                     conflict_keys: Vec::new(),
+                    duplicate_keys: Vec::new(),
                 };
                 let expected = (verified > 0).then_some("verified_run");
                 assert_eq!(file_ready_by(&file).map(ReadyBy::as_str), expected, "{default}");
