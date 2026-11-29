@@ -47,11 +47,106 @@ pub enum ConsumerWarningKind {
 pub struct ConsumerWarning {
     pub kind: ConsumerWarningKind,
     pub message: String,
+    /// How an advisory folds into one summary line with others like it.
+    /// Ignored for blocking warnings, which are always listed one by one.
+    pub group: Option<AdvisoryGroup>,
 }
 
 impl ConsumerWarning {
     pub const fn is_blocking(&self) -> bool {
         matches!(self.kind, ConsumerWarningKind::Blocking)
+    }
+}
+
+/// The summary line an advisory shares with others of the same file and kind.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct AdvisoryGroup {
+    /// Stable category reported in JSON, such as `dotenv_dependency`.
+    pub kind: &'static str,
+    /// Summary text with `{count}` and `{example}` placeholders. Advisories
+    /// with the same template share one line.
+    pub template: String,
+    /// The package, crate, script, or file this advisory names.
+    pub example: String,
+    /// How many consumers this advisory stands for: a grouped folder line
+    /// stands for each of its scripts.
+    pub count: usize,
+}
+
+/// One line of the aggregated advisory list: every advisory of one kind for
+/// one file, with a count and one example.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct AdvisorySummary {
+    pub kind: &'static str,
+    pub count: usize,
+    pub example: String,
+    pub message: String,
+}
+
+/// Folds advisory warnings into one line per kind, in first-seen order.
+/// A kind seen once keeps its own message; blocking warnings are skipped.
+pub fn summarize_advisories(warnings: &[ConsumerWarning]) -> Vec<AdvisorySummary> {
+    let mut summaries: Vec<(Option<&str>, AdvisorySummary)> = Vec::new();
+    for warning in warnings.iter().filter(|warning| !warning.is_blocking()) {
+        let Some(group) = &warning.group else {
+            summaries.push((
+                None,
+                AdvisorySummary {
+                    kind: "advisory",
+                    count: 1,
+                    example: String::new(),
+                    message: warning.message.clone(),
+                },
+            ));
+            continue;
+        };
+        let existing =
+            summaries.iter_mut().find(|(template, _)| *template == Some(group.template.as_str()));
+        match existing {
+            Some((_, summary)) => summary.count += group.count,
+            None => summaries.push((
+                Some(group.template.as_str()),
+                AdvisorySummary {
+                    kind: group.kind,
+                    count: group.count,
+                    example: group.example.clone(),
+                    message: warning.message.clone(),
+                },
+            )),
+        }
+    }
+    summaries
+        .into_iter()
+        .map(|(template, mut summary)| {
+            if let Some(template) = template.filter(|_| summary.count > 1) {
+                summary.message = template
+                    .replacen("{count}", &summary.count.to_string(), 1)
+                    .replacen("{example}", &summary.example, 1);
+            }
+            summary
+        })
+        .collect()
+}
+
+/// The group of a `<path> loads <source>` advisory: scripts in one folder.
+fn loader_group(path: &str, source_name: &str) -> AdvisoryGroup {
+    let (template, example) = match path.rsplit_once('/') {
+        Some((dir, file)) if !dir.is_empty() => {
+            (format!("{{count}} scripts under {dir} load {source_name} (e.g. {{example}})"), file)
+        }
+        _ => (
+            format!("{{count}} scripts in the project root load {source_name} (e.g. {{example}})"),
+            path,
+        ),
+    };
+    AdvisoryGroup { kind: "loader", template, example: example.to_owned(), count: 1 }
+}
+
+/// The folder of a manifest such as `apps/web/package.json`, for examples.
+fn manifest_folder(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.to_owned(),
+        _ => "the project root".to_owned(),
     }
 }
 
@@ -254,57 +349,63 @@ pub(super) fn filter_ignored_archive_warnings(
 }
 
 /// Groups 3+ identical-category script warnings of one kind in the same directory into a
-/// single summary line.
+/// single summary line. Fewer stay as they are.
 fn group_folder_script_warnings(warnings: Vec<ConsumerWarning>) -> Vec<ConsumerWarning> {
     const GROUP_THRESHOLD: usize = 3;
     const MAX_SHOWN: usize = 3;
 
-    let mut grouped: BTreeMap<(ConsumerWarningKind, String, String), Vec<String>> = BTreeMap::new();
+    type Grouped = BTreeMap<(ConsumerWarningKind, String, String), Vec<(String, ConsumerWarning)>>;
+    let mut grouped: Grouped = BTreeMap::new();
     let mut ungrouped = Vec::new();
 
-    for ConsumerWarning { kind, message: warning } in warnings {
-        let split = warning
+    for warning in warnings {
+        let message = &warning.message;
+        let split = message
             .find(" loads ")
-            .or_else(|| warning.find(" may still read "))
-            .or_else(|| warning.find(" may rewrite "));
+            .or_else(|| message.find(" may still read "))
+            .or_else(|| message.find(" may rewrite "));
         if let Some(idx) = split {
-            let path_part = &warning[..idx];
-            let suffix = &warning[idx..];
+            let path_part = &message[..idx];
+            let suffix = &message[idx..];
             if let Some((dir, file)) = path_part.rsplit_once('/')
                 && !dir.is_empty()
                 && !file.is_empty()
                 && !path_part.contains(' ')
             {
-                grouped
-                    .entry((kind, dir.to_owned(), suffix.to_owned()))
-                    .or_default()
-                    .push(file.to_owned());
+                let key = (warning.kind, dir.to_owned(), suffix.to_owned());
+                let file = file.to_owned();
+                grouped.entry(key).or_default().push((file, warning));
                 continue;
             }
         }
-        ungrouped.push(ConsumerWarning { kind, message: warning });
+        ungrouped.push(warning);
     }
 
     for ((kind, dir, suffix), mut files) in grouped {
-        files.sort_unstable();
-        files.dedup();
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        files.dedup_by(|later, first| later.0 == first.0);
         if files.len() < GROUP_THRESHOLD {
-            for file in files {
-                ungrouped.push(ConsumerWarning { kind, message: format!("{dir}/{file}{suffix}") });
-            }
+            ungrouped.extend(files.into_iter().map(|(_, warning)| warning));
         } else {
-            let shown = files.iter().take(MAX_SHOWN).cloned().collect::<Vec<_>>().join(", ");
-            let summary = if files.len() > MAX_SHOWN {
-                format!("{shown}, +{} more", files.len() - MAX_SHOWN)
+            let count = files.len();
+            let shown = files.iter().take(MAX_SHOWN).map(|(file, _)| file.as_str());
+            let shown = shown.collect::<Vec<_>>().join(", ");
+            let summary = if count > MAX_SHOWN {
+                format!("{shown}, +{} more", count - MAX_SHOWN)
             } else {
                 shown
             };
             let plural_suffix = suffix
                 .strip_prefix(" loads ")
                 .map_or_else(|| suffix.clone(), |rest| format!(" load {rest}"));
+            let group = files.first().and_then(|(file, warning)| {
+                let group = warning.group.clone()?;
+                Some(AdvisoryGroup { example: file.clone(), count, ..group })
+            });
             ungrouped.push(ConsumerWarning {
                 kind,
-                message: format!("{dir}/ ({} scripts: {summary}){plural_suffix}", files.len()),
+                message: format!("{dir}/ ({count} scripts: {summary}){plural_suffix}"),
+                group,
             });
         }
     }
@@ -331,16 +432,16 @@ struct LocalScript {
 }
 
 impl ConsumerScan<'_> {
-    fn warn(&mut self, kind: ConsumerWarningKind, message: String) {
-        self.warnings.push(ConsumerWarning { kind, message });
+    fn warn(&mut self, kind: ConsumerWarningKind, message: String, group: Option<AdvisoryGroup>) {
+        self.warnings.push(ConsumerWarning { kind, message, group });
     }
 
     fn block(&mut self, message: String) {
-        self.warn(ConsumerWarningKind::Blocking, message);
+        self.warn(ConsumerWarningKind::Blocking, message, None);
     }
 
-    fn advise(&mut self, message: String) {
-        self.warn(ConsumerWarningKind::Advisory, message);
+    fn advise(&mut self, message: String, group: AdvisoryGroup) {
+        self.warn(ConsumerWarningKind::Advisory, message, Some(group));
     }
 
     /// Blocks for every `locket.toml` policy whose `external_env_sources`
@@ -691,9 +792,12 @@ impl ConsumerScan<'_> {
                                 "{path} reads {source_name} with dotenv_values(), which never falls back to the process environment; read os.environ instead before archiving"
                             ));
                         } else {
-                            self.advise(format!(
-                                "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
-                            ));
+                            self.advise(
+                                format!(
+                                    "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                                ),
+                                loader_group(&path, source_name),
+                            );
                         }
                     }
                 } else {
@@ -729,6 +833,7 @@ impl ConsumerScan<'_> {
                 format!(
                     "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
                 ),
+                Some(loader_group(path, source_name)),
             );
         }
     }
@@ -791,6 +896,7 @@ impl ConsumerScan<'_> {
                     format!(
                         "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
                     ),
+                    Some(loader_group(&path, source_name)),
                 );
                 found = true;
             }
@@ -816,9 +922,17 @@ impl ConsumerScan<'_> {
                         .is_some_and(|table| table.contains_key(dep))
                 });
             if declared {
-                self.advise(format!(
-                    "{path} depends on {dep}; Rust code calling `{dep}::dotenv()` requires `locket run <policy>` or `locket exec` once {source_name} is archived"
-                ));
+                self.advise(
+                    format!(
+                        "{path} depends on {dep}; Rust code calling `{dep}::dotenv()` requires `locket run <policy>` or `locket exec` once {source_name} is archived"
+                    ),
+                    AdvisoryGroup {
+                        kind: "dotenv_dependency",
+                        template: format!("{{count}} crates depend on {dep} (e.g. {{example}})"),
+                        example: manifest_folder(&path),
+                        count: 1,
+                    },
+                );
             }
         }
     }
@@ -855,9 +969,19 @@ impl ConsumerScan<'_> {
             if !has_concrete_dotenv_loader {
                 for dep in ["dotenv", "dotenvx", "@dotenvx/dotenvx"] {
                     if has_dep(dep) {
-                        self.advise(format!(
-                            "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket exec` once archived"
-                        ));
+                        self.advise(
+                            format!(
+                                "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket exec` once archived"
+                            ),
+                            AdvisoryGroup {
+                                kind: "dotenv_dependency",
+                                template: format!(
+                                    "{{count}} packages depend on {dep} (e.g. {{example}})"
+                                ),
+                                example: manifest_folder(&path),
+                                count: 1,
+                            },
+                        );
                     }
                 }
             }
@@ -867,9 +991,19 @@ impl ConsumerScan<'_> {
                 {
                     // These frameworks load a mode file only when it exists.
                     if has_dep(framework) {
-                        self.advise(format!(
-                            "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
-                        ));
+                        self.advise(
+                            format!(
+                                "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                            ),
+                            AdvisoryGroup {
+                                kind: "framework_auto_load",
+                                template: format!(
+                                    "{{count}} packages use {framework} (e.g. {{example}}), which auto-loads {source_name}"
+                                ),
+                                example: manifest_folder(&path),
+                                count: 1,
+                            },
+                        );
                     }
                 }
             }
@@ -2699,6 +2833,48 @@ mod tests {
         .collect();
         assert!(!filtered.iter().any(|w| w.contains("compose.yaml")), "{filtered:?}");
         assert_eq!(filtered.len(), 1, "{filtered:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn advisories_fold_per_kind_while_blocking_warnings_stay_individual() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "TOKEN=fixture\n")?;
+        fs::write(root.join("Makefile"), "include .env\n")?;
+        fs::write(root.join("compose.yaml"), "services:\n  app:\n    env_file: .env\n")?;
+        for package in ["api", "bot", "web"] {
+            let dir = root.join("packages").join(package);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("package.json"), r#"{"dependencies":{"dotenv":"^16.4.0"}}"#)?;
+        }
+        let tools = root.join("packages/api/tools");
+        fs::create_dir_all(&tools)?;
+        fs::write(tools.join("seed.mjs"), "import 'dotenv/config';\n")?;
+
+        let warnings =
+            super::detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
+        let blocking = warnings.iter().filter(|w| w.is_blocking()).count();
+        assert_eq!(blocking, 2, "{warnings:?}");
+        let summary = summarize_advisories(&warnings);
+        assert_eq!(
+            summary,
+            [
+                AdvisorySummary {
+                    kind: "dotenv_dependency",
+                    count: 3,
+                    example: "packages/api".to_owned(),
+                    message: "3 packages depend on dotenv (e.g. packages/api)".to_owned(),
+                },
+                AdvisorySummary {
+                    kind: "loader",
+                    count: 1,
+                    example: "seed.mjs".to_owned(),
+                    message: "packages/api/tools/seed.mjs loads .env; run through `locket run <policy>` or `locket exec` once archived".to_owned(),
+                },
+            ]
+        );
         Ok(())
     }
 

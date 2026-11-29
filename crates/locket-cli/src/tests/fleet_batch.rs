@@ -575,6 +575,66 @@ fn advisory_dotenv_loaders_are_shown_but_do_not_keep_the_file() -> TestResult {
 }
 
 #[test]
+fn advisories_print_one_line_per_kind_with_a_count_and_one_example() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    for package in ["p1", "p2", "p3", "p4"] {
+        let dir = alpha.cwd.join("packages").join(package);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("package.json"), r#"{"dependencies":{"dotenv":"^16.4.0"}}"#)?;
+    }
+    let scripts = alpha.cwd.join("packages/contracts/scripts");
+    fs::create_dir_all(&scripts)?;
+    for script in ["a.mjs", "b.mjs", "c.mjs", "d.mjs", "e.mjs", "f.mjs"] {
+        fs::write(scripts.join(script), "import 'dotenv/config';\n")?;
+    }
+    let archive_root = fleet.root().join("archive");
+    let root_arg = archive_root.to_str().ok_or("path")?;
+    let plan = cli(
+        &fleet.base,
+        &["archive", "--fleet", "--archive-root", root_arg, "--without-verify", "alpha", "--json"],
+    )?
+    .1;
+    let plan: serde_json::Value = serde_json::from_str(&plan)?;
+    let target = &plan["targets"][0];
+    // The full list keeps every note; the summary folds them per kind.
+    let notes = target["advisory_warnings"].as_array().ok_or("advisory notes")?;
+    assert_eq!(notes.len(), 5, "{plan}");
+    assert_eq!(
+        target["advisory_summary"],
+        serde_json::json!([
+            {
+                "kind": "loader",
+                "count": 6,
+                "example": "a.mjs",
+                "message": "6 scripts under packages/contracts/scripts load .env (e.g. a.mjs)",
+            },
+            {
+                "kind": "dotenv_dependency",
+                "count": 4,
+                "example": "packages/p1",
+                "message": "4 packages depend on dotenv (e.g. packages/p1)",
+            },
+        ]),
+        "{plan}"
+    );
+
+    let (code, out) = archive_without_verify(&fleet, &archive_root)?;
+    assert_eq!(code, 0, "{out}");
+    let advisories =
+        out.lines().filter(|line| line.starts_with("    advisory: ")).collect::<Vec<_>>();
+    assert_eq!(
+        advisories,
+        [
+            "    advisory: 6 scripts under packages/contracts/scripts load .env (e.g. a.mjs)",
+            "    advisory: 4 packages depend on dotenv (e.g. packages/p1)",
+        ],
+        "{out}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_makefile_that_includes_the_env_file_keeps_it_until_the_warning_is_ignored() -> TestResult {
     let fleet = Fleet::new()?;
     let alpha = ready_project(&fleet, "alpha")?;

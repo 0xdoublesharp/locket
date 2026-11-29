@@ -22,8 +22,8 @@ use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-pub use self::consumers::ConsumerWarning;
 use self::consumers::detect_archive_consumers;
+pub use self::consumers::{AdvisorySummary, ConsumerWarning, summarize_advisories};
 use self::env_files::{
     Diagnostic, ParsedEnvFile, open_env_file, read_env_file, write_env_keys, write_env_scan,
     write_warnings,
@@ -984,6 +984,7 @@ fn try_import_via_unlocked_agent(
         archive_scope_note: None,
         archive_consumer_warnings: Vec::new(),
         archive_advisory_warnings: Vec::new(),
+        archive_advisory_summary: Vec::new(),
         archive_blocked_reason: None,
         archive_directory: None,
         archive_error: None,
@@ -1717,8 +1718,8 @@ fn write_import_report(
         for warning in &report.archive_consumer_warnings {
             writeln!(output, "archive_warning: {warning}")?;
         }
-        for warning in &report.archive_advisory_warnings {
-            writeln!(output, "archive_advisory: {warning}")?;
+        for summary in &report.archive_advisory_summary {
+            writeln!(output, "archive_advisory: {}", summary.message)?;
         }
         if let Some(reason) = &report.archive_blocked_reason {
             writeln!(output, "archive_blocked: {reason}")?;
@@ -1803,6 +1804,10 @@ struct ImportReport {
     /// dependency-only notes. Reported, never blocking.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     archive_advisory_warnings: Vec<String>,
+    /// The advisory notes folded into one entry per kind, with a count and
+    /// one example; text output prints these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    archive_advisory_summary: Vec<AdvisorySummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_blocked_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1841,6 +1846,7 @@ impl ImportReport {
         let (blocking, advisory): (Vec<_>, Vec<_>) =
             warnings.into_iter().partition(ConsumerWarning::is_blocking);
         self.archive_consumer_warnings = blocking.into_iter().map(|w| w.message).collect();
+        self.archive_advisory_summary = summarize_advisories(&advisory);
         self.archive_advisory_warnings = advisory.into_iter().map(|w| w.message).collect();
     }
 
@@ -2015,6 +2021,7 @@ fn run_import(
         archive_scope_note: None,
         archive_consumer_warnings: Vec::new(),
         archive_advisory_warnings: Vec::new(),
+        archive_advisory_summary: Vec::new(),
         archive_blocked_reason: None,
         archive_directory: None,
         archive_error: None,

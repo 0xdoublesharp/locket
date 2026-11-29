@@ -15,8 +15,9 @@ use super::{
 use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
 use crate::commands::project::status::{FleetEnvFile, ReadyBy, fleet_env_file};
 use crate::commands::secrets::import::{
-    ConsumerWarning, archive_consumer_warnings, archive_if_matching_grant_requests,
-    archive_name_fragment, import_and_archive_if_matching,
+    AdvisorySummary, ConsumerWarning, archive_consumer_warnings,
+    archive_if_matching_grant_requests, archive_name_fragment, import_and_archive_if_matching,
+    summarize_advisories,
 };
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, confirmation_failed_error, tty_required_error};
@@ -59,6 +60,10 @@ pub struct ArchiveTarget {
     /// dependency-only notes): shown in the review, never a reason to stay.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub advisory_warnings: Vec<String>,
+    /// The advisory notes folded into one entry per kind, with a count and
+    /// one example; the review prints these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisory_summary: Vec<AdvisorySummary>,
 }
 
 /// A live env file that will stay in place.
@@ -151,7 +156,7 @@ pub fn plan_fleet_archive(
             };
             match file_check(&root, file, skip_unverified) {
                 Err(reason) => plan.skipped.push(skip(reason)),
-                Ok(advisory_warnings) => plan.targets.push(ArchiveTarget {
+                Ok(advisory) => plan.targets.push(ArchiveTarget {
                     project: row.name.clone(),
                     project_id: row.project_id.clone(),
                     root: root.display().to_string(),
@@ -162,7 +167,8 @@ pub fn plan_fleet_archive(
                         && !matches!(file.ready_by, Some(ReadyBy::VerifiedRun | ReadyBy::EnvProbe)),
                     new_keys: file.missing_keys_in_profile.unwrap_or(0),
                     destination: destination.clone(),
-                    advisory_warnings,
+                    advisory_summary: summarize_advisories(&advisory),
+                    advisory_warnings: advisory.into_iter().map(|w| w.message).collect(),
                 }),
             }
         }
@@ -178,7 +184,7 @@ fn file_check(
     root: &Path,
     file: &FleetEnvFile,
     include_unverified: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<ConsumerWarning>, String> {
     if file.empty {
         Err("empty (0 keys): nothing to import".to_owned())
     } else if !file.conflict_keys.is_empty() {
@@ -221,13 +227,13 @@ fn apply_skip_reason(store: &locket_store::Store, target: &ArchiveTarget) -> Opt
 /// Why a file stays because a Makefile, Compose file, script, or loader
 /// needs it or may bring it back (`Err`), or the advisory notes when nothing
 /// unignored blocks.
-fn consumer_check(root: &Path, rel_path: &str) -> Result<Vec<String>, String> {
+fn consumer_check(root: &Path, rel_path: &str) -> Result<Vec<ConsumerWarning>, String> {
     let (blocking, advisory): (Vec<_>, Vec<_>) =
         archive_consumer_warnings(root, &root.join(rel_path))
             .into_iter()
             .partition(ConsumerWarning::is_blocking);
     if blocking.is_empty() {
-        return Ok(advisory.into_iter().map(|warning| warning.message).collect());
+        return Ok(advisory);
     }
     Err(format!(
         "archive warnings: {}; fix them, or list each reviewed file under `[import] ignore_warnings` in locket.toml",
@@ -280,8 +286,8 @@ pub fn archive_fleet(
             "  {}/{} [{}] -> {}/ ({basis}; archived only if values match)",
             target.project, target.file, target.profile, target.destination
         )?;
-        for note in &target.advisory_warnings {
-            writeln!(output, "    advisory: {note}")?;
+        for summary in &target.advisory_summary {
+            writeln!(output, "    advisory: {}", summary.message)?;
         }
     }
     if plan.targets.is_empty() {

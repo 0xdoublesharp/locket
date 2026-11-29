@@ -1315,6 +1315,10 @@ fn plain_import_archive_reports_advisory_loaders_without_blocking()
     assert_eq!(advisory.len(), 2, "{report}");
     assert!(advisory.iter().any(|note| note.as_str().is_some_and(|n| n.starts_with(dependency))));
     assert!(advisory.iter().any(|note| note.as_str().is_some_and(|n| n.starts_with(loader))));
+    let summary = report["archive_advisory_summary"].as_array().ok_or("advisory summary")?;
+    let kinds = summary.iter().map(|entry| entry["kind"].as_str()).collect::<Vec<_>>();
+    assert_eq!(kinds, [Some("dotenv_dependency"), Some("loader")], "{report}");
+    assert!(summary.iter().all(|entry| entry["count"] == 1), "{report}");
     assert!(!source.exists());
     let rows = env_archive_metadata(&context)?;
     assert!(rows.iter().all(|row| row.get("archive_despite_consumers").is_none()), "{rows:?}");
