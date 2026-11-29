@@ -1761,6 +1761,7 @@ fn require_verification_vault_unlocked(
         &crate::commands::vault::lock::VerificationVaults {
             project_ids: vec![project_id.to_owned()],
             action: "the verification run",
+            offer_name: "the verification run",
             unlock_command: verification_unlock_command(context, project_id),
             offer: false,
         },

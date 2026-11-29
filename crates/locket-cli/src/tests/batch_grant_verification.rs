@@ -622,7 +622,7 @@ fn fleet_verify_at_a_terminal_unlocks_exactly_the_needed_projects_in_one_batch()
     let projects = locked_fleet(&enforced)?;
     let (result, out, prompts) = verify_with(&enforced, &["y"], true, &[])?;
     assert_eq!(result, Ok(0), "{out}");
-    assert!(out.contains("Unlock the 2 projects fleet verify needs now? [y/N] "), "{out}");
+    assert!(out.contains("Unlock the 2 projects verify needs now? [y/N] "), "{out}");
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert!(out.contains("unlocked: 2"), "{out}");
     assert!(out.contains("unlocked_until: "), "{out}");
@@ -700,7 +700,7 @@ fn import_verify_policy_at_a_terminal_offers_one_unlock_before_writing() -> Test
     ];
     let (result, out) = cli_result(&context, &args)?;
     assert_eq!(result, Ok(0), "{out}");
-    assert!(out.contains("Unlock the 1 project import --verify-policy needs now? [y/N] "), "{out}");
+    assert!(out.contains("Unlock the 1 project the verification run needs now? [y/N] "), "{out}");
     assert_eq!(reader.prompts().len(), 1);
     assert_eq!(audit_rows(&alpha, "UNLOCK")?.len(), 1);
     assert!(!alpha.cwd.join(".env").exists(), "verified file should be archived: {out}");

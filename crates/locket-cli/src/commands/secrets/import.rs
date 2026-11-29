@@ -548,6 +548,7 @@ fn import_cli(
                 &crate::commands::vault::lock::VerificationVaults {
                     project_ids: vec![project_id.to_owned()],
                     action: "import --verify-policy",
+                    offer_name: "the verification run",
                     unlock_command: crate::commands::exec::run::verification_unlock_command(
                         context, project_id,
                     ),

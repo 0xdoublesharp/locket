@@ -864,6 +864,8 @@ pub struct VerificationVaults<'a> {
     pub project_ids: Vec<String>,
     /// The command, for messages: `fleet verify`.
     pub action: &'a str,
+    /// The command as the unlock offer names it: `verify`.
+    pub offer_name: &'a str,
     /// What to run instead when no offer is made: `locket unlock --all`.
     pub unlock_command: String,
     /// Whether to offer one batch unlock: a human at a terminal, not `--json`.
@@ -931,7 +933,7 @@ pub fn ensure_verification_vaults_unlocked(
     let count = locked.len();
     let projects = if count == 1 { "1 project".to_owned() } else { format!("{count} projects") };
     writeln!(output, "{reason}; {needs}")?;
-    write!(output, "Unlock the {projects} {} needs now? [y/N] ", vaults.action)?;
+    write!(output, "Unlock the {projects} {} needs now? [y/N] ", vaults.offer_name)?;
     output.flush()?;
     let answer = context.confirmation_reader.read_confirmation("unlock for verification")?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {

@@ -435,6 +435,7 @@ fn require_agent_vaults(
         &crate::commands::vault::lock::VerificationVaults {
             project_ids,
             action: "fleet verify",
+            offer_name: "verify",
             unlock_command: "locket unlock --all".to_owned(),
             offer: text && super::interactive(context),
         },
