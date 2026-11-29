@@ -1,6 +1,6 @@
 # Two-step team join
 
-Date: 2026-11-29. Status: **design, not implemented**. Implementation waits for the review listed at the end.
+Date: 2026-11-29. Status: **design v2, not implemented**. v1 was reviewed by Codex and Gemini (both "sound with changes"); v2 applies every change they asked for. Implementation waits for the model update and recheck listed at the end.
 
 ## Problem
 
@@ -11,64 +11,84 @@ Adding one teammate today takes seven steps across two people: `device init` on 
 ```
 owner$ locket team invite alex            # prints a one-time code to send over chat
 alex$  locket team join <code>            # waits for the owner
-both:  "Phrase: tiger-maple-seven-harbor. Does your teammate see the same phrase? [y/N]"
+both:  Project app (team "Acme"), Alex joins as developer with profile dev.
+       Phrase: tiger-maple-seven-harbor
+       Read it to your teammate on a call. Does it match? [y/N]
 ```
 
-One command per side plus one phrase comparison over a call or a chat both people trust. Device keys, the team and the delivery folder are created on first use.
+One command per side plus one phrase comparison. Device keys and the team are created on first use; recovery material is never created or shown as a side effect.
 
 ## Trust model
 
-Unchanged from today: the owner's Ed25519 key is the trust root for a project's team; packages are signed by the owner and sealed to each device's X25519 key; the delivery backend is untrusted for confidentiality and integrity and can only delay, drop or replay (all detected by the existing epoch chain).
+Unchanged from today: the owner's Ed25519 key is the trust root for a project's team; packages are signed by the owner and sealed to each device's X25519 key; the delivery backend is untrusted for confidentiality and integrity and can only delay, drop or replay.
 
 What the pairing has to establish, in both directions:
 - Alex's device pins the **real owner key**.
-- The owner adds **Alex's real device key**, and only that one.
+- The owner adds **Alex's real device key**, and only that one, with the role and profiles the owner chose.
 
-The out-of-band channel is the people themselves: the chat that carries the code and the call or chat where they compare the phrase. We assume an attacker may read **and replace** the code in transit (compromised chat) and fully controls the delivery folder, but cannot make both humans hear the same phrase unless the protocol lets the attacker choose it.
+Assumptions:
+- The attacker may read **and replace** the code in transit (compromised chat), fully controls the delivery folder, can run its own devices, and can watch several pairings at once.
+- **The phrase comparison channel authenticates the people**: a voice or video call, or a chat in which each person already recognises the other. This is the one thing the protocol cannot supply. If either person types `y` without really comparing, an active man in the middle wins on that side (see "Limits").
 
 ## Protocol
 
-Notation: `O` owner device public keys (signing + sealing), `D` joiner device public keys, `H` SHA-256 with a domain label, `‖` length-prefixed concatenation.
+Notation: `O` = owner device identity (device id, Ed25519 signing key, X25519 sealing key); `D` = joiner device identity; `‖` = length-prefixed concatenation; `H(tag ‖ …)` = SHA-256 with a distinct domain tag. All signatures use `verify_strict` and a distinct domain per message type: `locket-join-req-v1\0`, `locket-join-rev-v1\0`, `locket-join-cnf-v1\0`, `locket-join-rej-v1\0`, `locket-join-fin-v1\0`. Every identity is checked with `DeviceIdentity::valid()`. Malformed or badly signed files are ignored and never change invite state.
 
-1. **Invite (owner, `team invite alex`).** Creates device keys and the team if missing. Picks a fresh 256-bit nonce `Na` and invite id `I`. Stores `(I, Na, label=alex, profiles, role=developer, expires=now+24h, state=open)` locally. Prints the code:
-   `lkjoin1_<base64url(v, project_id, I, fp(O), H("commit", Na), delivery_hint, expires)>`
-   - `fp(O)` lets Alex pin the owner after the phrase check.
-   - `H("commit", Na)` commits the owner to `Na` before seeing anything from Alex.
-   - `delivery_hint` is non-secret: `folder` (Alex is asked to pick their copy of the shared folder) or the S3/WebDAV bucket/prefix/endpoint (credentials are never in the code).
-   - The code contains no key that grants access. Knowing it lets someone *ask* to join; the phrase check decides.
-2. **Request (joiner, `team join <code>`).** Creates device keys if missing. Picks fresh 256-bit `Nb`. Writes `join-request-<I>.lkreq` to the delivery location: `(I, D, Nb, label)` signed by `D`. Waits (polling the backend, Ctrl-C safe and resumable with the same command).
-3. **Reveal (owner's agent, automatic).** On seeing a request for an open invite `I` that has not yet bound a device: binds `I` to exactly that `(D, Nb)` (first request wins; later requests for `I` are refused and reported), then writes `join-reveal-<I>.lkrev` containing `Na` and the owner's signature over `(I, fp(O), D, Nb, Na)`.
-4. **Phrase (both).** Joiner verifies `H("commit", Na)` matches the code, the signature verifies under `O` with `fp(O)` from the code, and the signed `D`/`Nb` are its own. Both compute
-   `phrase = words(H("locket-join-sas-v1" ‖ project_id ‖ I ‖ O ‖ D ‖ Na ‖ Nb))[0..4]` (4 words from a 2048-word list, 44 bits)
-   and show it. The owner sees it in `team invite` (if still waiting), the desktop app, or `locket team pending`.
-5. **Confirm (two-sided, revised after the model check).** Each `y` records a local approval only; nothing is added or pinned yet.
-   - Joiner `y` → writes `join-confirm-<I>.lkcnf`: `confirm(project_id, I, H(transcript))` signed by `D`, where the transcript is `(O, D, Na, Nb)`. Joiner `n` → writes a signed `reject` instead and stops.
-   - Owner `y` → records approval. The owner's agent **finalizes only when it holds both** its own approval and a valid joiner confirmation signed by the bound `D` over the same transcript hash. Finalization rechecks, atomically with the add, that the invite is still open, unexpired and bound to `D`; adds `D` (role and profiles from the invite); marks the invite `used`; then publishes.
-   - The joiner pins `O` only after its own approval **and** a package signed by `O` that names `D` as a recipient and references `I` (the finalization evidence).
-   - Expiry gates the owner's finalization, not package delivery. A joiner that approved keeps waiting after the invite expires for up to 7 days (resumable with the same `team join <code>`) and accepts a package that references `I` and whose owner-signed finalization time is before the invite's expiry. If none arrives, it reports "no valid package from the owner arrived" rather than "the owner never finalized".
-   - Owner `n`, a signed joiner `reject`, or expiry → invite `rejected`/`expired`, nothing is pinned or added, and the owner is told to send a new code. A joiner still waiting at expiry reports that the owner never finalized.
-   - Limit: the confirmation proves that the holder of the bound key approved. Without a phrase collision that is the real joiner; with a collision (2⁻⁴⁴), an attacker holding the candidate key can sign it. The two-sided rule still means a sloppy `y` on one side can't add a device the other human rejected.
+### Invite context
+
+`ctx = (v=1, project_id, team_id, I, fp(O), expires, delivery_hint, role, profiles)`, canonical encoding. `I` is 128 random bits from the OS CSPRNG. Everything a relay could alter is in `ctx`, so altering it changes the phrase.
+
+### Messages
+
+1. **Invite (owner, `team invite alex`).** Requires fresh local user verification (Touch ID or passphrase); never available over MCP. Creates the device and team if missing. Picks a 256-bit `Na`, stores `(ctx, Na, local label "alex", state=open)`; `Na` is stored encrypted under the project master key and deleted when the invite reaches a terminal state. Prints
+   `lkjoin1_<base64url(ctx, c)>` with `c = H("locket-join-commit-v1" ‖ ctx ‖ Na)`.
+   - Committing to `ctx ‖ Na` (not `Na` alone) stops an attacker copying the commitment into a rogue code with a different `fp(O)` or hint.
+   - `delivery_hint` is non-secret (`folder`, or S3/WebDAV bucket/prefix/endpoint). Credentials are never in the code.
+2. **Request (joiner, `team join <code>`).** Preflight, before touching storage or keys:
+   - the code is unexpired; the current directory's `locket.toml` has the code's `project_id` (fail closed otherwise, as `team accept` does today);
+   - no owner is already pinned for this project and the store has no conflicting team (fail closed; `team join --owner` remains for re-pinning by explicit fingerprint);
+   - the delivery location is one the user confirms locally: for `folder`, the user picks their folder; for S3/WebDAV, Locket shows the endpoint and bucket and the user must confirm them before any credential is used or sent.
+   Then: reuses the existing device or creates one (no recovery envelope changes); picks a 256-bit `Nb` and **persists `(project_id, I, Nb, D)`**; resuming the same command reuses them, never a fresh `Nb`. Writes `join-request-<I>-<fp8(D)>.lkreq` = `sign_D(req ‖ project_id ‖ I ‖ H(ctx) ‖ D ‖ Nb)`. No labels or names in plaintext.
+3. **Reveal (owner's agent, automatic).** For a valid request on an open, unexpired invite with no binding: binds `I` to exactly that `(D, Nb)` in one transaction (first valid request wins; others are reported in `team pending` and never bind). Then writes `join-reveal-<I>.lkrev` = `sign_O(rev ‖ project_id ‖ I ‖ H(ctx) ‖ O ‖ D ‖ Nb ‖ Na)` plus `seal_D(owner label, team name, project name)` so the joiner can show names without leaking them to the folder.
+4. **Phrase (both).** Joiner checks `c` against `ctx ‖ Na`, `fp(O)` against the full `O`, the signature, and that `D`, `Nb` are its own. Before showing the prompt it checks the granted `profiles` against local profiles and refuses if a populated local profile would collide (no silent overwrite or rebinding). Both compute
+   `T = H("locket-join-tx-v1" ‖ H(ctx) ‖ O ‖ D ‖ Na ‖ Nb)` and
+   `phrase = four 11-bit slices of H("locket-join-sas-v1" ‖ T)`, indexing a fixed 2048-word list (BIP-39 English), 44 bits, no modulo bias. The list is deliberately different from the 4-word PGP device safety words so the two are never confused.
+   Both prompts show the authenticated project, team, role and profiles next to the words.
+5. **Decisions.** Each answer is local, single-use and bound to `T`.
+   - **Joiner `y`** → writes `join-confirm-<I>.lkcnf` = `sign_D(cnf ‖ project_id ‖ I ‖ T)`. **Joiner `n`** → `join-reject-<I>.lkrej` = `sign_D(rej ‖ project_id ‖ I ‖ T)`, records `rejected` locally, stops.
+   - **Owner `y`** requires fresh local user verification bound to `(I, T)` (the agent RPC takes `(I, T)` and performs the verification itself; it never accepts a bare "approved" flag; not on MCP). **Owner `n`** or `team invite --revoke` → owner-signed `join-reject` so a waiting joiner stops promptly.
+6. **Finalize (owner's agent).** When it holds the owner's approval for `(I, T)` and a valid joiner confirm over the same `T` from the bound `D`, **one transaction**: recheck invite open, unexpired, bound to `(D, Nb)`, the owner still authorized to grant `role`/`profiles`; add `D` as a member with join provenance `(I, T, finalized_at)`; mark the invite `used`; enqueue the first package in the existing outbox. Publishing then proceeds from the outbox (crash-safe and idempotent).
+7. **Pin (joiner).** The joiner pins `O` only after its own `y` and a package that verifies under `O` in which `D` is an active, not removed, recipient whose join provenance matches `(I, T)`, with `finalized_at ≤ expires` and `issued_at ≥ finalized_at`. It selects the package by provenance, not just the highest epoch, and accepts a later epoch that still lists `D` with the same provenance. Pin and first apply are one local transaction.
+   - Expiry gates finalization, not delivery: a joiner that approved keeps waiting until a hard local cutoff of `expires + 7 days`, then reports "no valid package from the owner arrived". `SignedStatement::verify`'s first-join expiry rule is reconciled with this window.
+   - First use can't detect a removal the backend withholds (same as today's first join); after pinning, normal sync continues and applies newer epochs.
+8. **Cleanup.** On any terminal state (`used`, `rejected`, `expired`, `revoked`) the owner deletes `Na` and prunes the pairing files for `I`; the joiner deletes `Nb` and keeps only `(I, state)`.
 
 ### Why the phrase can't be ground
 
-A man in the middle who replaces the code and controls the folder runs two separate pairings: one with Alex (posing as owner, with its own `O'`, `Na'`) and one with the owner (posing as Alex, with `D'`, `Nb'`). To win it needs `phrase(O', D, Na', Nb) = phrase(O, D', Na, Nb')`.
-- On Alex's side, `Na'` is committed in the code before Alex picks `Nb`, so the attacker cannot adapt `Na'` to `Nb`.
-- On the owner's side, `Nb'` is sent before the owner reveals `Na`, and `Na` was committed before any request existed.
-So each side's phrase is uniformly random to the attacker at the moment it could last influence it: one try, success probability 2⁻⁴⁴ per pairing attempt. The attacker can't retry silently because a mismatch makes the humans abort, and each invite binds to the first request only.
+A man in the middle who replaces the code and controls the folder runs two pairings: with Alex (posing as owner: `O'`, `Na'`, `ctx'`) and with the owner (posing as Alex: `D'`, `Nb'`). It wins only if `phrase(T_alex) = phrase(T_owner)`.
+- Alex's side: `c'` commits to `ctx' ‖ Na'` before Alex picks `Nb`, and Alex never re-picks `Nb` for the same code.
+- Owner's side: `Nb'` is bound before the owner reveals `Na`; `c` was fixed before any request existed.
+Each side's phrase is uniformly random to the attacker at the last moment it could influence it, so each compared pairing is one try at 2⁻⁴⁴. Because the attacker may run several pairings, the bound is per compared pairing: the UI allows one active attempt per invite, a mismatch ends the invite, and a new attempt needs a new code.
 
-### Rules that keep it safe
+### Limits (stated plainly)
 
-- **One request per invite, one invite per code.** Codes expire (default 24 h, max 7 days) and are single-use. The owner can `team invite --revoke alex`.
-- **No confirmation, no trust.** Nothing is pinned, added or published before both explicit confirmations. Phrase confirmation requires a TTY or the desktop app's confirm dialog; never MCP, never `--yes`.
-- **Role ceiling.** `team invite` grants `developer` by default. `maintainer`/`owner` and dangerous profiles keep today's extra confirmations.
-- **Audit.** `TEAM_INVITE_CREATED`, `TEAM_JOIN_REQUESTED`, `TEAM_JOIN_CONFIRMED`/`REJECTED`, with invite id, device fingerprint, phrase fingerprint (hash, not words) and outcome. Never `Na`/`Nb`.
-- **Owner fingerprint is still available.** `team join --owner <fingerprint>` remains for people who prefer the full comparison; the phrase replaces it by default.
+- **A careless `y` defeats the check on that side.** If the owner approves without comparing, an attacker holding the bound key `D'` signs its own confirm and is added, even if the real joiner says no. Likewise a joiner who approves a substituted owner pins `O'`. Two-sided finalization protects against one person approving an *honest* peer's pairing early; it does not protect against an active attacker plus a careless human. Hence the prompt text and the authenticated-channel assumption.
+- **Owner signing-key compromise defeats the trust root**, including backdating `finalized_at` during a joiner's grace window. Recovery is today's owner rotation: pin the replacement owner by an independent check; rotation invalidates all pending invites.
+- A leaked open code allows a first-request denial of service (the owner sees the extra request in `team pending` and re-invites). A used code grants nothing.
+
+## Delivery without a writable shared folder
+
+Developers on S3/WebDAV have read-only credentials by design (`docs/team-updates.md`), so they can't post requests or decisions. v2 does not widen bucket permissions. Instead `team join <code> --manual` runs the whole exchange over chat: Locket prints the request and confirm blocks to paste to the owner, and accepts the reveal and the sealed first package pasted back (`team invite --manual` on the owner's side). After pinning, the joiner configures the remote with their own read credentials as today. The same `--manual` mode serves teams with no shared storage at all.
+
+## Desktop app
+
+Invite and approval dialogs show the authenticated project, team, role, profiles and the phrase; the default button is Cancel; approval goes through the same agent RPC bound to `(I, T)` with Touch ID. Joiner-supplied text is never displayed (there is none in v2); labels shown are owner-local.
 
 ## What it replaces
 
 | Today | After |
 |---|---|
-| `device init` on both sides | automatic on first `invite`/`join` |
+| `device init` on both sides | automatic on first `invite`/`join` (no recovery side effects) |
 | `team init` | automatic on first `invite` |
 | `team join --request` + send descriptor + `team add --confirm-device-fingerprint` | `team invite` + `team join <code>` + phrase |
 | `team invite`/`accept`/`revoke-invite` (descriptor-first invites) | hidden; kept for one release for existing pending invites |
@@ -76,55 +96,28 @@ So each side's phrase is uniformly random to the attacker at the moment it could
 | `team folder` / `team remote set` before publishing | asked during `team invite` the first time (folder default) |
 | `team sync pending`, `rename-local-profile`, `keep-local-value`, `resolve` | `team sync` asks; default is your local value wins, the team value is kept as a pending alternative |
 
+## Audit
+
+`TEAM_INVITE_CREATED`, `TEAM_JOIN_REQUESTED`, `TEAM_JOIN_APPROVED`/`REJECTED` (each side), `TEAM_JOIN_FINALIZED`, `TEAM_JOIN_PINNED`, with invite id, device fingerprint, `H(T)` and outcome. Never `Na`, `Nb` or the words.
+
 ## Formal work
 
-- New `formal/tla/TeamPairing.tla`: owner, joiner and a Dolev-Yao attacker controlling the code channel and the folder. Invariants: (a) if the owner adds device `D` then the joiner holding `D` confirmed the same phrase the owner confirmed, or the phrase collided (modelled as a bounded "lucky guess" action counted separately); (b) a joiner pins `O` only if the owner holding `O` confirmed; (c) an invite binds at most one device; (d) no state change before both confirmations.
-- Update `TeamSyncAndAuditWitness.tla` for the automatic first publish.
+`formal/tla/TeamPairing.tla` (merged, v1 protocol) passes its invariants and its five canaries. Before implementation it must be updated to v2 (WP5c):
+- `ctx` fields in the code and transcript, including `delivery_hint`, `expires`, role and profiles; an attacker who alters them;
+- two invites and two projects (cross-invite and cross-project replay of request/reveal/confirm), the same key rebinding with a new nonce (`SingleDeviceBinding` counts `(D, Nb)` bindings), joiner resume reusing `Nb`;
+- careless approval allowed (approve without matching phrases), so "Limits" is checked as stated rather than assumed away;
+- separate owner and joiner clocks, `finalized_at` and provenance in packages, late pin after expiry, the joiner's hard cutoff;
+- non-atomic check-then-finalize as a canary for `InviteActiveAtMutation`; a canary for `PinnedOwnerConfirmed`.
+Also update `TeamSyncAndAuditWitness.tla` for outbox-queued first publication.
 
-## Model findings (resolved in step 5)
+## History
 
-TLC found that the original step 5 could change trust after only one approval.
-Both people display the same phrase on an honest request, then the owner types
-`y` and adds the device while the joiner's answer is still pending. The revised
-step makes both answers local and requires signed evidence before adding or
-pinning. The [local-confirmation canary](../../../formal/tla/TeamPairingLocalConfirmation.cfg)
-still reproduces the original defect.
-
-## Open questions for review
-
-1. 4 words / 44 bits from a 2048-word list versus the existing 4-word PGP list (32 bits). The one-try bound makes 32 bits arguably enough; 44 costs nothing.
-2. Should the joiner also see the owner's name/label from the signed reveal, to catch "right key, wrong project"?
-3. With S3/WebDAV the joiner needs read credentials before it can post a request. Keep a manual fallback (`team join <code> --print-request`, paste the request back over chat) for that case and for teams without a shared folder.
-
-## Model follow-up
-
-TLC explored 4,280 distinct states in the [revised model](../../../formal/tla/TeamPairing.tla)
-and passed all five safety invariants. The owner reads a signed decision from
-the folder and checks the bound key, project, invite, and transcript hash. Its
-own approval, the open invite check, and the signed confirmation gate the
-atomic add and use transition. Publication follows separately. The joiner can
-pin after local approval and receipt of a signed package for its key and invite.
-
-The honest run completed, and the no-commitment, multiple-request, and
-owner-approval-only canaries failed as expected. The
-[wrong-hash canary](../../../formal/tla/TeamPairingWrongConfirmationHash.cfg)
-also failed. After a lucky phrase collision, the owner approved the bound
-transcript but finalized using a confirmation signed by that key for a
-different transcript. The collision exception applies to the identity of the
-peer. Local approval and correctly scoped signed evidence are still required.
-A collision can let an attacker holding the bound key confirm even if the real
-joiner rejects.
-
-The expiry message can be wrong. In a TLC trace with no collision, both humans
-approve and the owner adds the device and consumes the invite. The deadline
-then passes before publication, so the joiner times out even though the owner
-finalized. Resolved in step 5: expiry gates finalization, not delivery; the joiner accepts a late package whose signed finalization time precedes expiry, and otherwise reports that no valid package arrived.
-
-The model uses one project, invite, join attempt, attacker key, and shared
-deadline. It uses symbolic cryptography, assumes honest phrase comparison, and
-allows one lucky phrase collision. It leaves cross-invite replay, process
-recovery, and eventual delivery outside its scope.
+- v1 model (WP5): TLC found the owner could add and publish before the joiner answered; fixed by two-sided finalization.
+- v1.1 model (WP5b): passed with signed confirmations; found the joiner timing out on a late package; fixed by "expiry gates finalization, not delivery".
+- v1 review (Codex gpt-6.2-sol xhigh, Gemini 4 Neon high): both "sound with changes". v2 adds: full context binding and commitment over `ctx ‖ Na`; per-message signature domains and strict verification; persisted `Nb`; sealed names, no plaintext labels; joiner preflight; user-verified owner invite/approval bound to `(I, T)`; atomic finalize with outbox; provenance-based package selection and pin rules; owner-signed reject; cleanup; credential-safe delivery and `--manual` mode; corrected limits.
 
 ## Review gate
 
-Before implementation: `/ds-consult` council (Codex + Gemini) on this document and the TLA+ model, focused on the grinding argument, first-request binding, and failure states. Implementation is a separate work package after that.
+1. WP5c model update passes, with canaries.
+2. One recheck of v2 + model by one reviewer (per `/ds-consult`: one round plus at most one recheck).
+3. Then implementation as its own work package.
