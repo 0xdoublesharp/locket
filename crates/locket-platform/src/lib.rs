@@ -17,8 +17,8 @@ mod verification;
 pub(crate) use hardening::{core_dumps, memory_lock};
 pub(crate) use ipc::{agent_pipe, process};
 pub(crate) use storage::{
-    automation_client_key, device_private_key, fs_helpers, keychain_access, locked_vault_audit,
-    master_key, passphrase, recovery,
+    automation_client_key, device_private_key, fs_helpers, keychain_access, legacy_keychain_items,
+    locked_vault_audit, master_key, passphrase, recovery,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use verification::{linux_local_authentication, linux_user_verifier};
@@ -45,9 +45,16 @@ pub use device_private_key::{
 };
 pub use error::PlatformError;
 pub use fs_helpers::{publish_new_file, secure_directory, write_user_only_file};
-pub use instance::{INSTANCE_ENV, LocketInstance, locket_home_override};
+pub use instance::{
+    INSTANCE_ENV, LocketHomeSelection, LocketInstance, default_data_dir, locket_home_override,
+    locket_home_selection, same_directory, side_by_side_locket_home,
+};
 pub use keychain_access::{
     CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
+};
+pub use legacy_keychain_items::{
+    KeychainAccountLister, LegacyKeychainInventory, NativeKeychainAccountLister,
+    legacy_keychain_inventory, native_keychain_installed,
 };
 pub use locked_vault_audit::{
     DEGRADED_AUDIT_LOG_FILENAME, DEGRADED_AUDIT_LOG_MAX_ROTATIONS, DEGRADED_AUDIT_LOG_ROTATE_BYTES,
@@ -55,12 +62,13 @@ pub use locked_vault_audit::{
     permission_mode as locked_vault_audit_permission_mode,
 };
 pub use master_key::{
-    KeyringMasterKeyStore, LegacyKeyMigrationOutcome, LegacyKeyMigrationReport,
-    LegacyKeyMigrationStatus, LegacyKeyPruneReport, LegacyKeychainMigration, MasterKeyStore,
-    MemoryMasterKeyStore, MockMasterKeyStore, MockMasterKeyStoreFailure, ROOT_KEK_ITEM,
-    WRAPPED_MASTER_KEYS_FILE, WRAPPED_MASTER_KEYS_LOCK_FILE, WrappedKeysLocationStatus,
-    WrappedKeysRelocation, WrappedMasterKeyStore, legacy_migration_keychain_reads_bound,
-    relocate_wrapped_keys_file, windows_wrapped_keys_locations, with_cached_root_kek,
+    KeyringMasterKeyStore, LegacyItemDeleteReport, LegacyKeyMigrationOutcome,
+    LegacyKeyMigrationReport, LegacyKeyMigrationStatus, LegacyKeyPruneReport,
+    LegacyKeychainMigration, MasterKeyStore, MemoryMasterKeyStore, MockMasterKeyStore,
+    MockMasterKeyStoreFailure, ROOT_KEK_ITEM, WRAPPED_MASTER_KEYS_FILE,
+    WRAPPED_MASTER_KEYS_LOCK_FILE, WrappedKeysLocationStatus, WrappedKeysRelocation,
+    WrappedMasterKeyStore, legacy_migration_keychain_reads_bound, relocate_wrapped_keys_file,
+    side_by_side_missing_key_message, windows_wrapped_keys_locations, with_cached_root_kek,
     wrapped_keys_location_status,
 };
 pub use memory_lock::{

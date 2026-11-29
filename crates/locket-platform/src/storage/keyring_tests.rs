@@ -231,3 +231,83 @@ fn concurrent_processes_keep_every_wrapped_entry() -> Result<(), Box<dyn std::er
     assert_eq!(doc["entries"].as_object().map_or(0, serde_json::Map::len), PROCS * PER);
     Ok(())
 }
+
+/// The CLI (`RuntimeContext`) and the agent (`for_canonical_store`) both
+/// build their store with `beside_store` on the runtime store path. Under a
+/// side-by-side `LOCKET_HOME` that store must read no legacy item; under a
+/// `LOCKET_HOME` equal to the default data directory it keeps the fallback.
+/// Children run with `HOME` and the XDG directories in a sandbox and own a
+/// process-local mock keyring.
+#[test]
+fn beside_store_turns_the_legacy_fallback_off_only_in_a_side_by_side_home()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "LOCKET_PLATFORM_SIDE_BY_SIDE_CHILD";
+    const PROBE: &str = "LOCKET_PLATFORM_SIDE_BY_SIDE_PROBE";
+    const NAME: &str = "beside_store_turns_the_legacy_fallback_off_only_in_a_side_by_side_home";
+    let legacy_key = data_encoding::BASE64URL_NOPAD.encode(&[0x5a; KEY_LEN]);
+    if let Some(mode) = std::env::var_os(CHILD) {
+        if let Some(probe) = std::env::var_os(PROBE) {
+            let default = crate::default_data_dir().ok_or("no default data dir")?;
+            std::fs::write(probe, default.as_os_str().as_encoded_bytes())?;
+            return Ok(());
+        }
+        keyring_core::set_default_store(mock::Store::new()?);
+        let service = LocketInstance::current().keyring_service();
+        let legacy = Entry::new(service, "master:lk_proj_side")?;
+        legacy.set_secret(legacy_key.as_bytes())?;
+        let home = std::path::PathBuf::from(std::env::var_os("LOCKET_HOME").ok_or("unset")?);
+        let store = KeyringMasterKeyStore::beside_store(&home.join("store.db"));
+        if mode == "side" {
+            assert_eq!(store.side_by_side_home(), Some(home.as_path()));
+            assert!(matches!(
+                store.load_master_key("lk_proj_side"),
+                Err(PlatformError::MasterKeyNotFound)
+            ));
+            assert!(!home.join("master-keys.v1.json").exists(), "the legacy key was copied");
+            assert_eq!(legacy.get_secret()?, legacy_key.as_bytes(), "the legacy item changed");
+        } else {
+            assert_eq!(store.side_by_side_home(), None);
+            assert_eq!(*store.load_master_key("lk_proj_side")?, [0x5a; KEY_LEN]);
+        }
+        return Ok(());
+    }
+
+    let sandbox = tempfile::tempdir()?;
+    let user_home = sandbox.path().join("user");
+    std::fs::create_dir_all(&user_home)?;
+    let child =
+        |mode: &str, locket_home: Option<&std::path::Path>, probe: Option<&std::path::Path>| {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", &format!("storage::keyring_tests::{NAME}"), "--nocapture"])
+                .env(CHILD, mode)
+                .env("HOME", &user_home)
+                .env("XDG_DATA_HOME", user_home.join(".local/share"))
+                .env("XDG_CONFIG_HOME", user_home.join(".config"))
+                .env_remove("LOCKET_KEYRING_HOST_TEST")
+                .env_remove("LOCKET_HOME");
+            if let Some(home) = locket_home {
+                command.env("LOCKET_HOME", home);
+            }
+            if let Some(probe) = probe {
+                command.env(PROBE, probe);
+            }
+            let output = command.output()?;
+            let transcript = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(output.status.success(), "{mode}: {transcript}");
+            assert!(transcript.contains("1 passed"), "{mode}: {transcript}");
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+
+    let probe = sandbox.path().join("default-dir");
+    child("probe", None, Some(&probe))?;
+    let default_dir = std::path::PathBuf::from(std::fs::read_to_string(&probe)?);
+    assert!(default_dir.starts_with(&user_home), "{}", default_dir.display());
+    std::fs::create_dir_all(&default_dir)?;
+
+    let side = sandbox.path().join("side-home");
+    std::fs::create_dir_all(&side)?;
+    child("side", Some(&side), None)?;
+    child("default", Some(&default_dir), None)?;
+    Ok(())
+}
