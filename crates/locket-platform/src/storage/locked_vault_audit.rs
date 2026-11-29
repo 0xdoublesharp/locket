@@ -17,6 +17,10 @@
 //! on; the log keeps the most recent five rotations and discards older
 //! ones.
 //!
+//! Writers in every process hold `audit-degraded.log.lock` across the size
+//! check, rotation, and append, so no row is lost when two of them create
+//! or rotate the log at once.
+//!
 //! File permissions are 0600 on Unix so the log is readable only by the
 //! owning user, matching `store.db` and the recovery envelope.
 
@@ -27,7 +31,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::PlatformError;
-use crate::fs_helpers::write_user_only_file;
+use crate::storage::file_lock::{ExclusiveFileLock, sibling_lock_path};
 
 /// Default file name for the degraded-audit log.
 pub const DEGRADED_AUDIT_LOG_FILENAME: &str = "audit-degraded.log";
@@ -146,26 +150,27 @@ impl LockedVaultAuditLogger {
         {
             fs::create_dir_all(parent)?;
         }
+        let mut line = serde_json::to_string(row).map_err(PlatformError::DegradedAuditEncoding)?;
+        line.push('\n');
+        // One lock across the size check, rotation, and append, so writers in
+        // other processes never rotate a file twice or append to a renamed one.
+        let lock = ExclusiveFileLock::acquire(&sibling_lock_path(&self.log_path))?;
         if file_size_or_zero(&self.log_path) >= self.rotate_threshold_bytes {
             self.rotate()?;
         }
-        let mut line = serde_json::to_string(row).map_err(PlatformError::DegradedAuditEncoding)?;
-        line.push('\n');
-
-        if self.log_path.exists() {
-            let mut options = fs::OpenOptions::new();
-            options.append(true).create(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&self.log_path)?;
-            file.write_all(line.as_bytes())?;
-        } else {
-            write_user_only_file(&self.log_path, line.as_bytes())?;
+        // O_APPEND | O_CREAT: concurrent creators share one file, never replace it.
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(&self.log_path)?;
+        file.write_all(line.as_bytes())?;
+        drop(file);
         ensure_user_only_permissions(&self.log_path)?;
+        drop(lock);
         Ok(())
     }
 
@@ -394,6 +399,51 @@ mod tests {
         // Drift the perms on disk: the helper must surface the actual mode.
         fs::set_permissions(logger.log_path(), fs::Permissions::from_mode(0o644))?;
         assert_eq!(logger.permission_mode()?, Some(0o644));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_processes_lose_no_rows_on_create_or_rotate() -> Result<(), Box<dyn Error>> {
+        const CHILD: &str = "LOCKET_DEGRADED_AUDIT_CHILD";
+        const LOG: &str = "LOCKET_DEGRADED_AUDIT_LOG";
+        const PROCS: usize = 6;
+        const PER: usize = 40;
+        // Small enough to rotate often; enough rotations that none is discarded.
+        let policy = |path| LockedVaultAuditLogger::with_policy(path, 2048, 64);
+        if std::env::var_os(CHILD).is_some() {
+            let path = PathBuf::from(std::env::var_os(LOG).ok_or("log path")?);
+            let logger = policy(path);
+            for _ in 0..PER {
+                logger.append(&sample_row("GET", "get"))?;
+            }
+            return Ok(());
+        }
+        let directory = tempdir()?;
+        let log_path = directory.path().join("audit-degraded.log");
+        let children = (0..PROCS)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe()?)
+                    .args(["concurrent_processes_lose_no_rows_on_create_or_rotate", "--nocapture"])
+                    .env(CHILD, "1")
+                    .env(LOG, &log_path)
+                    .spawn()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for mut child in children {
+            assert!(child.wait()?.success());
+        }
+        let logger = policy(log_path.clone());
+        let mut rows = 0;
+        for index in 0..=logger.max_rotations {
+            let path = if index == 0 { log_path.clone() } else { rotated_path(&log_path, index) };
+            if let Ok(body) = fs::read_to_string(&path) {
+                for line in body.lines() {
+                    serde_json::from_str::<serde_json::Value>(line)?;
+                    rows += 1;
+                }
+            }
+        }
+        assert_eq!(rows, PROCS * PER);
         Ok(())
     }
 

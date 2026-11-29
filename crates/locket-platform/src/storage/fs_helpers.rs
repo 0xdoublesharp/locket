@@ -82,6 +82,32 @@ pub fn write_user_only_file(path: &Path, contents: &[u8]) -> Result<(), Platform
     Ok(())
 }
 
+/// Creates `path` with `contents` only if nothing exists there, publishing
+/// it whole: the bytes are written and synced to a temporary file in the
+/// same directory, which is then linked or moved into place without
+/// replacing an existing entry. The new file is mode `0644` on Unix, for
+/// project files that are shared rather than private.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::AlreadyExists`] when `path` already exists (the
+/// existing file is left untouched), or any other filesystem error.
+pub fn publish_new_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::Builder::new().prefix(".locket-new-").tempfile_in(directory)?;
+    temporary.write_all(contents)?;
+    #[cfg(unix)]
+    temporary.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
 fn refuse_symlink(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_symlink() => {
@@ -200,6 +226,22 @@ mod tests {
             Err(PlatformError::Io(_))
         ));
         assert_eq!(fs::read(&parent)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn publish_new_file_never_clobbers_an_existing_file() -> Result<(), PlatformError> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("locket.toml");
+        publish_new_file(&path, b"first")?;
+        assert_eq!(fs::read(&path)?, b"first");
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o644);
+        let error = publish_new_file(&path, b"second").err();
+        assert_eq!(error.map(|error| error.kind()), Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(&path)?, b"first");
+        // No temporary file is left behind after either attempt.
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
         Ok(())
     }
 }

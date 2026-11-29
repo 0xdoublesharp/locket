@@ -44,7 +44,7 @@ pub use device_private_key::{
     PrivateKeyBytes, WrappedLocalFileDevicePrivateKeyStorage,
 };
 pub use error::PlatformError;
-pub use fs_helpers::{secure_directory, write_user_only_file};
+pub use fs_helpers::{publish_new_file, secure_directory, write_user_only_file};
 pub use instance::{INSTANCE_ENV, LocketInstance};
 pub use keychain_access::{
     CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
@@ -86,6 +86,9 @@ pub use session::{
 };
 #[cfg(target_os = "macos")]
 pub use storage::clipboard::{clear_if_unchanged, write_concealed_secret, write_plain_text};
+pub use storage::file_lock::{
+    ExclusiveFileLock, LockedTextFile, read_optional_text, sibling_lock_path,
+};
 pub use storage::fs_helpers::open_regular_file;
 pub use storage::policy_file::{
     PolicyFileDocument, PolicyFileError, SECRET_FILE_IGNORE_PATTERNS, ensure_secret_file_ignores,
