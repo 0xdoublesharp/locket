@@ -1707,7 +1707,7 @@ async fn handle_unlock(
         return error_response(envelope, "UnlockRequired", "OS session is locked or suspended");
     }
     let now = current_unix_nanos();
-    let payload: UnlockPayload = match serde::Deserialize::deserialize(&envelope.payload) {
+    let mut payload: UnlockPayload = match serde::Deserialize::deserialize(&envelope.payload) {
         Ok(payload) => payload,
         Err(_) => return error_response(envelope, "ProtocolError", "invalid Unlock payload"),
     };
@@ -1764,16 +1764,20 @@ async fn handle_unlock(
     };
     let now = current_unix_nanos();
 
-    let (resolved, keychain) = locket_platform::with_keychain_access_report(|| {
-        resolve_master_key(
-            envelope,
-            state,
-            payload.passphrase.as_ref().map(|passphrase| passphrase.as_str()),
-            &payload.project_id,
-        )
-    });
-    let key = match resolved {
-        Ok(resolved) => resolved,
+    let keys = state.key_sources();
+    let passphrase = payload.passphrase.take();
+    let project_id = payload.project_id.clone();
+    // The session gate stays held across the load, so a session lock still
+    // orders after this unlock; the unlock cache is not held here.
+    let loaded = load_keys_off_runtime(envelope, move || {
+        let (resolved, keychain) = locket_platform::with_keychain_access_report(|| {
+            resolve_master_key(&keys, false, passphrase.as_deref().map(String::as_str), &project_id)
+        });
+        resolved.map(|key| (key, keychain))
+    })
+    .await;
+    let (key, keychain) = match loaded {
+        Ok(loaded) => loaded,
         Err(error) => return error,
     };
 
@@ -1934,10 +1938,16 @@ async fn prepare_unlock_batch(
         let required = required || payload.verify_user;
         pending_items.push((payload, opened.context, passphrase, label, required));
     }
-    let (prepared, keychain) = locket_platform::with_keychain_access_report(|| {
-        resolve_batch_keys(envelope, state, request.all, pending_items)
-    });
-    let ResolvedBatchKeys { projects, skipped, labels, verification_required } = prepared?;
+    let keys = state.key_sources();
+    let all = request.all;
+    let (prepared, keychain) = load_keys_off_runtime(envelope, move || {
+        let (prepared, keychain) = locket_platform::with_keychain_access_report(|| {
+            resolve_batch_keys(&keys, all, pending_items)
+        });
+        prepared.map(|prepared| (prepared, keychain))
+    })
+    .await?;
+    let ResolvedBatchKeys { projects, skipped, labels, verification_required } = prepared;
     let verification_required = verification_required || request.verify_user;
     let Some((store, identity)) = batch_store else {
         return Err(error_response(
@@ -1973,11 +1983,10 @@ struct ResolvedBatchKeys {
 /// reads `root:local-v1` at most once however many vaults it names. In `all`
 /// mode a vault without an OS Keychain key is skipped instead of failing.
 fn resolve_batch_keys(
-    envelope: &RequestEnvelope,
-    state: &AgentSocketState,
+    keys: &KeySources,
     all: bool,
     pending_items: Vec<PendingBatchUnlock>,
-) -> Result<ResolvedBatchKeys, ResponseEnvelope> {
+) -> Result<ResolvedBatchKeys, KeyLoadError> {
     locket_platform::with_cached_root_kek(|| {
         let mut resolved = ResolvedBatchKeys {
             projects: Vec::with_capacity(pending_items.len()),
@@ -1987,7 +1996,7 @@ fn resolve_batch_keys(
         };
         for (payload, context, passphrase, label, required) in pending_items {
             let key = if all {
-                match state.master_key_store.load_master_key(&payload.project_id) {
+                match keys.master.load_master_key(&payload.project_id) {
                     Ok(bytes) => ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain },
                     Err(PlatformError::MasterKeyNotFound) => {
                         resolved.skipped.push(serde_json::json!({
@@ -1997,8 +2006,7 @@ fn resolve_batch_keys(
                         continue;
                     }
                     Err(error) => {
-                        return Err(error_response(
-                            envelope,
+                        return Err(KeyLoadError::new(
                             classify_platform_error(&error),
                             "master key store unavailable",
                         ));
@@ -2006,8 +2014,8 @@ fn resolve_batch_keys(
                 }
             } else {
                 resolve_master_key(
-                    envelope,
-                    state,
+                    keys,
+                    true,
                     passphrase.as_ref().map(|value| value.as_str()),
                     &payload.project_id,
                 )?
@@ -2209,59 +2217,97 @@ impl ResolvedMasterKey {
     }
 }
 
+/// The key stores a blocking key load reads, detached from the shared state so
+/// the load can run on the blocking pool.
+#[derive(Clone)]
+struct KeySources {
+    master: Arc<dyn MasterKeyStore + Send + Sync>,
+    passphrase: Arc<PassphraseFallbackMasterKeyStore>,
+}
+
+impl AgentSocketState {
+    fn key_sources(&self) -> KeySources {
+        KeySources {
+            master: Arc::clone(&self.master_key_store),
+            passphrase: Arc::clone(&self.passphrase_store),
+        }
+    }
+}
+
+/// A key load failure, mapped to an error response once the load returns.
+struct KeyLoadError {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl KeyLoadError {
+    const fn new(code: &'static str, message: &'static str) -> Self {
+        Self { code, message }
+    }
+}
+
+/// Runs a master-key load on the blocking pool. A Keychain read can wait on a
+/// dialog for up to two minutes and the wrapped-keys file lock can block, so
+/// neither may run on a runtime worker. Thread-scoped Keychain counters and
+/// root-key caches must be set up inside `load`, on the thread that runs it.
+async fn load_keys_off_runtime<T: Send + 'static>(
+    envelope: &RequestEnvelope,
+    load: impl FnOnce() -> Result<T, KeyLoadError> + Send + 'static,
+) -> Result<T, ResponseEnvelope> {
+    match tokio::task::spawn_blocking(load).await {
+        Ok(Ok(loaded)) => Ok(loaded),
+        Ok(Err(error)) => Err(error_response(envelope, error.code, error.message)),
+        Err(_) => {
+            Err(error_response(envelope, "KeychainUnavailable", "master key load did not complete"))
+        }
+    }
+}
+
 /// Loads the master key for `project_id` from the OS keychain, falling
 /// back to the passphrase envelope when a passphrase is supplied and
 /// the keychain has no entry. Returns the unwrapped key bytes plus the
-/// `UnlockMethod` that should be recorded on the cached entry.
+/// `UnlockMethod` that should be recorded on the cached entry. Blocks; call it
+/// through [`load_keys_off_runtime`].
 fn resolve_master_key(
-    envelope: &RequestEnvelope,
-    state: &AgentSocketState,
+    keys: &KeySources,
+    batch: bool,
     passphrase: Option<&str>,
     project_id: &str,
-) -> Result<ResolvedMasterKey, ResponseEnvelope> {
-    match state.master_key_store.load_master_key(project_id) {
+) -> Result<ResolvedMasterKey, KeyLoadError> {
+    match keys.master.load_master_key(project_id) {
         Ok(bytes) => Ok(ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain }),
         Err(PlatformError::MasterKeyNotFound) => {
             let Some(passphrase) = passphrase else {
-                if envelope.kind == AgentMethod::UnlockBatch.as_str()
-                    && state.passphrase_store.contains_project(project_id).unwrap_or(false)
-                {
-                    return Err(error_response(
-                        envelope,
+                if batch && keys.passphrase.contains_project(project_id).unwrap_or(false) {
+                    return Err(KeyLoadError::new(
                         "UnlockRequired",
                         "unlock batch requires an interactive passphrase",
                     ));
                 }
-                return Err(error_response(
-                    envelope,
+                return Err(KeyLoadError::new(
                     "UnlockRequired",
                     "no master key in OS keychain; supply a passphrase to unlock from the fallback envelope",
                 ));
             };
-            match state.passphrase_store.load_master_key(project_id, passphrase.as_bytes()) {
+            match keys.passphrase.load_master_key(project_id, passphrase.as_bytes()) {
                 Ok(bytes) => Ok(ResolvedMasterKey { bytes, method: UnlockMethod::Passphrase }),
-                Err(PlatformError::MasterKeyNotFound) => Err(error_response(
-                    envelope,
+                Err(PlatformError::MasterKeyNotFound) => Err(KeyLoadError::new(
                     "UnlockRequired",
                     "no passphrase fallback envelope is registered for this project",
                 )),
-                Err(PlatformError::InvalidPassphrase) => Err(error_response(
-                    envelope,
+                Err(PlatformError::InvalidPassphrase) => Err(KeyLoadError::new(
                     "UnlockRequired",
                     "passphrase did not authenticate the fallback envelope",
                 )),
-                Err(error) => Err(error_response(
-                    envelope,
+                Err(error) => Err(KeyLoadError::new(
                     classify_platform_error(&error),
                     "passphrase fallback unwrap failed",
                 )),
             }
         }
-        Err(error) => Err(error_response(
-            envelope,
-            classify_platform_error(&error),
-            "master key store unavailable",
-        )),
+        Err(error) => {
+            Err(KeyLoadError::new(classify_platform_error(&error), "master key store unavailable"))
+        }
     }
 }
 
@@ -3146,6 +3192,108 @@ async fn write_response(stream: &mut UnixStream, response: &ResponseEnvelope) ->
 #[cfg(unix)]
 pub fn socket_permission_mode(path: &Path) -> Option<u32> {
     std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(test)]
+mod unlock_key_load_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A key store whose load stands in for a Keychain dialog: it blocks its
+    /// thread until released, for at most two seconds.
+    struct SlowKeys {
+        started: AtomicBool,
+        finished: AtomicBool,
+        release: std::sync::Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl MasterKeyStore for SlowKeys {
+        fn store_master_key(&self, _: &str, _: &KeyBytes) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn load_master_key(&self, _: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
+            self.started.store(true, Ordering::SeqCst);
+            let _ = self
+                .release
+                .lock()
+                .map_err(|_| PlatformError::MemoryPoisoned)?
+                .recv_timeout(Duration::from_secs(2));
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(Zeroizing::new([3; 32]))
+        }
+
+        fn delete_master_key(&self, _: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    async fn status_answers_while_a_slow_key_load_is_in_flight(
+        method: AgentMethod,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (release, waiting) = mpsc::channel();
+        let keys = Arc::new(SlowKeys {
+            started: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            release: std::sync::Mutex::new(waiting),
+        });
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("store.db");
+        let mut store = Store::open(&path)?;
+        store.initialize_schema()?;
+        store.insert_project_if_absent("project", "Project", 1)?;
+        drop(store);
+        let state = AgentSocketState::with_stores(
+            "test",
+            crate::current_process_uid(),
+            keys.clone(),
+            Arc::new(PassphraseFallbackMasterKeyStore::new(directory.path().join("fallback"))),
+        )
+        .with_canonical_store_path(path);
+        let item = serde_json::json!({"project_id": "project", "ttl_seconds": 60});
+        let payload = if method == AgentMethod::UnlockBatch {
+            serde_json::json!({"projects": [item]})
+        } else {
+            item
+        };
+        let unlocking_state = state.clone();
+        let unlocking = tokio::spawn(async move {
+            dispatch(&RequestEnvelope::new("unlock", method, payload), &unlocking_state).await
+        });
+        for _ in 0..1_000 {
+            if keys.started.load(Ordering::SeqCst) || unlocking.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(keys.started.load(Ordering::SeqCst), "the unlock never reached its key load");
+        let status = dispatch(
+            &RequestEnvelope::new("status", AgentMethod::Status, serde_json::Value::Null),
+            &state,
+        )
+        .await;
+        assert!(matches!(status, ResponseEnvelope::Success(_)), "{status:?}");
+        assert!(!keys.finished.load(Ordering::SeqCst), "Status waited for the key load");
+        release.send(())?;
+        let unlocked = tokio::time::timeout(Duration::from_secs(5), unlocking).await??;
+        assert!(keys.finished.load(Ordering::SeqCst));
+        drop(unlocked);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_unlock_key_load_does_not_stall_status() -> Result<(), Box<dyn std::error::Error>>
+    {
+        status_answers_while_a_slow_key_load_is_in_flight(AgentMethod::Unlock).await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_batch_unlock_key_load_does_not_stall_status()
+    -> Result<(), Box<dyn std::error::Error>> {
+        status_answers_while_a_slow_key_load_is_in_flight(AgentMethod::UnlockBatch).await
+    }
 }
 
 #[cfg(test)]
