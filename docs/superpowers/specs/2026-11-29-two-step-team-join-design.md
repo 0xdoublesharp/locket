@@ -41,7 +41,12 @@ Notation: `O` owner device public keys (signing + sealing), `D` joiner device pu
 4. **Phrase (both).** Joiner verifies `H("commit", Na)` matches the code, the signature verifies under `O` with `fp(O)` from the code, and the signed `D`/`Nb` are its own. Both compute
    `phrase = words(H("locket-join-sas-v1" ‖ project_id ‖ I ‖ O ‖ D ‖ Na ‖ Nb))[0..4]` (4 words from a 2048-word list, 44 bits)
    and show it. The owner sees it in `team invite` (if still waiting), the desktop app, or `locket team pending`.
-5. **Confirm.** Each human types `y` after the other reads the same phrase. Owner confirm → existing `team add` logic with `D` (role and profiles from the invite) and an automatic publish; invite state → `used`. Joiner confirm → pins `O` and accepts the next verified package exactly as `team join <pkg> --owner` does today. Either `n` → invite state `rejected` on that side, nothing is pinned or added, and the owner is told to send a new code.
+5. **Confirm (two-sided, revised after the model check).** Each `y` records a local approval only; nothing is added or pinned yet.
+   - Joiner `y` → writes `join-confirm-<I>.lkcnf`: `confirm(project_id, I, H(transcript))` signed by `D`, where the transcript is `(O, D, Na, Nb)`. Joiner `n` → writes a signed `reject` instead and stops.
+   - Owner `y` → records approval. The owner's agent **finalizes only when it holds both** its own approval and a valid joiner confirmation signed by the bound `D` over the same transcript hash. Finalization rechecks, atomically with the add, that the invite is still open, unexpired and bound to `D`; adds `D` (role and profiles from the invite); marks the invite `used`; then publishes.
+   - The joiner pins `O` only after its own approval **and** a package signed by `O` that names `D` as a recipient and references `I` (the finalization evidence).
+   - Owner `n`, a signed joiner `reject`, or expiry → invite `rejected`/`expired`, nothing is pinned or added, and the owner is told to send a new code. A joiner still waiting at expiry reports that the owner never finalized.
+   - Limit: the confirmation proves that the holder of the bound key approved. Without a phrase collision that is the real joiner; with a collision (2⁻⁴⁴), an attacker holding the candidate key can sign it. The two-sided rule still means a sloppy `y` on one side can't add a device the other human rejected.
 
 ### Why the phrase can't be ground
 
@@ -75,7 +80,7 @@ So each side's phrase is uniformly random to the attacker at the moment it could
 - New `formal/tla/TeamPairing.tla`: owner, joiner and a Dolev-Yao attacker controlling the code channel and the folder. Invariants: (a) if the owner adds device `D` then the joiner holding `D` confirmed the same phrase the owner confirmed, or the phrase collided (modelled as a bounded "lucky guess" action counted separately); (b) a joiner pins `O` only if the owner holding `O` confirmed; (c) an invite binds at most one device; (d) no state change before both confirmations.
 - Update `TeamSyncAndAuditWitness.tla` for the automatic first publish.
 
-## Model findings
+## Model findings (resolved in step 5)
 
 TLC found that step 5 conflicts with the rule requiring both explicit
 confirmations before any trust change. The joiner submits an honest request,
@@ -105,6 +110,10 @@ checks the triggers as written.
 1. 4 words / 44 bits from a 2048-word list versus the existing 4-word PGP list (32 bits). The one-try bound makes 32 bits arguably enough; 44 costs nothing.
 2. Should the joiner also see the owner's name/label from the signed reveal, to catch "right key, wrong project"?
 3. With S3/WebDAV the joiner needs read credentials before it can post a request. Keep a manual fallback (`team join <code> --print-request`, paste the request back over chat) for that case and for teams without a shared folder.
+
+## Model follow-up
+
+The passing model reads both humans' decisions directly. Before implementation, refine it so the owner learns the joiner's decision only from a `confirm`/`reject` message signed by the bound key and delivered through the attacker-controlled folder, and so the joiner learns finalization only from the owner-signed package.
 
 ## Review gate
 
