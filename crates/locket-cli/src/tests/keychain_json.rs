@@ -315,11 +315,16 @@ fn a_run_with_shared_values_reads_the_root_once() -> Result<(), Box<dyn std::err
 }
 
 /// A run refused before any value is needed (an unapproved or unknown
-/// policy) reads no Keychain item.
+/// policy) shows no Keychain dialog: it records its DENIED row only when the
+/// audit key loads silently, and otherwise records none.
 #[test]
-fn a_refused_run_reads_no_keychain_item() -> Result<(), Box<dyn std::error::Error>> {
+fn a_refused_run_shows_no_keychain_dialog() -> Result<(), Box<dyn std::error::Error>> {
+    use super::agent_fixture::RefusingKeyStore;
+
     let directory = tempdir()?;
-    let (keychain, context) = project(&directory)?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let context = test_context_with_key_store(&directory, keys.clone());
+    run(&context, &["init", "--name", "app", "--profile", "dev", "--no-device", "--no-passkey"])?;
     let (code, text) =
         run(&context, &["policy", "add", "deploy", "--", test_shell(), "-c", "exit 0"])?;
     assert_eq!(code, 0, "{text}");
@@ -327,31 +332,42 @@ fn a_refused_run_reads_no_keychain_item() -> Result<(), Box<dyn std::error::Erro
     let toml_path = directory.path().join("locket.toml");
     let toml = fs::read_to_string(&toml_path)?;
     fs::write(&toml_path, toml.replace("exit 0", "exit 1"))?;
-    let denied = || -> Result<i64, Box<dyn std::error::Error>> {
+    let denied = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let store = locket_store::Store::open(&context.store_path)?;
-        Ok(store.connection().query_row(
-            "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY' AND status = 'DENIED'",
-            [],
-            |row| row.get(0),
-        )?)
+        let mut statement = store.connection().prepare(
+            "SELECT json_extract(metadata_json, '$.failure_reason') FROM audit_log \
+             WHERE action = 'RUN_POLICY' AND status = 'DENIED' ORDER BY sequence",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    };
+    let refuse = |policy: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from(["locket", "run", policy])?;
+        let result = run_with_context(cli, &fresh(&context), &mut Vec::new());
+        Ok(result.err().ok_or("a refused run succeeded")?.to_string())
     };
     let before = denied()?;
 
+    // A key that would need a dialog: no prompt, and no row.
+    keys.start_requiring_interaction();
     for policy in ["deploy", "no-such-policy"] {
-        keychain.reset();
-        let cli = Cli::try_parse_from(["locket", "run", policy])?;
-        let result = run_with_context(cli, &fresh(&context), &mut Vec::new());
-        let error = result.err().ok_or("a refused run succeeded")?.to_string();
+        let error = refuse(policy)?;
         if policy == "deploy" {
             assert!(error.contains("locket policy refresh deploy"), "{error}");
         }
-        assert_eq!(
-            (keychain.root.loads(), keychain.legacy.loads()),
-            (0, 0),
-            "{policy}: a refused run read the Keychain"
-        );
     }
-    // A fresh process holds no audit key, so it records no DENIED row.
-    assert_eq!(denied()?, before);
+    assert_eq!(keys.prompted_loads(), 0, "a refused run showed a Keychain dialog");
+    assert_eq!(denied()?, before, "a row needing a dialog was written");
+
+    // A silently readable key: still no prompt, and each refusal is recorded.
+    keys.stop_requiring_interaction();
+    keys.reset_counts();
+    for policy in ["deploy", "no-such-policy"] {
+        refuse(policy)?;
+    }
+    assert_eq!(keys.prompted_loads(), 0, "a refused run showed a Keychain dialog");
+    let mut expected = before;
+    expected.extend(["policy_unapproved".to_owned(), "policy_not_found".to_owned()]);
+    assert_eq!(denied()?, expected);
     Ok(())
 }

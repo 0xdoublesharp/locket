@@ -1581,33 +1581,14 @@ const DEVICE_PROBE_NEEDS_APPROVAL: &str =
 /// Skip detail when only a legacy Keychain item holds the vault key.
 const DEVICE_PROBE_LEGACY_ONLY: &str = "locked-safe metadata-only invocation (the vault key is not wrapped under root:local-v1 yet; run `locket keychain migrate`)";
 
-/// Loads `project_id`'s master key only from this process's cache or a silent
-/// read of its wrapped entry. A key that would need a Keychain dialog or the
-/// passphrase fallback, or that only a legacy item holds (whose read could
-/// show a dialog and would migrate it), skips the probe instead.
+/// [`load_master_key_without_dialog`] as a probe outcome.
 fn doctor_master_key(context: &RuntimeContext, project_id: &str) -> ProbeKey {
-    if let Some((key, _)) = context.master_key_cache.get(project_id) {
-        return ProbeKey::Key(key);
-    }
-    let passphrase_vault = context.passphrase_store.contains_project(project_id).unwrap_or(false);
-    if context.key_store.side_by_side_home().is_none()
-        && let Some(migration) = context.key_store.legacy_migration()
-    {
-        match migration.wrapped_project_ids() {
-            Ok(wrapped) if wrapped.contains(project_id) => {}
-            Ok(_) if passphrase_vault => return ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL),
-            Ok(_) => return ProbeKey::Skip(DEVICE_PROBE_LEGACY_ONLY),
-            Err(error) => return ProbeKey::Fail(error.to_string()),
-        }
-    }
-    match locket_platform::without_keyring_prompts(|| context.key_store.load_master_key(project_id))
-    {
-        Ok(key) => ProbeKey::Key(key),
-        Err(locket_platform::PlatformError::KeyringInteractionRequired) => {
-            ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL)
-        }
-        Err(_) if passphrase_vault => ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL),
-        Err(error) => ProbeKey::Fail(error.to_string()),
+    use crate::runtime::key_access::{DialogFreeKey, load_master_key_without_dialog};
+    match load_master_key_without_dialog(context, project_id) {
+        DialogFreeKey::Key(key) => ProbeKey::Key(key),
+        DialogFreeKey::NeedsApproval => ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL),
+        DialogFreeKey::LegacyOnly => ProbeKey::Skip(DEVICE_PROBE_LEGACY_ONLY),
+        DialogFreeKey::Failed(error) => ProbeKey::Fail(error),
     }
 }
 

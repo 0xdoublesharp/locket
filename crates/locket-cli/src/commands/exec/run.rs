@@ -40,7 +40,7 @@ use crate::runtime::error::{
     external_source_unavailable_error, ide_env_session_unavailable_error, invalid_policy_error,
     metadata_invalid_error, typed_cli_error, user_verification_failed_error,
 };
-use crate::runtime::key_access::load_profile_key;
+use crate::runtime::key_access::{default_profile, load_profile_key};
 use crate::support::secret_helpers::{
     PolicySecretSelection, decrypt_secret_version, policy_secret_selections,
 };
@@ -742,9 +742,9 @@ fn run_policy_status(
         )?)
     };
     let approved = if mode.verification {
-        load_command_policy(context, &store, resolved, &run_args.policy)?
+        load_command_policy_or_audit_denial(context, &mut store, resolved, &run_args.policy)?
     } else {
-        resolve_run_policy(context, output, &store, resolved, run_args)?
+        resolve_run_policy(context, output, &mut store, resolved, run_args)?
     };
     let policy = &approved.effective.policy;
     let profile = effective_policy_profile(&store, resolved, &approved.effective)?;
@@ -956,7 +956,7 @@ pub fn approve_project_command(
     resolve_run_policy(
         context,
         output,
-        &open_store(context)?,
+        &mut open_store(context)?,
         resolved,
         &RunArgs { argv, ..RunArgs::default() },
     )?;
@@ -1020,21 +1020,26 @@ fn find_matching_argv_policy<'a>(
 
 fn resolve_named_policy_with_extra_args(
     context: &RuntimeContext,
-    store: &Store,
+    store: &mut Store,
     resolved: &ResolvedProject,
     run_args: &RunArgs,
 ) -> Result<ApprovedRunPolicy, CliError> {
     let mut extra = run_args.runner_args.clone();
     extra.extend(run_args.argv.iter().cloned());
-    let approved =
-        load_command_policy_with_extra_args(context, store, resolved, &run_args.policy, &extra)?;
+    let approved = load_command_policy_with_extra_args_or_audit_denial(
+        context,
+        store,
+        resolved,
+        &run_args.policy,
+        &extra,
+    )?;
     argv_reference_access(&approved.effective.policy.command, run_args.allow_insecure_argv)?;
     Ok(approved)
 }
 
 fn resolve_matched_argv_policy(
     context: &RuntimeContext,
-    store: &Store,
+    store: &mut Store,
     resolved: &ResolvedProject,
     policy: &CommandPolicy,
     argv: &[String],
@@ -1044,8 +1049,13 @@ fn resolve_matched_argv_policy(
         return Err(invalid_policy_error("command configuration changed; retry the command"));
     };
     let extra = argv.get(prefix.len()..).unwrap_or(&[]);
-    let approved =
-        load_command_policy_with_extra_args(context, store, resolved, &policy.name, extra)?;
+    let approved = load_command_policy_with_extra_args_or_audit_denial(
+        context,
+        store,
+        resolved,
+        &policy.name,
+        extra,
+    )?;
     if approved.effective.policy.command != CommandSpec::Argv(argv.to_vec()) {
         return Err(invalid_policy_error("command configuration changed; retry the command"));
     }
@@ -1056,13 +1066,13 @@ fn resolve_matched_argv_policy(
 fn resolve_run_policy(
     context: &RuntimeContext,
     output: &mut impl Write,
-    store: &Store,
+    store: &mut Store,
     resolved: &ResolvedProject,
     run_args: &RunArgs,
 ) -> Result<ApprovedRunPolicy, CliError> {
     let explicit_argv = run_args.policy.is_empty();
     if !explicit_argv && run_args.runner_args.is_empty() && run_args.argv.is_empty() {
-        return load_command_policy(context, store, resolved, &run_args.policy);
+        return load_command_policy_or_audit_denial(context, store, resolved, &run_args.policy);
     }
     let source = read_locket_toml(&resolved.root.join(crate::LOCKET_TOML))?;
     let document = PolicyDocument::from_toml_value(&source)
@@ -1163,7 +1173,7 @@ fn resolve_run_policy(
         base_policy.allowed_secrets.retain(|name| !scoped.contains(name));
     }
     crate::commands::policy::persist_command_policy(context, resolved, &base_policy, source)?;
-    load_command_policy(context, store, resolved, &effective.policy.name)
+    load_command_policy_or_audit_denial(context, store, resolved, &effective.policy.name)
 }
 
 fn requested_run_argv(run_args: &RunArgs, project_root: &Path) -> Result<Vec<String>, CliError> {
@@ -3479,35 +3489,66 @@ pub fn unique_secret_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<Stri
 /// Loads the named command policy or, on failure, writes a metadata-only
 /// DENIED `RUN_POLICY` audit row before propagating the typed error. Audit
 /// bookkeeping never masks the original error.
-fn load_command_policy(
+fn load_command_policy_or_audit_denial(
     context: &RuntimeContext,
-    store: &Store,
+    store: &mut Store,
     resolved: &ResolvedProject,
     policy_name: &str,
 ) -> Result<ApprovedRunPolicy, CliError> {
-    load_command_policy_with_extra_args(context, store, resolved, policy_name, &[])
+    load_command_policy_with_extra_args_or_audit_denial(context, store, resolved, policy_name, &[])
 }
 
-/// Loads an approved policy from metadata alone. A refusal here (unknown,
-/// unapproved or invalid policy) comes before any vault key is needed, so it
-/// reads no Keychain item and writes no DENIED row: recording it would cost a
-/// key read, and possibly a dialog, for a run that never starts.
-fn load_command_policy_with_extra_args(
+fn load_command_policy_with_extra_args_or_audit_denial(
     context: &RuntimeContext,
-    store: &Store,
+    store: &mut Store,
     resolved: &ResolvedProject,
     policy_name: &str,
     extra_args: &[String],
 ) -> Result<ApprovedRunPolicy, CliError> {
-    let source = require_approved_policy_source(store, resolved, policy_name)?;
-    let effective = effective_command_policy_with_extra_args(
-        &source.document,
-        resolved,
-        policy_name,
-        extra_args,
-        &context.cwd,
-    )?;
-    Ok(ApprovedRunPolicy { source, effective })
+    let load = || {
+        let source = require_approved_policy_source(store, resolved, policy_name)?;
+        let effective = effective_command_policy_with_extra_args(
+            &source.document,
+            resolved,
+            policy_name,
+            extra_args,
+            &context.cwd,
+        )?;
+        Ok(ApprovedRunPolicy { source, effective })
+    };
+    match load() {
+        Ok(policy) => Ok(policy),
+        Err(error) => {
+            let reason = match error {
+                CliError::Typed { kind: LocketError::PolicyNotFound, .. } => "policy_not_found",
+                CliError::Typed { kind: LocketError::AccessDenied, .. } => "policy_unapproved",
+                _ => "policy_rejected",
+            };
+            // The refusal is metadata-only: record it only when the audit
+            // key loads without a dialog (a cached key, or the wrapped entry
+            // under a silently readable root), never from a legacy item or
+            // the passphrase. A loaded key is cached for the writer below.
+            if matches!(
+                crate::runtime::key_access::load_master_key_without_dialog(
+                    context,
+                    resolved.config.project_id.as_str()
+                ),
+                crate::runtime::key_access::DialogFreeKey::Key(_)
+            ) {
+                let profile = default_profile(store, &resolved.config).ok();
+                let _ignored = write_runtime_policy_denial_audit_if_available(
+                    context,
+                    store,
+                    resolved,
+                    profile.as_ref(),
+                    None,
+                    policy_name,
+                    reason,
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Maps a `prepare_policy_execution` failure to the metadata-only
@@ -3747,7 +3788,7 @@ mod approval_tests {
         let effective = super::resolve_run_policy(
             &context,
             &mut Vec::new(),
-            &crate::open_store(&context)?,
+            &mut crate::open_store(&context)?,
             &resolved,
             &crate::RunArgs {
                 policy: String::new(),
@@ -3840,7 +3881,7 @@ mod approval_tests {
         let effective = super::resolve_run_policy(
             &context,
             &mut Vec::new(),
-            &crate::open_store(&context)?,
+            &mut crate::open_store(&context)?,
             &resolved,
             &crate::RunArgs {
                 policy: String::new(),
@@ -3876,7 +3917,7 @@ mod approval_tests {
         let effective = super::resolve_run_policy(
             &context,
             &mut Vec::new(),
-            &crate::open_store(&context)?,
+            &mut crate::open_store(&context)?,
             &resolved,
             &crate::RunArgs {
                 policy: "npm".to_owned(),
@@ -3899,7 +3940,6 @@ mod approval_tests {
 #[cfg(test)]
 mod configuration_runtime_tests {
     use super::*;
-    use crate::runtime::key_access::default_profile;
     use clap::Parser;
 
     #[test]
@@ -3948,8 +3988,8 @@ default='must-not-inject'
         )?;
         let resolved = require_project(&context)?;
         crate::tests::approve_test_policy(&context, "check")?;
-        let store = open_store(&context)?;
-        let policy = load_command_policy(&context, &store, &resolved, "check")?;
+        let mut store = open_store(&context)?;
+        let policy = load_command_policy_or_audit_denial(&context, &mut store, &resolved, "check")?;
         let profile = default_profile(&store, &resolved.config)?;
         let mut output = Vec::new();
         let prepared = prepare_policy_execution(
@@ -4016,9 +4056,10 @@ default='must-not-inject'
         let resolved = require_project(&context)?;
         crate::tests::approve_test_policy(&context, "keep_external")?;
         crate::tests::approve_test_policy(&context, "use_vault")?;
-        let store = open_store(&context)?;
+        let mut store = open_store(&context)?;
         let profile = default_profile(&store, &resolved.config)?;
-        let keep = load_command_policy(&context, &store, &resolved, "keep_external")?;
+        let keep =
+            load_command_policy_or_audit_denial(&context, &mut store, &resolved, "keep_external")?;
         let prepared = prepare_policy_execution(
             &context,
             &mut Vec::new(),
@@ -4029,7 +4070,8 @@ default='must-not-inject'
             PrepareOptions::default(),
         )?;
         assert_eq!(prepared.prepared.env["PORT"].as_str(), "4000");
-        let policy = load_command_policy(&context, &store, &resolved, "use_vault")?;
+        let policy =
+            load_command_policy_or_audit_denial(&context, &mut store, &resolved, "use_vault")?;
         let result = prepare_policy_execution(
             &context,
             &mut Vec::new(),

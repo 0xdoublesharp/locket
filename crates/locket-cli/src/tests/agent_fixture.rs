@@ -36,6 +36,11 @@ impl RefusingKeyStore {
         self.reset_counts();
     }
 
+    /// Serves every read again, silent or not.
+    pub(super) fn stop_requiring_interaction(&self) {
+        self.interaction_required.store(false, Ordering::SeqCst);
+    }
+
     /// Starts counting from zero, without changing how reads are served.
     pub(super) fn reset_counts(&self) {
         self.loads.store(0, Ordering::SeqCst);

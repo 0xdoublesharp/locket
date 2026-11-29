@@ -148,6 +148,50 @@ pub fn load_project_key_silently(
     load_project_key_with_master(store, project_id, purpose, &master_key).ok()
 }
 
+/// Outcome of [`load_master_key_without_dialog`].
+pub enum DialogFreeKey {
+    Key(zeroize::Zeroizing<locket_crypto::KeyBytes>),
+    /// The key would need a Keychain dialog or the passphrase fallback.
+    NeedsApproval,
+    /// Only a legacy `master:<project_id>` item holds the key.
+    LegacyOnly,
+    Failed(String),
+}
+
+/// Loads `project_id`'s master key only from this process's cache or a silent
+/// read of its wrapped entry (`root:local-v1` read with Keychain prompts
+/// disabled). Never reads a legacy item, whose read could show a dialog and
+/// would migrate it, and never asks for the passphrase. A key it returns is
+/// cached, so later loads in this process read nothing again.
+pub fn load_master_key_without_dialog(context: &RuntimeContext, project_id: &str) -> DialogFreeKey {
+    if let Some((key, _)) = context.master_key_cache.get(project_id) {
+        return DialogFreeKey::Key(key);
+    }
+    let passphrase_vault = context.passphrase_store.contains_project(project_id).unwrap_or(false);
+    if context.key_store.side_by_side_home().is_none()
+        && let Some(migration) = context.key_store.legacy_migration()
+    {
+        match migration.wrapped_project_ids() {
+            Ok(wrapped) if wrapped.contains(project_id) => {}
+            Ok(_) if passphrase_vault => return DialogFreeKey::NeedsApproval,
+            Ok(_) => return DialogFreeKey::LegacyOnly,
+            Err(error) => return DialogFreeKey::Failed(error.to_string()),
+        }
+    }
+    match locket_platform::without_keyring_prompts(|| context.key_store.load_master_key(project_id))
+    {
+        Ok(key) => {
+            context.master_key_cache.insert(project_id, key.clone(), MasterKeySource::OsKeyStore);
+            DialogFreeKey::Key(key)
+        }
+        Err(locket_platform::PlatformError::KeyringInteractionRequired) => {
+            DialogFreeKey::NeedsApproval
+        }
+        Err(_) if passphrase_vault => DialogFreeKey::NeedsApproval,
+        Err(error) => DialogFreeKey::Failed(error.to_string()),
+    }
+}
+
 pub fn load_fallback_master_key(
     context: &RuntimeContext,
     project_id: &str,
