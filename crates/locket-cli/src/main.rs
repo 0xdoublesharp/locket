@@ -335,6 +335,13 @@ enum Command {
     /// Install Git hooks.
     #[command(hide = true)]
     InstallHooks,
+    /// Install or check Git scanner hooks (pre-commit, pre-push).
+    #[command(hide = true)]
+    Hook {
+        /// Git hook command.
+        #[command(subcommand)]
+        command: commands::hook::HookCommand,
+    },
     /// Scan project files.
     #[command(hide = true)]
     Scan(ScanArgs),
@@ -2281,6 +2288,7 @@ fn run_with_context(
             project::emit_example::emit_example_command(context, output, replace)?;
         }
         Command::InstallHooks => project::install_hooks::install_hooks_command(context, output)?,
+        Command::Hook { command } => commands::hook::hook_command(context, output, command)?,
         Command::Profile { command } => trust::profile::profile_command(context, output, command)?,
         Command::Policy { command } => policy::command(context, output, command)?,
         Command::Project { command } => trust::project::project_command(context, output, command)?,

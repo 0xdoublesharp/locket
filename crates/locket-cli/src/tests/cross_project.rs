@@ -807,7 +807,38 @@ fn outside_workspace_shared_discovery_storage_generation_and_parity() -> Result<
 }
 
 #[test]
-fn scan_staged_blocks_without_displaying_known_value() -> Result<(), Box<dyn Error>> {
+fn git_scan_hooks_default_to_pre_commit_and_preserve_unmanaged_hooks() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempdir()?;
+    let context = test_context_with_secret_value(&directory, CANARY);
+    run_git(directory.path(), &["init"])?;
+    let hooks = directory.path().join(".git/hooks");
+    let commit = hooks.join("pre-commit");
+    let push = hooks.join("pre-push");
+    assert!(run(&context, &["hook", "status"])?.1.contains("pre-commit: missing"));
+    fs::write(&commit, "#!/bin/sh\necho custom\n")?;
+    assert!(run(&context, &["hook", "install", "--pre-commit", "--pre-push"]).is_err());
+    assert_eq!(fs::read_to_string(&commit)?, "#!/bin/sh\necho custom\n");
+    assert!(!push.exists());
+    run(&context, &["hook", "install", "--force"])?;
+    assert!(fs::read_to_string(&commit)?.contains("locket scan --staged"));
+    assert!(!push.exists());
+    run(&context, &["hook", "install", "--pre-push"])?;
+    assert!(fs::read_to_string(&push)?.contains("locket hook scan-push"));
+    let (_, status) = run(&context, &["hook", "status"])?;
+    assert!(status.contains("pre-commit: installed"));
+    assert!(status.contains("pre-push: installed"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&commit)?.permissions().mode() & 0o777, 0o700);
+    }
+    Ok(())
+}
+
+#[test]
+fn scan_hooks_block_index_and_pushed_commit_without_displaying_known_value()
+-> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
     let context = test_context_with_secret_value(&directory, "fixture-671");
     run_git(directory.path(), &["init"])?;
@@ -824,6 +855,35 @@ fn scan_staged_blocks_without_displaying_known_value() -> Result<(), Box<dyn Err
     assert!(output.contains("known-secret"));
     assert!(!output.contains("fixture-671"));
 
+    run_git(
+        directory.path(),
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Locket Test",
+            "-c",
+            "user.email=locket@example.invalid",
+            "commit",
+            "-m",
+            "test fixture",
+        ],
+    )?;
+    let oid = crate::commands::scan::scanner::git_output(directory.path(), ["rev-parse", "HEAD"])?;
+    let oid = std::str::from_utf8(&oid)?.trim_end();
+    let mut input =
+        Cursor::new(format!("refs/heads/test {oid} refs/heads/test {}\n", "0".repeat(oid.len())));
+    let mut output = Vec::new();
+    let result = crate::commands::scan::scanner::scan_push(
+        &context,
+        &mut output,
+        directory.path(),
+        &mut input,
+    );
+    assert!(matches!(result, Err(CliError::Typed { kind: LocketError::ScanFindingBlocked, .. })));
+    let output = String::from_utf8(output)?;
+    assert!(output.contains("known-secret"));
+    assert!(!output.contains("fixture-671"));
     Ok(())
 }
 

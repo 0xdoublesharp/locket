@@ -27,6 +27,7 @@ Team
 Checks
   check           Inspect vault metadata and check for drift or leaked secrets
   scan            Scan project files
+  hook            Install or check Git scanner hooks (pre-commit, pre-push)
   duplicates      Find duplicate secret values stored across local projects and @shared
   parity          Check profile parity and workspace plaintext drift
   diff            Show metadata-only differences

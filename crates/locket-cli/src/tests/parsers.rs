@@ -640,6 +640,8 @@ fn legacy_command_names_still_parse_to_their_original_variants()
         (&["debug", "bundle", "--redacted"], "Debug"),
         (&["emit-example", "--replace"], "EmitExample"),
         (&["install-hooks"], "InstallHooks"),
+        (&["hook", "status"], "Hook"),
+        (&["hook", "install", "--pre-push"], "Hook"),
         (&["policy", "allow", "dev", "TOKEN"], "Policy"),
         (&["project", "list"], "Project"),
         (&["env", "keys", ".env"], "Env"),

@@ -67,7 +67,7 @@ mod unix_tests {
     fn removed_commands_report_replacements_before_opening_the_vault()
     -> Result<(), Box<dyn std::error::Error>> {
         let home = tempfile::tempdir()?;
-        for name in ["shellenv", "hook", "allow", "deny", "client"] {
+        for name in ["shellenv", "allow", "deny", "client"] {
             let output = locket(home.path(), home.path(), &[name, "--help"])?;
             let replacement = if name == "client" {
                 "'locket ci' for standalone CI access"
@@ -84,6 +84,21 @@ mod unix_tests {
                 format!("locket: '{name}' was removed in 0.4; use {replacement}\n")
             );
         }
+        // The shell form of `hook` is gone; its Git scanner subcommands stay.
+        for args in [&["hook"][..], &["hook", "--shell", "zsh"]] {
+            let output = locket(home.path(), home.path(), args)?;
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(LocketError::InvalidReference.exit_code()))
+            );
+            assert_eq!(
+                String::from_utf8(output.stderr)?,
+                "locket: 'hook' was removed in 0.4; use 'locket run' to start commands with secrets ('locket hook install' still installs Git scanner hooks)\n"
+            );
+        }
+        let output = locket(home.path(), home.path(), &["hook", "--help"])?;
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout)?.contains("scanner hooks"));
         assert_eq!(fs::read_dir(home.path())?.count(), 0);
         Ok(())
     }

@@ -17,7 +17,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
     ),
     ("Shared", &["shared", "promote", "link", "unlink"]),
     ("Team", &["team", "device", "ci"]),
-    ("Checks", &["check", "scan", "duplicates", "parity", "diff", "discover"]),
+    ("Checks", &["check", "scan", "hook", "duplicates", "parity", "diff", "discover"]),
     ("AI", &["ai", "mcp", "context", "ai-safe", "redact"]),
     (
         "Backup and recovery",
@@ -67,7 +67,19 @@ pub fn early_command(args: &[OsString], output: &mut impl Write) -> Option<Resul
         "help" if args.len() == 1 && args.next().is_some_and(|arg| arg == "--all") => {
             return Some(write_all(output));
         }
-        "shellenv" | "hook" | "allow" | "deny" => "'locket run' to start commands with secrets",
+        // `hook install|status|scan-push` are Git scanner hooks and stay; only
+        // the removed shell form (`locket hook`, `locket hook --shell zsh`) is gone.
+        "hook"
+            if !args.next().is_some_and(|arg| {
+                matches!(
+                    arg.to_str(),
+                    Some("install" | "status" | "scan-push" | "help" | "-h" | "--help")
+                )
+            }) =>
+        {
+            "'locket run' to start commands with secrets ('locket hook install' still installs Git scanner hooks)"
+        }
+        "shellenv" | "allow" | "deny" => "'locket run' to start commands with secrets",
         "client" => "'locket ci' for standalone CI access",
         _ => return None,
     };
