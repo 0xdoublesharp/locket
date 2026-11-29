@@ -548,7 +548,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
     fs::write(
         &cli,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n'--version') echo 'locket {}';;\n'init --no-passkey'|'agent start'|'run test'|'scan --require-known') printf '%s\\n' \"$*\" >> .cli-args;;\n'shared init --json') exit 19;;\n*) exit 20;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n'--version') echo 'locket {}';;\n'init --no-passkey'|'agent start'|'run test'|'check scan --require-known') printf '%s\\n' \"$*\" >> .cli-args;;\n'shared init --json') exit 19;;\n*) exit 20;;\nesac\n",
             env!("CARGO_PKG_VERSION")
         ),
     )
@@ -613,7 +613,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
     );
     assert_eq!(
         fs::read_to_string(vault.root.join(".cli-args")).expect("CLI argv log"),
-        "init --no-passkey\nagent start\nrun test\nscan --require-known\n"
+        "init --no-passkey\nagent start\nrun test\ncheck scan --require-known\n"
     );
     assert!(ipc.request("desktop_open_project", json!({"path":home.join("missing")})).is_err());
     assert!(

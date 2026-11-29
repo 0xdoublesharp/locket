@@ -3394,7 +3394,7 @@ fn read_project_config(path: &Path) -> Result<ProjectConfig, CliError> {
     Ok(config)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn load_command_policy(
     resolved: &ResolvedProject,
     policy_name: &str,
