@@ -442,10 +442,12 @@ fn assert_side_by_side_refusal(error: &str) {
 }
 
 /// Set in the child test process that [`spawn_sandboxed`] starts.
+#[cfg(unix)]
 const SANDBOX_CHILD: &str = "LOCKET_CLI_SIDE_BY_SIDE_SANDBOX_CHILD";
 
 /// The side-by-side `LOCKET_HOME` and the default data directory of a
 /// sandboxed child, both under its temporary `HOME`.
+#[cfg(unix)]
 struct Sandbox {
     home: std::path::PathBuf,
     default_home: std::path::PathBuf,
@@ -453,6 +455,7 @@ struct Sandbox {
 
 /// `Some` in the sandboxed child. Checks that the default data directory
 /// resolves inside the sandbox before any test writes there.
+#[cfg(unix)]
 fn sandbox() -> Result<Option<Sandbox>, Box<dyn std::error::Error>> {
     if std::env::var_os(SANDBOX_CHILD).is_none() {
         return Ok(None);
@@ -469,6 +472,7 @@ fn sandbox() -> Result<Option<Sandbox>, Box<dyn std::error::Error>> {
 /// Runs this module's test `name` in a child test process whose `HOME`,
 /// XDG directories and side-by-side `LOCKET_HOME` are in a sandbox, so the
 /// default home it compares against is never real app data.
+#[cfg(unix)]
 fn spawn_sandboxed(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let sandbox = tempdir()?;
     let user = sandbox.path().join("user");
@@ -498,6 +502,7 @@ fn spawn_sandboxed(name: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// A store at `dir/store.db` with `projects` (id, name).
+#[cfg(unix)]
 fn seed_store(
     dir: &std::path::Path,
     projects: &[(&str, &str)],
@@ -610,6 +615,7 @@ fn a_side_by_side_home_counts_items_the_default_home_uses_and_refuses_to_delete_
     Ok(())
 }
 
+#[cfg(unix)]
 fn local_device(project_id: &str, id: &str, key: u8) -> crate::DeviceRecord {
     crate::DeviceRecord {
         id: id.to_owned(),
@@ -629,6 +635,7 @@ fn local_device(project_id: &str, id: &str, key: u8) -> crate::DeviceRecord {
 }
 
 /// Seeds both homes with projects and active local devices.
+#[cfg(unix)]
 fn seed_devices(
     dir: &std::path::Path,
     devices: &[(&str, Option<(&str, u8)>)],

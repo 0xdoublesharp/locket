@@ -199,6 +199,6 @@ pub fn device_difference_detail(project_id: &str, difference: &DeviceIdentityDif
         ),
     };
     format!(
-        "project {project_id}: {what}; device identity is per project and Locket copies none between homes, so team sync peers that know the default home's device do not know this one (see docs/specs/storage.md)"
+        "project {project_id}: {what}; device identity is per project, and Locket copies none between homes (see docs/specs/storage.md)"
     )
 }
