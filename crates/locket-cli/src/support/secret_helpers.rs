@@ -622,6 +622,78 @@ mod tests {
         assert_eq!(selection.selected.unwrap().source, "machine-local");
     }
 
+    /// `locket run` selects with `policy_secret_selection_with_links`; it must
+    /// pick the row `Store::resolve_effective_secret` picks for value access,
+    /// import and the agent, as each layer of a four-source name goes away.
+    #[test]
+    fn run_selection_matches_the_store_resolver_across_sources_and_a_shared_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = locket_store::Store::open(directory.path().join("store.db")).unwrap();
+        store.initialize_schema().unwrap();
+        store.insert_project_if_absent("proj", "app", 1).unwrap();
+        store.insert_profile_if_absent("prof", "proj", "dev", false, 1).unwrap();
+        store.insert_project_if_absent("shared", "@shared", 1).unwrap();
+        store.insert_profile_if_absent("shared-prof", "shared", "default", false, 1).unwrap();
+        let insert = |id: &str, project: &str, profile: &str, name: &str, source: &str| {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO secrets(id, project_id, profile_id, name, source, origin,
+                       required, current_version, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 0, 1, 'active', 1, 1)",
+                    [id, project, profile, name, source],
+                )
+                .unwrap();
+        };
+        for source in ["team-managed", "user-local", "machine-local"] {
+            insert(&format!("sec_{source}"), "proj", "prof", "TOKEN", source);
+        }
+        insert("sec_shared", "shared", "shared-prof", "GLOBAL_TOKEN", "user-local");
+        store
+            .connection()
+            .execute(
+                "INSERT INTO secret_links(id, project_id, profile_id, local_name,
+                   target_project_id, target_profile_id, target_secret_id, created_at, updated_at)
+                 VALUES ('lk_link_run', 'proj', 'prof', 'TOKEN', 'shared', 'shared-prof',
+                         'sec_shared', 1, 1)",
+                [],
+            )
+            .unwrap();
+
+        let run_winner = || {
+            let active = crate::active_secrets_by_name(&store, "proj", "prof").unwrap();
+            let links: BTreeMap<String, locket_store::ResolvedSecretLink> = store
+                .list_active_secret_links_by_profile("proj", "prof")
+                .unwrap()
+                .into_iter()
+                .map(|link| (link.link.local_name.clone(), link))
+                .collect();
+            super::policy_secret_selection_with_links("TOKEN", true, &active, &links)
+                .selected
+                .map(|secret| secret.id)
+        };
+        let store_winner = || {
+            store
+                .resolve_effective_secret("proj", "prof", "TOKEN")
+                .unwrap()
+                .map(|effective| effective.secret.id)
+        };
+        for (expected, retire) in [
+            ("sec_machine-local", "sec_machine-local"),
+            ("sec_user-local", "sec_user-local"),
+            ("sec_shared", ""),
+        ] {
+            assert_eq!(run_winner().as_deref(), Some(expected));
+            assert_eq!(store_winner(), run_winner());
+            if !retire.is_empty() {
+                store.tombstone_secret(retire, 2).unwrap();
+            }
+        }
+        store.connection().execute("DELETE FROM secret_links", []).unwrap();
+        assert_eq!(run_winner().as_deref(), Some("sec_team-managed"));
+        assert_eq!(store_winner(), run_winner());
+    }
+
     fn secret_record(source: &str) -> SecretRecord {
         SecretRecord {
             id: format!("sec_{source}"),

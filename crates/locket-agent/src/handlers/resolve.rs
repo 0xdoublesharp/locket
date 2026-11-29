@@ -692,29 +692,18 @@ fn select_secret(
         return Ok((secret, false));
     }
 
-    let secrets = store
-        .list_secrets_by_name(project_id, profile_id, parsed.key().as_str())
-        .map_err(|_| corrupt_db())?;
-    let active_local = preferred_active_secret(secrets);
-    let active_link = store
-        .resolve_active_secret_link(project_id, profile_id, parsed.key().as_str())
-        .map_err(|_| corrupt_db())?;
-    match (active_local, active_link) {
-        (Some(local), Some(link)) => {
-            if source_precedence("shared-link") > source_precedence(&local.source) {
-                Ok((link.target_secret, true))
-            } else {
-                Ok((local, false))
-            }
-        }
-        (Some(local), None) => Ok((local, false)),
-        (None, Some(link)) => Ok((link.target_secret, true)),
-        (None, None) => Err(ResolveFailure::new(
-            ERROR_SECRET_NOT_FOUND,
-            "secret not found",
-            LocketError::SecretNotFound,
-        )),
-    }
+    // One precedence rule for reveal, resolve, run and import.
+    let effective = store
+        .resolve_effective_secret(project_id, profile_id, parsed.key().as_str())
+        .map_err(|_| corrupt_db())?
+        .ok_or_else(|| {
+            ResolveFailure::new(
+                ERROR_SECRET_NOT_FOUND,
+                "secret not found",
+                LocketError::SecretNotFound,
+            )
+        })?;
+    Ok((effective.secret, effective.linked))
 }
 
 pub(super) fn preferred_active_secret(secrets: Vec<SecretRecord>) -> Option<SecretRecord> {

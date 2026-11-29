@@ -444,9 +444,12 @@ impl Store {
     /// local row with the highest source precedence, or the active `@shared`
     /// link when it outranks that row (`locket_core::source_precedence`).
     ///
-    /// The CLI's value access and `locket run`, and both import paths' skip
-    /// and archive checks, use this. The agent's reference resolution and
-    /// reveal handlers apply the same rule in their own copies.
+    /// The CLI's value access, both import paths' skip and archive checks,
+    /// and the agent's reference resolution, reveal, copy and policy
+    /// reference checks use this. `locket run` selects a policy's names in
+    /// one batch with the same rule, and a CLI test holds the two to the same
+    /// winner. Callers refuse an expired winner rather than falling back to a
+    /// lower source.
     ///
     /// # Errors
     ///
