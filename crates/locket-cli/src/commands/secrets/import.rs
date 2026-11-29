@@ -22,6 +22,7 @@ use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+pub use self::consumers::ConsumerWarning;
 use self::consumers::detect_archive_consumers;
 use self::env_files::{
     Diagnostic, ParsedEnvFile, open_env_file, read_env_file, write_env_keys, write_env_scan,
@@ -338,8 +339,9 @@ fn archive_grant_requests(
 }
 
 /// Archive consumer warnings for the dotenv file at `path` in the project at
-/// `root`, after `[import] ignore_warnings`. Reads key names only.
-pub fn archive_consumer_warnings(root: &Path, path: &Path) -> Vec<String> {
+/// `root`, after `[import] ignore_warnings`. Only blocking ones keep a file
+/// from being archived. Reads key names only.
+pub fn archive_consumer_warnings(root: &Path, path: &Path) -> Vec<ConsumerWarning> {
     let names =
         open_env_file(path).and_then(|file| env_file_names(&file, true)).unwrap_or_default();
     consumers::filter_ignored_archive_warnings(
@@ -557,10 +559,10 @@ fn import_cli(
         refresh_import_project_files(context, root.as_deref())?;
     }
     if selection.dry_run && options.archive.is_none() {
-        report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
+        report.set_consumer_warnings(consumers::filter_ignored_archive_warnings(
             root.as_deref(),
             detect_archive_consumers(&path, root.as_deref(), &report.env_names),
-        );
+        ));
     }
     report.archive_without_verify = selection.archive_without_verify;
     let archive_error =
@@ -947,6 +949,7 @@ fn try_import_via_unlocked_agent(
         delete_env: "kept",
         archive_scope_note: None,
         archive_consumer_warnings: Vec::new(),
+        archive_advisory_warnings: Vec::new(),
         archive_blocked_reason: None,
         archive_directory: None,
         archive_error: None,
@@ -1013,10 +1016,10 @@ fn finalize_archive_action(
     archive_despite_consumers: bool,
     pre_move: Option<PreMoveGate<'_>>,
 ) -> Result<(), CliError> {
-    report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
+    report.set_consumer_warnings(consumers::filter_ignored_archive_warnings(
         root,
         detect_archive_consumers(path, root, &report.env_names),
-    );
+    ));
     report.archive_directory = Some(destination.display().to_string());
     report.archive_blocked_reason = report.archive_blocker(policy, archive_despite_consumers);
     // Reported and recorded only when the flag is what let the archive go ahead.
@@ -1662,6 +1665,9 @@ fn write_import_report(
         for warning in &report.archive_consumer_warnings {
             writeln!(output, "archive_warning: {warning}")?;
         }
+        for warning in &report.archive_advisory_warnings {
+            writeln!(output, "archive_advisory: {warning}")?;
+        }
         if let Some(reason) = &report.archive_blocked_reason {
             writeln!(output, "archive_blocked: {reason}")?;
         }
@@ -1737,8 +1743,14 @@ struct ImportReport {
     delete_env: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_scope_note: Option<String>,
+    /// Blocking consumer warnings: each keeps the file unless it is listed
+    /// under `[import] ignore_warnings` or `--archive-despite-consumers` is given.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     archive_consumer_warnings: Vec<String>,
+    /// Advisory consumer notes: loaders that tolerate a missing file and
+    /// dependency-only notes. Reported, never blocking.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    archive_advisory_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_blocked_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1766,6 +1778,14 @@ struct ImportReport {
 }
 
 impl ImportReport {
+    /// Splits unignored consumer warnings into the blocking and advisory lists.
+    fn set_consumer_warnings(&mut self, warnings: Vec<ConsumerWarning>) {
+        let (blocking, advisory): (Vec<_>, Vec<_>) =
+            warnings.into_iter().partition(ConsumerWarning::is_blocking);
+        self.archive_consumer_warnings = blocking.into_iter().map(|w| w.message).collect();
+        self.archive_advisory_warnings = advisory.into_iter().map(|w| w.message).collect();
+    }
+
     fn block_archive(&mut self, error: &CliError) {
         self.archive_blocked_reason = Some(
             self.archive_blocked_reason
@@ -1936,6 +1956,7 @@ fn run_import(
         delete_env: "kept",
         archive_scope_note: None,
         archive_consumer_warnings: Vec::new(),
+        archive_advisory_warnings: Vec::new(),
         archive_blocked_reason: None,
         archive_directory: None,
         archive_error: None,

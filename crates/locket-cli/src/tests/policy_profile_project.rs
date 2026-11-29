@@ -2113,7 +2113,9 @@ fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_with
         &mut out,
     )?;
     let report: serde_json::Value = serde_json::from_slice(&out)?;
-    let warnings = report["archive_consumer_warnings"].as_array().ok_or("missing warnings")?;
+    // A dependency-only note is advisory.
+    assert!(report.get("archive_consumer_warnings").is_none(), "{report}");
+    let warnings = report["archive_advisory_warnings"].as_array().ok_or("missing warnings")?;
     assert!(
         warnings
             .iter()

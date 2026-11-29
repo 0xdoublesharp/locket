@@ -1240,6 +1240,65 @@ fn plain_import_archive_refuses_unignored_consumers_before_the_move()
     Ok(())
 }
 
+#[test]
+fn plain_import_archive_reports_advisory_loaders_without_blocking()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = tempdir()?;
+    let context = test_context(&project);
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &[])?;
+    let canary = "advisory-loader-fixture";
+    let contents = format!("TOKEN={canary}\n");
+    let source = project.path().join(".env");
+    fs::write(&source, &contents)?;
+    fs::write(project.path().join("package.json"), r#"{"dependencies":{"dotenv":"^16.4.0"}}"#)?;
+    fs::create_dir(project.path().join("scripts"))?;
+    fs::write(project.path().join("scripts/seed.mjs"), "import 'dotenv/config';\n")?;
+    let dependency = "package.json depends on dotenv;";
+    let loader = "scripts/seed.mjs loads .env;";
+
+    let (code, output) = run_env_command(
+        &context,
+        &["import", ".env", "--archive", "backups", "--dry-run"],
+        &[canary],
+    )?;
+    assert_eq!(code, 0);
+    assert!(output.contains("delete_env: would-archive\n"), "{output}");
+    assert!(output.contains(&format!("archive_advisory: {dependency}")), "{output}");
+    assert!(output.contains(&format!("archive_advisory: {loader}")), "{output}");
+    assert!(!output.contains("archive_warning: "), "{output}");
+    let (code, report) =
+        run_env_json(&context, &["import", ".env", "--archive", "backups", "--json"], &[canary])?;
+    assert_eq!(code, 0);
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert!(report.get("archive_consumer_warnings").is_none(), "{report}");
+    assert!(report.get("archive_blocked_reason").is_none(), "{report}");
+    assert!(report.get("archive_despite_consumers").is_none(), "{report}");
+    let advisory = report["archive_advisory_warnings"].as_array().ok_or("advisory notes")?;
+    assert_eq!(advisory.len(), 2, "{report}");
+    assert!(advisory.iter().any(|note| note.as_str().is_some_and(|n| n.starts_with(dependency))));
+    assert!(advisory.iter().any(|note| note.as_str().is_some_and(|n| n.starts_with(loader))));
+    assert!(!source.exists());
+    let rows = env_archive_metadata(&context)?;
+    assert!(rows.iter().all(|row| row.get("archive_despite_consumers").is_none()), "{rows:?}");
+
+    // A Compose `env_file` still needs the file and blocks the archive.
+    fs::write(&source, &contents)?;
+    fs::write(project.path().join("compose.yaml"), "services:\n  app:\n    env_file: .env\n")?;
+    let (code, report) = run_env_json(
+        &context,
+        &["import", ".env", "--archive", "backups", "--archive-if-matching", "--json"],
+        &[canary],
+    )?;
+    assert_eq!(code, 0);
+    assert_eq!(report["delete_env"], "kept", "{report}");
+    let reason = report["archive_blocked_reason"].as_str().ok_or("missing blocked reason")?;
+    assert!(reason.contains("compose.yaml references .env in Docker Compose env_file"), "{reason}");
+    assert!(!reason.contains(dependency), "{reason}");
+    assert_eq!(report["archive_advisory_warnings"].as_array().map(Vec::len), Some(2));
+    assert!(source.is_file());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn import_archive_ignores_symlinked_and_oversize_consumers_at_git_boundaries()
@@ -1418,14 +1477,19 @@ fn import_archive_warns_on_subfolder_compose_manifest_loaders_and_bash_dev_scrip
         )),
         "{warnings:?}"
     );
-    assert!(
-        warnings.iter().any(|w| w.starts_with("package.json depends on dotenv;")),
-        "{warnings:?}"
-    );
-    assert!(
-        warnings.iter().any(|w| w.starts_with("Cargo.toml depends on dotenvy;")),
-        "{warnings:?}"
-    );
+    // Dependency-only notes are advisory: listed apart, never in the blocked reason.
+    let advisory = report["archive_advisory_warnings"]
+        .as_array()
+        .ok_or("missing advisory warnings")?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    for prefix in ["package.json depends on dotenv;", "Cargo.toml depends on dotenvy;"] {
+        assert!(advisory.iter().any(|w| w.starts_with(prefix)), "{advisory:?}");
+        assert!(!warnings.iter().any(|w| w.starts_with(prefix)), "{warnings:?}");
+    }
+    let reason = report["archive_blocked_reason"].as_str().unwrap_or_default();
+    assert!(!reason.contains("depends on"), "{reason}");
     Ok(())
 }
 
