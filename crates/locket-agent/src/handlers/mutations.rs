@@ -428,6 +428,8 @@ pub enum PolicyApprovalOperation {
     Refresh,
     /// A detected command approved by `locket run`.
     Approve,
+    /// A command reviewed by the CLI setup prompt.
+    SetupSimple,
 }
 
 impl PolicyApprovalOperation {
@@ -442,6 +444,16 @@ impl PolicyApprovalOperation {
             Self::Edit => "edit",
             Self::Refresh => "refresh",
             Self::Approve => "approve",
+            Self::SetupSimple => "setup_simple",
+        }
+    }
+    /// Adds setup provenance to an otherwise standard policy update audit row.
+    pub fn add_setup_audit_fields(self, metadata: &mut Value, script_sha256: Option<&str>) {
+        if self == Self::SetupSimple
+            && let Some(script_sha256) = script_sha256
+        {
+            metadata["approval"] = json!("setup_simple");
+            metadata["script_sha256"] = json!(script_sha256);
         }
     }
 }
@@ -454,6 +466,9 @@ pub struct PolicyApproval {
     /// `source_digest` of the policy the user reviewed. The agent approves
     /// only while the file still has this revision.
     pub source_digest: String,
+    /// SHA-256 of the exact script text shown by the CLI for setup approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_sha256: Option<String>,
 }
 
 /// Metadata-only result of [`ApproveCommandPoliciesRequest`].
@@ -1091,6 +1106,12 @@ fn approve_policies_in_store(
     };
     let mut rows = Vec::with_capacity(request.policies.len());
     for approval in &request.policies {
+        match (request.operation, approval.script_sha256.as_deref()) {
+            (PolicyApprovalOperation::SetupSimple, Some(hash))
+                if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
+            (PolicyApprovalOperation::SetupSimple, _) | (_, Some(_)) => return Err(metadata()),
+            (_, None) => {}
+        }
         let policy = parsed
             .commands
             .get(&approval.name)
@@ -1105,7 +1126,7 @@ fn approve_policies_in_store(
         normalized["source_digest"] = json!(digest);
         let raw =
             serde_json::to_value(&document["commands"][&approval.name]).map_err(|_| metadata())?;
-        rows.push((approval.name.as_str(), raw, normalized));
+        rows.push((approval, raw, normalized));
     }
     let audit_key = unwrap_audit_key_with_master(&store, &request.scope.project_id, master)
         .map_err(|_| storage())?;
@@ -1114,8 +1135,13 @@ fn approve_policies_in_store(
         if context(store, &request.scope)? != verified {
             return Err(metadata());
         }
-        for (name, raw, normalized) in &rows {
-            let metadata_json = json!({"schema_version":1,"action":"POLICY_UPDATE","status":"SUCCESS","command":"policy","operation":operation,"policy":name,"policy_name":name,"change_kind":operation,"metadata_only":true});
+        for (approval, raw, normalized) in &rows {
+            let name = &approval.name;
+            let mut metadata_json = json!({"schema_version":1,"action":"POLICY_UPDATE","status":"SUCCESS","command":"policy","operation":operation,"policy":name,"policy_name":name,"change_kind":operation,"metadata_only":true});
+            request.operation.add_setup_audit_fields(
+                &mut metadata_json,
+                approval.script_sha256.as_deref(),
+            );
             let audit = AuditWrite {
                 project_id: &request.scope.project_id,
                 profile_id: None,
@@ -1146,7 +1172,7 @@ fn approve_policies_in_store(
             CommandPolicySnapshot::from_policy(&request.scope.project_id, policy, timestamp)
         })
         .collect();
-    let approved = rows.into_iter().map(|(name, _, _)| name.to_owned()).collect();
+    let approved = rows.into_iter().map(|(approval, _, _)| approval.name.clone()).collect();
     Ok((ApproveCommandPoliciesResponse { approved }, snapshots))
 }
 

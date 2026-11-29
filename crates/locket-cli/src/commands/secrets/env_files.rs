@@ -701,7 +701,7 @@ fn build_scan_report(
     })
 }
 
-fn is_env_filename(name: &str) -> bool {
+pub(super) fn is_env_filename(name: &str) -> bool {
     (name == ".env" || name.starts_with(".env."))
         && !Path::new(name).extension().is_some_and(|ext| {
             ENV_EXCLUDED_EXTENSIONS.iter().any(|excluded| ext.eq_ignore_ascii_case(excluded))

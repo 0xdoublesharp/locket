@@ -167,9 +167,14 @@ enum Command {
     /// Show metadata-only onboarding checklist.
     #[command(hide = true)]
     Bootstrap,
-    /// Show guided local-development setup steps.
+    /// Set up a local development vault or show the next step.
     #[command(display_order = 1)]
     Setup {
+        #[command(flatten)]
+        init: InitArgs,
+        /// Local or built-in template name.
+        #[arg(long, alias = "template")]
+        from_template: Option<String>,
         /// Setup guide.
         #[command(subcommand)]
         command: Option<SetupCommand>,
@@ -2146,7 +2151,15 @@ fn run_with_context(
         }
         Command::New(args) => new_command(context, output, &args)?,
         Command::Bootstrap => project::bootstrap::bootstrap_command(context, output)?,
-        Command::Setup { command } => project::setup::setup_command(context, output, command)?,
+        Command::Setup { init, from_template, command } => {
+            project::setup::setup_command(
+                context,
+                output,
+                &init,
+                from_template.as_deref(),
+                command,
+            )?;
+        }
         Command::Completion(args) => completion_command(output, args.shell)?,
         Command::Doctor(args) => {
             let result = diagnostics::doctor_command(

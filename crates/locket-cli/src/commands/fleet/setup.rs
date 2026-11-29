@@ -351,7 +351,7 @@ fn propose_policies(
         .iter()
         .map(|(row, _)| PolicyCommandTarget {
             name: row.name.clone(),
-            argv: row.argv.iter().map(|&arg| arg.to_owned()).collect(),
+            argv: row.argv.clone(),
             shell: None,
         })
         .collect();
@@ -369,7 +369,7 @@ fn propose_policies(
             PolicyProposal {
                 name: row.name.clone(),
                 kind,
-                argv: row.argv.iter().map(|&arg| arg.to_owned()).collect(),
+                argv: row.argv.clone(),
                 source_file: row.source_file,
                 keys: suggestion.map(|entry| entry.referenced_keys.clone()).unwrap_or_default(),
                 scope: suggestion.map(|entry| entry.scope.clone()).unwrap_or_default(),

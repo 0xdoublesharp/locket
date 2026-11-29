@@ -1,7 +1,7 @@
 //! Detects project commands from local manifests without invoking their runners.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use serde::Serialize;
@@ -20,16 +20,18 @@ const PACKAGE_MANAGER_MARKERS: &[(&str, &[&str])] = &[
 ];
 const PACKAGE_MANAGER_SEARCH_DEPTH: usize = 8;
 
-struct DetectedCommand {
-    name: String,
-    argv: Vec<&'static str>,
-    source_file: &'static str,
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct DetectedCommand {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub source_file: &'static str,
+    pub script: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct PolicyDetection {
     pub name: String,
-    pub argv: Vec<&'static str>,
+    pub argv: Vec<String>,
     pub command_preview: String,
     pub suggested_command: String,
     pub source_file: &'static str,
@@ -39,7 +41,7 @@ pub struct PolicyDetection {
 impl PolicyDetection {
     pub(crate) fn new(
         name: String,
-        argv: Vec<&'static str>,
+        argv: Vec<String>,
         source_file: &'static str,
         already_configured: bool,
     ) -> Self {
@@ -51,12 +53,13 @@ impl PolicyDetection {
 }
 
 pub fn finalize_policy_detections(
-    commands: Vec<(String, Vec<&'static str>, &'static str)>,
+    commands: Vec<(String, Vec<impl Into<String>>, &'static str)>,
     configured: Option<&toml::Table>,
 ) -> Vec<PolicyDetection> {
     let mut used = std::collections::BTreeSet::new();
     let mut resolved = Vec::with_capacity(commands.len());
     for (mut name, argv, source_file) in commands {
+        let argv: Vec<String> = argv.into_iter().map(Into::into).collect();
         if !used.insert(name.clone()) {
             let prefixed = match (source_file, name.as_str()) {
                 ("Cargo.toml", bare) => format!("cargo-{bare}"),
@@ -78,7 +81,10 @@ pub fn finalize_policy_detections(
             commands.get(&name).is_some_and(toml::Value::is_table)
                 || commands.values().any(|entry| {
                     entry.get("argv").and_then(toml::Value::as_array).is_some_and(|saved| {
-                        saved.iter().map(toml::Value::as_str).eq(argv.iter().copied().map(Some))
+                        saved
+                            .iter()
+                            .map(toml::Value::as_str)
+                            .eq(argv.iter().map(String::as_str).map(Some))
                     })
                 })
         });
@@ -100,22 +106,31 @@ pub fn detect_policy_commands(
         .as_ref()
         .and_then(|document| document.get("commands"))
         .and_then(toml::Value::as_table);
-    let commands = detect_commands(root, follow_manifest_links)?
+    let commands = detect_commands(root, follow_manifest_links, false)?
         .into_iter()
         .map(|command| (command.name, command.argv, command.source_file))
         .collect();
     Ok(finalize_policy_detections(commands, configured))
 }
 
-fn detect_commands(root: &Path, follow_links: bool) -> Result<Vec<DetectedCommand>, CliError> {
-    let mut commands = package_commands(root, PACKAGE_TASKS, follow_links)?;
+pub(super) fn detect_setup_commands(root: &Path) -> Result<Vec<DetectedCommand>, CliError> {
+    detect_commands(root, false, true)
+}
+
+fn detect_commands(
+    root: &Path,
+    follow_links: bool,
+    setup: bool,
+) -> Result<Vec<DetectedCommand>, CliError> {
+    let mut commands = package_commands(root, PACKAGE_TASKS, follow_links, setup)?;
     if let Some(manifest) = read_manifest(&root.join("Cargo.toml"), follow_links)? {
         let cargo: toml::Value = toml::from_str(&manifest)
             .map_err(|_| metadata_invalid_error("could not parse Cargo.toml"))?;
         commands.push(DetectedCommand {
             name: "test".to_owned(),
-            argv: vec!["cargo", "test"],
+            argv: ["cargo", "test"].map(str::to_owned).to_vec(),
             source_file: "Cargo.toml",
+            script: None,
         });
         if cargo
             .get("bin")
@@ -127,12 +142,13 @@ fn detect_commands(root: &Path, follow_links: bool) -> Result<Vec<DetectedComman
         {
             commands.push(DetectedCommand {
                 name: "run".to_owned(),
-                argv: vec!["cargo", "run"],
+                argv: ["cargo", "run"].map(str::to_owned).to_vec(),
                 source_file: "Cargo.toml",
+                script: None,
             });
         }
     }
-    commands.extend(make_commands(root, MAKE_TARGETS, follow_links)?);
+    commands.extend(make_commands(root, MAKE_TARGETS, follow_links, setup)?);
     if manifest_is_file(&root.join("pyproject.toml"), follow_links) {
         let argv = if manifest_is_file(&root.join("uv.lock"), follow_links) {
             vec!["uv", "run", "pytest"]
@@ -141,33 +157,37 @@ fn detect_commands(root: &Path, follow_links: bool) -> Result<Vec<DetectedComman
         };
         commands.push(DetectedCommand {
             name: "test".to_owned(),
-            argv,
+            argv: argv.into_iter().map(str::to_owned).collect(),
             source_file: "pyproject.toml",
+            script: None,
         });
     }
     if manifest_is_file(&root.join("foundry.toml"), follow_links) {
         commands.extend(["build", "test"].map(|name| DetectedCommand {
             name: name.to_owned(),
-            argv: vec!["forge", name],
+            argv: ["forge", name].map(str::to_owned).to_vec(),
             source_file: "foundry.toml",
+            script: None,
         }));
     }
     Ok(commands)
 }
 
 pub fn detect_development_argv(root: &Path) -> Result<Option<Vec<String>>, CliError> {
-    let mut command =
-        package_commands(root, &["dev", "start", "develop", "serve"], true)?.into_iter().next();
+    let mut command = package_commands(root, &["dev", "start", "develop", "serve"], true, false)?
+        .into_iter()
+        .next();
     if command.is_none() {
-        command = make_commands(root, &["dev"], true)?.into_iter().next();
+        command = make_commands(root, &["dev"], true, false)?.into_iter().next();
     }
-    Ok(command.map(|command| command.argv.into_iter().map(str::to_owned).collect()))
+    Ok(command.map(|command| command.argv))
 }
 
 fn package_commands(
     root: &Path,
     names: &[&'static str],
     follow_links: bool,
+    setup: bool,
 ) -> Result<Vec<DetectedCommand>, CliError> {
     let Some(manifest) = read_manifest(&root.join("package.json"), follow_links)? else {
         return Ok(Vec::new());
@@ -178,21 +198,42 @@ fn package_commands(
         return Ok(Vec::new());
     };
     let runner = package_manager(root, &document, follow_links);
+    let migration_tasks = scripts.keys().map(String::as_str).filter(|name| {
+        setup
+            && !names.contains(name)
+            && (matches!(*name, "develop" | "serve") || is_migration_task(name))
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b":-._".contains(&byte))
+    });
     Ok(names
         .iter()
         .copied()
-        .filter(|name| {
-            scripts
-                .get(*name)
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|script| !script.trim().is_empty())
-        })
-        .map(|name| DetectedCommand {
-            name: name.to_owned(),
-            argv: vec![runner, "run", name],
-            source_file: "package.json",
+        .chain(migration_tasks)
+        .filter_map(|name| {
+            let body = scripts.get(name)?.as_str().filter(|script| !script.trim().is_empty())?;
+            let script = setup.then(|| {
+                [format!("pre{name}"), name.to_owned(), format!("post{name}")]
+                    .iter()
+                    .filter_map(|task| {
+                        let text = if task == name { body } else { scripts.get(task)?.as_str()? };
+                        Some(format!("{task}: {text}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            Some(DetectedCommand {
+                name: name.to_owned(),
+                argv: [runner, "run", name].map(str::to_owned).to_vec(),
+                source_file: "package.json",
+                script,
+            })
         })
         .collect())
+}
+
+pub(super) fn is_migration_task(name: &str) -> bool {
+    name.split([':', '-', '_', '.']).any(|part| {
+        ["migrate", "migration", "migrations"].iter().any(|word| part.eq_ignore_ascii_case(word))
+    })
 }
 
 fn package_manager(root: &Path, document: &serde_json::Value, follow_links: bool) -> &'static str {
@@ -228,6 +269,7 @@ fn make_commands(
     root: &Path,
     names: &[&'static str],
     follow_links: bool,
+    setup: bool,
 ) -> Result<Vec<DetectedCommand>, CliError> {
     let Some(makefile) = read_manifest(&root.join("Makefile"), follow_links)? else {
         return Ok(Vec::new());
@@ -240,16 +282,75 @@ fn make_commands(
             (!remainder.trim_start_matches(':').starts_with('=')).then_some(name)
         })
         .collect();
+    let show_recipe = setup && !has_alternate_makefile(root)?;
     Ok(names
         .iter()
         .copied()
         .filter(|name| targets.contains(name))
         .map(|name| DetectedCommand {
             name: name.to_owned(),
-            argv: vec!["make", name],
+            argv: ["make", name].map(str::to_owned).to_vec(),
             source_file: "Makefile",
+            script: show_recipe.then(|| standalone_make_recipe(&makefile, name)).flatten(),
         })
         .collect())
+}
+
+fn has_alternate_makefile(root: &Path) -> io::Result<bool> {
+    // On a case-insensitive volume, probing "makefile" directly also finds
+    // "Makefile". Compare directory entries to distinguish actual alternatives.
+    for entry in fs::read_dir(root)? {
+        let name = entry?.file_name();
+        if name.to_str().is_some_and(|name| {
+            name.eq_ignore_ascii_case("GNUmakefile")
+                || (name != "Makefile" && name.eq_ignore_ascii_case("makefile"))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Make can run included files, prerequisites, and directives before the recipe.
+// Only offer the shortcut when the complete recipe can be identified statically.
+fn standalone_make_recipe(makefile: &str, target: &str) -> Option<String> {
+    let mut collecting = false;
+    let mut seen = false;
+    let mut recipe = Vec::new();
+    for line in makefile.lines() {
+        if line.ends_with('\\') {
+            return None;
+        }
+        if let Some(command) = line.strip_prefix('\t') {
+            if collecting {
+                recipe.push(command);
+            }
+        } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            let (name, dependencies) = line.split_once(':')?;
+            if name != ".PHONY"
+                && (name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)))
+            {
+                return None;
+            }
+            if !dependencies
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" _-\t".contains(&byte))
+            {
+                return None;
+            }
+            collecting = name == target;
+            if collecting {
+                if seen || !dependencies.trim().is_empty() {
+                    return None;
+                }
+                seen = true;
+            }
+        }
+    }
+    (!recipe.is_empty()).then(|| recipe.join("\n"))
 }
 
 fn manifest_metadata(path: &Path, follow_links: bool) -> io::Result<fs::Metadata> {
@@ -262,7 +363,12 @@ fn manifest_is_file(path: &Path, follow_links: bool) -> bool {
 
 fn read_manifest(path: &Path, follow_links: bool) -> Result<Option<String>, CliError> {
     match manifest_metadata(path, follow_links) {
-        Ok(metadata) if metadata.is_file() => Ok(Some(fs::read_to_string(path)?)),
+        Ok(metadata) if metadata.is_file() && follow_links => Ok(Some(fs::read_to_string(path)?)),
+        Ok(metadata) if metadata.is_file() => {
+            let mut text = String::new();
+            locket_platform::open_regular_file(path)?.read_to_string(&mut text)?;
+            Ok(Some(text))
+        }
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
