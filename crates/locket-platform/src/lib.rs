@@ -46,8 +46,8 @@ pub use device_private_key::{
 pub use error::PlatformError;
 pub use fs_helpers::{publish_new_file, secure_directory, write_user_only_file};
 pub use instance::{
-    INSTANCE_ENV, LocketHomeSelection, LocketInstance, default_data_dir, locket_home_override,
-    locket_home_selection, same_directory, side_by_side_locket_home,
+    INSTANCE_ENV, LocketHomeSelection, LocketInstance, default_data_dir, instance_lock_dir,
+    locket_home_override, locket_home_selection, same_directory, side_by_side_locket_home,
 };
 pub use keychain_access::{
     CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
@@ -65,7 +65,7 @@ pub use master_key::{
     KeyringMasterKeyStore, LegacyItemDeleteReport, LegacyKeyMigrationOutcome,
     LegacyKeyMigrationReport, LegacyKeyMigrationStatus, LegacyKeyPruneReport,
     LegacyKeychainMigration, MasterKeyStore, MemoryMasterKeyStore, MockMasterKeyStore,
-    MockMasterKeyStoreFailure, ROOT_KEK_ITEM, WRAPPED_MASTER_KEYS_FILE,
+    MockMasterKeyStoreFailure, ROOT_KEK_ITEM, ROOT_KEK_LOCK_FILE, WRAPPED_MASTER_KEYS_FILE,
     WRAPPED_MASTER_KEYS_LOCK_FILE, WrappedKeysLocationStatus, WrappedKeysRelocation,
     WrappedMasterKeyStore, legacy_migration_keychain_reads_bound, relocate_wrapped_keys_file,
     side_by_side_missing_key_message, windows_wrapped_keys_locations, with_cached_root_kek,

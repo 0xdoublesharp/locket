@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::LocketInstance;
 use crate::error::PlatformError;
-use crate::storage::fs_helpers::{open_lock_file, write_user_only_file};
+use crate::storage::fs_helpers::{open_lock_file, secure_directory, write_user_only_file};
 use crate::storage::keychain_access::{
     CountingKeychainStore, KeychainItem, record_keychain_access,
 };
@@ -40,34 +40,68 @@ pub const WRAPPED_MASTER_KEYS_FILE: &str = "master-keys.v1.json";
 pub const WRAPPED_MASTER_KEYS_LOCK_FILE: &str = "master-keys.v1.lock";
 /// Name of the single OS Keychain item that wraps every local project master key.
 pub const ROOT_KEK_ITEM: &str = ROOT_KEK_ACCOUNT;
+/// File name of the instance-wide lock every Locket home of this instance
+/// takes around creating [`ROOT_KEK_ITEM`], in [`crate::instance_lock_dir`].
+pub const ROOT_KEK_LOCK_FILE: &str = "root-local-v1.lock";
 
 /// Serializes threads of this process before they take the file lock. `flock`
 /// already excludes separate handles in one process, but some filesystems
 /// (NFS) emulate it with per-process `fcntl` locks that do not.
 static WRAPPED_KEYS_THREAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Serializes threads of this process before they take the instance-wide
+/// root creation lock. Separate from [`WRAPPED_KEYS_THREAD_LOCK`], which the
+/// thread already holds when it takes this one.
+static ROOT_CREATION_THREAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Exclusive hold on a lock file plus an in-process mutex. Field order is
+/// drop order: close (and unlock) the file, then release the mutex.
+struct HeldFileLock {
+    _file: fs::File,
+    _thread: MutexGuard<'static, ()>,
+}
+
+impl HeldFileLock {
+    /// Blocks until this process holds `thread` and the lock file at
+    /// `lock_path`.
+    fn acquire(
+        thread: &'static OnceLock<Mutex<()>>,
+        lock_path: &Path,
+    ) -> Result<Self, PlatformError> {
+        // The mutex guards no data, so a panic elsewhere leaves nothing to repair.
+        let thread =
+            thread.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(PoisonError::into_inner);
+        let file = open_lock_file(lock_path)?;
+        retry_interrupted(|| file.lock())?;
+        Ok(Self { _file: file, _thread: thread })
+    }
+}
+
 /// Exclusive hold on a wrapped-key file's sibling lock file, plus the
 /// in-process mutex. Not re-entrant: helpers that need the lock take
 /// `&WrappedKeysLock` as proof instead of acquiring it again.
 struct WrappedKeysLock {
-    // Field order is drop order: close (and unlock) the file, then release
-    // the in-process mutex.
-    _file: fs::File,
-    _thread: MutexGuard<'static, ()>,
+    _held: HeldFileLock,
 }
 
 impl WrappedKeysLock {
     /// Blocks until this process holds the lock file at `lock_path`.
     fn acquire(lock_path: &Path) -> Result<Self, PlatformError> {
-        // The mutex guards no data, so a panic elsewhere leaves nothing to repair.
-        let thread = WRAPPED_KEYS_THREAD_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let file = open_lock_file(lock_path)?;
-        retry_interrupted(|| file.lock())?;
-        Ok(Self { _file: file, _thread: thread })
+        HeldFileLock::acquire(&WRAPPED_KEYS_THREAD_LOCK, lock_path).map(|held| Self { _held: held })
     }
+}
+
+/// Takes the instance-wide root creation lock at `lock_path`, creating its
+/// directory (owner-only) when it does not exist yet. Always taken after a
+/// home's [`WrappedKeysLock`], never before, so two homes cannot deadlock.
+fn acquire_root_creation_lock(lock_path: &Path) -> Result<HeldFileLock, PlatformError> {
+    if let Some(directory) = lock_path.parent()
+        && !directory.as_os_str().is_empty()
+        && !directory.exists()
+    {
+        secure_directory(directory)?;
+    }
+    HeldFileLock::acquire(&ROOT_CREATION_THREAD_LOCK, lock_path)
 }
 
 /// Runs `operation` until it returns anything other than
@@ -271,6 +305,9 @@ pub struct WrappedMasterKeyStore<R, L> {
     side_by_side_home: Option<PathBuf>,
     /// Lists Keychain account names for [`LegacyKeychainMigration::legacy_keychain_inventory`].
     account_lister: Option<Arc<dyn KeychainAccountLister>>,
+    /// Instance-wide lock file taken around creating the root item, which
+    /// every home of this instance shares (see [`Self::with_root_creation_lock`]).
+    root_creation_lock: Option<PathBuf>,
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
@@ -286,7 +323,20 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             relocated: AtomicBool::new(false),
             side_by_side_home: None,
             account_lister: None,
+            root_creation_lock: None,
         }
+    }
+
+    /// Creates the root item only while holding the lock file at `lock_path`
+    /// as well as this home's own lock. Every Locket home of one instance
+    /// (the default home and any side-by-side `LOCKET_HOME`) shares the one
+    /// root item but has its own wrapped-key lock, so without a lock they
+    /// all take, two homes that both find the root missing could each mint
+    /// one, and the second upsert would orphan the entries the first wrapped.
+    #[must_use]
+    pub fn with_root_creation_lock(mut self, lock_path: PathBuf) -> Self {
+        self.root_creation_lock = Some(lock_path);
+        self
     }
 
     /// Turns the legacy `master:<project_id>` fallback off for a store in
@@ -437,12 +487,28 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         if !doc.entries.is_empty() {
             return Err(PlatformError::RootWrappingKeyMissing);
         }
+        // Another home of this instance shares the root item but not this
+        // home's lock. Under the instance-wide lock, re-read the root: a home
+        // that minted first is seen here, and its root is used, not replaced.
+        // The extra read happens only on this path, where the root was just
+        // found missing, so it normally finds nothing and raises no dialog.
+        let _instance_lock = match &self.root_creation_lock {
+            Some(lock_path) => {
+                let held = acquire_root_creation_lock(lock_path)?;
+                if let Some(kek) = self.reload_root_kek()? {
+                    return Ok(kek);
+                }
+                Some(held)
+            }
+            None => None,
+        };
         let fresh = generate_key().map_err(|_| PlatformError::InvalidMasterKey)?;
         // This write is an upsert, not add-only: keyring-core 1.1's
         // `set_secret` is the only write, and the macOS store implements it
         // with `set_generic_password`, which overwrites an existing item.
-        // The lock above serializes current writers; the CLI refuses to
-        // migrate while an older agent, which ignores the lock, is running.
+        // The locks above serialize current writers in every home; the CLI
+        // refuses to migrate while an older agent, which ignores them, is
+        // running.
         self.root_store.store_master_key(ROOT_KEK_ACCOUNT, &fresh)?;
         SCOPED_ROOT_KEK.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -1303,6 +1369,9 @@ impl KeyringMasterKeyStore {
         .with_account_lister(Arc::new(NativeKeychainAccountLister));
         if let Some(old) = relocation_source_for(&file_path, windows_wrapped_keys_locations()) {
             wrapped = wrapped.with_relocation_from(old);
+        }
+        if let Some(directory) = crate::instance::instance_lock_dir() {
+            wrapped = wrapped.with_root_creation_lock(directory.join(ROOT_KEK_LOCK_FILE));
         }
         if let Some(home) = std::env::current_dir()
             .ok()

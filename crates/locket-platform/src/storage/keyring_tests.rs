@@ -18,10 +18,14 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
     // this mock or can install a host backend while these adapters are running.
     const CHILD: &str = "LOCKET_PLATFORM_MOCK_KEYRING_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe()?)
+        // Creating the root takes the instance-wide lock under `HOME`, so the
+        // child's `HOME` is a sandbox, never the real one.
+        let user_home = tempfile::tempdir()?;
+        let output = sandboxed_home(&mut Command::new(std::env::current_exe()?), user_home.path())
             .args(["production_keyring_adapters_use_the_process_local_mock", "--nocapture"])
             .env(CHILD, "1")
             .env_remove("LOCKET_KEYRING_HOST_TEST")
+            .env_remove("LOCKET_HOME")
             .output()?;
         let transcript = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{transcript}");
@@ -62,7 +66,15 @@ fn exercise_master_adapter(data_dir: &std::path::Path) -> Result<(), Box<dyn std
         Entry::new(LocketInstance::current().keyring_service(), "master:lk_proj_mock_provider")?;
     assert!(matches!(store.load_master_key(project), Err(PlatformError::MasterKeyNotFound)));
 
+    let instance_lock = crate::instance_lock_dir()
+        .ok_or_else(|| io::Error::other("no instance lock directory"))?
+        .join(crate::ROOT_KEK_LOCK_FILE);
+    let user_home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME")?);
+    assert!(instance_lock.starts_with(&user_home), "{}", instance_lock.display());
+    assert!(!instance_lock.exists());
     store.store_master_key(project, &KEY)?;
+    // Creating the root took the instance-wide lock.
+    assert!(instance_lock.is_file(), "{}", instance_lock.display());
     assert_eq!(store.wrapped_keys_file(), data_dir.join("master-keys.v1.json"));
     assert!(data_dir.join("master-keys.v1.json").is_file());
     assert_eq!(*store.load_master_key(project)?, KEY);
@@ -110,7 +122,8 @@ fn wrapped_keys_follow_locket_home_and_the_store_directory()
     const CHILD: &str = "LOCKET_PLATFORM_LOCKET_HOME_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir()?;
-        let output = Command::new(std::env::current_exe()?)
+        let user_home = tempfile::tempdir()?;
+        let output = sandboxed_home(&mut Command::new(std::env::current_exe()?), user_home.path())
             .args(["wrapped_keys_follow_locket_home_and_the_store_directory", "--nocapture"])
             .env(CHILD, "1")
             .env("LOCKET_HOME", home.path())
@@ -149,6 +162,64 @@ fn wrapped_keys_follow_locket_home_and_the_store_directory()
     let default_after =
         default_file.as_ref().map(|file| std::fs::metadata(file).ok().map(|m| m.len()));
     assert_eq!(default_before, default_after, "default instance data directory was written");
+    Ok(())
+}
+
+/// Points `command`'s `HOME` and XDG base directories into `user_home`.
+fn sandboxed_home<'a>(command: &'a mut Command, user_home: &std::path::Path) -> &'a mut Command {
+    command
+        .env("HOME", user_home)
+        .env("XDG_DATA_HOME", user_home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", user_home.join(".config"))
+        .env("XDG_CACHE_HOME", user_home.join(".cache"))
+        .env("XDG_STATE_HOME", user_home.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", user_home.join("run"))
+}
+
+/// The instance-wide root creation lock is in the same place whatever
+/// `LOCKET_HOME` and `XDG_RUNTIME_DIR` say, so the default home and every
+/// side-by-side home take the same lock.
+#[test]
+fn the_instance_lock_dir_ignores_locket_home_and_the_runtime_dir()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "LOCKET_PLATFORM_INSTANCE_LOCK_DIR_CHILD";
+    if let Some(probe) = std::env::var_os(CHILD) {
+        let dir = crate::instance_lock_dir().ok_or("no instance lock dir")?;
+        std::fs::write(probe, dir.as_os_str().as_encoded_bytes())?;
+        return Ok(());
+    }
+    let sandbox = tempfile::tempdir()?;
+    let user_home = sandbox.path().join("user");
+    std::fs::create_dir_all(&user_home)?;
+    let probe = |name: &str, locket_home: Option<&str>, runtime: Option<&str>| {
+        let path = sandbox.path().join(name);
+        let mut command = Command::new(std::env::current_exe()?);
+        sandboxed_home(&mut command, &user_home)
+            .args([
+                "--exact",
+                "storage::keyring_tests::the_instance_lock_dir_ignores_locket_home_and_the_runtime_dir",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .env_remove("LOCKET_HOME")
+            .env_remove("XDG_RUNTIME_DIR");
+        if let Some(home) = locket_home {
+            command.env("LOCKET_HOME", sandbox.path().join(home));
+        }
+        if let Some(runtime) = runtime {
+            command.env("XDG_RUNTIME_DIR", sandbox.path().join(runtime));
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        Ok::<_, Box<dyn std::error::Error>>(std::path::PathBuf::from(std::fs::read_to_string(
+            path,
+        )?))
+    };
+    let plain = probe("plain", None, None)?;
+    assert!(plain.starts_with(&user_home), "{}", plain.display());
+    assert_eq!(probe("side", Some("side-home"), None)?, plain);
+    assert_eq!(probe("runtime", None, Some("run-a"))?, plain);
+    assert_eq!(probe("both", Some("other-home"), Some("run-b"))?, plain);
     Ok(())
 }
 

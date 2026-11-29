@@ -152,6 +152,21 @@ pub fn default_data_dir() -> Option<PathBuf> {
     LocketInstance::current().project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
 }
 
+/// The instance-wide directory for locks every Locket home of this instance
+/// shares.
+///
+/// The lock around creating `root:local-v1` lives here. It is the
+/// instance's default agent directory with no runtime directory (macOS
+/// `~/Library/Application Support/<agent dir>`, elsewhere `~/<home dir>`),
+/// so neither `LOCKET_HOME` nor `XDG_RUNTIME_DIR` changes it, and it is
+/// never a data directory that a side-by-side swap moves. `None` when no
+/// home directory resolves.
+#[must_use]
+pub fn instance_lock_dir() -> Option<PathBuf> {
+    let base = directories::BaseDirs::new()?;
+    Some(LocketInstance::current().agent_data_dir(std::env::consts::OS, base.home_dir(), None))
+}
+
 /// Whether `left` and `right` name the same directory. Paths that both
 /// exist compare after canonicalization; otherwise they compare as given.
 #[must_use]

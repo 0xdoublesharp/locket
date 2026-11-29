@@ -211,6 +211,80 @@ fn racing_processes_create_one_root_that_unwraps_every_entry() -> TestResult {
     Ok(())
 }
 
+/// Two Locket homes of one instance (the default home and a side-by-side
+/// `LOCKET_HOME`) share the root item but each has its own wrapped-key lock.
+/// Processes in both homes race to create the root at once; the
+/// instance-wide root creation lock leaves one root that unwraps every entry
+/// in both homes.
+#[test]
+fn processes_in_two_homes_racing_to_create_the_root_share_one_root() -> TestResult {
+    const CHILD: &str = "LOCKET_TWO_HOME_ROOT_RACE_CHILD";
+    const DIR: &str = "LOCKET_TWO_HOME_ROOT_RACE_DIR";
+    const PROCS: usize = 6;
+    const PER: usize = 3;
+    let home = |dir: &Path, index: usize| dir.join(format!("home-{}", index % 2));
+    let store_in = |dir: &Path, index: usize| {
+        WrappedMasterKeyStore::new(
+            wrapped_file(&home(dir, index)),
+            FileRootStore { path: dir.join("root.item") },
+            MapStore::default(),
+        )
+        .with_root_creation_lock(dir.join("instance").join(super::ROOT_KEK_LOCK_FILE))
+    };
+    if let Some(index) = std::env::var_os(CHILD) {
+        let index: usize = index.to_string_lossy().parse()?;
+        let dir = PathBuf::from(std::env::var_os(DIR).ok_or("dir")?);
+        let store = store_in(&dir, index);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dir.join("go").exists() {
+            if Instant::now() > deadline {
+                return Err("start gate never opened".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for n in 0..PER {
+            let key = [u8::try_from(index * PER + n)?; KEY_LEN];
+            store.store_master_key(&format!("lk_proj_h{index}_{n}"), &key)?;
+        }
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    for index in 0..2 {
+        fs::create_dir_all(home(dir.path(), index))?;
+    }
+    let mut children = Vec::new();
+    for index in 0..PROCS {
+        children.push(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "processes_in_two_homes_racing_to_create_the_root_share_one_root",
+                    "--nocapture",
+                ])
+                .env(CHILD, index.to_string())
+                .env(DIR, dir.path())
+                .env_remove("LOCKET_KEYRING_HOST_TEST")
+                .spawn()?,
+        );
+    }
+    fs::write(dir.path().join("go"), b"")?;
+    for mut child in children {
+        assert!(child.wait()?.success());
+    }
+
+    for index in 0..2 {
+        assert_eq!(entry_ids(&wrapped_file(&home(dir.path(), index)))?.len(), PROCS / 2 * PER);
+    }
+    for index in 0..PROCS {
+        let store = store_in(dir.path(), index);
+        for n in 0..PER {
+            let key = [u8::try_from(index * PER + n)?; KEY_LEN];
+            assert_eq!(*store.load_master_key(&format!("lk_proj_h{index}_{n}"))?, key);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn prune_keeps_legacy_items_whose_wrapped_copy_fails_and_reports_delete_errors() -> TestResult {
     let dir = tempfile::tempdir()?;
