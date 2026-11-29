@@ -1755,13 +1755,28 @@ fn require_verification_vault_unlocked(
     context: &RuntimeContext,
     project_id: &str,
 ) -> Result<(), CliError> {
-    ensure_agent_running_for_execution(context)?;
-    require_vault_unlocked(
+    crate::commands::vault::lock::ensure_verification_vaults_unlocked(
         context,
-        project_id,
-        "the policy's project vault",
-        "verifying the dotenv import",
+        &mut io::sink(),
+        &crate::commands::vault::lock::VerificationVaults {
+            project_ids: vec![project_id.to_owned()],
+            action: "the verification run",
+            unlock_command: verification_unlock_command(context, project_id),
+            offer: false,
+        },
     )
+}
+
+/// `locket unlock --project <selector>` for the vault a verification run of
+/// `project_id` needs.
+pub(in crate::commands) fn verification_unlock_command(
+    context: &RuntimeContext,
+    project_id: &str,
+) -> String {
+    let store = Store::open_read_only(&context.store_path).ok();
+    let selector =
+        crate::commands::discovery::preferred_unlock_selector(store.as_ref(), project_id, None);
+    format!("locket unlock --project {}", crate::support::handoff::shell_quote(&selector))
 }
 
 pub(in crate::commands) fn require_vault_unlocked(

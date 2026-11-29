@@ -534,6 +534,23 @@ fn import_cli(
         // Refuse before anything is written or a grant is asked for.
         ArchiveVerification { context, store: &store, name, limit: verification_limit(selection) }
             .require_target_profile(root.as_deref(), &target)?;
+        if !selection.dry_run {
+            let project_id = target.project.id.as_str();
+            crate::commands::vault::lock::ensure_verification_vaults_unlocked(
+                context,
+                output,
+                &crate::commands::vault::lock::VerificationVaults {
+                    project_ids: vec![project_id.to_owned()],
+                    action: "import --verify-policy",
+                    unlock_command: crate::commands::exec::run::verification_unlock_command(
+                        context, project_id,
+                    ),
+                    offer: !selection.json
+                        && !crate::runtime::prompts::prompts_disabled()
+                        && context.confirmation_reader.is_interactive(),
+                },
+            )?;
+        }
     }
     let options = build_import_options(args, selection, confirmed_profiles);
     let file = open_env_file(&path)?;

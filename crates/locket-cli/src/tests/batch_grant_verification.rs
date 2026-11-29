@@ -541,3 +541,145 @@ fn reapprovals_and_never_approved_policies_share_one_verification() -> TestResul
     assert_eq!(enforced.live_grants()?, 0, "the batch must not outlive the command");
     Ok(())
 }
+
+/// `fleet verify` run as from a terminal (`interactive`) or not, answering
+/// the unlock offer with `answers`.
+fn verify_with(
+    enforced: &Enforced,
+    answers: &[&str],
+    interactive: bool,
+    extra: &[&str],
+) -> TestResult<(Result<u8, String>, String, Vec<String>)> {
+    let reader = ScriptedReader::new(answers, interactive);
+    let args: Vec<&str> = ["fleet", "verify"].into_iter().chain(extra.iter().copied()).collect();
+    let (result, out) = cli_result(&enforced.fleet.with_reader(&reader), &args)?;
+    Ok((result, out, reader.prompts()))
+}
+
+/// Two staged projects the agent does not hold, and a third (not staged,
+/// so not verified) project.
+fn locked_fleet(enforced: &Enforced) -> TestResult<Vec<RuntimeContext>> {
+    let fleet = &enforced.fleet;
+    Ok(vec![ready_project(fleet, "alpha")?, ready_project(fleet, "beta")?, fleet.project("gamma")?])
+}
+
+fn project_id(context: &RuntimeContext) -> TestResult<String> {
+    Ok(crate::require_project(context)?.config.project_id.as_str().to_owned())
+}
+
+#[test]
+fn fleet_verify_without_a_terminal_explains_the_lock_and_unlocks_nothing() -> TestResult {
+    let enforced = Enforced::new()?;
+    locked_fleet(&enforced)?;
+    for (interactive, extra) in [(false, &[][..]), (true, &["--json"][..])] {
+        let (result, out, prompts) = verify_with(&enforced, &["y"], interactive, extra)?;
+        let error = result.err().ok_or_else(|| format!("verify passed: {out}"))?;
+        assert!(error.contains("the vaults are locked in the agent"), "{error}");
+        assert!(
+            error.contains(
+                "fleet verify needs the vaults unlocked in the agent so it can observe runs and deliver values; run `locket unlock --all`"
+            ),
+            "{error}"
+        );
+        assert!(prompts.is_empty(), "offered an unlock: {prompts:?} {out}");
+    }
+    assert_eq!(audit_rows(&enforced.fleet.base, "UNLOCK")?.len(), 0, "an unlock was sent");
+    assert_eq!(enforced.verifier.calls(), 0);
+    assert_eq!(audit_rows(&enforced.fleet.base, "RUN_POLICY")?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn fleet_verify_names_the_ttl_expiry_the_agent_recorded() -> TestResult {
+    let enforced = Enforced::new()?;
+    let projects = locked_fleet(&enforced)?;
+    enforced.unlock(&[&projects[0], &projects[1]])?;
+    enforced.agent.as_ref().ok_or("agent")?.expire_all_unlocks()?;
+    let snapshot = crate::commands::agent::request_project_status_snapshot(
+        &crate::agent_socket_path(&projects[0]),
+        &project_id(&projects[0])?,
+    )?;
+    let last_lock = &snapshot["last_lock"];
+    assert_eq!(last_lock["source"], "ttl_expired", "{snapshot}");
+    let label = crate::commands::agent::local_time_label;
+    let expired_at = label(last_lock["locked_at_unix"].as_i64().ok_or("locked_at")?);
+    let unlocked_at = label(last_lock["unlocked_at_unix"].as_i64().ok_or("unlocked_at")?);
+
+    let (result, out, _) = verify_with(&enforced, &[], false, &[])?;
+    let error = result.err().ok_or_else(|| format!("verify passed: {out}"))?;
+    assert!(
+        error.starts_with(&format!(
+            "the agent unlock expired at {expired_at} (unlocked at {unlocked_at} with --ttl 120); fleet verify needs"
+        )),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fleet_verify_at_a_terminal_unlocks_exactly_the_needed_projects_in_one_batch() -> TestResult {
+    let enforced = Enforced::new()?;
+    let projects = locked_fleet(&enforced)?;
+    let (result, out, prompts) = verify_with(&enforced, &["y"], true, &[])?;
+    assert_eq!(result, Ok(0), "{out}");
+    assert!(out.contains("Unlock the 2 projects fleet verify needs now? [y/N] "), "{out}");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(out.contains("unlocked: 2"), "{out}");
+    assert!(out.contains("unlocked_until: "), "{out}");
+
+    let unlocks = audit_rows(&enforced.fleet.base, "UNLOCK")?;
+    assert_eq!(unlocks.len(), 2, "{unlocks:?}");
+    assert!(unlocks.iter().all(|(_, row)| row["batch_size"] == 2), "one batch: {unlocks:?}");
+    let agent = enforced.agent.as_ref().ok_or("agent")?;
+    assert!(agent.is_unlocked(&project_id(&projects[0])?)?);
+    assert!(agent.is_unlocked(&project_id(&projects[1])?)?);
+    assert!(!agent.is_unlocked(&project_id(&projects[2])?)?, "an unneeded vault was unlocked");
+    // The runs then proceed and count.
+    assert_eq!(audit_rows(&enforced.fleet.base, "RUN_POLICY")?.len(), 2, "{out}");
+    for name in ["alpha", "beta"] {
+        assert_eq!(enforced.fleet.state(name)?, "ready_to_archive", "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fleet_verify_at_a_terminal_declined_unlocks_and_runs_nothing() -> TestResult {
+    let enforced = Enforced::new()?;
+    locked_fleet(&enforced)?;
+    let (result, out, prompts) = verify_with(&enforced, &["n"], true, &[])?;
+    let error = result.err().ok_or_else(|| format!("verify passed: {out}"))?;
+    assert!(error.contains("run `locket unlock --all`"), "{error}");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_eq!(audit_rows(&enforced.fleet.base, "UNLOCK")?.len(), 0);
+    assert_eq!(enforced.verifier.calls(), 0);
+    assert_eq!(audit_rows(&enforced.fleet.base, "RUN_POLICY")?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn import_verify_policy_without_a_terminal_refuses_before_writing() -> TestResult {
+    let enforced = Enforced::new()?;
+    let alpha = enforced.fleet.project("alpha")?;
+    cli(&alpha, &["policy", "add", "test", "--", "make", "test"])?;
+    cli(&alpha, &["policy", "allow", "test", "API_KEY"])?;
+    fs::write(alpha.cwd.join(".env"), "API_KEY=alpha-fixture-value\nNEW_KEY=new-value\n")?;
+    let reader = ScriptedReader::new(&["y"], false);
+    let context = RuntimeContext { confirmation_reader: reader.clone(), ..alpha.clone() };
+    let args = [
+        "import",
+        ".env",
+        "--archive",
+        "backups",
+        "--archive-if-matching",
+        "--verify-policy",
+        "test",
+    ];
+    let (result, out) = cli_result(&context, &args)?;
+    let error = result.err().ok_or_else(|| format!("import passed: {out}"))?;
+    assert!(error.contains("the vaults are locked in the agent"), "{error}");
+    assert!(error.contains("run `locket unlock --project alpha`"), "{error}");
+    assert!(reader.prompts().is_empty());
+    assert!(alpha.cwd.join(".env").exists(), "{out}");
+    assert_eq!(audit_rows(&alpha, "UNLOCK")?.len(), 0);
+    Ok(())
+}
