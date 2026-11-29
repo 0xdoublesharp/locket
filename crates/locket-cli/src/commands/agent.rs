@@ -665,11 +665,48 @@ pub(super) fn agent_version_mismatch_warning(agent_version: &str) -> Option<Stri
     )
 }
 
+/// Local wall-clock label for a Unix-seconds timestamp, such as
+/// `2026-11-28 22:07:33 PST`.
+pub(crate) fn local_time_label(unix_seconds: i64) -> String {
+    #[cfg(any(unix, target_os = "windows"))]
+    {
+        locket_agent::local_time_label(unix_seconds)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        format!("unix {unix_seconds}")
+    }
+}
+
+/// `ttl_expired at 22:07:33 (unlocked at 21:07:33 with --ttl 3600)`-style
+/// text for a status `last_lock` object.
+pub(crate) fn describe_last_lock(last_lock: &Value) -> Option<String> {
+    let source = last_lock.get("source")?.as_str()?;
+    let locked_at = last_lock.get("locked_at_unix")?.as_i64()?;
+    let mut text = format!("{source} at {}", local_time_label(locked_at));
+    if let (Some(unlocked_at), Some(ttl)) = (
+        last_lock.get("unlocked_at_unix").and_then(Value::as_i64),
+        last_lock.get("ttl_seconds").and_then(Value::as_u64),
+    ) {
+        text.push_str(&format!(
+            " (unlocked at {} with --ttl {ttl})",
+            local_time_label(unlocked_at)
+        ));
+    }
+    Some(text)
+}
+
 fn write_agent_status_snapshot(output: &mut impl Write, snapshot: &Value) -> Result<(), io::Error> {
     let lock_state = snapshot.get("lock_state").and_then(Value::as_str).unwrap_or("unknown");
     writeln!(output, "lock_state: {lock_state}")?;
     if let Some(ttl) = snapshot.get("unlock_ttl_seconds").and_then(Value::as_u64) {
         writeln!(output, "unlock_ttl_seconds: {ttl}")?;
+    }
+    if let Some(until) = snapshot.get("unlocked_until_unix").and_then(Value::as_i64) {
+        writeln!(output, "unlocked_until: {}", local_time_label(until))?;
+    }
+    if let Some(last_lock) = snapshot.get("last_lock").and_then(describe_last_lock) {
+        writeln!(output, "last_lock: {last_lock}")?;
     }
     let live_grants = snapshot.get("live_grant_count").and_then(Value::as_u64).unwrap_or(0);
     writeln!(output, "live_grants: {live_grants}")?;
