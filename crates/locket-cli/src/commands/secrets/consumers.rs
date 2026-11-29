@@ -38,7 +38,8 @@ pub enum ConsumerWarningKind {
     /// The consumer tolerates a missing file and takes the values `locket run`
     /// injects: a dependency-only note, or a loader such as `dotenv/config`,
     /// Python `load_dotenv` (not `dotenv_values`, which reads only the file),
-    /// or a framework's mode-file auto-load. Reported, never blocks.
+    /// a framework's auto-load, or a `package.json` script that runs Vite
+    /// with the file's mode. Reported, never blocks.
     Advisory,
 }
 
@@ -986,9 +987,7 @@ impl ConsumerScan<'_> {
                 }
             }
             if is_mode_env {
-                for framework in
-                    ["next", "vite", "vitest", "nuxt", "astro", "@sveltejs/kit", "react-scripts"]
-                {
+                for framework in ["next", "nuxt", "astro", "@sveltejs/kit", "react-scripts"] {
                     // These frameworks load a mode file only when it exists.
                     if has_dep(framework) {
                         self.advise(
@@ -1006,6 +1005,55 @@ impl ConsumerScan<'_> {
                         );
                     }
                 }
+            }
+            let file_name = self.source.file_name().and_then(OsStr::to_str).unwrap_or_default();
+            match vite_env_file(file_name) {
+                // Vite and Vitest load `.env` and `.env.local` in every mode.
+                Some(ViteEnvFile::AutoLoad) => {
+                    let tool = ["vite", "vitest"].into_iter().find(|tool| has_dep(tool));
+                    if let Some(tool) = tool {
+                        self.advise(
+                            format!(
+                                "{path} uses {tool}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                            ),
+                            AdvisoryGroup {
+                                kind: "vite_auto_load",
+                                template: "{count} packages use vite/vitest (e.g. {example}), which auto-load .env/.env.local".to_owned(),
+                                example: manifest_folder(&path),
+                                count: 1,
+                            },
+                        );
+                    }
+                }
+                // A mode file is read only by a run that passes its mode.
+                Some(ViteEnvFile::Mode(mode)) => {
+                    let location = if self.source.parent() == Some(dir) {
+                        String::new()
+                    } else {
+                        format!(" in {}", manifest_folder(&path))
+                    };
+                    let scripts = manifest.get("scripts").and_then(Value::as_object);
+                    for (name, script) in scripts.into_iter().flatten() {
+                        let Some(script) = script.as_str() else { continue };
+                        let Some(tool) = script_runs_vite_with_mode(script, mode) else { continue };
+                        let script = format!("`{}`{location}", name.escape_debug());
+                        let mode = mode.escape_debug();
+                        self.advise(
+                            format!(
+                                "{script} runs {tool} with --mode {mode}, which read {source_name}; after archiving, run it through `locket run <policy>` or it builds without those values"
+                            ),
+                            AdvisoryGroup {
+                                kind: "vite_mode_script",
+                                template: format!(
+                                    "{{count}} scripts run {tool} with --mode {mode} (e.g. {{example}}), which read {source_name}; after archiving, run them through `locket run <policy>` or they build without those values"
+                                ),
+                                example: script,
+                                count: 1,
+                            },
+                        );
+                    }
+                }
+                None => {}
             }
         }
         let Some(scripts) = manifest.get("scripts").and_then(Value::as_object) else { return };
@@ -1111,6 +1159,53 @@ fn is_dotenv_file(name: &OsStr) -> bool {
             suffix.to_ascii_lowercase().as_str(),
             "example" | "sample" | "template" | "schema" | "dist"
         )
+}
+
+/// Which Vite and Vitest runs read a dotenv file.
+enum ViteEnvFile<'a> {
+    /// `.env` and `.env.local`: every run.
+    AutoLoad,
+    /// `.env.<mode>` and `.env.<mode>.local`: only runs with `--mode <mode>`.
+    /// A custom suffix such as `.env.local-admin` is mode `local-admin`.
+    Mode(&'a str),
+}
+
+fn vite_env_file(name: &str) -> Option<ViteEnvFile<'_>> {
+    if !is_dotenv_file(OsStr::new(name)) {
+        return None;
+    }
+    if matches!(name, ".env" | ".env.local") {
+        return Some(ViteEnvFile::AutoLoad);
+    }
+    let suffix = name.strip_prefix(".env.")?;
+    let mode = suffix.strip_suffix(".local").unwrap_or(suffix);
+    (!mode.is_empty()).then_some(ViteEnvFile::Mode(mode))
+}
+
+/// `vite` or `vitest` when a command of `script` runs that tool with
+/// `--mode <mode>`, `--mode=<mode>`, or `-m <mode>`.
+fn script_runs_vite_with_mode(script: &str, mode: &str) -> Option<&'static str> {
+    let mut found = None;
+    shell_commands(script, None, None, |words| {
+        let tool = words.iter().position(|word| {
+            word.as_deref()
+                .map(|word| word.rsplit('/').next().unwrap_or(word))
+                .is_some_and(|word| matches!(word, "vite" | "vitest"))
+        });
+        let Some(index) = tool else { return false };
+        let args = &words[index + 1..];
+        let passes_mode = args.iter().enumerate().any(|(at, word)| match word.as_deref() {
+            Some("--mode" | "-m") => args.get(at + 1).and_then(Option::as_deref) == Some(mode),
+            Some(word) => word.strip_prefix("--mode=") == Some(mode),
+            None => false,
+        });
+        if passes_mode {
+            let word = words[index].as_deref().unwrap_or_default();
+            found = Some(if word.ends_with("vitest") { "vitest" } else { "vite" });
+        }
+        passes_mode
+    });
+    found
 }
 
 fn is_dotenv_mode_file(name: &OsStr) -> bool {
@@ -2722,12 +2817,8 @@ mod tests {
             staging.iter().any(|w| w.starts_with("tools/sync.mjs may rewrite .env.staging")),
             "{staging:?}"
         );
-        assert!(
-            staging
-                .iter()
-                .any(|w| w.contains("package.json uses vite, which auto-loads .env.staging")),
-            "{staging:?}"
-        );
+        // Vite reads `.env.staging` only under `--mode staging`, and no script passes it.
+        assert!(!staging.iter().any(|w| w.contains("vite")), "{staging:?}");
         assert!(!staging.iter().any(|w| w.contains("scripts/load.py")), "{staging:?}");
 
         // Template files (.env.example) must not trigger live framework auto-load warnings.
@@ -2874,6 +2965,124 @@ mod tests {
                     message: "packages/api/tools/seed.mjs loads .env; run through `locket run <policy>` or `locket exec` once archived".to_owned(),
                 },
             ]
+        );
+        Ok(())
+    }
+
+    fn vite_fixture(
+        package_json: &str,
+        env_file: &str,
+    ) -> io::Result<(tempfile::TempDir, Vec<String>)> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(env_file), "TOKEN=fixture\n")?;
+        fs::write(root.join("package.json"), package_json)?;
+        let warnings = detect_archive_consumers(&root.join(env_file), Some(root), &BTreeSet::new());
+        Ok((fixture, warnings))
+    }
+
+    #[test]
+    fn vite_auto_loads_only_env_and_env_local() -> io::Result<()> {
+        let package = r#"{"devDependencies":{"vite":"^6.0.0","vitest":"^3.0.0"}}"#;
+        for file in [".env", ".env.local"] {
+            let (_fixture, warnings) = vite_fixture(package, file)?;
+            assert_eq!(
+                warnings,
+                [format!(
+                    "package.json uses vite, which auto-loads {file}; run through `locket run <policy>` or `locket exec` once archived"
+                )],
+                "{file}"
+            );
+        }
+        for file in [".env.staging", ".env.prod", ".env.local-admin", ".env.staging.local"] {
+            let (_fixture, warnings) = vite_fixture(package, file)?;
+            assert!(warnings.is_empty(), "{file}: {warnings:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_vite_mode_file_warns_only_for_a_script_passing_that_mode() -> io::Result<()> {
+        let (_fixture, warnings) = vite_fixture(
+            r#"{"scripts":{"build:staging":"vite build --mode staging","build":"vite build","test":"vitest run --mode production"}}"#,
+            ".env.staging",
+        )?;
+        assert_eq!(
+            warnings,
+            [
+                "`build:staging` runs vite with --mode staging, which read .env.staging; after archiving, run it through `locket run <policy>` or it builds without those values"
+            ]
+        );
+        let (_fixture, warnings) = vite_fixture(
+            r#"{"scripts":{"admin":"cross-env NODE_ENV=production vitest --mode=local-admin"}}"#,
+            ".env.local-admin",
+        )?;
+        assert_eq!(
+            warnings,
+            [
+                "`admin` runs vitest with --mode local-admin, which read .env.local-admin; after archiving, run it through `locket run <policy>` or it builds without those values"
+            ]
+        );
+        let (_fixture, warnings) = vite_fixture(
+            r#"{"scripts":{"build:staging":"vite build --mode staging"}}"#,
+            ".env.staging.local",
+        )?;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with(
+            "`build:staging` runs vite with --mode staging, which read .env.staging.local;"
+        ));
+        // No script passes the mode: no Vite advisory at all.
+        let (_fixture, warnings) = vite_fixture(
+            r#"{"devDependencies":{"vite":"^6.0.0"},"scripts":{"build":"vite build","dev":"vite --mode development","echo":"echo --mode staging"}}"#,
+            ".env.staging",
+        )?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn vite_advisories_fold_across_workspaces() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "TOKEN=fixture\n")?;
+        fs::write(root.join(".env.staging"), "TOKEN=fixture\n")?;
+        for app in ["admin", "site", "web"] {
+            let dir = root.join("apps").join(app);
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join("package.json"),
+                r#"{"devDependencies":{"vite":"^6.0.0","vitest":"^3.0.0"},"scripts":{"build:staging":"vite build --mode staging"}}"#,
+            )?;
+        }
+        let names = BTreeSet::new();
+        let warnings = super::detect_archive_consumers(&root.join(".env"), Some(root), &names);
+        // One advisory per package, not one per framework.
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let summary = summarize_advisories(&warnings);
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert_eq!(summary[0].kind, "vite_auto_load");
+        assert_eq!(
+            summary[0].message,
+            "3 packages use vite/vitest (e.g. apps/admin), which auto-load .env/.env.local"
+        );
+
+        let warnings =
+            super::detect_archive_consumers(&root.join(".env.staging"), Some(root), &names);
+        // The same script name in each workspace stays distinct.
+        let messages = warnings.iter().map(|w| w.message.as_str()).collect::<Vec<_>>();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(
+            messages[0].starts_with("`build:staging` in apps/admin runs vite with --mode staging")
+        );
+        let summary = summarize_advisories(&warnings);
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert_eq!(summary[0].kind, "vite_mode_script");
+        assert_eq!(summary[0].count, 3);
+        assert_eq!(
+            summary[0].message,
+            "3 scripts run vite with --mode staging (e.g. `build:staging` in apps/admin), which read .env.staging; after archiving, run them through `locket run <policy>` or they build without those values"
         );
         Ok(())
     }
