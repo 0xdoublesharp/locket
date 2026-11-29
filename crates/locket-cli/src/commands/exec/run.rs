@@ -1457,7 +1457,7 @@ fn expand_runner_command(
         "poetry" | "uv" => expand_run_prefix_runner(runner, runner_args),
         _ => {
             return Err(invalid_policy_error(format!(
-                "unsupported runner adapter: {runner}; use `locket run <policy>` or `locket exec -- <command>`"
+                "unsupported runner adapter: {runner}. Use `locket run <policy>` or `locket run --secret NAME -- <command>`"
             )));
         }
     };
