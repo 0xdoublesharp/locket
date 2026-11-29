@@ -694,6 +694,36 @@ fn inspect_fleet_project(
 /// itself (`observed_by_agent`); a launcher-reported exit-0 success counts.
 /// Delayed rows (`delayed`, flushed from the user-writable pending spool)
 /// never count as verified.
+/// SQL predicate over one `audit_log` row: a `RUN_POLICY` success that
+/// readiness may count (given a current `policy_digest`). Delayed rows never
+/// count, and an uptime success (`ended_by` `interrupt` or `deadline`) counts
+/// only when the agent observed the child itself.
+pub const VERIFIED_RUN_ROW: &str = "(action = 'RUN_POLICY' AND status = 'SUCCESS' \
+     AND COALESCE(json_extract(metadata_json, '$.delayed'), 0) = 0 \
+     AND (COALESCE(json_extract(metadata_json, '$.ended_by'), 'exit') \
+          NOT IN ('interrupt', 'deadline') \
+          OR COALESCE(json_extract(metadata_json, '$.observed_by_agent'), 0) = 1))";
+
+/// Whether the `RUN_POLICY` row of `run_id` counts toward readiness.
+pub fn run_counts_toward_readiness(
+    store: &locket_store::Store,
+    project_id: &str,
+    run_id: &str,
+) -> bool {
+    store
+        .connection()
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM audit_log WHERE project_id = ?1 \
+                 AND action = 'RUN_POLICY' \
+                 AND json_extract(metadata_json, '$.run_id') = ?2 AND {VERIFIED_RUN_ROW}"
+            ),
+            rusqlite::params![project_id, run_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|count| count > 0)
+}
+
 fn count_policy_runs_by_profile(
     store: &locket_store::Store,
     project_id: &str,
@@ -701,18 +731,14 @@ fn count_policy_runs_by_profile(
 ) -> std::collections::BTreeMap<String, ProfileRunCounts> {
     let mut counts: std::collections::BTreeMap<String, ProfileRunCounts> =
         std::collections::BTreeMap::new();
-    let Ok(mut stmt) = store.connection().prepare(
-        "SELECT COALESCE(profile_id, ''), action = 'RUN_POLICY' AND status = 'SUCCESS' \
-         AND COALESCE(json_extract(metadata_json, '$.delayed'), 0) = 0 \
-         AND (COALESCE(json_extract(metadata_json, '$.ended_by'), 'exit') \
-              NOT IN ('interrupt', 'deadline') \
-              OR COALESCE(json_extract(metadata_json, '$.observed_by_agent'), 0) = 1), \
+    let Ok(mut stmt) = store.connection().prepare(&format!(
+        "SELECT COALESCE(profile_id, ''), {VERIFIED_RUN_ROW}, \
          json_extract(metadata_json, '$.policy'), \
          json_extract(metadata_json, '$.policy_digest'), COUNT(*) \
          FROM audit_log \
          WHERE project_id = ?1 AND action IN ('RUN_POLICY', 'EXEC') \
          GROUP BY 1, 2, 3, 4",
-    ) else {
+    )) else {
         return counts;
     };
     let Ok(rows) = stmt.query_map(rusqlite::params![project_id], |row| {
@@ -1478,15 +1504,11 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
     let mut repairs = Vec::new();
     let mut create_profiles = Vec::new();
     let mut ignore_files = Vec::new();
-    let mut refresh_projects = Vec::new();
     let mut nested_projects = Vec::new();
     for row in &summary.rows {
         let selector = crate::support::handoff::shell_quote(&row.name);
         for profile in &row.broken_profiles {
             repairs.push(format!("locket profile create {profile} --project {selector}"));
-        }
-        if !row.pending_policies.is_empty() {
-            refresh_projects.push(format!("--project {selector}"));
         }
         let mut missing_profiles = std::collections::BTreeSet::new();
         let mut template_paths = Vec::new();
@@ -1541,9 +1563,19 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
             });
         }
     }
-    let refresh = (!refresh_projects.is_empty())
-        .then(|| format!("locket policy refresh --all {}", refresh_projects.join(" ")));
+    let refresh = refresh_command(&summary.rows);
     FleetNextCommands { repairs, create_profiles, ignore_files, refresh, nested_projects }
+}
+
+/// `locket policy refresh --all --project …` for every row with pending
+/// policies (`next_refresh`), or `None` when no row has any.
+pub fn refresh_command(rows: &[FleetProjectRow]) -> Option<String> {
+    let projects: Vec<String> = rows
+        .iter()
+        .filter(|row| !row.pending_policies.is_empty())
+        .map(|row| format!("--project {}", crate::support::handoff::shell_quote(&row.name)))
+        .collect();
+    (!projects.is_empty()).then(|| format!("locket policy refresh --all {}", projects.join(" ")))
 }
 
 fn unmanaged_dir_json(entry: &UnmanagedEnvDir) -> Value {

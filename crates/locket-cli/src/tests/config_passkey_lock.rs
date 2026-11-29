@@ -1108,8 +1108,9 @@ fn direct_unlock_batch_is_metadata_only_and_requires_an_agent_for_shared()
         &mut output,
     )?;
     let output = String::from_utf8(output)?;
-    for id in [api, web] {
-        assert!(output.contains(&format!("vault {id}: unlocked (metadata only)")), "{output}");
+    for (id, name) in [(api, "api"), (web, "web")] {
+        assert!(output.contains(&format!("vault {name}: unlocked (metadata only)")), "{output}");
+        assert!(!output.contains(&format!("vault {id}:")), "names, not ids: {output}");
     }
     let store = crate::open_store(&context)?;
     let count: u32 = store.connection().query_row(
@@ -1252,8 +1253,8 @@ fn check_live_vault_batches(
     ])?;
     result?;
     assert_eq!(prompts.try_iter().collect::<Vec<_>>(), ["Unlock 2 Locket vaults (api, web)"]);
-    for id in [api, web] {
-        assert!(text.contains(&format!("vault {id}: unlocked")), "{text}");
+    for (id, name) in [(api, "api"), (web, "web")] {
+        assert!(text.contains(&format!("vault {name}: unlocked")), "{text}");
         assert_eq!(status(id)?["lock_state"], "unlocked");
         assert_eq!(audits("UNLOCK", id)?, 1);
         let row = store
@@ -1269,8 +1270,8 @@ fn check_live_vault_batches(
 
     let (result, text) = run(&["lock", "--project", "api", "--project", "web"])?;
     result?;
-    for id in [api, web] {
-        assert!(text.contains(&format!("vault {id}: locked")), "{text}");
+    for (id, name) in [(api, "api"), (web, "web")] {
+        assert!(text.contains(&format!("vault {name}: locked")), "{text}");
         assert_eq!(status(id)?["lock_state"], "locked");
         assert_eq!(audits("LOCK", id)?, 1);
     }
@@ -1305,9 +1306,9 @@ fn check_live_vault_batches(
     let (result, text) = run(&[vec!["lock"], selectors.to_vec()].concat())?;
     assert!(matches!(result, Err(crate::CliError::Typed { kind: LocketError::CorruptDb, .. })));
     for expected in [
-        format!("vault {api}: locked"),
-        format!("vault {web}: lock failed"),
-        format!("vault {worker}: lock skipped"),
+        "vault api: locked".to_owned(),
+        "vault web: lock failed".to_owned(),
+        "vault worker: lock skipped".to_owned(),
     ] {
         assert!(text.contains(&expected), "{text}");
     }
@@ -1337,7 +1338,7 @@ fn check_live_batch_passphrase_fallback(
         &mut output,
     )?;
     let output = String::from_utf8(output)?;
-    assert!(output.contains(&format!("vault {web}: unlocked")), "{output}");
+    assert!(output.contains("vault web: unlocked"), "{output}");
     let row = crate::open_store(context)?
         .list_exportable_audit_rows(web)?
         .into_iter()

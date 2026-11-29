@@ -99,7 +99,8 @@ pub fn binds_client_version(method: AgentMethod, payload: &Value) -> bool {
         | AgentMethod::RequestGrant
         | AgentMethod::RequestGrantBatch
         | AgentMethod::ReserveRunAudit
-        | AgentMethod::RecordRunPolicy => true,
+        | AgentMethod::RecordRunPolicy
+        | AgentMethod::ApproveCommandPolicies => true,
         AgentMethod::UnlockBatch => payload.get("all").and_then(Value::as_bool) == Some(true),
         _ => false,
     }

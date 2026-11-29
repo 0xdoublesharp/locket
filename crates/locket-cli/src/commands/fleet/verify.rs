@@ -17,7 +17,7 @@ use crate::commands::exec::run::{
 };
 use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
 use crate::commands::project::detect::{PolicyCommandTarget, resolve_underlying_command_line};
-use crate::commands::project::status::FleetEnvFile;
+use crate::commands::project::status::{FleetEnvFile, FleetProjectRow};
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::CliError;
 use crate::{
@@ -71,6 +71,46 @@ pub struct VerifyPlan {
     pub metadata_only: bool,
     pub runs: Vec<VerifyRunPlan>,
     pub skipped: Vec<VerifySkip>,
+    /// Selected projects by `status --fleet` state; only `staged` ones run.
+    pub states: BTreeMap<&'static str, usize>,
+    /// Commands to run next, from the states.
+    pub next: Vec<String>,
+}
+
+/// `status --fleet` states in the order `fleet verify` lists them, with
+/// their text labels.
+const STATE_LABELS: &[(&str, &str)] = &[
+    ("pending_approval", "pending approval"),
+    ("needs_policy", "need a policy"),
+    ("broken_profiles", "with missing profiles"),
+    ("ready_to_archive", "ready to archive"),
+    ("archived", "archived"),
+    ("missing_root", "missing their root"),
+];
+
+/// What to run after `fleet verify`, given the selected projects' states.
+/// Archiving is suggested only when some project is or may become ready.
+fn next_commands(rows: &[FleetProjectRow], states: &BTreeMap<&'static str, usize>) -> Vec<String> {
+    let count = |state: &str| states.get(state).copied().unwrap_or(0);
+    let mut next = Vec::new();
+    if count("staged") > 0 {
+        next.push("locket status --fleet".to_owned());
+        next.push("locket archive --fleet".to_owned());
+        return next;
+    }
+    if let Some(refresh) = crate::commands::project::status::refresh_command(rows) {
+        next.push(refresh);
+    }
+    if count("needs_policy") > 0 || count("pending_approval") > 0 {
+        next.push("locket policy setup --fleet".to_owned());
+    }
+    if count("ready_to_archive") > 0 {
+        next.push("locket archive --fleet".to_owned());
+    }
+    if next.is_empty() || count("broken_profiles") > 0 || count("missing_root") > 0 {
+        next.push("locket status --fleet".to_owned());
+    }
+    next
 }
 
 /// Result of one verification run.
@@ -83,6 +123,9 @@ pub struct VerifyRunResult {
     pub ended_by: Option<&'static str>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// The run's audit row counts toward readiness. A `passed` uptime run the
+    /// agent did not observe is recorded but not counted.
+    pub counted: bool,
     /// The policy's child process was started. A run that errored before the
     /// spawn (locked vault, missing project) started no containers.
     #[serde(skip)]
@@ -99,6 +142,10 @@ pub struct VerifyOutcome {
     pub not_started: Vec<VerifyRunPlan>,
     /// Container stacks started by service runs, left running.
     pub docker_stacks: Vec<VerifyRunPlan>,
+    /// Selected projects by `status --fleet` state before the runs.
+    pub states: BTreeMap<&'static str, usize>,
+    /// Commands to run next.
+    pub next: Vec<String>,
 }
 
 impl VerifyOutcome {
@@ -117,8 +164,15 @@ pub fn plan_fleet_verify(
     context: &RuntimeContext,
     selectors: &[String],
 ) -> Result<VerifyPlan, CliError> {
-    let mut plan = VerifyPlan { metadata_only: true, runs: Vec::new(), skipped: Vec::new() };
-    for row in select_rows(context, selectors)? {
+    let rows = select_rows(context, selectors)?;
+    let mut states = BTreeMap::new();
+    for row in &rows {
+        *states.entry(row.state).or_insert(0) += 1;
+    }
+    let next = next_commands(&rows, &states);
+    let mut plan =
+        VerifyPlan { metadata_only: true, runs: Vec::new(), skipped: Vec::new(), states, next };
+    for row in rows {
         if row.state != "staged" {
             continue;
         }
@@ -242,6 +296,10 @@ fn starts_containers(document: &PolicyDocument, root: &std::path::Path, policy: 
     })
 }
 
+/// Why a `passed` run does not count toward readiness.
+const NOT_COUNTED: &str =
+    "not counted: the agent did not observe the run; re-run with the vault unlocked in the agent";
+
 /// `locket fleet verify`.
 pub fn fleet_verify_command(
     context: &RuntimeContext,
@@ -274,7 +332,11 @@ pub fn fleet_verify(
                 skip.project, skip.file, skip.profile, skip.reason
             )?;
         }
-        writeln!(output, "fleet_verify: {}", plural(plan.runs.len(), "run", "runs"))?;
+        if plan.states.get("staged").is_none_or(|staged| *staged == 0) {
+            write_nothing_staged(output, &plan)?;
+        } else {
+            writeln!(output, "fleet_verify: {}", plural(plan.runs.len(), "run", "runs"))?;
+        }
     }
     let mut outcome = VerifyOutcome {
         results: Vec::new(),
@@ -282,7 +344,12 @@ pub fn fleet_verify(
         aborted: false,
         not_started: Vec::new(),
         docker_stacks: Vec::new(),
+        states: plan.states.clone(),
+        next: plan.next.clone(),
     };
+    if plan.states.get("staged").is_none_or(|staged| *staged == 0) {
+        return Ok(outcome);
+    }
     // One approval covers every run's agent grants.
     let grants = request_verify_grants(context, &plan.runs, args)?;
     let mut runs = plan.runs.into_iter();
@@ -306,7 +373,12 @@ pub fn fleet_verify(
                 .clone()
                 .or_else(|| result.ended_by.map(|ended_by| format!("ended_by={ended_by}")))
                 .unwrap_or_default();
-            writeln!(output, "  -> {} {detail}", result.status)?;
+            let status = if result.status == "passed" && !result.counted {
+                format!("passed ({NOT_COUNTED})")
+            } else {
+                result.status.to_owned()
+            };
+            writeln!(output, "  -> {status} {detail}")?;
         }
         if run.starts_containers && result.spawned {
             outcome.docker_stacks.push(run.clone());
@@ -321,6 +393,10 @@ pub fn fleet_verify(
     if text {
         let passed = outcome.results.iter().filter(|result| result.status == "passed").count();
         writeln!(output, "passed: {passed}/{}", outcome.results.len())?;
+        let counted = outcome.results.iter().filter(|result| result.counted).count();
+        if counted != passed {
+            writeln!(output, "counted: {counted}/{} ({NOT_COUNTED})", outcome.results.len())?;
+        }
         if outcome.aborted {
             writeln!(
                 output,
@@ -338,6 +414,23 @@ pub fn fleet_verify(
         writeln!(output, "next: locket status --fleet, then locket archive --fleet")?;
     }
     Ok(outcome)
+}
+
+/// Says why nothing can run, and what to run instead; never archiving alone.
+fn write_nothing_staged(output: &mut impl Write, plan: &VerifyPlan) -> Result<(), CliError> {
+    let others: Vec<String> = STATE_LABELS
+        .iter()
+        .filter_map(|(state, label)| plan.states.get(state).map(|count| format!("{count} {label}")))
+        .collect();
+    if others.is_empty() {
+        writeln!(output, "fleet_verify: 0 staged: no registered projects")?;
+    } else {
+        writeln!(output, "fleet_verify: 0 staged: {}", others.join(", "))?;
+    }
+    for command in &plan.next {
+        writeln!(output, "next: {command}")?;
+    }
+    Ok(())
 }
 
 /// Requests the reference grant of every run that will take values from the
@@ -370,12 +463,14 @@ fn verify_one(
         ChildLimit::VerifyFor(args.verify_for)
     };
     let spawned = std::cell::Cell::new(false);
+    let counted = std::cell::Cell::new(false);
     let result = |status, ended_by, exit_code, error| VerifyRunResult {
         run: run.clone(),
         status,
         ended_by,
         exit_code,
         error,
+        counted: counted.get(),
         spawned: spawned.get(),
     };
     let row_context = project_context(context, std::path::Path::new(&run.root));
@@ -388,6 +483,7 @@ fn verify_one(
             let ended_by = Some(verification.ended_by.as_str());
             let exit_code = verification.status.code();
             if verification.verified {
+                counted.set(verification.counted);
                 result("passed", ended_by, exit_code, None)
             } else if verification.ended_by == EndedBy::Interrupt {
                 result("interrupted", ended_by, exit_code, None)

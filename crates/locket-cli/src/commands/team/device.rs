@@ -452,13 +452,24 @@ pub fn build_device_private_key_storage(
     context: &RuntimeContext,
     project_id: &str,
 ) -> Result<WrappedLocalFileDevicePrivateKeyStorage, CliError> {
+    device_private_key_storage_with_key(
+        context,
+        project_id,
+        crate::runtime::key_access::load_master_key(context, project_id)?.0,
+    )
+}
+
+/// Device private key storage over a master key the caller already loaded,
+/// such as `doctor`'s silent probe.
+pub fn device_private_key_storage_with_key(
+    context: &RuntimeContext,
+    project_id: &str,
+    key: zeroize::Zeroizing<locket_crypto::KeyBytes>,
+) -> Result<WrappedLocalFileDevicePrivateKeyStorage, CliError> {
     Ok(WrappedLocalFileDevicePrivateKeyStorage::new(
         device_private_key_root(context)?,
         project_id.to_owned(),
-        std::sync::Arc::new(DeviceMasterKey {
-            project: project_id.to_owned(),
-            key: crate::runtime::key_access::load_master_key(context, project_id)?.0,
-        }),
+        std::sync::Arc::new(DeviceMasterKey { project: project_id.to_owned(), key }),
     ))
 }
 

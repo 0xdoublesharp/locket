@@ -902,11 +902,13 @@ shared_secrets = ["SHARED_SETTING"]
                 .map(serde_json::from_str::<Value>)
                 .collect::<Result<Vec<_>, _>>()?;
             assert_eq!(requests.len(), expected.len());
-            for (request, (project, profile)) in requests.iter().zip(expected) {
+            for ((request, (project, profile)), name) in
+                requests.iter().zip(expected).zip(["mutation", "web", "@shared"])
+            {
                 assert_eq!(request["project_id"], project);
                 assert_eq!(request["profile_id"], profile);
                 assert_eq!(request["ttl_seconds"], 3600);
-                assert!(stdout.contains(&format!("vault {project}: unlocked")), "{stdout}");
+                assert!(stdout.contains(&format!("vault {name}: unlocked")), "{stdout}");
             }
             fs::remove_file(&observed)?;
         }

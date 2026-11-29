@@ -285,6 +285,9 @@ impl ChildSupervision<'_> {
 pub(in crate::commands) struct PolicyRun {
     pub(in crate::commands) status: ExitStatus,
     pub(in crate::commands) verified: bool,
+    /// The written row counts toward fleet readiness: verified, and for an
+    /// uptime success observed by the agent.
+    pub(in crate::commands) counted: bool,
     pub(in crate::commands) ended_by: EndedBy,
     pub(in crate::commands) uptime: Duration,
     ready_after: Option<Duration>,
@@ -645,6 +648,8 @@ fn run_exit_error(status: ExitStatus) -> CliError {
 pub(in crate::commands) struct VerificationRun {
     pub(in crate::commands) status: ExitStatus,
     pub(in crate::commands) verified: bool,
+    /// See [`PolicyRun::counted`].
+    pub(in crate::commands) counted: bool,
     pub(in crate::commands) ended_by: EndedBy,
 }
 
@@ -705,6 +710,7 @@ pub(in crate::commands) fn run_verification_policy_tracked(
         _ => Ok(VerificationRun {
             status: run.status,
             verified: run.verified,
+            counted: run.counted,
             ended_by: run.ended_by,
         }),
     }
@@ -886,7 +892,15 @@ fn run_policy_status(
     let uptime = outcome.uptime;
     let status = outcome.into_status()?;
     audit?;
-    Ok(PolicyRun { status, verified, ended_by, uptime, ready_after })
+    // Only verification runs report it; a plain run skips the query.
+    let counted = mode.verification
+        && verified
+        && crate::commands::project::status::run_counts_toward_readiness(
+            &store,
+            resolved.config.project_id.as_str(),
+            &run_id,
+        );
+    Ok(PolicyRun { status, verified, counted, ended_by, uptime, ready_after })
 }
 
 fn authorize_run_invocation(
@@ -1621,8 +1635,12 @@ fn local_keys_load_silently(
     if !shared_projects(selections).is_empty() {
         projects.insert(profile.project_id.as_str());
     }
-    projects.into_iter().all(|project| {
-        crate::runtime::key_access::load_master_key_silently(context, project).is_some()
+    // One `root:local-v1` read covers every vault; each loaded key is cached
+    // for the local value path, which then reads no keychain item again.
+    locket_platform::with_cached_root_kek(|| {
+        projects.into_iter().all(|project| {
+            crate::runtime::key_access::load_master_key_silently(context, project).is_some()
+        })
     })
 }
 
@@ -3506,16 +3524,28 @@ fn load_command_policy_with_extra_args_or_audit_denial(
                 CliError::Typed { kind: LocketError::AccessDenied, .. } => "policy_unapproved",
                 _ => "policy_rejected",
             };
-            let profile = default_profile(store, &resolved.config).ok();
-            let _ignored = write_runtime_policy_denial_audit_if_available(
-                context,
-                store,
-                resolved,
-                profile.as_ref(),
-                None,
-                policy_name,
-                reason,
-            );
+            // The refusal is metadata-only: record it only when the audit
+            // key loads without a dialog (a cached key, or the wrapped entry
+            // under a silently readable root), never from a legacy item or
+            // the passphrase. A loaded key is cached for the writer below.
+            if matches!(
+                crate::runtime::key_access::load_master_key_without_dialog(
+                    context,
+                    resolved.config.project_id.as_str()
+                ),
+                crate::runtime::key_access::DialogFreeKey::Key(_)
+            ) {
+                let profile = default_profile(store, &resolved.config).ok();
+                let _ignored = write_runtime_policy_denial_audit_if_available(
+                    context,
+                    store,
+                    resolved,
+                    profile.as_ref(),
+                    None,
+                    policy_name,
+                    reason,
+                );
+            }
             Err(error)
         }
     }

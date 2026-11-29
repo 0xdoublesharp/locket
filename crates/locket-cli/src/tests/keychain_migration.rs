@@ -375,8 +375,8 @@ mod fixture_agent {
 
         let (_, text) =
             run(&context, &["unlock", "--project", "v0", "--project", "v1", "--project", "v2"])?;
-        for id in &ids {
-            assert!(text.contains(&format!("vault {id}: unlocked")), "{text}");
+        for index in 0..ids.len() {
+            assert!(text.contains(&format!("vault v{index}: unlocked")), "{text}");
         }
         // Exactly one root read in total across both processes, all of it in the agent.
         assert_eq!(keychain.root.loads(), 1, "{text}");
@@ -409,12 +409,13 @@ mod fixture_agent {
 
         let (_, text) = run(&context, &["unlock", "--all", "--ttl", "600"])?;
         let endpoint = crate::agent_socket_path(&context);
-        for id in &ids {
-            assert!(text.contains(&format!("vault {id}: unlocked")), "{text}");
+        for (index, id) in ids.iter().enumerate() {
+            assert!(text.contains(&format!("vault v{index}: unlocked")), "{text}");
+            assert!(!text.contains(&format!("vault {id}:")), "names, not ids: {text}");
             let status = crate::commands::agent::request_project_status_snapshot(&endpoint, id)?;
             assert_eq!(status["lock_state"], "unlocked", "{id}");
         }
-        assert!(text.contains("vault lk_proj_orphan: skipped ("), "{text}");
+        assert!(text.contains("vault orphan: skipped ("), "{text}");
         assert!(text.contains("unlocked: 10\nskipped: 1\n"), "{text}");
         assert_eq!(text.matches("keychain:").count(), 1, "{text}");
         assert!(

@@ -115,7 +115,8 @@ fn e2e_policy_run_missing_policy_exits_policy_not_found() -> Result<(), Box<dyn 
     assert_eq!(run_count, 0, "failed policy lookup must not create a runtime session");
 
     // Even though the policy could not be loaded, a metadata-only DENIED
-    // audit row must be written so the rejection is visible in the chain.
+    // audit row is written so the rejection is visible in the chain: this
+    // key store reads the audit key silently, without a dialog.
     let metadata: String = store.connection().query_row(
         "SELECT metadata_json FROM audit_log WHERE action = 'RUN_POLICY' AND status = 'DENIED'
          ORDER BY sequence DESC LIMIT 1",
