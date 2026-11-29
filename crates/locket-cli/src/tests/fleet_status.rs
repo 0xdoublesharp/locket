@@ -75,6 +75,17 @@ fn env_file<'a>(row: &'a serde_json::Value, path: &str) -> TestResult<&'a serde_
 }
 
 fn seed_audit(ctx: &RuntimeContext, profile: &str, action: &str, status: &str) -> TestResult {
+    seed_audit_with(ctx, profile, action, status, &json!({}))
+}
+
+/// Seeds a row like [`seed_audit`] with `extra` metadata fields merged in.
+fn seed_audit_with(
+    ctx: &RuntimeContext,
+    profile: &str,
+    action: &str,
+    status: &str,
+    extra: &serde_json::Value,
+) -> TestResult {
     let project = crate::require_project(ctx)?;
     let project_id = project.config.project_id.as_str();
     let mut store = crate::open_store(ctx)?;
@@ -89,6 +100,9 @@ fn seed_audit(ctx: &RuntimeContext, profile: &str, action: &str, status: &str) -
     {
         meta["policy"] = json!("dev");
         meta["policy_digest"] = index.normalized_json["source_digest"].clone();
+    }
+    for (name, value) in extra.as_object().into_iter().flatten() {
+        meta[name] = value.clone();
     }
     store.append_audit(
         audit_key.as_ref(),
@@ -186,6 +200,47 @@ fn fleet_prepare_exec_alone_does_not_count() -> TestResult {
     let row = project_row(&after, "app")?;
     assert_eq!(row["state"], "staged", "{row}");
     assert_eq!(row["verified_runs"], 0, "{row}");
+    Ok(())
+}
+
+#[test]
+fn fleet_counts_an_uptime_success_only_when_the_agent_observed_the_child() -> TestResult {
+    let fleet = Fleet::new()?;
+    let ctx = staged_dev_project(&fleet, "app", &["/usr/bin/true"])?;
+    let uptime = |observed: bool| {
+        let mut extra = json!({
+            "ended_by": "deadline", "uptime_ms": 20_000, "ready_after_ms": 20_000,
+            "observed_by_agent": observed,
+        });
+        if observed {
+            extra["observed_uptime_ms"] = json!(19_800);
+        }
+        extra
+    };
+    // A launcher-reported deadline success, which the agent never observed.
+    seed_audit_with(&ctx, "dev", "RUN_POLICY", "SUCCESS", &uptime(false))?;
+    let row = fleet.json(&[])?;
+    let row = project_row(&row, "app")?;
+    assert_eq!(row["verified_runs"], 0, "{row}");
+    assert_eq!(row["state"], "staged", "{row}");
+    // An interrupt success with no observation at all, as a delayed row has.
+    seed_audit_with(
+        &ctx,
+        "dev",
+        "RUN_POLICY",
+        "SUCCESS",
+        &json!({"ended_by": "interrupt", "uptime_ms": 16_000, "ready_after_ms": 15_000}),
+    )?;
+    assert_eq!(project_row(&fleet.json(&[])?, "app")?["verified_runs"], 0);
+    // The agent observed this one.
+    seed_audit_with(&ctx, "dev", "RUN_POLICY", "SUCCESS", &uptime(true))?;
+    let after = fleet.json(&[])?;
+    let row = project_row(&after, "app")?;
+    assert_eq!(row["verified_runs"], 1, "{row}");
+    assert_eq!(env_file(row, ".env")?["ready_by"], "verified_run", "{row}");
+    // A finite check's exit-0 success is launcher-reported and still counts.
+    seed_audit_with(&ctx, "dev", "RUN_POLICY", "SUCCESS", &json!({"ended_by": "exit"}))?;
+    assert_eq!(project_row(&fleet.json(&[])?, "app")?["verified_runs"], 2);
     Ok(())
 }
 

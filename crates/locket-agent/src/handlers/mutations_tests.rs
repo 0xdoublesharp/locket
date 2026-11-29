@@ -2797,6 +2797,172 @@ async fn a_failed_run_audit_append_keeps_the_reservation_for_a_retry()
     Ok(())
 }
 
+impl RunAuditCalls {
+    async fn observe(
+        &self,
+        state: &crate::AgentSocketState,
+        reservation_id: &str,
+        child_pid: u32,
+    ) -> ResponseEnvelope {
+        let request = ObserveRunChildRequest {
+            reservation_id: reservation_id.to_owned(),
+            binding: self.binding("dev"),
+            run_id: "lk_run_fixture".into(),
+            child_pid,
+        };
+        let envelope = envelope(AgentMethod::ObserveRunChild, &request);
+        handle_observe_run_child(&envelope, state, self.peer, NOW).await
+    }
+}
+
+/// A `dev` run reserved under a live grant; returns the reservation id.
+async fn reserved_dev_run(
+    fixture: &Fixture,
+    calls: &RunAuditCalls,
+    state: &crate::AgentSocketState,
+) -> Result<String, Box<dyn std::error::Error>> {
+    approve_policy(fixture, "dev")?;
+    unlock_fixture(state, PROJECT, &MASTER).await;
+    run_policy_grant(state, "lk_grant_run", PROFILE, "dev", &calls.binding("dev")).await;
+    let reserved =
+        success(calls.reserve(state, &calls.request(PROFILE, "dev", "lk_grant_run")).await);
+    Ok(reserved["reservation_id"].as_str().ok_or("reservation id")?.to_owned())
+}
+
+/// A SUCCESS row that passed by uptime: interrupted after `uptime_ms`.
+fn interrupted_success(uptime_ms: u64, ready_after_ms: u64) -> RunPolicyAudit {
+    let mut audit = run_audit_fields("dev");
+    audit.child_exit = Some(130);
+    audit.run_end = Some(RunEndAuditFields {
+        ended_by: RunEndedBy::Interrupt,
+        uptime_ms,
+        ready_after_ms: Some(ready_after_ms),
+    });
+    audit
+}
+
+fn last_run_policy_metadata(fixture: &Fixture) -> Result<Value, Box<dyn std::error::Error>> {
+    let metadata: String = fixture.store().connection().query_row(
+        "SELECT metadata_json FROM audit_log WHERE action = 'RUN_POLICY'
+         ORDER BY sequence DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(serde_json::from_str(&metadata)?)
+}
+
+struct ReapOnDrop(std::process::Child);
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        let _killed = self.0.kill();
+        let _reaped = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_forged_uptime_success_with_no_reported_child_is_recorded_unobserved()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let calls = RunAuditCalls::new(&fixture)?;
+    let state = crate::AgentSocketState::locked("test");
+    let reservation_id = reserved_dev_run(&fixture, &calls, &state).await?;
+    // A SUCCESS whose uptime does not meet its own threshold is malformed.
+    let mut request = RecordRunPolicyRequest {
+        reservation_id,
+        binding: calls.binding("dev"),
+        audit: interrupted_success(900, 15_000),
+    };
+    assert_eq!(code(calls.record(&state, &request).await), "MetadataInvalid");
+    // The launcher claims the child stayed up 20 s, but never reported a
+    // child: recorded, marked unobserved, so readiness does not count it.
+    request.audit = interrupted_success(20_000, 15_000);
+    assert_eq!(success(calls.record(&state, &request).await)["recorded"], true);
+    let metadata = last_run_policy_metadata(&fixture)?;
+    assert_eq!(metadata["status"], "SUCCESS");
+    assert_eq!(metadata["observed_by_agent"], false, "{metadata}");
+    assert!(metadata.get("observed_uptime_ms").is_none(), "{metadata}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_agent_observes_only_a_live_child_of_the_reserving_process()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let calls = RunAuditCalls::new(&fixture)?;
+    let state = crate::AgentSocketState::locked("test");
+    let reservation_id = reserved_dev_run(&fixture, &calls, &state).await?;
+
+    // Not a child of the reserving process: init, the launcher itself, a
+    // PID that is not running.
+    for pid in [1, calls.process.pid, u32::MAX >> 1] {
+        assert_eq!(
+            code(calls.observe(&state, &reservation_id, pid).await),
+            "AccessDenied",
+            "{pid}"
+        );
+    }
+    let child = ReapOnDrop(std::process::Command::new("/bin/sleep").arg("30").spawn()?);
+    // Another reservation id is not this run's.
+    assert_eq!(
+        code(calls.observe(&state, "lk_runaudit_other", child.0.id()).await),
+        "GrantRequired"
+    );
+    // The launch grant must still be live.
+    state.grants.lock().await.revoke("lk_grant_run");
+    assert_eq!(code(calls.observe(&state, &reservation_id, child.0.id()).await), "GrantRequired");
+    run_policy_grant(&state, "lk_grant_run", PROFILE, "dev", &calls.binding("dev")).await;
+    assert_eq!(
+        success(calls.observe(&state, &reservation_id, child.0.id()).await)["observed"],
+        true
+    );
+    // One child per run.
+    assert_eq!(code(calls.observe(&state, &reservation_id, child.0.id()).await), "AccessDenied");
+
+    // Recorded at once, a 15 s interrupt success is refused: the agent saw
+    // the child for a moment only.
+    let mut request = RecordRunPolicyRequest {
+        reservation_id,
+        binding: calls.binding("dev"),
+        audit: interrupted_success(20_000, 15_000),
+    };
+    assert_eq!(code(calls.record(&state, &request).await), "AccessDenied");
+    assert_eq!(run_policy_row_count(&fixture)?, 0);
+    // A threshold the observed lifetime meets (within the slack) passes,
+    // and the row carries the agent's own measurement.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    request.audit = interrupted_success(1_000, 1_000);
+    assert_eq!(success(calls.record(&state, &request).await)["recorded"], true);
+    let metadata = last_run_policy_metadata(&fixture)?;
+    assert_eq!(metadata["observed_by_agent"], true, "{metadata}");
+    let observed = metadata["observed_uptime_ms"].as_u64().ok_or("observed_uptime_ms")?;
+    assert!((700..5_000).contains(&observed), "{metadata}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_observed_child_that_exits_stops_its_clock() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let calls = RunAuditCalls::new(&fixture)?;
+    let state = crate::AgentSocketState::locked("test");
+    let reservation_id = reserved_dev_run(&fixture, &calls, &state).await?;
+    let mut child = std::process::Command::new("/bin/sleep").arg("0.3").spawn()?;
+    assert_eq!(success(calls.observe(&state, &reservation_id, child.id()).await)["observed"], true);
+    let _status = child.wait()?;
+    // Long after the child exited, the observed lifetime is still its own.
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let request = RecordRunPolicyRequest {
+        reservation_id,
+        binding: calls.binding("dev"),
+        audit: interrupted_success(2_000, 2_000),
+    };
+    assert_eq!(code(calls.record(&state, &request).await), "AccessDenied");
+    Ok(())
+}
+
 async fn import_with_fresh_grant(
     fixture: &Fixture,
     state: &crate::AgentSocketState,

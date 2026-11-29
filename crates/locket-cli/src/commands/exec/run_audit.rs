@@ -74,6 +74,26 @@ impl RunAuditWriter {
         Ok(Self::Local(load_project_key(context, store, project_id, KeyPurpose::Audit)?))
     }
 
+    /// Tells the agent the spawned child's PID, so it observes the child's
+    /// lifetime itself. Best effort: a run the agent did not observe is still
+    /// recorded, with `observed_by_agent: false`. A local writer has no one to
+    /// tell.
+    pub fn observe_child(&self, context: &RuntimeContext, run_id: &str, child_pid: u32) {
+        let Self::Agent { reservation_id, binding } = self else { return };
+        let request = locket_agent::ObserveRunChildRequest {
+            reservation_id: reservation_id.clone(),
+            binding: binding.clone(),
+            run_id: run_id.to_owned(),
+            child_pid,
+        };
+        let _ignored: Result<locket_agent::ObserveRunChildResponse, CliError> = agent_invoke(
+            context,
+            locket_agent::AgentMethod::ObserveRunChild,
+            &request,
+            "report the policy child to the agent",
+        );
+    }
+
     /// Appends the row. Consumes the reservation or local key.
     pub fn write(
         self,

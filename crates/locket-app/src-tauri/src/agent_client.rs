@@ -407,6 +407,7 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
             | AgentMethod::RecordEnvArchive
             | AgentMethod::ReserveRunAudit
             | AgentMethod::RecordRunPolicy
+            | AgentMethod::ObserveRunChild
             | AgentMethod::ApplyPolicy
             | AgentMethod::WriteConfig
             | AgentMethod::SetActiveProfile

@@ -87,6 +87,28 @@ fn agent_unlocked_run_writes_its_audit_row_without_keychain_reads() -> TestResul
 }
 
 #[test]
+fn an_agent_reserved_verify_for_run_is_observed_by_the_agent() -> TestResult {
+    let fixture = fixture()?;
+    let agent = FixtureAgent::start(&fixture.context)?;
+    FixtureAgent::unlock(&fixture.context)?;
+    run(&fixture.context, &["policy", "add", "dev", "--", "/bin/sleep", "30"])?;
+    fixture.keys.start_refusing();
+    let result = run(&fixture.context, &["run", "dev", "--verify-for", "2s"]);
+    agent.stop()?;
+    let (code, output) = result?;
+    assert_eq!(code, 0, "{output}");
+    let rows = run_policy_rows(&fixture.context)?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (status, metadata) = &rows[0];
+    assert_eq!(status, "SUCCESS", "{metadata}");
+    assert_eq!(metadata["ended_by"], "deadline", "{metadata}");
+    assert_eq!(metadata["observed_by_agent"], true, "{metadata}");
+    let observed = metadata["observed_uptime_ms"].as_u64().ok_or("observed_uptime_ms")?;
+    assert!(observed >= 1_500, "{metadata}");
+    Ok(())
+}
+
+#[test]
 fn a_transient_agent_append_failure_is_retried_without_keychain_reads() -> TestResult {
     let fixture = fixture()?;
     let agent = FixtureAgent::start(&fixture.context)?;

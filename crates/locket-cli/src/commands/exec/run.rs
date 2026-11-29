@@ -269,6 +269,8 @@ struct RunMode<'a> {
 struct ChildSupervision<'a> {
     limit: Option<ChildLimit>,
     signals: Option<&'a ChildSignalWatch>,
+    /// Called with the child's PID once it is spawned and attached.
+    on_spawn: Option<&'a dyn Fn(u32)>,
 }
 
 impl ChildSupervision<'_> {
@@ -788,7 +790,7 @@ fn run_policy_status(
         prepared_policy.agent_unlocked,
     )
     .inspect_err(|_| revoke_run_policy_grant(context, Some(&run_policy_grant)))?;
-    let supervision = ChildSupervision { limit: mode.limit, signals: None };
+    let supervision = ChildSupervision { limit: mode.limit, signals: None, on_spawn: None };
     // Catch Ctrl-C only once the child is about to start, so prompts above
     // still end Locket. The watch lives until the audit row is written.
     let stdin_is_terminal = io::stdin().is_terminal();
@@ -797,6 +799,8 @@ fn run_policy_status(
         stdin_is_terminal || super::child_signals::test_seams::assume_terminal();
     let forward_interrupt = supervision.own_process_group() || !stdin_is_terminal;
     let signals = ChildSignalWatch::begin(forward_interrupt);
+    // The agent observes the child's lifetime itself, from its PID.
+    let observe_child = |pid| audit_writer.observe_child(context, &run_id, pid);
     let outcome = execute_runtime_child(
         context,
         &RuntimeExecutionRequest {
@@ -812,7 +816,7 @@ fn run_policy_status(
         Some(run_policy_grant),
         protection,
         child_stdout,
-        ChildSupervision { signals: Some(&signals), ..supervision },
+        ChildSupervision { signals: Some(&signals), on_spawn: Some(&observe_child), ..supervision },
     )?;
     // `execute_runtime_child` returns `Ok` whenever the child was spawned.
     if let Some(spawned) = mode.spawned {
@@ -2852,6 +2856,9 @@ fn execute_runtime_child(
     let target = SignalTarget { pid: child.id(), group: cfg!(unix) && own_group };
     if let Some(signals) = supervision.signals {
         signals.attach(target);
+    }
+    if let Some(on_spawn) = supervision.on_spawn {
+        on_spawn(child.id());
     }
     let limit = supervision.limit.map(|limit| (limit, spawned_at + limit.duration()));
     drop(command);

@@ -14,6 +14,17 @@
 //! it in place for the CLI's retry. Recording is idempotent on the run id: a
 //! retry after a lost reply returns `recorded` without a second row.
 //!
+//! Once the child exists, `ObserveRunChild` reports its PID. The agent checks
+//! that the PID is alive and that its parent is the reserving CLI process,
+//! then polls it every 250 ms itself. When the row is recorded, an
+//! uptime-based success (`ended_by` `interrupt` or `deadline`) needs an
+//! agent-observed lifetime of at least the row's `ready_after_ms`, less
+//! 500 ms of slack; the row carries `observed_by_agent` and
+//! `observed_uptime_ms`. A run whose child was never reported is recorded with
+//! `observed_by_agent: false`, and fleet readiness does not count its
+//! uptime-based success. Exit codes stay launcher-reported: the agent sees
+//! the child live and die, not how it exited.
+//!
 //! The reserved key can only append audit rows: it cannot decrypt secrets.
 //! An idle-timeout expiry keeps reservations so long dev servers still record
 //! their outcome; an explicit lock, an OS session lock, a team-sync
@@ -22,6 +33,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use locket_crypto::KeyBytes;
 use locket_platform::LocalUserVerificationMethod;
@@ -87,6 +100,27 @@ pub struct RecordRunPolicyRequest {
     pub binding: GrantBinding,
     /// Typed, metadata-only row fields.
     pub audit: RunPolicyAudit,
+}
+
+/// Request to observe the spawned policy child of a reserved run.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObserveRunChildRequest {
+    /// Reservation returned by `ReserveRunAudit`.
+    pub reservation_id: String,
+    /// Launching CLI process; must equal the reservation's binding.
+    pub binding: GrantBinding,
+    /// The reservation's run id.
+    pub run_id: String,
+    /// PID of the child the CLI spawned for the run.
+    pub child_pid: u32,
+}
+
+/// Metadata-only result of [`ObserveRunChildRequest`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ObserveRunChildResponse {
+    /// `true` once the agent is observing the child.
+    pub observed: bool,
 }
 
 /// Metadata-only result of [`RecordRunPolicyRequest`].
@@ -252,9 +286,17 @@ pub struct RunPolicyAudit {
 }
 
 impl RunPolicyAudit {
-    /// Renders the row's metadata JSON.
+    /// Renders the row's metadata JSON, as a writer that did not observe the
+    /// child renders it (`observed_by_agent: false`).
     #[must_use]
     pub fn metadata_json(&self) -> Value {
+        self.metadata_json_observed(None)
+    }
+
+    /// Renders the row's metadata JSON with the child lifetime the agent
+    /// observed itself, when it did.
+    #[must_use]
+    pub fn metadata_json_observed(&self, observed_uptime_ms: Option<u64>) -> Value {
         let mut metadata = json!({
             "schema_version": 1,
             "action": "RUN_POLICY",
@@ -289,6 +331,10 @@ impl RunPolicyAudit {
             metadata["ended_by"] = json!(run_end.ended_by);
             metadata["uptime_ms"] = json!(run_end.uptime_ms);
             metadata["ready_after_ms"] = json!(run_end.ready_after_ms);
+        }
+        metadata["observed_by_agent"] = json!(observed_uptime_ms.is_some());
+        if let Some(observed) = observed_uptime_ms {
+            metadata["observed_uptime_ms"] = json!(observed);
         }
         if let Some(reason) = &self.failure_reason {
             metadata["failure_reason"] = json!(reason);
@@ -347,11 +393,26 @@ impl RunPolicyAudit {
             && self.confirmation_source.as_deref().is_none_or(label_ok)
             && self.failure_reason.as_deref().is_none_or(label_ok)
             && (self.failure_reason.is_none() || self.status == RunPolicyAuditStatus::Failed)
+            && (self.status == RunPolicyAuditStatus::Failed
+                || self.uptime_threshold_ms().is_none_or(|threshold| {
+                    self.run_end.as_ref().is_some_and(|end| end.uptime_ms >= threshold)
+                }))
         {
             Ok(())
         } else {
             Err(invalid())
         }
+    }
+}
+
+impl RunPolicyAudit {
+    /// For a row that passes by uptime (`ended_by` `interrupt` or
+    /// `deadline`), the uptime it needed. A success with no threshold cannot
+    /// pass by uptime, so it gets an unreachable one.
+    fn uptime_threshold_ms(&self) -> Option<u64> {
+        let end = self.run_end.as_ref()?;
+        matches!(end.ended_by, RunEndedBy::Interrupt | RunEndedBy::Deadline)
+            .then(|| end.ready_after_ms.unwrap_or(u64::MAX))
     }
 }
 
@@ -385,6 +446,7 @@ struct RunAuditReservation {
     project_id: String,
     profile_id: String,
     policy_name: String,
+    grant_id: String,
     run_id: String,
     policy_digest: String,
     binding: GrantBinding,
@@ -392,6 +454,63 @@ struct RunAuditReservation {
     store_identity: StoreFileIdentity,
     audit_key: Zeroizing<KeyBytes>,
     expires_at: i128,
+    /// The reported child, once the agent observes it.
+    observation: Option<Arc<ChildObservation>>,
+}
+
+/// Slack for the agent's later start and coarser polling: an uptime-based
+/// success needs an observed lifetime of at least the threshold less this.
+const OBSERVATION_SLACK: Duration = Duration::from_millis(500);
+/// How often the agent checks that an observed child is still alive.
+const OBSERVATION_POLL: Duration = Duration::from_millis(250);
+
+/// A policy child the agent watches. The reservation and the polling task
+/// share it; the task stops once the reservation is gone, on every path that
+/// removes one.
+struct ChildObservation {
+    started: Instant,
+    ended: Mutex<Option<Instant>>,
+}
+
+impl ChildObservation {
+    /// How long the child was seen alive, up to `now` if it still is.
+    fn lifetime(&self, now: Instant) -> Duration {
+        let ended = *self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        ended.unwrap_or(now).saturating_duration_since(self.started)
+    }
+}
+
+/// Polls `pid` until it exits or the reservation holding `observation` is
+/// dropped.
+fn spawn_child_poll(pid: u32, observation: &Arc<ChildObservation>) {
+    let observation = Arc::clone(observation);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(OBSERVATION_POLL).await;
+            if Arc::strong_count(&observation) == 1 {
+                return;
+            }
+            if !process_alive(pid) {
+                *observation.ended.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(Instant::now());
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    use rustix::process::{Pid, test_kill_process};
+    i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .is_some_and(|pid| test_kill_process(pid).is_ok())
+}
+
+#[cfg(not(unix))]
+const fn process_alive(_pid: u32) -> bool {
+    false
 }
 
 /// A consumed reservation, kept without its key so a retried
@@ -620,6 +739,7 @@ pub async fn handle_reserve_run_audit(
             project_id: typed.project_id,
             profile_id: typed.profile_id,
             policy_name: typed.policy_name,
+            grant_id: typed.grant_id,
             run_id: typed.run_id,
             policy_digest: approved.policy_digest.clone(),
             binding: typed.binding,
@@ -627,6 +747,7 @@ pub async fn handle_reserve_run_audit(
             store_identity: identity,
             audit_key,
             expires_at,
+            observation: None,
         };
         let inserted =
             state.run_audits.lock().await.insert(reservation_id.clone(), reservation, now);
@@ -680,6 +801,21 @@ pub async fn handle_record_run_policy(
         if typed.audit.run_id != entry.run_id {
             return Err(failure("AccessDenied", "run audit run id does not match reservation"));
         }
+        let observed = entry.observation.as_ref().map(|observation| {
+            let lifetime = observation.lifetime(Instant::now());
+            u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX)
+        });
+        if typed.audit.status == RunPolicyAuditStatus::Success
+            && let (Some(threshold), Some(observed)) = (typed.audit.uptime_threshold_ms(), observed)
+        {
+            let slack = u64::try_from(OBSERVATION_SLACK.as_millis()).unwrap_or(u64::MAX);
+            if observed.saturating_add(slack) < threshold {
+                return Err(failure(
+                    "AccessDenied",
+                    "the agent observed the child for less than the uptime threshold",
+                ));
+            }
+        }
         let mut audit = typed.audit;
         audit.policy_digest = Some(entry.policy_digest.clone());
         let recorded = if reservations.injected_append_failure() {
@@ -689,7 +825,9 @@ pub async fn handle_record_run_policy(
             state
                 .open_store(&entry.store_path, Some(&entry.store_identity), false)
                 .map_err(|_| failure("AccessDenied", "could not verify run audit store"))
-                .and_then(|(mut store, _)| append_run_policy_row(&mut store, entry, &audit, now))
+                .and_then(|(mut store, _)| {
+                    append_run_policy_row(&mut store, entry, &audit, observed, now)
+                })
         };
         if recorded.is_ok()
             && let Some(reservation) = reservations.take(&typed.reservation_id)
@@ -698,6 +836,86 @@ pub async fn handle_record_run_policy(
         }
         drop(reservations);
         recorded
+    }
+    .await;
+    super::response(request, result)
+}
+
+/// Starts observing the child of a reserved run. The PID must be alive and a
+/// child of the reserving CLI process, the reservation's launch grant must
+/// still be live, and a reservation observes one child only.
+pub async fn handle_observe_run_child(
+    request: &RequestEnvelope,
+    state: &crate::AgentSocketState,
+    peer: Option<PeerIdentity>,
+    now: i128,
+) -> ResponseEnvelope {
+    let result = async {
+        let typed: ObserveRunChildRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| metadata())?;
+        if !peer_matches(peer, &typed.binding) {
+            return Err(failure("AccessDenied", "binding does not match the connecting process"));
+        }
+        let missing = || failure("GrantRequired", "a matching run audit reservation is required");
+        let (grant_id, project_id, profile_id, policy_name) = {
+            let reservations = state.run_audits.lock().await;
+            let entry = reservations
+                .entries
+                .get(&typed.reservation_id)
+                .filter(|entry| {
+                    entry.binding == typed.binding
+                        && entry.run_id == typed.run_id
+                        && entry.expires_at > now
+                })
+                .ok_or_else(missing)?;
+            let scope = (
+                entry.grant_id.clone(),
+                entry.project_id.clone(),
+                entry.profile_id.clone(),
+                entry.policy_name.clone(),
+            );
+            drop(reservations);
+            scope
+        };
+        let validation = state.grants.lock().await.validate_any_for_policy(
+            &grant_id,
+            &project_id,
+            &profile_id,
+            &[GrantAction::RunPolicy],
+            &policy_name,
+            now,
+            Some(&typed.binding),
+        );
+        if !matches!(validation, GrantValidation::Valid) {
+            return Err(failure("GrantRequired", "the run's launch grant is no longer live"));
+        }
+        // The parent lookup may run `ps`, so keep it off the async workers.
+        let child_pid = typed.child_pid;
+        let parent =
+            tokio::task::spawn_blocking(move || locket_platform::parent_process_id(child_pid))
+                .await
+                .map_err(|_| storage())?;
+        if child_pid == typed.binding.pid || parent != Some(typed.binding.pid) {
+            return Err(failure(
+                "AccessDenied",
+                "the reported child is not a live child of the reserving process",
+            ));
+        }
+        let mut reservations = state.run_audits.lock().await;
+        let entry = reservations
+            .entries
+            .get_mut(&typed.reservation_id)
+            .filter(|entry| entry.binding == typed.binding && entry.run_id == typed.run_id)
+            .ok_or_else(missing)?;
+        if entry.observation.is_some() {
+            return Err(failure("AccessDenied", "the run's child is already observed"));
+        }
+        let observation =
+            Arc::new(ChildObservation { started: Instant::now(), ended: Mutex::new(None) });
+        spawn_child_poll(child_pid, &observation);
+        entry.observation = Some(observation);
+        drop(reservations);
+        Ok(ObserveRunChildResponse { observed: true })
     }
     .await;
     super::response(request, result)
@@ -726,6 +944,7 @@ fn append_run_policy_row(
     store: &mut Store,
     reservation: &RunAuditReservation,
     audit: &RunPolicyAudit,
+    observed_uptime_ms: Option<u64>,
     now: i128,
 ) -> Result<RecordRunPolicyResponse, MutationError> {
     let _guard = MUTATION_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -736,7 +955,7 @@ fn append_run_policy_row(
     {
         return Err(failure("ProfileNotFound", "run profile no longer exists"));
     }
-    let metadata_json = audit.metadata_json();
+    let metadata_json = audit.metadata_json_observed(observed_uptime_ms);
     let write = AuditWrite {
         project_id: &reservation.project_id,
         profile_id: Some(&reservation.profile_id),
