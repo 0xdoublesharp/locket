@@ -146,3 +146,219 @@ fn ready_when_needs_reapproval_and_refuses_a_non_loopback_target() -> TestResult
     assert!(message.contains("other hosts are refused"), "{message}");
     Ok(())
 }
+
+/// Adds a check policy `test` running `script` with `API_KEY` allowed.
+fn add_test_policy(ctx: &RuntimeContext, script: &str) -> TestResult {
+    let (code, out) = cli(ctx, &["policy", "add", "test", "--", "/bin/sh", "-c", script])?;
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli(ctx, &["policy", "allow", "test", "API_KEY"])?;
+    assert_eq!(code, 0, "{out}");
+    Ok(())
+}
+
+fn env_file_status(fleet: &Fleet, project: &str) -> TestResult<serde_json::Value> {
+    let (_, out) = cli(&fleet.base, &["status", "--fleet", "--json"])?;
+    let status: serde_json::Value = serde_json::from_str(&out)?;
+    let row = status["projects"]
+        .as_array()
+        .ok_or("projects")?
+        .iter()
+        .find(|row| row["name"] == project)
+        .ok_or("project row")?;
+    Ok(row["env_files_on_disk"][0].clone())
+}
+
+#[test]
+fn env_only_passes_on_matching_values_without_running_the_command() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    add_test_policy(&alpha, "touch ran-marker")?;
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--env-only", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    let result = &verify["results"][0];
+    assert_eq!(result["kind"], "env_probe", "{result}");
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["counted"], true, "{result}");
+    assert_eq!(result["env_probe"]["checked"], serde_json::json!(["API_KEY"]), "{result}");
+    assert!(!alpha.cwd.join("ran-marker").exists(), "the policy's command must not run");
+
+    let rows = audit_rows(&fleet.base, "RUN_POLICY")?;
+    let (status, metadata) = rows.last().ok_or("no RUN_POLICY row")?;
+    assert_eq!(status, "SUCCESS");
+    assert_eq!(metadata["verification"], "env_probe", "{metadata}");
+    assert_eq!(metadata["env_probe"]["files"], serde_json::json!([".env"]), "{metadata}");
+    assert!(!metadata.to_string().contains("alpha-fixture-value"), "{metadata}");
+
+    assert_eq!(env_file_status(&fleet, "alpha")?["ready_by"], "env_probe");
+    assert_eq!(fleet.state("alpha")?, "ready_to_archive");
+    let (_, text) = cli(&fleet.base, &["status", "--fleet"])?;
+    assert!(text.contains(".env [ready by env probe, app start not verified"), "{text}");
+
+    let archive_root = fleet.root().join("archive");
+    let reader = super::fleet_batch::ScriptedReader::new(&[], false);
+    let (_, out) = cli_result(
+        &fleet.with_reader(&reader),
+        &["archive", "--fleet", "--archive-root", archive_root.to_str().ok_or("path")?],
+    )?;
+    assert!(
+        out.contains("alpha/.env [dev] -> ")
+            && out.contains("(ready by env probe, app start not verified;"),
+        "{out}"
+    );
+
+    // A real run still upgrades a file that is ready only by an env probe.
+    let (_, out) = cli(&fleet.base, &["fleet", "verify", "--json"])?;
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(verify["results"][0]["kind"], "check", "{verify}");
+    assert_eq!(verify["results"][0]["status"], "passed", "{verify}");
+    assert!(alpha.cwd.join("ran-marker").exists());
+    assert_eq!(env_file_status(&fleet, "alpha")?["ready_by"], "verified_run");
+    Ok(())
+}
+
+#[test]
+fn env_only_fails_naming_a_mismatched_key_and_never_its_value() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    add_test_policy(&alpha, "touch ran-marker")?;
+    fs::write(alpha.cwd.join(".env"), "API_KEY=edited-after-import\n")?;
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--env-only"])?;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("-> failed value differs from the file: API_KEY"), "{out}");
+    assert!(!out.contains("edited-after-import") && !out.contains("alpha-fixture-value"), "{out}");
+    assert!(out.contains("next: locket fleet verify --env-only --project alpha"), "{out}");
+    assert!(out.contains("next: locket archive --fleet --without-verify alpha"), "{out}");
+    assert!(!alpha.cwd.join("ran-marker").exists());
+    assert_eq!(env_file_status(&fleet, "alpha")?["ready_by"], serde_json::Value::Null);
+    let rows = audit_rows(&fleet.base, "RUN_POLICY")?;
+    let (status, metadata) = rows.last().ok_or("no RUN_POLICY row")?;
+    assert_eq!(status, "FAILED");
+    assert_eq!(metadata["env_probe"]["mismatched"], serde_json::json!(["API_KEY"]));
+    Ok(())
+}
+
+/// Points `[verify] log_dir` at `dir` with `keep_runs`.
+fn configure_logs(fleet: &Fleet, dir: &Path, keep_runs: usize) -> TestResult {
+    fs::write(
+        &fleet.base.config_path,
+        format!("[verify]\nlog_dir = {:?}\nkeep_runs = {keep_runs}\n", dir.display().to_string()),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_failed_run_shows_its_last_lines_on_a_fresh_line_and_logs_them_privately() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    add_test_policy(
+        &alpha,
+        "printf 'key=%s host=localhost\\n' \"$API_KEY\"; printf 'pull 10%%\\rpull 99%%'; exit 3",
+    )?;
+    let logs = fleet.root().join("verify-logs");
+    configure_logs(&fleet, &logs, 2)?;
+    fs::create_dir_all(&logs)?;
+    for old in ["20200101T000000Z", "20200102T000000Z", "20200103T000000Z-2", "keep-me"] {
+        fs::create_dir(logs.join(old))?;
+    }
+    fs::write(logs.join("notes.txt"), "not a batch")?;
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify"])?;
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("verify: alpha [dev] test (check) ... -> failed ended_by=exit\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "  last 2 lines:\n    | key=[REDACTED:locket] host=localhost\n    | pull 99%\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("alpha-fixture-value"), "{out}");
+    assert!(out.contains("next: locket fleet verify --project alpha"), "{out}");
+    assert!(out.contains("next: locket fleet verify --env-only --project alpha"), "{out}");
+    assert!(
+        out.contains("note: --without-verify archives files with no readiness evidence"),
+        "{out}"
+    );
+    assert!(out.contains("summary:\n  project  profile  kind   result  ended_by  counted\n  alpha    dev      check  failed  exit      no"), "{out}");
+
+    let mut batches: Vec<String> = fs::read_dir(&logs)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    batches.sort();
+    // keep_runs = 2: the newest older batch and this one stay; other entries are untouched.
+    assert_eq!(batches.len(), 4, "{batches:?}");
+    assert!(batches.contains(&"20200103T000000Z-2".to_owned()), "{batches:?}");
+    assert!(batches.contains(&"keep-me".to_owned()) && batches.contains(&"notes.txt".to_owned()));
+    let batch = batches
+        .iter()
+        .find(|name| name.starts_with("20") && name.as_str() != "20200103T000000Z-2")
+        .ok_or("new batch")?;
+    let log = logs.join(batch).join("alpha-test.log");
+    assert!(out.contains(&format!("  log: {}", log.display())), "{out}");
+    assert_eq!(fs::metadata(&log)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(logs.join(batch))?.permissions().mode() & 0o777, 0o700);
+    let logged = fs::read_to_string(&log)?;
+    assert!(logged.contains("key=[REDACTED:locket] host=localhost"), "{logged}");
+    assert!(logged.contains("pull 10%\rpull 99%"), "{logged}");
+    assert!(!logged.contains("alpha-fixture-value"), "{logged}");
+    Ok(())
+}
+
+#[test]
+fn verified_runs_are_skipped_until_rerun_and_an_abort_lists_runs_not_started() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    add_test_policy(&alpha, "test -n \"$API_KEY\"")?;
+    let (code, out) = cli(&fleet.base, &["fleet", "verify"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("next: locket archive --fleet"), "{out}");
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("fleet_verify: 0 runs, 1 already verified"), "{out}");
+    assert!(out.contains("skipped (verified for current digest)"), "{out}");
+    assert!(!out.contains("verify: alpha"), "{out}");
+    assert_eq!(audit_rows(&fleet.base, "RUN_POLICY")?.len(), 1);
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--rerun"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("verify: alpha [dev] test (check) ... -> passed"), "{out}");
+    assert_eq!(audit_rows(&fleet.base, "RUN_POLICY")?.len(), 2);
+
+    // A Ctrl-C (exit 130) stops the batch; the rest show as not started.
+    let beta = fleet.project("beta")?;
+    add_test_policy(&beta, "exit 130")?;
+    let gamma = fleet.project("gamma")?;
+    add_test_policy(&gamma, "true")?;
+    let (result, out) = cli_result(&fleet.base, &["fleet", "verify", "--json"])?;
+    assert_eq!(result, Ok(130), "{out}");
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    let summary = verify["summary"].as_array().ok_or("summary")?;
+    let row = |project: &str| summary.iter().find(|row| row["project"] == project).cloned();
+    assert_eq!(row("alpha").ok_or("alpha")?["result"], "skipped (verified for current digest)");
+    assert_eq!(row("beta").ok_or("beta")?["result"], "interrupted");
+    assert_eq!(row("gamma").ok_or("gamma")?["result"], "not started");
+    assert_eq!(verify["next"][0], "locket fleet verify", "{verify}");
+    Ok(())
+}
+
+#[test]
+fn a_deadline_pass_without_a_readiness_probe_is_labelled_in_the_summary() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = fleet.project("alpha")?;
+    add_dev_policy(&alpha)?;
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--verify-for", "2s", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(verify["summary"][0]["result"], "passed (deadline, no readiness probe)", "{verify}");
+    assert_eq!(verify["summary"][0]["kind"], "service", "{verify}");
+    Ok(())
+}

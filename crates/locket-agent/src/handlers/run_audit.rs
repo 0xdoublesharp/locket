@@ -1081,8 +1081,7 @@ mod tests {
             ..fields(RunPolicyAuditStatus::Success, None)
         };
         assert!(failed_probe.validate("dev").is_err(), "a failed ready_when cannot succeed");
-        let failed_row =
-            RunPolicyAudit { status: RunPolicyAuditStatus::Failed, ..failed_probe.clone() };
+        let failed_row = RunPolicyAudit { status: RunPolicyAuditStatus::Failed, ..failed_probe };
         assert!(failed_row.validate("dev").is_ok());
         assert_eq!(failed_row.metadata_json()["ready_when"], "failed");
         assert!(

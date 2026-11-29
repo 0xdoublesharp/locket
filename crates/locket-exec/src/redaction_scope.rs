@@ -122,13 +122,10 @@ fn split_url(value: &str) -> Option<(&str, &str)> {
 /// Splits `host[:port]`, keeping an IPv6 literal's brackets on the host.
 fn split_host_port(authority: &str) -> (&str, Option<&str>) {
     if authority.starts_with('[') {
-        return match authority.find(']') {
-            Some(close) => {
-                let (host, rest) = authority.split_at(close + 1);
-                (host, rest.strip_prefix(':'))
-            }
-            None => (authority, None),
-        };
+        return authority.find(']').map_or((authority, None), |close| {
+            let (host, rest) = authority.split_at(close + 1);
+            (host, rest.strip_prefix(':'))
+        });
     }
     match authority.split_once(':') {
         Some((host, port)) => (host, Some(port)),

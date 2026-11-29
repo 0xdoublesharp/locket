@@ -212,8 +212,8 @@ mod tests {
 
     #[test]
     fn non_loopback_addresses_are_never_probed() {
-        assert!(loopback_addresses("10.0.0.5", 80).is_empty());
-        assert!(loopback_addresses("example.com", 80).is_empty());
+        assert_eq!(loopback_addresses("10.0.0.5", 80), Vec::<SocketAddr>::new());
+        assert_eq!(loopback_addresses("example.com", 80), Vec::<SocketAddr>::new());
         assert_eq!(loopback_addresses("localhost", 80).len(), 2);
     }
 }

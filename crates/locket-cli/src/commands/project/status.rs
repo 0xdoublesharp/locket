@@ -728,12 +728,12 @@ pub const VERIFIED_RUN_ROW: &str = "(action = 'RUN_POLICY' AND status = 'SUCCESS
 /// probe (`verification` `env_probe`). Such a row is never an attempt or a
 /// verified run.
 pub const ENV_PROBE_ROW: &str = "(action = 'RUN_POLICY' \
-     AND json_extract(metadata_json, '$.verification') = 'env_probe')";
+     AND COALESCE(json_extract(metadata_json, '$.verification'), '') = 'env_probe')";
 
 /// SQL predicate over one `audit_log` row: a passing env probe readiness may
 /// count (given a current `policy_digest`). Delayed rows never count.
 pub const PASSED_ENV_PROBE_ROW: &str = "(action = 'RUN_POLICY' AND status = 'SUCCESS' \
-     AND json_extract(metadata_json, '$.verification') = 'env_probe' \
+     AND COALESCE(json_extract(metadata_json, '$.verification'), '') = 'env_probe' \
      AND COALESCE(json_extract(metadata_json, '$.delayed'), 0) = 0)";
 
 /// Whether the `RUN_POLICY` row of `run_id` counts toward readiness.
@@ -749,6 +749,27 @@ pub fn run_counts_toward_readiness(
                 "SELECT COUNT(*) FROM audit_log WHERE project_id = ?1 \
                  AND action = 'RUN_POLICY' \
                  AND json_extract(metadata_json, '$.run_id') = ?2 AND {VERIFIED_RUN_ROW}"
+            ),
+            rusqlite::params![project_id, run_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok_and(|count| count > 0)
+}
+
+/// Whether the env probe row of `run_id` counts toward readiness (before
+/// the digest check, which the caller's run already passed).
+pub fn env_probe_counts_toward_readiness(
+    store: &locket_store::Store,
+    project_id: &str,
+    run_id: &str,
+) -> bool {
+    store
+        .connection()
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM audit_log WHERE project_id = ?1 \
+                 AND action = 'RUN_POLICY' \
+                 AND json_extract(metadata_json, '$.run_id') = ?2 AND {PASSED_ENV_PROBE_ROW}"
             ),
             rusqlite::params![project_id, run_id],
             |row| row.get::<_, i64>(0),

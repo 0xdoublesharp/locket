@@ -423,6 +423,12 @@ enum Command {
     /// from stdin so it is never placed in argv or the environment.
     #[command(name = "internal-clipboard-clear", hide = true)]
     InternalClipboardClear(InternalClipboardClearArgs),
+    /// Internal: report which environment names arrived. Hidden from --help.
+    ///
+    /// Spawned by `locket fleet verify --env-only` in place of a policy's
+    /// command. Writes names only, never values, to stdout.
+    #[command(name = "internal-env-probe", hide = true)]
+    InternalEnvProbe,
 }
 
 #[derive(Debug, Args)]
@@ -2001,6 +2007,13 @@ fn main() -> ProcessExitCode {
 
     let mut output = io::stdout();
     let cli = match Cli::parse().command {
+        Some(Command::InternalEnvProbe) => {
+            // The probe child needs no vault, keyring, or data directory.
+            return match commands::exec::env_probe::write_report(&mut output) {
+                Ok(()) => ProcessExitCode::SUCCESS,
+                Err(error) => write_error_and_exit(&CliError::from(error)),
+            };
+        }
         Some(Command::Completion(args)) => {
             return match completion_command(&mut output, args.shell) {
                 Ok(()) => ProcessExitCode::SUCCESS,
@@ -2309,6 +2322,9 @@ fn run_with_context(
         }
         Command::InternalClipboardClear(args) => {
             secrets::get::run_internal_clipboard_clear(args.ttl_seconds)?;
+        }
+        Command::InternalEnvProbe => {
+            commands::exec::env_probe::write_report(output)?;
         }
     }
 

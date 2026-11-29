@@ -10,6 +10,7 @@ pub mod archive;
 pub mod migrate;
 pub mod setup;
 pub mod verify;
+pub mod verify_output;
 
 use std::collections::BTreeSet;
 use std::io::Write;

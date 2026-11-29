@@ -89,10 +89,11 @@ const fn is_secret_name_rest(value: char) -> bool {
     matches!(value, 'A'..='Z' | '0'..='9' | '_')
 }
 
-/// Whether `name` names high-risk material: private keys, seed phrases,
-/// signing, master or encryption keys, and app-wide secrets such as JWT or
-/// session secrets. `policy detect --suggest-keys` marks these for caution.
-/// Names compare case-insensitively.
+/// Whether `name` names high-risk material, compared case-insensitively.
+///
+/// Private keys, seed phrases, signing, master or encryption keys, and
+/// app-wide secrets such as JWT or session secrets.
+/// `policy detect --suggest-keys` marks these for caution.
 #[must_use]
 pub fn is_high_risk_secret_name(name: &str) -> bool {
     let key = name.to_ascii_uppercase();
@@ -142,14 +143,14 @@ const SENSITIVE_NAME_SEGMENTS: &[&str] = &[
     "SIGNATURE",
 ];
 
-/// Whether `name` classifies as sensitive, so its value is treated as secret
-/// even when it looks trivial (`localhost`, `true`, a short number).
+/// Whether `name` classifies as sensitive, compared case-insensitively.
 ///
+/// A sensitive name's value is treated as secret even when it looks trivial
+/// (`localhost`, `true`, a short number).
 /// Every [`is_high_risk_secret_name`] name, `*_SECRET`, `*_KEY`, `*TOKEN*`,
 /// `*PASSWORD*`, `*PEPPER*`, and names with a segment such as `PASS`,
 /// `CREDENTIALS`, `AUTH`, `PRIVATE`, `SALT` or `DSN`. An empty name (a value
 /// with no environment name, such as an argv reference) is sensitive.
-/// Names compare case-insensitively.
 #[must_use]
 pub fn is_sensitive_secret_name(name: &str) -> bool {
     let key = name.to_ascii_uppercase();

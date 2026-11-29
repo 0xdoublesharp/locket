@@ -159,10 +159,7 @@ pub fn plan_fleet_archive(
                     profile: file.target_profile.clone(),
                     ready_by: file.ready_by.map(ReadyBy::as_str),
                     archive_without_verify: skip_unverified
-                        && !matches!(
-                            file.ready_by,
-                            Some(ReadyBy::VerifiedRun | ReadyBy::EnvProbe)
-                        ),
+                        && !matches!(file.ready_by, Some(ReadyBy::VerifiedRun | ReadyBy::EnvProbe)),
                     new_keys: file.missing_keys_in_profile.unwrap_or(0),
                     destination: destination.clone(),
                     advisory_warnings,
