@@ -1116,18 +1116,34 @@ impl ConsumerScan<'_> {
                 let scripts = manifest.get("scripts").and_then(Value::as_object);
                 for (name, script) in scripts.into_iter().flatten() {
                     let Some(script) = script.as_str() else { continue };
-                    let Some(tool) = script_runs_vite_with_mode(script, mode) else { continue };
+                    let Some(run) = script_reads_vite_mode(script, mode) else { continue };
                     let script = format!("`{}`{location}", name.escape_debug());
                     let mode = mode.escape_debug();
-                    self.advise(
-                        format!(
-                            "{script} runs {tool} with --mode {mode}, which read {source_name}; after archiving, run it through `locket run <policy>` or it builds without those values"
+                    let tail = "after archiving, run it through `locket run <policy>` or it builds without those values";
+                    let plural_tail = "after archiving, run them through `locket run <policy>` or they build without those values";
+                    let (message, template) = match run {
+                        ViteModeRun::Explicit(tool) => (
+                            format!(
+                                "{script} runs {tool} with --mode {mode}, which read {source_name}; {tail}"
+                            ),
+                            format!(
+                                "{{count}} scripts run {tool} with --mode {mode} (e.g. {{example}}), which read {source_name}; {plural_tail}"
+                            ),
                         ),
+                        ViteModeRun::Default(command) => (
+                            format!(
+                                "{script} runs {command} (default mode {mode}), which reads {source_name}; {tail}"
+                            ),
+                            format!(
+                                "{{count}} scripts run {command} (default mode {mode}; e.g. {{example}}), which read {source_name}; {plural_tail}"
+                            ),
+                        ),
+                    };
+                    self.advise(
+                        message,
                         AdvisoryGroup {
                             kind: "vite_mode_script",
-                            template: format!(
-                                "{{count}} scripts run {tool} with --mode {mode} (e.g. {{example}}), which read {source_name}; after archiving, run them through `locket run <policy>` or they build without those values"
-                            ),
+                            template,
                             example: script,
                             count: 1,
                         },
@@ -1207,9 +1223,20 @@ fn vite_env_file(name: &str) -> Option<ViteEnvFile<'_>> {
     (!mode.is_empty()).then_some(ViteEnvFile::Mode(mode))
 }
 
-/// `vite` or `vitest` when a command of `script` runs that tool with
-/// `--mode <mode>`, `--mode=<mode>`, or `-m <mode>`.
-fn script_runs_vite_with_mode(script: &str, mode: &str) -> Option<&'static str> {
+/// How a script's Vite or Vitest run comes to read a mode file.
+enum ViteModeRun {
+    /// `vite` or `vitest` with `--mode <mode>`, `--mode=<mode>` or `-m <mode>`.
+    Explicit(&'static str),
+    /// A command, such as `vite build`, whose default mode is the file's.
+    Default(String),
+}
+
+/// How a command of `script` runs Vite or Vitest in `mode`, if one does. An
+/// explicit `--mode`, `--mode=` or `-m` decides; without one, `vite build`
+/// uses `production`, other `vite` runs `development` (`vite preview` and
+/// `vite optimize` read no mode file), and `vitest` uses `test` (`vitest
+/// bench`, `init` and `list` aside).
+fn script_reads_vite_mode(script: &str, mode: &str) -> Option<ViteModeRun> {
     let mut found = None;
     shell_commands(script, None, None, |words| {
         let tool = words.iter().position(|word| {
@@ -1218,19 +1245,47 @@ fn script_runs_vite_with_mode(script: &str, mode: &str) -> Option<&'static str> 
                 .is_some_and(|word| matches!(word, "vite" | "vitest"))
         });
         let Some(index) = tool else { return false };
+        let word = words[index].as_deref().unwrap_or_default();
+        let tool = if word.ends_with("vitest") { "vitest" } else { "vite" };
         let args = &words[index + 1..];
-        let passes_mode = args.iter().enumerate().any(|(at, word)| match word.as_deref() {
-            Some("--mode" | "-m") => args.get(at + 1).and_then(Option::as_deref) == Some(mode),
-            Some(word) => word.strip_prefix("--mode=") == Some(mode),
-            None => false,
+        let explicit = args.iter().enumerate().find_map(|(at, word)| match word.as_deref() {
+            Some("--mode" | "-m") => Some(args.get(at + 1).and_then(Option::as_deref)),
+            Some(word) => word.strip_prefix("--mode=").map(Some),
+            None => None,
         });
-        if passes_mode {
-            let word = words[index].as_deref().unwrap_or_default();
-            found = Some(if word.ends_with("vitest") { "vitest" } else { "vite" });
-        }
-        passes_mode
+        let default_mode = || {
+            let subcommand =
+                args.iter().find_map(|word| word.as_deref().filter(|word| !word.starts_with('-')));
+            vite_default_mode(tool, subcommand)
+                .filter(|(_, default)| *default == mode)
+                .map(|(command, _)| ViteModeRun::Default(command))
+        };
+        found = explicit.map_or_else(default_mode, |given| {
+            (given == Some(mode)).then_some(ViteModeRun::Explicit(tool))
+        });
+        found.is_some()
     });
     found
+}
+
+/// The command as named in advisories and the mode it runs in without
+/// `--mode`, or `None` when it reads no mode file.
+fn vite_default_mode(tool: &str, subcommand: Option<&str>) -> Option<(String, &'static str)> {
+    match (tool, subcommand) {
+        ("vite", Some("build")) => Some(("vite build".to_owned(), "production")),
+        ("vite", Some("preview" | "optimize")) | ("vitest", Some("bench" | "init" | "list")) => {
+            None
+        }
+        ("vite", Some(subcommand @ ("dev" | "serve"))) => {
+            Some((format!("vite {subcommand}"), "development"))
+        }
+        ("vite", _) => Some(("vite".to_owned(), "development")),
+        ("vitest", Some(subcommand @ ("run" | "watch" | "dev"))) => {
+            Some((format!("vitest {subcommand}"), "test"))
+        }
+        ("vitest", _) => Some(("vitest".to_owned(), "test")),
+        _ => None,
+    }
 }
 
 fn manifest_has_dependency(manifest: &Value, dep: &str) -> bool {
@@ -3072,6 +3127,101 @@ mod tests {
             ".env.staging",
         )?;
         assert!(warnings.is_empty(), "{warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_vite_script_without_a_mode_reads_its_default_mode_file() -> io::Result<()> {
+        let tail = "after archiving, run it through `locket run <policy>` or it builds without those values";
+        let cases = [
+            (
+                r#"{"scripts":{"build":"vite build"}}"#,
+                ".env.production",
+                format!(
+                    "`build` runs vite build (default mode production), which reads .env.production; {tail}"
+                ),
+            ),
+            (
+                r#"{"scripts":{"build":"vite build"}}"#,
+                ".env.production.local",
+                format!(
+                    "`build` runs vite build (default mode production), which reads .env.production.local; {tail}"
+                ),
+            ),
+            (
+                r#"{"scripts":{"dev":"vite"}}"#,
+                ".env.development",
+                format!(
+                    "`dev` runs vite (default mode development), which reads .env.development; {tail}"
+                ),
+            ),
+            (
+                r#"{"scripts":{"serve":"vite serve --port 3000"}}"#,
+                ".env.development",
+                format!(
+                    "`serve` runs vite serve (default mode development), which reads .env.development; {tail}"
+                ),
+            ),
+            (
+                r#"{"scripts":{"test":"vitest run"}}"#,
+                ".env.test",
+                format!(
+                    "`test` runs vitest run (default mode test), which reads .env.test; {tail}"
+                ),
+            ),
+            (
+                r#"{"scripts":{"test":"vitest"}}"#,
+                ".env.test",
+                format!("`test` runs vitest (default mode test), which reads .env.test; {tail}"),
+            ),
+        ];
+        for (package, file, expected) in cases {
+            let (_fixture, warnings) = vite_fixture(package, file)?;
+            assert_eq!(warnings, [expected], "{package} {file}");
+        }
+        // An explicit mode overrides the default; other subcommands and modes read nothing.
+        for (package, file) in [
+            (r#"{"scripts":{"build":"vite build --mode staging"}}"#, ".env.production"),
+            (r#"{"scripts":{"build":"vite build -m staging"}}"#, ".env.production"),
+            (r#"{"scripts":{"dev":"vite --mode=local"}}"#, ".env.development"),
+            (r#"{"scripts":{"build":"vite build"}}"#, ".env.development"),
+            (r#"{"scripts":{"preview":"vite preview"}}"#, ".env.production"),
+            (r#"{"scripts":{"test":"vitest run"}}"#, ".env.production"),
+        ] {
+            let (_fixture, warnings) = vite_fixture(package, file)?;
+            assert!(warnings.is_empty(), "{package} {file}: {warnings:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_mode_vite_scripts_fold_across_workspaces() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env.production"), "TOKEN=fixture\n")?;
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"build":"vite build --mode staging"}}"#,
+        )?;
+        for app in ["admin", "site", "web"] {
+            let dir = root.join("apps").join(app);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("package.json"), r#"{"scripts":{"build":"vite build"}}"#)?;
+        }
+        let warnings = super::detect_archive_consumers(
+            &root.join(".env.production"),
+            Some(root),
+            &BTreeSet::new(),
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let summary = summarize_advisories(&warnings);
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert_eq!(summary[0].kind, "vite_mode_script");
+        assert_eq!(
+            summary[0].message,
+            "3 scripts run vite build (default mode production; e.g. `build` in apps/admin), which read .env.production; after archiving, run them through `locket run <policy>` or they build without those values"
+        );
         Ok(())
     }
 
