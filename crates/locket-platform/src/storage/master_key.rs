@@ -293,8 +293,10 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     /// the side-by-side Locket home `home`: a project without a wrapped
     /// entry is [`PlatformError::MasterKeyNotFound`] without any legacy read
     /// or copy, `delete_master_key` removes only the wrapped entry, and
-    /// `migrate_legacy_keys` reads nothing. The explicit
-    /// [`LegacyKeychainMigration::delete_legacy_items`] still works.
+    /// `migrate_legacy_keys` reads nothing. Legacy deletes
+    /// ([`LegacyKeychainMigration::delete_legacy_items`] and a non-dry-run
+    /// [`LegacyKeychainMigration::prune_verified_legacy_keys`]) fail with
+    /// [`PlatformError::SideBySideLegacyDeleteRefused`].
     #[must_use]
     pub fn without_legacy_fallback(mut self, home: PathBuf) -> Self {
         self.side_by_side_home = Some(home);
@@ -522,6 +524,9 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     /// hold, so no other writer can change the file between a verification
     /// and the legacy delete that relies on it.
     fn prune_verified(&self, dry_run: bool) -> Result<LegacyKeyPruneReport, PlatformError> {
+        if !dry_run && self.side_by_side_home.is_some() {
+            return Err(PlatformError::SideBySideLegacyDeleteRefused);
+        }
         if self.read_wrapped_doc()?.entries.is_empty() {
             return Ok(LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() });
         }
@@ -562,6 +567,9 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         &self,
         project_ids: &[String],
     ) -> Result<LegacyItemDeleteReport, PlatformError> {
+        if self.side_by_side_home.is_some() {
+            return Err(PlatformError::SideBySideLegacyDeleteRefused);
+        }
         let mut report = LegacyItemDeleteReport::default();
         if project_ids.is_empty() {
             return Ok(report);
@@ -910,7 +918,8 @@ pub trait LegacyKeychainMigration {
     /// # Errors
     ///
     /// Returns [`PlatformError`] if the wrapped key file or `root:local-v1`
-    /// cannot be read.
+    /// cannot be read, and [`PlatformError::SideBySideLegacyDeleteRefused`]
+    /// for a non-dry run in a side-by-side home.
     fn prune_verified_legacy_keys(
         &self,
         dry_run: bool,
@@ -940,11 +949,13 @@ pub trait LegacyKeychainMigration {
     /// Deletes exactly the legacy items of `project_ids`, whatever the
     /// wrapped file holds, under the wrapped-key lock. Used by
     /// `doctor --prune-legacy-keychain --include-unrelated` after the user
-    /// confirms the listed items; works in a side-by-side home too.
+    /// confirms the listed items.
     ///
     /// # Errors
     ///
-    /// Returns [`PlatformError`] when the lock cannot be taken. Per-item
+    /// Returns [`PlatformError::SideBySideLegacyDeleteRefused`] in a
+    /// side-by-side home, whose default home may still need the items, and
+    /// [`PlatformError`] when the lock cannot be taken. Per-item
     /// failures are reported in [`LegacyItemDeleteReport::failed`].
     fn delete_legacy_items(
         &self,

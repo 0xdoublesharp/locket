@@ -106,6 +106,9 @@ const fn platform_error_exit_code(error: &locket_platform::PlatformError) -> u8 
         | locket_platform::PlatformError::PasskeyRegistrationFailed => {
             LocketError::UserVerificationFailed.exit_code()
         }
+        locket_platform::PlatformError::SideBySideLegacyDeleteRefused => {
+            LocketError::AccessDenied.exit_code()
+        }
         locket_platform::PlatformError::PasskeyUnsupported
         | locket_platform::PlatformError::KeychainEnumerationUnsupported => {
             LocketError::PolicyValidationIncomplete.exit_code()

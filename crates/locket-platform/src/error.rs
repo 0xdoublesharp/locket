@@ -30,6 +30,12 @@ pub enum PlatformError {
         "listing legacy Keychain items is supported only on macOS, with the OS Keychain store installed"
     )]
     KeychainEnumerationUnsupported,
+    /// A side-by-side `LOCKET_HOME` refuses to delete legacy
+    /// `master:<project_id>` items: the default home may still need them.
+    #[error(
+        "legacy Keychain items are never deleted from a side-by-side LOCKET_HOME, because the default home may still need them; clean them up only from the default home, after the swap, with `locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`"
+    )]
+    SideBySideLegacyDeleteRefused,
     /// Stored key material was malformed.
     #[error("invalid stored master key")]
     InvalidMasterKey,

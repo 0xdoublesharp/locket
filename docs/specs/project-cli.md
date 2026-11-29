@@ -352,7 +352,7 @@ locket agent logs [--lines N] [--since <timestamp>] [--follow]
 locket debug bundle --redacted
 ```
 
-`locket doctor --json` prints every check as `{name, status, critical, detail}` with `counts`, `exit_code` and `metadata_only: true`, following the `status --json` conventions. It exits with the same code as the text report.
+`locket doctor --json` prints every check as `{name, status, critical, detail}` with `counts`, `exit_code` and `metadata_only: true`, following the `status --json` conventions. It exits with the same code as the text report. In a side-by-side `LOCKET_HOME`, both `--prune-legacy-keychain` forms delete nothing and run only with `--dry-run`; see [storage](storage.md#migrating-legacy-keychain-items).
 
 Team local development:
 

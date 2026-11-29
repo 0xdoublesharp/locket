@@ -1226,9 +1226,9 @@ fn the_default_store_keeps_the_legacy_fallback() -> TestResult {
 }
 
 #[test]
-fn explicit_legacy_deletes_remove_exactly_the_listed_items_even_side_by_side() -> TestResult {
+fn explicit_legacy_deletes_remove_exactly_the_listed_items() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let store = prune_fixture(dir.path()).without_legacy_fallback(dir.path().to_path_buf());
+    let store = prune_fixture(dir.path());
     let report = store.delete_legacy_items(&[
         "lk_proj_reference".to_owned(),
         "lk_proj_gone".to_owned(),
@@ -1241,6 +1241,34 @@ fn explicit_legacy_deletes_remove_exactly_the_listed_items_even_side_by_side() -
     assert!(!legacy.contains("lk_proj_reference"));
     assert!(legacy.contains("lk_proj_migrated") && legacy.contains("lk_proj_lazy"));
     assert_eq!(store.legacy_store.inner().loads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// The default home may still need every legacy item, so a side-by-side
+/// store refuses both delete paths; a dry-run prune still reports.
+#[test]
+fn a_side_by_side_store_refuses_every_legacy_delete() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = prune_fixture(dir.path()).without_legacy_fallback(dir.path().to_path_buf());
+    store.store_master_key("lk_proj_reference", &[0x1a; KEY_LEN])?;
+    assert!(matches!(
+        store.delete_legacy_items(&["lk_proj_reference".to_owned()]),
+        Err(PlatformError::SideBySideLegacyDeleteRefused)
+    ));
+    assert!(matches!(
+        store.prune_verified_legacy_keys(false),
+        Err(PlatformError::SideBySideLegacyDeleteRefused)
+    ));
+    let dry = store.prune_verified_legacy_keys(true)?;
+    assert!(dry.dry_run);
+    assert_eq!(dry.kept_project_ids, ["lk_proj_reference"]);
+    let legacy = &store.legacy_store.inner().inner;
+    for id in ["lk_proj_reference", "lk_proj_migrated", "lk_proj_lazy"] {
+        assert!(legacy.contains(id), "{id} was deleted");
+    }
+    assert_eq!(store.legacy_store.inner().loads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let message = PlatformError::SideBySideLegacyDeleteRefused.to_string();
+    assert!(message.contains("default home") && message.contains("--old-store"), "{message}");
     Ok(())
 }
 

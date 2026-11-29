@@ -5,6 +5,7 @@ pub mod audit;
 pub mod ci;
 pub mod config;
 pub mod debug;
+pub mod default_home;
 pub mod diagnostics;
 pub mod discovery;
 pub mod exec;

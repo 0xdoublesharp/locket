@@ -182,6 +182,11 @@ pub fn doctor_command(
     output: &mut impl Write,
     options: &DoctorOptions,
 ) -> Result<u8, CliError> {
+    // A side-by-side home deletes no legacy item: the default home may
+    // still need it. Listing with --dry-run stays allowed.
+    if options.prune_legacy_keychain && !options.dry_run {
+        crate::commands::default_home::refuse_legacy_delete(context)?;
+    }
     // No agent may start while legacy Keychain items are deleted.
     let _startup = (options.prune_legacy_keychain && !options.dry_run)
         .then(|| {
@@ -501,8 +506,9 @@ fn collect_diagnostics(
     checks.push(check_degraded_audit_log(context));
     checks.push(check_pending_run_audits(context));
     checks.extend(check_master_key_wrapping(context, prune_legacy_keychain, prune_dry_run));
-    checks.extend(check_legacy_keychain_items(context));
+    checks.extend(check_legacy_keychain_items(context, scope));
     checks.extend(check_locket_home(context, scope));
+    checks.extend(check_device_identity(context, scope));
     checks.extend(locket_platform::windows_wrapped_keys_locations().and_then(|(old, current)| {
         wrapped_keys_location_check(&locket_platform::wrapped_keys_location_status(&old, &current))
     }));
@@ -541,6 +547,14 @@ fn check_master_key_wrapping(
             "master_key_wrapping",
             "0 wrapped project keys in master-keys.v1.json; run `locket keychain migrate` to wrap them under root:local-v1",
         )
+    } else if crate::commands::default_home::is_side_by_side(context) {
+        DiagnosticCheck::pass(
+            "master_key_wrapping",
+            format!(
+                "{} wrapped project key(s) under root:local-v1; this side-by-side home deletes no legacy item, so after the swap clean them up from the default home with `locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`",
+                wrapped.len()
+            ),
+        )
     } else {
         DiagnosticCheck::pass(
             "master_key_wrapping",
@@ -556,10 +570,16 @@ fn check_master_key_wrapping(
 /// Counts the legacy `master:<project_id>` items in the OS Keychain against
 /// the current store: all of them, those matching a current vault, those
 /// provenance prune keeps (`kept_unrelated`, by the wrapped file's mark),
-/// and orphans in neither the store nor its wrapped file. Lists account
+/// and orphans in neither the store nor its wrapped file. From a
+/// side-by-side home it also counts the items whose vault the default home
+/// still has (`used_by_default_home`), which are not orphans. Lists account
 /// names only, so it reads no item and raises no dialog. Skipped where the
 /// items cannot be listed (Linux, Windows).
-fn check_legacy_keychain_items(context: &RuntimeContext) -> Option<DiagnosticCheck> {
+fn check_legacy_keychain_items(
+    context: &RuntimeContext,
+    scope: DetailScope,
+) -> Option<DiagnosticCheck> {
+    use crate::commands::{default_home, legacy_items};
     const NAME: &str = "legacy_keychain_items";
     let migration = context.key_store.legacy_migration()?;
     let inventory = match migration.legacy_keychain_inventory() {
@@ -572,30 +592,117 @@ fn check_legacy_keychain_items(context: &RuntimeContext) -> Option<DiagnosticChe
         }
         Err(error) => return Some(DiagnosticCheck::warn(NAME, error.to_string())),
     };
-    let current = match crate::commands::legacy_items::current_store_view(context, migration) {
+    let current = match legacy_items::current_store_view(context, migration) {
         Ok(current) => current,
         Err(error) => return Some(DiagnosticCheck::warn(NAME, error.to_string())),
     };
-    let rows = crate::commands::legacy_items::classify(&inventory, &current, None);
-    let counts = crate::commands::legacy_items::counts(&rows);
+    let default_home = match default_home::default_home_view(context).transpose() {
+        Ok(default_home) => default_home,
+        Err(error) => {
+            return Some(DiagnosticCheck::warn(
+                NAME,
+                format!(
+                    "could not read the default home, so legacy items it uses cannot be told from orphans: {error}"
+                ),
+            ));
+        }
+    };
+    let rows = legacy_items::classify(
+        &inventory,
+        &current,
+        None,
+        default_home.as_ref().map(|home| &home.view),
+    );
+    let counts = legacy_items::counts(&rows);
+    let used = if default_home.is_some() {
+        format!(" used_by_default_home={}", counts.used_by_default_home)
+    } else {
+        String::new()
+    };
     let detail = format!(
-        "legacy={} matching_current_vault={} kept_unrelated={} orphans={} root_present={} (kept_unrelated uses the unverified migrated_from_legacy mark)",
+        "legacy={} matching_current_vault={}{used} kept_unrelated={} orphans={} root_present={} (kept_unrelated uses the unverified migrated_from_legacy mark)",
         counts.legacy,
         counts.matching_current_vault,
         counts.kept_unrelated,
         counts.orphans,
         if inventory.root_present { "yes" } else { "no" },
     );
-    Some(if counts.legacy == 0 {
-        DiagnosticCheck::pass(NAME, detail)
-    } else {
-        DiagnosticCheck::pass(
+    if counts.legacy == 0 {
+        return Some(DiagnosticCheck::pass(NAME, detail));
+    }
+    if !default_home::is_side_by_side(context) {
+        return Some(DiagnosticCheck::pass(
             NAME,
             format!(
                 "{detail}; list or remove them with `locket doctor --prune-legacy-keychain --include-unrelated --dry-run`"
             ),
-        )
-    })
+        ));
+    }
+    let used_by = match (&default_home, scope) {
+        (Some(home), DetailScope::Local) => format!(
+            "; {} used by the default home ({})",
+            counts.used_by_default_home,
+            home.dir.display()
+        ),
+        (Some(_), DetailScope::Shareable) => {
+            format!("; {} used by the default home", counts.used_by_default_home)
+        }
+        (None, _) => String::new(),
+    };
+    Some(DiagnosticCheck::pass(
+        NAME,
+        format!(
+            "{detail}{used_by}; list them with `locket doctor --prune-legacy-keychain --include-unrelated --dry-run`. This side-by-side home deletes none: after the swap, clean them up from the default home with `--old-store <old dir>`"
+        ),
+    ))
+}
+
+/// From a side-by-side home: one warning per project whose active local
+/// device (id and fingerprint, from each home's `devices` table) differs
+/// between this home and the default home, or exists in only one of them.
+/// Metadata only; no private key is read. A shareable bundle gets counts.
+fn check_device_identity(context: &RuntimeContext, scope: DetailScope) -> Vec<DiagnosticCheck> {
+    use crate::commands::default_home;
+    const NAME: &str = "device_identity";
+    let comparison = match default_home::compare_device_identities(context) {
+        None => return Vec::new(),
+        Some(Ok(comparison)) => comparison,
+        Some(Err(error)) => {
+            return vec![DiagnosticCheck::warn(
+                NAME,
+                format!("could not compare device identities with the default home: {error}"),
+            )];
+        }
+    };
+    if comparison.differences.is_empty() {
+        return vec![DiagnosticCheck::pass(
+            NAME,
+            format!(
+                "{} project device(s) match the default home (id and fingerprint)",
+                comparison.compared
+            ),
+        )];
+    }
+    if scope == DetailScope::Shareable {
+        return vec![DiagnosticCheck::warn(
+            NAME,
+            format!(
+                "{} of {} project device identities differ from the default home",
+                comparison.differences.len(),
+                comparison.compared
+            ),
+        )];
+    }
+    comparison
+        .differences
+        .iter()
+        .map(|(project_id, difference)| {
+            DiagnosticCheck::warn(
+                NAME,
+                default_home::device_difference_detail(project_id, difference),
+            )
+        })
+        .collect()
 }
 
 /// When `LOCKET_HOME` selects this store: names the home, store, wrapped
@@ -689,7 +796,7 @@ fn check_legacy_only(
         DiagnosticCheck::warn(
             "legacy_only",
             format!(
-                "{legacy_only} vault(s) not yet wrapped under root:local-v1; run `locket keychain migrate` once so later unlocks need 1 Keychain dialog"
+                "{legacy_only} vault(s) not yet wrapped under root:local-v1; run `locket keychain migrate` once so later unlocks need 1 Keychain dialog, or rebuild side by side under `LOCKET_HOME` (see docs/specs/storage.md)"
             ),
         )
     }

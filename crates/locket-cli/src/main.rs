@@ -477,7 +477,8 @@ struct DoctorArgs {
     /// With --prune-legacy-keychain: list every legacy `master:<project_id>`
     /// item (macOS), including ones prune keeps and orphans, then delete
     /// exactly those after the typed confirmation `delete <N> legacy items`.
-    /// Needs a TTY; --dry-run only lists.
+    /// Needs a TTY; --dry-run only lists. A side-by-side `LOCKET_HOME` only
+    /// lists, and also shows the items its default home still uses.
     #[arg(long, requires = "prune_legacy_keychain")]
     include_unrelated: bool,
     /// With --include-unrelated: an old Locket home whose store.db (opened

@@ -33,10 +33,20 @@ impl KeychainAccountLister for MockLister {
 /// A Keychain context whose store lists items through [`MockLister`], and
 /// optionally serves a side-by-side home (no legacy fallback).
 fn listed_context(directory: &tempfile::TempDir, side_by_side: bool) -> (Keychain, RuntimeContext) {
+    listed_context_at(directory, directory.path(), side_by_side)
+}
+
+/// [`listed_context`] with `store.db` and `master-keys.v1.json` in `home`;
+/// the other test paths stay in `directory`.
+fn listed_context_at(
+    directory: &tempfile::TempDir,
+    home: &std::path::Path,
+    side_by_side: bool,
+) -> (Keychain, RuntimeContext) {
     let root = Arc::new(CountingKeychain::default());
     let legacy = Arc::new(CountingKeychain::default());
     let mut store = WrappedMasterKeyStore::new(
-        directory.path().join(locket_platform::WRAPPED_MASTER_KEYS_FILE),
+        home.join(locket_platform::WRAPPED_MASTER_KEYS_FILE),
         Arc::clone(&root),
         Arc::clone(&legacy),
     )
@@ -45,9 +55,12 @@ fn listed_context(directory: &tempfile::TempDir, side_by_side: bool) -> (Keychai
         legacy: Arc::clone(&legacy),
     }));
     if side_by_side {
-        store = store.without_legacy_fallback(directory.path().to_path_buf());
+        store = store.without_legacy_fallback(home.to_path_buf());
     }
-    let context = test_context_with_key_store(directory, Arc::new(store));
+    let context = RuntimeContext {
+        store_path: home.join("store.db"),
+        ..test_context_with_key_store(directory, Arc::new(store))
+    };
     (Keychain { root, legacy }, context)
 }
 
@@ -370,5 +383,343 @@ fn a_side_by_side_home_without_a_wrapped_key_names_the_project_and_locket_init()
     let error = run_error(&fresh(&context), &["keychain", "migrate"])?;
     assert!(error.contains("side-by-side"), "{error}");
     assert_eq!(keychain.legacy.loads(), 0);
+    Ok(())
+}
+
+#[test]
+fn the_legacy_only_hint_offers_a_side_by_side_rebuild_after_keychain_migrate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = listed_context(&directory, false);
+    seed_legacy_vaults(&context, &keychain, 2)?;
+    let (_, text) = run(&fresh(&context), &["doctor"])?;
+    assert!(
+        text.contains(
+            "warn legacy_only: 2 vault(s) not yet wrapped under root:local-v1; run `locket keychain migrate` once so later unlocks need 1 Keychain dialog, or rebuild side by side under `LOCKET_HOME` (see docs/specs/storage.md)\n"
+        ),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// A side-by-side key store refuses both legacy deletes even when
+/// `LOCKET_HOME` is not what made it side-by-side, and deletes nothing.
+#[test]
+fn a_side_by_side_key_store_refuses_both_legacy_deletes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempdir()?;
+    let (keychain, context) = listed_context(&directory, true);
+    for orphan in ["lk_proj_orphan_a", "lk_proj_orphan_b"] {
+        keychain.legacy.store_master_key(orphan, &[9; locket_crypto::KEY_LEN])?;
+    }
+    for args in [
+        &["doctor", "--prune-legacy-keychain"][..],
+        &["doctor", "--prune-legacy-keychain", "--include-unrelated"][..],
+    ] {
+        let error = run_error(&confirming(&context, "delete 2 legacy items\n"), args)?;
+        assert_side_by_side_refusal(&error);
+    }
+    assert_eq!(legacy_ids(&keychain)?.len(), 2);
+    let (code, text) = run(
+        &fresh(&context),
+        &["doctor", "--prune-legacy-keychain", "--include-unrelated", "--dry-run"],
+    )?;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("note: this side-by-side home never deletes legacy items"), "{text}");
+    assert_eq!(keychain.legacy.loads(), 0);
+    Ok(())
+}
+
+fn assert_side_by_side_refusal(error: &str) {
+    for needle in [
+        "never deleted from a side-by-side LOCKET_HOME",
+        "only from the default home, after the swap",
+        "--old-store <old dir>",
+        "nothing was deleted",
+    ] {
+        assert!(error.contains(needle), "missing {needle:?}: {error}");
+    }
+}
+
+/// Set in the child test process that [`spawn_sandboxed`] starts.
+const SANDBOX_CHILD: &str = "LOCKET_CLI_SIDE_BY_SIDE_SANDBOX_CHILD";
+
+/// The side-by-side `LOCKET_HOME` and the default data directory of a
+/// sandboxed child, both under its temporary `HOME`.
+struct Sandbox {
+    home: std::path::PathBuf,
+    default_home: std::path::PathBuf,
+}
+
+/// `Some` in the sandboxed child. Checks that the default data directory
+/// resolves inside the sandbox before any test writes there.
+fn sandbox() -> Result<Option<Sandbox>, Box<dyn std::error::Error>> {
+    if std::env::var_os(SANDBOX_CHILD).is_none() {
+        return Ok(None);
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("LOCKET_HOME").ok_or("LOCKET_HOME")?);
+    let user = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME")?);
+    let default_home = locket_platform::default_data_dir().ok_or("no default data dir")?;
+    assert!(default_home.starts_with(&user), "{} is outside the sandbox", default_home.display());
+    assert!(home.starts_with(user.parent().ok_or("sandbox")?), "{}", home.display());
+    std::fs::create_dir_all(&default_home)?;
+    Ok(Some(Sandbox { home, default_home }))
+}
+
+/// Runs this module's test `name` in a child test process whose `HOME`,
+/// XDG directories and side-by-side `LOCKET_HOME` are in a sandbox, so the
+/// default home it compares against is never real app data.
+fn spawn_sandboxed(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let sandbox = tempdir()?;
+    let user = sandbox.path().join("user");
+    let locket_home = sandbox.path().join("side-home");
+    std::fs::create_dir_all(&user)?;
+    std::fs::create_dir_all(&locket_home)?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &format!("tests::legacy_keychain_home::{name}"), "--nocapture"])
+        .env(SANDBOX_CHILD, "1")
+        .env("LOCKET_HOME", &locket_home)
+        .env("HOME", &user)
+        .env("XDG_DATA_HOME", user.join(".local/share"))
+        .env("XDG_CONFIG_HOME", user.join(".config"))
+        .env("XDG_CACHE_HOME", user.join(".cache"))
+        .env("XDG_STATE_HOME", user.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", user.join("run"))
+        .env_remove("LOCKET_AGENT_SOCKET")
+        .output()?;
+    let transcript = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{transcript}");
+    assert!(transcript.contains("1 passed"), "{transcript}");
+    Ok(())
+}
+
+/// A store at `dir/store.db` with `projects` (id, name).
+fn seed_store(
+    dir: &std::path::Path,
+    projects: &[(&str, &str)],
+) -> Result<locket_store::Store, Box<dyn std::error::Error>> {
+    let mut store = locket_store::Store::open(dir.join("store.db"))?;
+    store.initialize_schema()?;
+    for (id, name) in projects {
+        store.insert_project_if_absent(id, name, 1)?;
+    }
+    Ok(store)
+}
+
+/// The default home holds four live vaults, one of them wrapped there; the
+/// side-by-side home rebuilt two of them with fresh keys. The Keychain has
+/// the four legacy items plus one orphan. `doctor` counts the four as used
+/// by the default home, only the orphan as an orphan, refuses both delete
+/// modes, and still lists with `--dry-run`.
+#[cfg(unix)]
+#[test]
+fn a_side_by_side_home_counts_items_the_default_home_uses_and_refuses_to_delete_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(sandbox) = sandbox()? else {
+        return spawn_sandboxed(
+            "a_side_by_side_home_counts_items_the_default_home_uses_and_refuses_to_delete_them",
+        );
+    };
+    let live = [
+        ("lk_proj_live_00", "live-00"),
+        ("lk_proj_live_01", "live-01"),
+        ("lk_proj_live_02", "live-02"),
+        ("lk_proj_live_03", "live-03"),
+    ];
+    drop(seed_store(&sandbox.default_home, &live)?);
+    std::fs::write(
+        sandbox.default_home.join(locket_platform::WRAPPED_MASTER_KEYS_FILE),
+        r#"{"schema_version":1,"entries":{"lk_proj_live_03":{}}}"#,
+    )?;
+
+    let scratch = tempdir()?;
+    let (keychain, context) = listed_context_at(&scratch, &sandbox.home, true);
+    drop(seed_store(&sandbox.home, &live[..2])?);
+    for (id, _) in &live[..2] {
+        context.key_store.store_master_key(id, &[0x55; locket_crypto::KEY_LEN])?;
+    }
+    for (index, (id, _)) in live.iter().enumerate() {
+        keychain.legacy.store_master_key(id, &[u8::try_from(index)?; locket_crypto::KEY_LEN])?;
+    }
+    keychain.legacy.store_master_key("lk_proj_orphan_a", &[9; locket_crypto::KEY_LEN])?;
+    keychain.reset();
+    let default_dir = sandbox.default_home.display().to_string();
+
+    let (_, text) = run(&fresh(&context), &["doctor"])?;
+    assert!(
+        text.contains("locket_home_side_by_side") || text.contains("side_by_side=yes"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "pass legacy_keychain_items: legacy=5 matching_current_vault=2 used_by_default_home=4 kept_unrelated=2 orphans=1 root_present=yes"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(&format!("; 4 used by the default home ({default_dir})")), "{text}");
+    assert!(text.contains("This side-by-side home deletes none"), "{text}");
+    assert!(!text.contains("list or remove them"), "{text}");
+
+    let (code, text) = run(
+        &fresh(&context),
+        &["doctor", "--prune-legacy-keychain", "--include-unrelated", "--dry-run"],
+    )?;
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains(&format!("default_home: {default_dir} (store.db read-only)\n")),
+        "{text}"
+    );
+    assert!(text.contains("master:lk_proj_live_00 name=live-00 current_vault=yes current_wrapped_key=yes old_store=n/a default_home=used by the default home (needs this item)\n"), "{text}");
+    assert!(text.contains("master:lk_proj_live_02 name=live-02 current_vault=no current_wrapped_key=no old_store=n/a default_home=used by the default home (needs this item)\n"), "{text}");
+    assert!(text.contains("master:lk_proj_live_03 name=live-03 current_vault=no current_wrapped_key=no old_store=n/a default_home=used by the default home (wrapped there)\n"), "{text}");
+    assert!(text.contains("master:lk_proj_orphan_a name=- current_vault=no current_wrapped_key=no old_store=n/a default_home=no orphan\n"), "{text}");
+    assert!(
+        text.contains(
+            "matching_current_vault=2 used_by_default_home=4 kept_unrelated=2 orphans=1\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("note: 4 item(s) are used by the default home; this side-by-side home never deletes legacy items"), "{text}");
+    assert!(text.contains("dry_run: yes (nothing deleted)"), "{text}");
+
+    let (code, text) = run(&fresh(&context), &["doctor", "--prune-legacy-keychain", "--dry-run"])?;
+    assert!(text.contains("dry_run=yes"), "{code}: {text}");
+
+    let error = run_error(
+        &confirming(&context, "delete 5 legacy items\n"),
+        &["doctor", "--prune-legacy-keychain"],
+    )?;
+    assert_side_by_side_refusal(&error);
+    assert!(error.contains(&sandbox.home.display().to_string()), "{error}");
+    let error = run_error(
+        &confirming(&context, "delete 5 legacy items\n"),
+        &["doctor", "--prune-legacy-keychain", "--include-unrelated"],
+    )?;
+    assert_side_by_side_refusal(&error);
+
+    assert_eq!(legacy_ids(&keychain)?.len(), 5, "a refused delete removed an item");
+    assert_eq!(keychain.legacy.loads(), 0, "a legacy item was read");
+    let wrapped = std::fs::read_to_string(
+        sandbox.default_home.join(locket_platform::WRAPPED_MASTER_KEYS_FILE),
+    )?;
+    assert_eq!(wrapped, r#"{"schema_version":1,"entries":{"lk_proj_live_03":{}}}"#);
+    Ok(())
+}
+
+fn local_device(project_id: &str, id: &str, key: u8) -> crate::DeviceRecord {
+    crate::DeviceRecord {
+        id: id.to_owned(),
+        project_id: project_id.to_owned(),
+        member_id: None,
+        name: id.to_owned(),
+        label: id.to_owned(),
+        signing_public_key: vec![key; 32],
+        sealing_public_key: vec![key.wrapping_add(1); 32],
+        fingerprint: crate::device_fingerprint_hex(&[key; 32], &[key.wrapping_add(1); 32]),
+        safety_words: vec!["cedar".to_owned()],
+        local: true,
+        created_at: 10,
+        last_seen_at: None,
+        revoked_at: None,
+    }
+}
+
+/// Seeds both homes with projects and active local devices.
+fn seed_devices(
+    dir: &std::path::Path,
+    devices: &[(&str, Option<(&str, u8)>)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let projects: Vec<(&str, &str)> = devices.iter().map(|(id, _)| (*id, *id)).collect();
+    let store = seed_store(dir, &projects)?;
+    for (project_id, device) in devices {
+        if let Some((id, key)) = device {
+            store.insert_device(&local_device(project_id, id, *key))?;
+        }
+    }
+    Ok(())
+}
+
+/// `doctor` in a side-by-side home warns once per project whose device
+/// differs from the default home's or exists in only one home, naming ids
+/// and fingerprints only.
+#[cfg(unix)]
+#[test]
+fn a_side_by_side_home_warns_for_each_project_whose_device_identity_differs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(sandbox) = sandbox()? else {
+        return spawn_sandboxed(
+            "a_side_by_side_home_warns_for_each_project_whose_device_identity_differs",
+        );
+    };
+    seed_devices(
+        &sandbox.default_home,
+        &[
+            ("lk_proj_same", Some(("lk_dev_same", 1))),
+            ("lk_proj_new", Some(("lk_dev_old", 2))),
+            ("lk_proj_default_only", Some(("lk_dev_default", 3))),
+            ("lk_proj_none", None),
+        ],
+    )?;
+    seed_devices(
+        &sandbox.home,
+        &[
+            ("lk_proj_same", Some(("lk_dev_same", 1))),
+            ("lk_proj_new", Some(("lk_dev_new", 4))),
+            ("lk_proj_default_only", None),
+            ("lk_proj_here_only", Some(("lk_dev_here", 5))),
+        ],
+    )?;
+    let scratch = tempdir()?;
+    let (_keychain, context) = listed_context_at(&scratch, &sandbox.home, true);
+    let fingerprint = |key: u8| crate::device_fingerprint_hex(&[key; 32], &[key + 1; 32]);
+
+    let (_, text) = run(&fresh(&context), &["doctor"])?;
+    let warnings: Vec<&str> =
+        text.lines().filter(|line| line.starts_with("warn device_identity: ")).collect();
+    assert_eq!(warnings.len(), 3, "{text}");
+    assert!(warnings[0].starts_with(&format!(
+        "warn device_identity: project lk_proj_default_only: device only in the default home (device_id=lk_dev_default fingerprint={}), none in this home;",
+        fingerprint(3)
+    )), "{text}");
+    assert!(warnings[1].starts_with(&format!(
+        "warn device_identity: project lk_proj_here_only: device only in this home (device_id=lk_dev_here fingerprint={}), none in the default home;",
+        fingerprint(5)
+    )), "{text}");
+    assert!(warnings[2].starts_with(&format!(
+        "warn device_identity: project lk_proj_new: device identity differs from the default home (this home: device_id=lk_dev_new fingerprint={}; default home: device_id=lk_dev_old fingerprint={});",
+        fingerprint(4),
+        fingerprint(2)
+    )), "{text}");
+    assert!(warnings.iter().all(|line| line.contains("device identity is per project")), "{text}");
+    assert!(!text.contains("lk_proj_same"), "{text}");
+    assert!(!text.contains("lk_proj_none"), "{text}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_side_by_side_home_with_the_same_device_identities_raises_no_device_warning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(sandbox) = sandbox()? else {
+        return spawn_sandboxed(
+            "a_side_by_side_home_with_the_same_device_identities_raises_no_device_warning",
+        );
+    };
+    let devices = [("lk_proj_a", Some(("lk_dev_a", 1))), ("lk_proj_b", Some(("lk_dev_b", 7)))];
+    seed_devices(&sandbox.default_home, &devices)?;
+    seed_devices(&sandbox.home, &devices)?;
+    let scratch = tempdir()?;
+    let (_keychain, context) = listed_context_at(&scratch, &sandbox.home, true);
+
+    let (_, text) = run(&fresh(&context), &["doctor"])?;
+    assert!(
+        text.contains("pass device_identity: 2 project device(s) match the default home (id and fingerprint)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("warn device_identity"), "{text}");
     Ok(())
 }
