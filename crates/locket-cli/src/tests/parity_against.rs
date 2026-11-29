@@ -173,3 +173,99 @@ fn agent_unlocked_parity_reads_the_keychain_zero_times_and_matches_the_local_rep
     assert_eq!(code, local_code);
     Ok(())
 }
+
+fn agent_context(
+    fixture: &Fixture,
+) -> Result<(tempfile::TempDir, RuntimeContext), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let context =
+        RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..fixture.fresh_local() };
+    Ok((agent_dir, context))
+}
+
+#[test]
+fn parity_against_refuses_while_a_running_agent_holds_the_vault_locked()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let (_dir, context) = agent_context(&fixture)?;
+    let agent = FixtureAgent::start(&context)?;
+    fixture.keys.start_refusing();
+    let result = run(&context, &["parity", "--against", ".env.production"]);
+    let loads = fixture.keys.loads();
+    agent.stop()?;
+    let Err(error) = result else {
+        return Err("parity with a locked agent must ask for an unlock".into());
+    };
+    assert_eq!(error.locket_kind(), Some(locket_core::LocketError::UnlockRequired));
+    assert_eq!(loads, 0, "a locked agent must not be bypassed through the keychain");
+    Ok(())
+}
+
+const LINKED_VALUE: &str = "parity-linked-fixture";
+
+/// Links `@shared/GLOBAL_TOKEN` as `API_TOKEN` in `dev` and writes `.env`
+/// with the linked value. Returns the Global Vault project id.
+fn link_api_token(fixture: &Fixture) -> Result<String, Box<dyn std::error::Error>> {
+    let writer = RuntimeContext {
+        secret_value_reader: Arc::new(StaticSecretValueReader::new(LINKED_VALUE)),
+        ..fixture.local.clone()
+    };
+    for (context, args) in [
+        (&fixture.local, &["shared", "init"][..]),
+        (&writer, &["shared", "set", "GLOBAL_TOKEN"][..]),
+        (&fixture.local, &["link", "API_TOKEN", "GLOBAL_TOKEN"][..]),
+    ] {
+        let (code, output) = run(context, args)?;
+        assert_eq!(code, 0, "{output}");
+    }
+    fs::write(fixture.project.path().join(".env"), format!("API_TOKEN={LINKED_VALUE}\n"))?;
+    let store = crate::open_store(&fixture.local)?;
+    let (shared, _) = crate::commands::secrets::links::shared_vault_target(&store)?;
+    Ok(shared.id)
+}
+
+#[test]
+fn parity_against_compares_linked_values_and_fails_closed_without_the_global_vault()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let shared_id = link_api_token(&fixture)?;
+    let args = ["parity", "--against", ".env", "--json"];
+
+    let (code, output) = run(&fixture.fresh_local(), &args)?;
+    assert_eq!(code, 0, "{output}");
+    assert!(!output.contains(LINKED_VALUE), "{output}");
+    let local: Value = serde_json::from_str(&output)?;
+    assert_eq!(local["profile"], "dev");
+    assert_eq!(local["matching"], json!(["API_TOKEN"]));
+
+    let (_dir, context) = agent_context(&fixture)?;
+    let agent = FixtureAgent::start(&context)?;
+    FixtureAgent::unlock(&context)?;
+    // The Global Vault is still locked: the linked value cannot be compared.
+    let before = fixture.keys.loads();
+    let locked = run(&context, &args);
+    let locked_loads = fixture.keys.loads() - before;
+    FixtureAgent::unlock_vault(&context, &shared_id)?;
+    let before = fixture.keys.loads();
+    let unlocked = run(&context, &args);
+    let loads = fixture.keys.loads() - before;
+    agent.stop()?;
+    assert_eq!(locked_loads, 0, "a refused linked comparison must not read the keychain");
+
+    // With --json the refusal is the JSON error body and its exit code.
+    let (code, output) = locked?;
+    let refused: Value = serde_json::from_str(&output)?;
+    assert_eq!(code, locket_core::LocketError::UnlockRequired.exit_code(), "{output}");
+    assert_eq!(refused["error"]["code"], "UnlockRequired", "{output}");
+    assert_eq!(refused["error"]["message"], locket_agent::SHARED_LINK_UNLOCK_REQUIRED_MESSAGE);
+    let (code, output) = unlocked?;
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(loads, 0, "agent-routed linked parity must not read the keychain");
+    let mut agent_report: Value = serde_json::from_str(&output)?;
+    assert_eq!(agent_report["route"], "agent");
+    agent_report["route"] = json!("local");
+    assert_eq!(agent_report, local);
+    Ok(())
+}

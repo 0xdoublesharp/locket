@@ -99,6 +99,11 @@ fn against_report(
     let file_names: BTreeSet<String> = entries.iter().map(|(name, _)| name.clone()).collect();
 
     let agent_vault = probe_current_agent_vault(context, &target.project_id, PARITY_ACTION)?;
+    // Like import's value check: a running agent that holds the vault locked
+    // is unlocked first rather than bypassed through the Keychain.
+    if agent_vault == AgentVaultState::Locked {
+        return Err(unlock_required_error());
+    }
     let agent_root =
         if target.project_id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
             Some(PathBuf::new())
@@ -110,7 +115,11 @@ fn against_report(
             compare_in_agent(context, &target, &profile, project_root, &path, args.literal)
                 .map(|buckets| (buckets, "agent"))
         }
-        None => compare_locally(context, &store, &profile, &entries).map(|b| (b, "local")),
+        None => {
+            let unlock_verified = agent_vault == AgentVaultState::Unlocked;
+            compare_locally(context, &store, &profile, &entries, unlock_verified)
+                .map(|buckets| (buckets, "local"))
+        }
     };
     for (_, value) in &mut entries {
         value.zeroize();
@@ -300,13 +309,20 @@ fn compare_in_agent(
         env_path: path.to_path_buf(),
         literal,
     };
-    // The agent consumes the grant whether or not the comparison succeeds.
+    // The agent consumes the grant once it validates; revoke it here too
+    // when the request fails, in case it never got that far.
     let response: locket_agent::CompareDotenvResponse = crate::commands::exec::run::agent_invoke(
         context,
         locket_agent::AgentMethod::CompareDotenv,
         &request,
         "compare dotenv through unlocked agent",
-    )?;
+    )
+    .map_err(|error| {
+        if let Some(grant_id) = request.scope.grant_id.as_deref() {
+            crate::commands::exec::run::revoke_agent_grant(context, grant_id);
+        }
+        shared_link_unlock_error(error)
+    })?;
     Ok(Buckets {
         matching: response.matching,
         differs: response.differs,
@@ -321,8 +337,10 @@ fn compare_locally(
     store: &Store,
     profile: &ProfileRecord,
     entries: &[(String, Zeroizing<String>)],
+    unlock_verified: bool,
 ) -> Result<Buckets, CliError> {
     let mut buckets = Buckets::default();
+    let mut checked_shared_projects = BTreeSet::new();
     for (name, value) in entries {
         let Some(effective) =
             store.resolve_effective_secret(&profile.project_id, &profile.id, name)?
@@ -331,6 +349,20 @@ fn compare_locally(
             continue;
         };
         let secret = effective.secret;
+        // A linked `@shared` value needs the Global Vault unlocked, as import
+        // and `locket run` require.
+        if secret.project_id != profile.project_id
+            && checked_shared_projects.insert(secret.project_id.clone())
+        {
+            crate::commands::exec::run::require_linked_secret_access(
+                context,
+                store,
+                profile,
+                &secret,
+                unlock_verified,
+            )
+            .map_err(unlock_required)?;
+        }
         if crate::commands::secrets::expiry::secret_has_expired(store, &secret.id)? {
             buckets.expired.push(name.clone());
             continue;
@@ -358,12 +390,29 @@ fn unlock_required(error: CliError) -> CliError {
         CliError::Platform(
             locket_platform::PlatformError::MasterKeyNotFound
             | locket_platform::PlatformError::KeyringInteractionRequired,
-        ) => typed_cli_error(
-            LocketError::UnlockRequired,
-            "unlock the project vault with `locket unlock` before comparing values with the vault",
-        ),
+        ) => unlock_required_error(),
         _ => error,
     }
+}
+
+fn unlock_required_error() -> CliError {
+    typed_cli_error(
+        LocketError::UnlockRequired,
+        "unlock the project vault with `locket unlock` before comparing values with the vault",
+    )
+}
+
+/// Reports the agent's fail-closed linked-value refusal with its exact text.
+fn shared_link_unlock_error(error: CliError) -> CliError {
+    if error.locket_kind() == Some(LocketError::UnlockRequired)
+        && error.to_string().ends_with(locket_agent::SHARED_LINK_UNLOCK_REQUIRED_MESSAGE)
+    {
+        return typed_cli_error(
+            LocketError::UnlockRequired,
+            locket_agent::SHARED_LINK_UNLOCK_REQUIRED_MESSAGE,
+        );
+    }
+    error
 }
 
 /// Compares equal-length values through an optimization barrier, so the time
