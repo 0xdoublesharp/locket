@@ -73,6 +73,26 @@ Policy source of truth:
 - `policy add`, `policy allow`, `policy require`, and `policy edit` update `locket.toml` first. In an interactive terminal (`LOCKET_NO_PROMPT` unset and stdin attached to a TTY), they refresh the local SQLite approval index in the same user-visible operation. In non-interactive runs (`LOCKET_NO_PROMPT=1` or non-TTY stdin), they leave the SQLite approval index unchanged and report `approval: pending` so new or edited policies require explicit human approval via `locket policy refresh <name>` or Locket Desktop before execution. `policy delete` always requires typed confirmation of the policy name before updating `locket.toml` and removing the index entry.
 - If `locket.toml` and SQLite disagree, `locket.toml` wins after a successful parse; invalid TOML fails closed and leaves the prior SQLite index read-only for diagnostics only.
 
+## Readiness probes
+
+A service policy may declare where it reports that it is ready, so a `--verify-for` run proves more than "the process stayed up":
+
+```toml
+[commands.dev]
+argv = ["pnpm", "dev"]
+ready_when = { tcp = 3000 }
+
+[commands.api]
+argv = ["pnpm", "--filter", "api", "dev"]
+ready_when = { http = "http://localhost:3000/health" }
+```
+
+- `tcp = <port>` passes when a TCP connection to the port succeeds on `127.0.0.1` or `::1`.
+- `http = "<url>"` passes when a `GET` of the URL answers 2xx or 3xx. The URL must use `http://`, name `localhost`, an IPv4 loopback address such as `127.0.0.1`, or `[::1]`, and carry no userinfo. Other hosts, `0.0.0.0`, and `https://` are refused when the policy is parsed. `localhost` is tried as `127.0.0.1` and `::1`, never resolved through DNS.
+- Set exactly one of `tcp` or `http`. Ports range from 1 to 65535; an `http` URL without a port uses 80.
+
+During a `locket run --verify-for` or `locket fleet verify` service run, Locket polls the probe every 500 ms from the spawn until it succeeds once or the deadline passes, with 300 ms connect and 1 s read timeouts. A run that would pass by uptime fails when the probe never succeeded before the deadline. The `RUN_POLICY` row records `ready_when: "passed"` or `"failed"`, and the agent refuses a `SUCCESS` row whose probe failed. Plain `locket run` without `--verify-for` and finite checks under `--verify-timeout` ignore `ready_when`. `ready_when` is part of the command table that `source_digest` hashes, so adding or changing it needs a new approval. In the `fleet verify` summary, a service pass at the deadline without a probe reads `passed (deadline, no readiness probe)`.
+
 ## Variable contracts
 
 Projects may add commit-safe descriptions, setup guidance, classification, and
