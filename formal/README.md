@@ -174,6 +174,21 @@ prune omits the legacy-provenance check; that check only matters when a
 project id is reused with a new key, which the Lean `MasterKeyPruneSafety`
 model covers.
 
+Both master-key models describe the store of the default Locket home, with
+its legacy fallback. A side-by-side `LOCKET_HOME` (one that is not the default
+data directory) builds the same store with the legacy fallback off: a load
+without a wrapped entry fails instead of reading and copying the legacy item,
+`migrate_legacy_keys` reads nothing, and delete removes only the wrapped
+entry. That drops the lazy-migration, migrate, and legacy-delete steps, so it
+only shrinks the modeled behaviours, except that `KeyRecoverable`'s "loadable
+from its legacy item" does not hold inside that home: such a vault stays
+recoverable from the default home, and the side-by-side home reports it as
+needing `locket init`. Neither model covers
+`doctor --prune-legacy-keychain --include-unrelated`. It deletes the legacy
+items the user confirmed, whether or not a wrapped copy exists, so
+`prune_deletes_only_verified` and prune safety do not apply to it. It can
+delete a vault's only key, which it flags before the typed confirmation.
+
 The [run supervision configuration](tla/RunSupervision.cfg) explores a TTY and a
 non-TTY stdin, plain and `--verify-for` runs, three child signal behaviours,
 up to two user signals, session-insert failure, and a four-tick clock. The

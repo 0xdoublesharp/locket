@@ -1363,16 +1363,25 @@ enum KeychainCommand {
     /// once, so later unlocks need a single Keychain dialog. Unlocks nothing,
     /// leaves legacy items in place, and is safe to rerun.
     ///
-    /// Every vault still on a legacy per-project Keychain item costs one
-    /// dialog the first time any differently signed build (such as a rebuild)
-    /// reads it. The single root:local-v1 item helps only once a
-    /// vault is wrapped; this command wraps them all in one pass.
+    /// Without an Apple Team ID, macOS binds each Keychain item to the
+    /// cdhash of the builds allowed to read it, so each new build asks once
+    /// for root:local-v1 and once per legacy master:<project_id> item it
+    /// reads, even with the same certificate. The single root:local-v1 item
+    /// helps only once a vault is wrapped; this command wraps them all in one
+    /// pass. Silent rebuilds need Team ID signing (a teamid: partition).
+    ///
+    /// Click "Always Allow": the CLI and the agent are one binary, so they
+    /// then read silently for that build. Plain "Allow" makes the CLI's
+    /// silent reads fail, so each run falls back to the agent and a Touch ID
+    /// prompt. Locket Desktop never reads vault keys itself.
     ///
     /// Alternative: rebuild a vault from its .env files. `locket init` beside
     /// an existing `locket.toml` keeps its `project_id` and creates a new key
     /// wrapped under root:local-v1, reading no legacy item, when the store
     /// holds no keys for that project (for example a new store) and init runs
-    /// before any other command on it. Then re-import the .env files.
+    /// before any other command on it. Then re-import the .env files. A
+    /// side-by-side LOCKET_HOME (not the default data directory) never reads
+    /// legacy items, so this command refuses there.
     Migrate {
         /// Emit JSON output.
         #[arg(long)]
