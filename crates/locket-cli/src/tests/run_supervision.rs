@@ -497,9 +497,9 @@ mod unix {
                 ..Default::default()
             })?;
             let label = format!("whole_group={whole_group} terminate={terminate}");
-            let lines: Vec<&str> =
-                result.stderr.lines().filter(|line| line.starts_with("keychain: reads=")).collect();
-            assert_eq!(lines.len(), 1, "{label}: {}", result.stderr);
+            let lines =
+                result.stderr.lines().filter(|line| line.starts_with("keychain: reads=")).count();
+            assert_eq!(lines, 1, "{label}: {}", result.stderr);
             assert_eq!(result.exit.trim(), expected_exit, "{label}");
             assert_eq!(result.metadata["ended_by"], "interrupt", "{label}");
         }
