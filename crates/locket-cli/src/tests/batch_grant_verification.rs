@@ -657,13 +657,37 @@ fn fleet_verify_at_a_terminal_declined_unlocks_and_runs_nothing() -> TestResult 
 }
 
 #[test]
-fn import_verify_policy_without_a_terminal_refuses_before_writing() -> TestResult {
+fn import_verify_policy_without_a_terminal_explains_the_lock_and_unlocks_nothing() -> TestResult {
     let enforced = Enforced::new()?;
     let alpha = enforced.fleet.project("alpha")?;
     cli(&alpha, &["policy", "add", "test", "--", "make", "test"])?;
     cli(&alpha, &["policy", "allow", "test", "API_KEY"])?;
-    fs::write(alpha.cwd.join(".env"), "API_KEY=alpha-fixture-value\nNEW_KEY=new-value\n")?;
+    fs::write(alpha.cwd.join(".env"), "FRESH_KEY=fresh-fixture-value\n")?;
     let reader = ScriptedReader::new(&["y"], false);
+    let context = RuntimeContext { confirmation_reader: reader.clone(), ..alpha.clone() };
+    let args = ["import", ".env", "--archive", "backups", "--verify-policy", "test"];
+    let (result, out) = cli_result(&context, &args)?;
+    let failure = format!("{result:?}\n{out}");
+    assert!(failure.contains("the vaults are locked in the agent"), "{failure}");
+    assert!(failure.contains("run `locket unlock --project alpha`"), "{failure}");
+    assert!(result.is_err() || result.is_ok_and(|code| code != 0), "{failure}");
+    assert!(reader.prompts().is_empty());
+    assert!(alpha.cwd.join(".env").exists(), "an unverified file was archived: {out}");
+    assert_eq!(audit_rows(&alpha, "UNLOCK")?.len(), 0);
+    assert_eq!(
+        audit_rows(&alpha, "RUN_POLICY")?.iter().filter(|(status, _)| status == "SUCCESS").count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn import_verify_policy_at_a_terminal_offers_one_unlock_before_writing() -> TestResult {
+    let enforced = Enforced::new()?;
+    let alpha = enforced.fleet.project("alpha")?;
+    cli(&alpha, &["policy", "add", "test", "--", "make", "test"])?;
+    cli(&alpha, &["policy", "allow", "test", "API_KEY"])?;
+    let reader = ScriptedReader::new(&["y"], true);
     let context = RuntimeContext { confirmation_reader: reader.clone(), ..alpha.clone() };
     let args = [
         "import",
@@ -675,11 +699,9 @@ fn import_verify_policy_without_a_terminal_refuses_before_writing() -> TestResul
         "test",
     ];
     let (result, out) = cli_result(&context, &args)?;
-    let error = result.err().ok_or_else(|| format!("import passed: {out}"))?;
-    assert!(error.contains("the vaults are locked in the agent"), "{error}");
-    assert!(error.contains("run `locket unlock --project alpha`"), "{error}");
-    assert!(reader.prompts().is_empty());
-    assert!(alpha.cwd.join(".env").exists(), "{out}");
-    assert_eq!(audit_rows(&alpha, "UNLOCK")?.len(), 0);
+    assert_eq!(result, Ok(0), "{out}");
+    assert!(out.contains("Unlock the 1 project import --verify-policy needs now? [y/N] "), "{out}");
+    assert_eq!(audit_rows(&alpha, "UNLOCK")?.len(), 1);
+    assert!(!alpha.cwd.join(".env").exists(), "verified file should be archived: {out}");
     Ok(())
 }

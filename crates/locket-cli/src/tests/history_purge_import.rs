@@ -2403,6 +2403,9 @@ fn import_verify_policy_refuses_a_locked_vault()
     assert_eq!(code, locket_core::LocketError::UnlockRequired.exit_code());
     let report: serde_json::Value = serde_json::from_slice(&output)?;
     assert_eq!(report["error"]["code"], "UnlockRequired");
+    let message = report["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the vaults are locked in the agent"), "{report}");
+    assert!(message.contains("run `locket unlock --project"), "{report}");
     assert_eq!(report["verify_policy_status"], "failed");
     assert_eq!(report["delete_env"], "kept");
     assert_eq!(report["imported"], 1);
