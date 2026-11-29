@@ -6737,6 +6737,53 @@ mod unlock_batch_tests {
         Ok(())
     }
 
+    /// An agent serving a side-by-side `LOCKET_HOME` reads no legacy item:
+    /// a vault without a wrapped key fails with the `locket init` hint.
+    #[tokio::test]
+    async fn a_side_by_side_agent_names_locket_init_instead_of_reading_a_legacy_item()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("store.db");
+        let mut store = Store::open(&path)?;
+        store.initialize_schema()?;
+        let legacy = Arc::new(ProjectKeys::default());
+        legacy.store_master_key("legacy", &[5; 32])?;
+        let wrapped = locket_platform::WrappedMasterKeyStore::new(
+            directory.path().join("master-keys.v1.json"),
+            ProjectKeys::default(),
+            Arc::clone(&legacy),
+        )
+        .without_legacy_fallback(directory.path().to_path_buf());
+        let state = crate::AgentSocketState::with_stores(
+            "keychain test",
+            crate::current_process_uid(),
+            Arc::new(wrapped),
+            Arc::new(PassphraseFallbackMasterKeyStore::new(directory.path().join("fallback"))),
+        )
+        .with_canonical_store_path(path.clone());
+        store.insert_project_if_absent("legacy", "legacy", 1)?;
+        store.insert_profile_if_absent("legacy-profile", "legacy", "default", false, 1)?;
+        insert_wrapped_audit_key(&store, "legacy", &[5; 32], &[15; 32])?;
+
+        let response = crate::dispatch(
+            &RequestEnvelope::new("unlock", AgentMethod::Unlock, vault_item(&path, "legacy")),
+            &state,
+        )
+        .await;
+        let ResponseEnvelope::Error(error) = response else {
+            return Err(format!("expected an error, received {response:?}").into());
+        };
+        assert_eq!(error.error, "UnlockRequired", "{error:?}");
+        assert!(error.message.contains("project legacy"), "{}", error.message);
+        assert!(error.message.contains("locket init"), "{}", error.message);
+        assert!(
+            !directory.path().join("master-keys.v1.json").exists(),
+            "the legacy key was copied"
+        );
+        assert_eq!(*legacy.load_master_key("legacy")?, [5; 32], "the legacy item changed");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn unlock_all_rejects_passphrases() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
