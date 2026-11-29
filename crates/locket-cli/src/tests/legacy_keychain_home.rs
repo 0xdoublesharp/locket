@@ -138,6 +138,59 @@ fn plain_doctor_counts_legacy_items_without_reading_any() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// Kept items that match a rebuilt current vault (a fresh, unmarked wrapped
+/// key) get a note saying they are from the pre-rebuild store; the counts do
+/// not change. `master_key_wrapping` no longer suggests plain prune for keys
+/// it would not touch.
+#[test]
+fn doctor_explains_items_kept_for_rebuilt_vaults_and_points_past_plain_prune()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = listed_context(&directory, false);
+    six_legacy_items(&context, &keychain)?;
+    let (_, text) = run(&fresh(&context), &["doctor"])?;
+    assert!(
+        text.contains(
+            "legacy_keychain_items: legacy=6 matching_current_vault=4 kept_unrelated=1 orphans=2 root_present=yes (kept_unrelated uses the unverified migrated_from_legacy mark); 1 legacy item is from the pre-rebuild store and is kept until cleanup with --include-unrelated --old-store <old dir>; list or remove them"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "master_key_wrapping: 3 wrapped project key(s) under root:local-v1; `locket doctor --prune-legacy-keychain` (preview with --dry-run) removes the legacy items of the 2 migrated from them, not of the 1 created fresh; for legacy items left from before a rebuild, follow the legacy_keychain_items line (`locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`)\n"
+        ),
+        "{text}"
+    );
+
+    // Every vault rebuilt: plain prune would remove nothing.
+    let directory = tempdir()?;
+    let (keychain, context) = listed_context(&directory, false);
+    let ids = seed_legacy_vaults(&context, &keychain, 3)?;
+    for id in &ids {
+        context.key_store.store_master_key(id, &[0x66; locket_crypto::KEY_LEN])?;
+    }
+    keychain.reset();
+    let (_, text) = run(&fresh(&context), &["doctor"])?;
+    assert!(
+        text.contains("legacy=3 matching_current_vault=3 kept_unrelated=3 orphans=0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("; 3 legacy items are from the pre-rebuild store and are kept until cleanup with --include-unrelated --old-store <old dir>; "),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "master_key_wrapping: 3 wrapped project key(s) under root:local-v1, none migrated from a legacy item, so `locket doctor --prune-legacy-keychain` removes no legacy item; for legacy items left from before a rebuild, follow the legacy_keychain_items line (`locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`)\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("remove legacy entries with"), "{text}");
+    assert_eq!(keychain.legacy.loads(), 0);
+    assert_eq!(keychain.root.loads(), 0);
+    Ok(())
+}
+
 #[test]
 fn doctor_without_a_lister_skips_the_legacy_item_count() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;

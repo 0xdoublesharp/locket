@@ -662,13 +662,31 @@ fn check_master_key_wrapping(
             ),
         )
     } else {
-        DiagnosticCheck::pass(
-            "master_key_wrapping",
+        // Plain prune deletes only the legacy items of keys marked as migrated
+        // from them. Keys a rebuild created fresh are never marked, so for
+        // those the cleanup is `--include-unrelated --old-store`.
+        let marked = migration
+            .wrapped_legacy_marks()
+            .map_or(wrapped.len(), |marks| marks.values().filter(|marked| **marked).count());
+        let unmarked = wrapped.len().saturating_sub(marked);
+        let rebuilt_hint = "for legacy items left from before a rebuild, follow the legacy_keychain_items line (`locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`)";
+        let detail = if unmarked == 0 {
             format!(
                 "{} wrapped project key(s) under root:local-v1; preview with `locket doctor --prune-legacy-keychain --dry-run` or remove legacy entries with `locket doctor --prune-legacy-keychain`",
                 wrapped.len()
-            ),
-        )
+            )
+        } else if marked == 0 {
+            format!(
+                "{} wrapped project key(s) under root:local-v1, none migrated from a legacy item, so `locket doctor --prune-legacy-keychain` removes no legacy item; {rebuilt_hint}",
+                wrapped.len()
+            )
+        } else {
+            format!(
+                "{} wrapped project key(s) under root:local-v1; `locket doctor --prune-legacy-keychain` (preview with --dry-run) removes the legacy items of the {marked} migrated from them, not of the {unmarked} created fresh; {rebuilt_hint}",
+                wrapped.len()
+            )
+        };
+        DiagnosticCheck::pass("master_key_wrapping", detail)
     };
     vec![wrapping, check_legacy_only(context, &wrapped)]
 }
@@ -737,10 +755,22 @@ fn check_legacy_keychain_items(
         return Some(DiagnosticCheck::pass(NAME, detail));
     }
     if !default_home::is_side_by_side(context) {
+        // Kept items that match a current vault whose wrapped key is not
+        // marked as migrated: the vault was rebuilt, and the item belongs to
+        // the store from before the rebuild.
+        let rebuilt =
+            rows.iter().filter(|row| row.current_vault && row.is_kept_unrelated()).count();
+        let pre_rebuild = match rebuilt {
+            0 => String::new(),
+            1 => "; 1 legacy item is from the pre-rebuild store and is kept until cleanup with --include-unrelated --old-store <old dir>".to_owned(),
+            count => format!(
+                "; {count} legacy items are from the pre-rebuild store and are kept until cleanup with --include-unrelated --old-store <old dir>"
+            ),
+        };
         return Some(DiagnosticCheck::pass(
             NAME,
             format!(
-                "{detail}; list or remove them with `locket doctor --prune-legacy-keychain --include-unrelated --dry-run`"
+                "{detail}{pre_rebuild}; list or remove them with `locket doctor --prune-legacy-keychain --include-unrelated --dry-run`"
             ),
         ));
     }
