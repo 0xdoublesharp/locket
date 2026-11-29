@@ -14,14 +14,14 @@ use super::*;
 /// Map-backed Keychain mock that counts loads independently of Locket's own
 /// counters, and can refuse loads like a blocked Keychain dialog.
 #[derive(Default)]
-struct CountingKeychain {
-    items: Mutex<BTreeMap<String, Zeroizing<KeyBytes>>>,
+pub(super) struct CountingKeychain {
+    pub(super) items: Mutex<BTreeMap<String, Zeroizing<KeyBytes>>>,
     loads: AtomicUsize,
     refuse: std::sync::atomic::AtomicBool,
 }
 
 impl CountingKeychain {
-    fn loads(&self) -> usize {
+    pub(super) fn loads(&self) -> usize {
         self.loads.load(Ordering::SeqCst)
     }
 
@@ -62,13 +62,13 @@ impl MasterKeyStore for CountingKeychain {
     }
 }
 
-struct Keychain {
-    root: Arc<CountingKeychain>,
-    legacy: Arc<CountingKeychain>,
+pub(super) struct Keychain {
+    pub(super) root: Arc<CountingKeychain>,
+    pub(super) legacy: Arc<CountingKeychain>,
 }
 
 impl Keychain {
-    fn context(directory: &tempfile::TempDir) -> (Self, RuntimeContext) {
+    pub(super) fn context(directory: &tempfile::TempDir) -> (Self, RuntimeContext) {
         let root = Arc::new(CountingKeychain::default());
         let legacy = Arc::new(CountingKeychain::default());
         let store = WrappedMasterKeyStore::new(
@@ -80,13 +80,13 @@ impl Keychain {
         (Self { root, legacy }, context)
     }
 
-    fn reset(&self) {
+    pub(super) fn reset(&self) {
         self.root.reset();
         self.legacy.reset();
     }
 }
 
-fn run(
+pub(super) fn run(
     context: &RuntimeContext,
     args: &[&str],
 ) -> Result<(u8, String), Box<dyn std::error::Error>> {
@@ -97,7 +97,7 @@ fn run(
 }
 
 /// A fresh per-invocation key cache, like a new CLI process.
-fn fresh(context: &RuntimeContext) -> RuntimeContext {
+pub(super) fn fresh(context: &RuntimeContext) -> RuntimeContext {
     RuntimeContext {
         master_key_cache: crate::runtime::context::MasterKeyCache::new(),
         preissued_grants: crate::runtime::grant_pool::PreissuedGrants::default(),
@@ -105,7 +105,7 @@ fn fresh(context: &RuntimeContext) -> RuntimeContext {
     }
 }
 
-fn seed_legacy_vaults(
+pub(super) fn seed_legacy_vaults(
     context: &RuntimeContext,
     keychain: &Keychain,
     count: u8,
@@ -651,6 +651,26 @@ mod older_agent {
         run(&fresh(&legacy.context), &["keychain", "migrate"])?;
         run(&fresh(&legacy.context), &["doctor", "--prune-legacy-keychain"])?;
         assert_eq!(legacy.item_counts()?, (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn include_unrelated_prune_refuses_an_older_agent_before_listing_anything()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = Legacy::new()?;
+        let _older = ScriptedAgent::status_then(
+            &legacy.context,
+            status(Some(OLD_AGENT_VERSION)),
+            refusing_writes(),
+        )?;
+        let (result, output) = run_capturing(
+            &fresh(&legacy.context),
+            &["doctor", "--prune-legacy-keychain", "--include-unrelated"],
+        )?;
+        let error = result.err().ok_or("older agent was accepted")?;
+        assert!(error.contains(RESTART_HINT), "{error}");
+        assert!(output.is_empty(), "{output}");
+        assert_eq!(legacy.item_counts()?, (0, 3));
         Ok(())
     }
 

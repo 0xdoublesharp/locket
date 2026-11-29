@@ -12,6 +12,9 @@ use locket_store::StoreError;
 pub enum UnlockRequiredCause {
     /// The OS keychain refused a non-interactive read and needs user approval.
     KeychainInteraction,
+    /// The vault has no wrapped key in a side-by-side `LOCKET_HOME`, which
+    /// never reads legacy Keychain items; `locket init` there creates one.
+    NoKeyInSideBySideHome,
 }
 
 #[derive(Debug)]
@@ -68,6 +71,16 @@ impl CliError {
     /// Returns `true` when the OS keychain refused a non-interactive read.
     pub const fn is_keychain_interaction_required(&self) -> bool {
         matches!(self, Self::UnlockRequired { cause: UnlockRequiredCause::KeychainInteraction, .. })
+    }
+
+    /// Returns `true` when the vault has no master key at all: the OS key
+    /// store has none, or a side-by-side `LOCKET_HOME` has no wrapped key.
+    pub const fn is_master_key_missing(&self) -> bool {
+        matches!(
+            self,
+            Self::Platform(locket_platform::PlatformError::MasterKeyNotFound)
+                | Self::UnlockRequired { cause: UnlockRequiredCause::NoKeyInSideBySideHome, .. }
+        )
     }
 }
 
@@ -205,6 +218,15 @@ pub fn team_role_denied_error(message: impl Into<String>) -> CliError {
 
 pub fn unlock_required_error(message: impl Into<String>) -> CliError {
     typed_cli_error(LocketError::UnlockRequired, message)
+}
+
+/// The error for a vault with no wrapped key in the side-by-side Locket
+/// home `home`: names the project and says to run `locket init` there.
+pub fn side_by_side_missing_key_error(project_id: &str, home: &std::path::Path) -> CliError {
+    CliError::UnlockRequired {
+        cause: UnlockRequiredCause::NoKeyInSideBySideHome,
+        message: locket_platform::side_by_side_missing_key_message(project_id, home),
+    }
 }
 
 pub fn keychain_interaction_required_error(message: impl Into<String>) -> CliError {

@@ -83,6 +83,13 @@ fn run_step(
                 writeln!(output, "skipped: this key store keeps no legacy Keychain items")?;
                 return Ok(0);
             }
+            if context.key_store.side_by_side_home().is_some() {
+                writeln!(
+                    output,
+                    "skipped: this side-by-side LOCKET_HOME never reads legacy Keychain items"
+                )?;
+                return Ok(0);
+            }
             keychain::migrate_command(context, output, false)
         }
         1 => {

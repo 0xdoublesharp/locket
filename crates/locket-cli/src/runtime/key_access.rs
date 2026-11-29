@@ -101,6 +101,13 @@ pub fn load_master_key(
                         "OS keychain requires interactive approval for vault {selector}; run `locket unlock --project {quoted}` from an interactive terminal or unlock in Locket Desktop"
                     )));
                 }
+                if let (locket_platform::PlatformError::MasterKeyNotFound, Some(home)) =
+                    (&primary_error, context.key_store.side_by_side_home())
+                {
+                    return Err(crate::runtime::error::side_by_side_missing_key_error(
+                        project_id, home,
+                    ));
+                }
                 return Err(primary_error.into());
             }
             (load_fallback_master_key(context, project_id)?, MasterKeySource::PassphraseFallback)

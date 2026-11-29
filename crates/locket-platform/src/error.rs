@@ -26,7 +26,9 @@ pub enum PlatformError {
     RootWrappingKeyMissing,
     /// This platform cannot list OS Keychain items without reading them
     /// (only macOS can), or the native Keychain store is not installed.
-    #[error("listing legacy Keychain items is supported only on macOS")]
+    #[error(
+        "listing legacy Keychain items is supported only on macOS, with the OS Keychain store installed"
+    )]
     KeychainEnumerationUnsupported,
     /// Stored key material was malformed.
     #[error("invalid stored master key")]

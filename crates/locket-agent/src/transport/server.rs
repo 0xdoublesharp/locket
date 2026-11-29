@@ -2026,9 +2026,13 @@ fn resolve_batch_keys(
                 match keys.master.load_master_key(&payload.project_id) {
                     Ok(bytes) => ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain },
                     Err(PlatformError::MasterKeyNotFound) => {
+                        let reason = keys.master.side_by_side_home().map_or_else(
+                            || "no master key in the OS keychain; unlock it on its own with its passphrase".to_owned(),
+                            |home| locket_platform::side_by_side_missing_key_message(&payload.project_id, home),
+                        );
                         resolved.skipped.push(serde_json::json!({
                             "project_id": payload.project_id,
-                            "reason": "no master key in the OS keychain; unlock it on its own with its passphrase",
+                            "reason": reason,
                         }));
                         continue;
                     }
@@ -2311,6 +2315,16 @@ fn resolve_master_key(
                     return Err(KeyLoadError::new(
                         "UnlockRequired",
                         "unlock batch requires an interactive passphrase",
+                    ));
+                }
+                if let (PlatformError::MasterKeyNotFound, Some(home), false) = (
+                    &error,
+                    keys.master.side_by_side_home(),
+                    keys.passphrase.contains_project(project_id).unwrap_or(false),
+                ) {
+                    return Err(KeyLoadError::new(
+                        "UnlockRequired",
+                        locket_platform::side_by_side_missing_key_message(project_id, home),
                     ));
                 }
                 let reason = if matches!(error, PlatformError::MasterKeyNotFound) {

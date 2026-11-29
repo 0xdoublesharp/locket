@@ -117,6 +117,9 @@ impl RuntimeContext {
             (project_dirs.data_dir().to_path_buf(), project_dirs.config_dir().to_path_buf())
         };
         let data_dir = data_dir.as_path();
+        if let Some(home) = &locket_home {
+            crate::runtime::locket_home::record_startup_existence(home);
+        }
         fs::create_dir_all(data_dir)?;
         crate::set_user_only_dir_permissions(data_dir)?;
         fs::create_dir_all(&config_dir)?;

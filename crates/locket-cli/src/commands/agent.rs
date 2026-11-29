@@ -2147,4 +2147,197 @@ mod tests {
         assert_eq!(fs::metadata(&wide_dir)?.permissions().mode() & 0o777, 0o700);
         Ok(())
     }
+
+    /// Serves agent `Status` requests on `socket` for the rest of the
+    /// process, reporting `version`, with the real agent listener and
+    /// connection handler. Returns once the listener is listening.
+    #[cfg(unix)]
+    fn serve_agent_forever(socket: std::path::PathBuf, version: &'static str) {
+        let (ready, listening) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            runtime.block_on(async move {
+                let listener = locket_agent::bind_socket_listener(
+                    &locket_agent::AgentSocketConfig::new(socket, version),
+                )?;
+                let _ignored = ready.send(());
+                let state = locket_agent::AgentSocketState::locked(version);
+                loop {
+                    let (stream, _) = listener.accept().await?;
+                    let _outcome = locket_agent::handle_connection(stream, state.clone()).await;
+                }
+            })
+        });
+        let _ignored = listening.recv();
+    }
+
+    /// Hands `agent start` a real agent listener on the socket it is given.
+    #[cfg(unix)]
+    struct HomeAgentLauncher {
+        spawned: std::cell::RefCell<Vec<(std::path::PathBuf, std::path::PathBuf)>>,
+    }
+
+    #[cfg(unix)]
+    impl AgentDaemonLauncher for HomeAgentLauncher {
+        fn spawn(&self, socket: &Path, pid_file: &Path) -> Result<(), CliError> {
+            self.spawned.borrow_mut().push((socket.to_path_buf(), pid_file.to_path_buf()));
+            serve_agent_forever(socket.to_path_buf(), "home-agent");
+            fs::write(pid_file, format!("{}\n", std::process::id()))?;
+            Ok(())
+        }
+
+        fn status_snapshot(&self, socket: &Path) -> Result<Value, io::Error> {
+            request_status_snapshot(socket)
+        }
+    }
+
+    fn run_cli(
+        context: &RuntimeContext,
+        args: &[&str],
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        use clap::Parser as _;
+        let cli =
+            crate::Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?;
+        let mut output = Vec::new();
+        crate::run_with_context(cli, context, &mut output)?;
+        Ok(String::from_utf8(output)?)
+    }
+
+    /// `LOCKET_HOME=<dir> locket agent start` starts the agent on a socket
+    /// under `<dir>`, and the CLI under the same `LOCKET_HOME` talks to that
+    /// agent, never to a default agent that is also running. `doctor` and
+    /// `status` print the home's paths, in text and JSON. Each child runs
+    /// with `HOME` and the XDG directories in a sandbox.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn locket_home_agent_and_cli_share_the_home_socket_never_the_default_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::PathBuf;
+
+        const CHILD: &str = "LOCKET_CLI_HOME_AGENT_CHILD";
+        const PROBE: &str = "LOCKET_CLI_HOME_AGENT_PROBE";
+        const NAME: &str = "commands::agent::tests::locket_home_agent_and_cli_share_the_home_socket_never_the_default_agent";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            if let Some(probe) = std::env::var_os(PROBE) {
+                let default = locket_platform::default_data_dir().ok_or("no default data dir")?;
+                fs::write(probe, default.as_os_str().as_encoded_bytes())?;
+                return Ok(());
+            }
+            let home = PathBuf::from(std::env::var_os("LOCKET_HOME").ok_or("LOCKET_HOME unset")?);
+            let context = RuntimeContext::default()?;
+            let doctor = run_cli(&context, &["doctor"])?;
+            match mode.to_str() {
+                Some("missing") => {
+                    assert!(doctor.contains("warn locket_home: home="), "{doctor}");
+                    assert!(doctor.contains("did not exist"), "{doctor}");
+                    return Ok(());
+                }
+                Some("default") => {
+                    assert!(doctor.contains("side_by_side=no"), "{doctor}");
+                    assert!(doctor.contains("is the default data directory"), "{doctor}");
+                    assert_eq!(context.key_store.side_by_side_home(), None);
+                    return Ok(());
+                }
+                _ => {}
+            }
+            let socket = home.join("agent.sock");
+            assert_eq!(agent_socket_path(&context), socket);
+            assert_eq!(context.key_store.side_by_side_home(), Some(home.as_path()));
+
+            // A default agent is already running at the instance endpoint.
+            let user_home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME unset")?);
+            let default_socket =
+                crate::runtime::context::resolve_default_agent_data_dir(&user_home)
+                    .join("agent.sock");
+            fs::create_dir_all(default_socket.parent().ok_or("parent")?)?;
+            serve_agent_forever(default_socket, "default-agent");
+
+            let launcher = HomeAgentLauncher { spawned: std::cell::RefCell::new(Vec::new()) };
+            let report = ensure_agent_running_with_launcher(&context, &launcher)?;
+            assert!(report.started, "{report:?}");
+            assert_eq!(
+                launcher.spawned.borrow().as_slice(),
+                [(socket.clone(), home.join("agent.pid"))]
+            );
+
+            let status = run_cli(&context, &["agent", "status"])?;
+            assert!(status.contains("running: yes"), "{status}");
+            assert!(status.contains("agent_version: home-agent"), "{status}");
+            assert!(!status.contains("default-agent"), "{status}");
+
+            let json: Value = serde_json::from_str(&run_cli(&context, &["status", "--json"])?)?;
+            assert_eq!(json["agent_running"], true);
+            let socket_text = socket.display().to_string();
+            assert_eq!(json["locket_home"]["home"], home.display().to_string());
+            assert_eq!(json["locket_home"]["store"], home.join("store.db").display().to_string());
+            assert_eq!(
+                json["locket_home"]["wrapped_keys"],
+                home.join("master-keys.v1.json").display().to_string()
+            );
+            assert_eq!(json["locket_home"]["agent_socket"], socket_text);
+            let text = run_cli(&context, &["status"])?;
+            assert!(text.contains(&format!("locket_home_agent_socket: {socket_text}\n")), "{text}");
+            let doctor = run_cli(&context, &["doctor"])?;
+            assert!(
+                doctor.contains(&format!("pass locket_home: home={}", home.display())),
+                "{doctor}"
+            );
+            assert!(doctor.contains(&format!("agent_socket={socket_text}")), "{doctor}");
+            let doctor_json: Value =
+                serde_json::from_str(&run_cli(&context, &["doctor", "--json"])?)?;
+            assert_eq!(doctor_json["locket_home"]["agent_socket"], socket_text);
+            assert_eq!(doctor_json["locket_home"]["side_by_side"], true);
+            return Ok(());
+        }
+
+        // Short paths: macOS limits Unix socket paths to about 104 bytes.
+        let sandbox = tempfile::Builder::new().prefix("h").rand_bytes(3).tempdir()?;
+        let user_home = sandbox.path().join("u");
+        fs::create_dir_all(&user_home)?;
+        let child = |mode: &str, locket_home: Option<&Path>, probe: Option<&Path>| {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", NAME, "--nocapture"])
+                .current_dir(sandbox.path())
+                .env(CHILD, mode)
+                .env("HOME", &user_home)
+                .env("XDG_DATA_HOME", user_home.join(".local/share"))
+                .env("XDG_CONFIG_HOME", user_home.join(".config"))
+                .env("XDG_CACHE_HOME", user_home.join(".cache"))
+                .env("XDG_STATE_HOME", user_home.join(".local/state"))
+                .env("XDG_RUNTIME_DIR", user_home.join("r"))
+                .env_remove("LOCKET_HOME")
+                .env_remove("LOCKET_AGENT_SOCKET")
+                .env_remove("LOCKET_KEYRING_HOST_TEST");
+            if let Some(home) = locket_home {
+                command.env("LOCKET_HOME", home);
+            }
+            if let Some(probe) = probe {
+                command.env(PROBE, probe);
+            }
+            let output = command.output()?;
+            let transcript = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{mode}: {transcript}");
+            assert!(transcript.contains("1 passed"), "{mode}: {transcript}");
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let home = sandbox.path().join("n");
+        fs::create_dir_all(&home)?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        child("side", Some(&home), None)?;
+        child("missing", Some(&sandbox.path().join("typo")), None)?;
+        let probe = sandbox.path().join("p");
+        child("probe", None, Some(&probe))?;
+        let default_dir = PathBuf::from(fs::read_to_string(&probe)?);
+        assert!(default_dir.starts_with(&user_home), "{}", default_dir.display());
+        fs::create_dir_all(&default_dir)?;
+        child("default", Some(&default_dir), None)?;
+        Ok(())
+    }
 }
