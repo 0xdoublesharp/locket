@@ -37,11 +37,18 @@ if [[ -z "${policy_mode}" ]]; then
   fi
 fi
 
+# Ask Cargo where it builds: CARGO_TARGET_DIR, a config `target-dir`, or a
+# rustc wrapper may move it away from `<repo>/target`.
+target_dir="$(
+  cd "${repo_root}" &&
+    "${cargo_bin}" metadata --format-version 1 --no-deps --offline |
+    python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
+)"
 cargo_profile_args=()
-binary="${repo_root}/target/debug/locket"
+binary="${target_dir}/debug/locket"
 if [[ "${build_profile}" == "release" ]]; then
   cargo_profile_args=(--release)
-  binary="${repo_root}/target/release/locket"
+  binary="${target_dir}/release/locket"
 fi
 
 offline_args=()
