@@ -111,4 +111,7 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 | WP1 renewing unlock | merged (`01c92a9a`); agent+CLI suites, clippy, TLC model/canary and all trace replays pass on the merge |
 | WP3 unlock when needed; `run --` | in progress |
 | WP4 one-step `setup` | in progress |
-| WP5 team join | design v2 + resume rule; v2 model merged (`a22a79c0`): 4 passing configs incl. all capabilities (7.3M states), 15 canaries fail as expected; one recheck (Gemini) in progress; then implementation |
+| WP5 team join design | done: v2 spec, verified model (`a22a79c0`), recheck applied (`d930ca8f`); gate passed |
+| WP6 team join implementation (core, agent, CLI) | in progress |
+| WP6b desktop invite/approve dialog | after WP6 |
+| Follow-up (not scheduled) | `team sync` conflict UX (local value wins, one prompt) — orthogonal to pairing, would change `team sync now` JSON; needs its own small design |
