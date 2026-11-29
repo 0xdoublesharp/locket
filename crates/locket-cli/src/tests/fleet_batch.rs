@@ -153,6 +153,24 @@ fn policy_index_count(ctx: &RuntimeContext) -> TestResult<i64> {
 }
 
 #[cfg(unix)]
+/// Every file under `directory`, at any depth, sorted.
+fn archived_copies(directory: &Path) -> TestResult<Vec<PathBuf>> {
+    let mut copies = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if fs::symlink_metadata(&path)?.is_dir() {
+                pending.push(path)
+            } else {
+                copies.push(path)
+            }
+        }
+    }
+    copies.sort();
+    Ok(copies)
+}
+
 fn mode(path: &Path) -> TestResult<u32> {
     use std::os::unix::fs::PermissionsExt;
     Ok(fs::metadata(path)?.permissions().mode() & 0o777)
@@ -1169,6 +1187,51 @@ fn an_archive_stopped_after_its_pending_row_records_no_archive() -> TestResult {
 }
 
 #[test]
+fn a_fleet_run_archives_each_project_file_under_one_timestamp_directory() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let web = alpha.cwd.join("apps/web");
+    fs::create_dir_all(&web)?;
+    fs::write(web.join(".env"), "WEB_KEY=fixture-web-value\n")?;
+    crate::commands::secrets::import::archive_test_seam::set_stamp("20261128-231502");
+    let archive_root = fleet.root().join("archive");
+    // Another run already holds this second's directory.
+    let earlier = archive_root.join("alpha/20261128-231502");
+    fs::create_dir_all(&earlier)?;
+    let reader = ScriptedReader::new(&["archive 2 files"], true);
+    let root_arg = archive_root.to_str().ok_or("path")?;
+    let args = ["archive", "--fleet", "--archive-root", root_arg, "--without-verify", "alpha"];
+    let (code, out) = cli(&fleet.with_reader(&reader), &args)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("archived: 2, skipped: 0, failed: 0"), "{out}");
+    assert!(!alpha.cwd.join(".env").exists() && !web.join(".env").exists(), "{out}");
+
+    let run = archive_root.join("alpha/20261128-231502-2").canonicalize()?;
+    let copies = archived_copies(&archive_root.join("alpha"))?;
+    let copies = copies.iter().map(|copy| copy.canonicalize()).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(copies, [run.join(".env"), run.join("apps/web/.env")], "{out}");
+    assert_eq!(fs::read_dir(&earlier)?.count(), 0, "the earlier run was touched");
+    for directory in [run.clone(), run.join("apps"), run.join("apps/web")] {
+        assert_eq!(mode(&directory)?, 0o700, "{}", directory.display());
+    }
+    for copy in &copies {
+        assert_eq!(mode(copy)?, 0o600, "{}", copy.display());
+        assert!(out.contains(&format!("archived -> {}", copy.display())), "{out}");
+    }
+    let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;
+    assert_completed_archives(&rows, 2);
+    let mut recorded = rows
+        .iter()
+        .map(|(_, row)| row["archive_path"].as_str().map(PathBuf::from).ok_or("archive_path"))
+        .collect::<Result<Vec<_>, _>>()?;
+    recorded.sort();
+    recorded.dedup();
+    assert_eq!(recorded, copies, "{rows:?}");
+    assert!(!out.contains("fixture-web-value"), "{out}");
+    Ok(())
+}
+
+#[test]
 fn a_failed_success_row_after_the_unlink_puts_the_file_back() -> TestResult {
     let fleet = Fleet::new()?;
     let alpha = ready_project(&fleet, "alpha")?;
@@ -1463,9 +1526,7 @@ fn assert_lost_reply_keeps_the_archive(fleet: &Fleet, alpha: &RuntimeContext) ->
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("archived: 1, skipped: 0, failed: 0"), "{out}");
     assert!(!source.exists(), "the source was put back: {out}");
-    let copies = fs::read_dir(fleet.root().join("archive").join("alpha"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let copies = archived_copies(&fleet.root().join("archive").join("alpha"))?;
     assert_eq!(copies.len(), 1, "{out}");
     assert_eq!(fs::read(&copies[0])?, before);
     let rows = audit_rows(&fleet.base, "ENV_ARCHIVE")?;

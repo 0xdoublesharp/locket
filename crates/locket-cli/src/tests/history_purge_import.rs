@@ -930,6 +930,65 @@ fn run_env_command(
     Ok((result?, output))
 }
 
+#[cfg(unix)]
+#[test]
+fn import_archive_keeps_a_nested_path_and_puts_it_back_after_a_failed_success_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mode = |path: &Path| fs::metadata(path).map(|meta| meta.permissions().mode() & 0o777);
+    let project = tempdir()?;
+    let context = test_context(&project);
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &[])?;
+    let outside = tempdir()?;
+    let archive = outside.path().join("backups");
+    let archive_arg = archive.to_str().ok_or("archive path must be UTF-8")?;
+    let web = project.path().join("apps/web");
+    fs::create_dir_all(&web)?;
+    let source = web.join(".env");
+    crate::commands::secrets::import::archive_test_seam::set_stamp("20261128-231502");
+    let args = ["import", "apps/web/.env", "--archive", archive_arg, "--overwrite", "--json"];
+
+    let canary = "nested-archive-fixture";
+    let contents = format!("TOKEN={canary}\n");
+    fs::write(&source, &contents)?;
+    let (code, report) = run_env_json(&context, &args, &[canary])?;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    let run = archive.canonicalize()?.join("20261128-231502");
+    let copy = run.join("apps/web/.env");
+    assert_eq!(report["archived_to"], copy.display().to_string(), "{report}");
+    assert_eq!(fs::read(&copy)?, contents.as_bytes());
+    assert_eq!(mode(&copy)?, 0o600);
+    for directory in [&archive, &run, &run.join("apps"), &run.join("apps/web")] {
+        assert_eq!(mode(directory)?, 0o700, "{}", directory.display());
+    }
+    let rows = env_archive_metadata(&context)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row["archive_path"] == copy.display().to_string()), "{rows:?}");
+    assert!(rows.iter().all(|row| row["source_file"] == ".env"), "{rows:?}");
+
+    // A failed SUCCESS row puts the nested file back and leaves no directory.
+    let canary = "nested-restore-fixture";
+    let contents = format!("TOKEN={canary}\n");
+    fs::write(&source, &contents)?;
+    locket_store::Store::open(&context.store_path)?.connection().execute_batch(
+        "CREATE TRIGGER fail_env_archive_success BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'ENV_ARCHIVE' AND NEW.status = 'SUCCESS'
+         BEGIN SELECT RAISE(ABORT, 'fixture archive success failure'); END;",
+    )?;
+    let (code, report) = run_env_json(&context, &args, &[canary])?;
+    assert_ne!(code, 0, "{report}");
+    assert_eq!(fs::read(&source)?, contents.as_bytes(), "the nested source was not put back");
+    let archive_error = report["archive_error"].as_str().unwrap_or_default();
+    assert!(archive_error.contains("back in place"), "{report}");
+    let runs = fs::read_dir(archive.canonicalize()?)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(runs, ["20261128-231502"], "the failed run left a directory");
+    Ok(())
+}
+
 #[test]
 fn import_archive_preserves_bytes_and_creates_distinct_private_backups()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -956,7 +1015,10 @@ fn import_archive_preserves_bytes_and_creates_distinct_private_backups()
         assert_eq!(code, 0);
         assert_eq!(report["delete_env"], "archived");
         let archived = Path::new(report["archived_to"].as_str().ok_or("missing archive path")?);
-        assert_eq!(archived.parent(), Some(archive.canonicalize()?.as_path()));
+        // `<archive>/<YYYYMMDD-HHMMSS>[-N]/.env`: a run in the same second gets `-2`.
+        let run = archived.parent().ok_or("archive run directory")?;
+        assert_eq!(run.parent(), Some(archive.canonicalize()?.as_path()));
+        assert_eq!(archived.file_name(), Some(std::ffi::OsStr::new(".env")));
         assert_eq!(fs::read(archived)?, contents.as_bytes());
         assert!(!source.exists());
         #[cfg(unix)]
@@ -967,7 +1029,7 @@ fn import_archive_preserves_bytes_and_creates_distinct_private_backups()
         }
     }
     let backups = fs::read_dir(&archive)?
-        .map(|entry| fs::read_to_string(entry?.path()))
+        .map(|entry| fs::read_to_string(entry?.path().join(".env")))
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(backups.len(), 2);
     assert!(backups.iter().any(|contents| contents.contains("first-archive-fixture")));
@@ -1746,7 +1808,8 @@ fn import_archive_if_matching_previews_and_archives_an_already_imported_file()
         .find_map(|line| line.strip_prefix("archived_to: "))
         .ok_or("missing archive path")?;
     let archived = Path::new(archived);
-    assert_eq!(archived.parent(), Some(archive.canonicalize()?.as_path()));
+    let run = archived.parent().ok_or("archive run directory")?;
+    assert_eq!(run.parent(), Some(archive.canonicalize()?.as_path()));
     assert!(fs::read(archived)?.as_slice().eq(contents.as_bytes()), "backup bytes changed");
     assert!(!source.exists());
     #[cfg(unix)]

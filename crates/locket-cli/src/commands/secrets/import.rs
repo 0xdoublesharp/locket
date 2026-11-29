@@ -145,7 +145,7 @@ pub fn import_selected_command(
         if selection.verify_policy.is_some() && !(1..=600).contains(&selection.verify_timeout) {
             Err(metadata_invalid_error("--verify-timeout must be between 1 and 600 seconds"))
         } else {
-            import_cli(context, output, args, selection, None)
+            import_cli(context, output, args, selection, None, false)
         }
     });
     let (report, archive_error) = match result {
@@ -193,6 +193,9 @@ pub type PreMoveGate<'a> = &'a dyn Fn(&Store) -> Option<String>;
 /// --archive-if-matching [--archive-without-verify]` through the same code
 /// path as the command, from `context.cwd`, without prompting. `pre_move`
 /// re-checks the caller's own conditions right before the move.
+/// `archive_dir` is the caller's timestamp directory, already created (see
+/// [`claim_run_directory`]): the copy goes to `<archive_dir>/<path relative
+/// to the project root>`, so every file of one run shares it.
 pub fn import_and_archive_if_matching(
     context: &RuntimeContext,
     file: &Path,
@@ -204,7 +207,7 @@ pub fn import_and_archive_if_matching(
     let (args, selection) =
         archive_if_matching_args(file, profile, archive_dir, archive_without_verify);
     let (report, archive_error) =
-        import_cli(context, &mut io::sink(), &args, &selection, Some(pre_move))?;
+        import_cli(context, &mut io::sink(), &args, &selection, Some(pre_move), true)?;
     Ok(ArchiveImportOutcome {
         delete_env: report.delete_env,
         archived_to: report.archived_to,
@@ -501,6 +504,7 @@ fn import_cli(
     args: &ImportArgs,
     selection: &ImportSelectionArgs,
     pre_move: Option<PreMoveGate<'_>>,
+    in_run_directory: bool,
 ) -> Result<(ImportReport, Option<CliError>), CliError> {
     let resolved = require_import_project(context, selection)?;
     let mut store =
@@ -618,6 +622,7 @@ fn import_cli(
                 selection.archive_without_verify,
                 selection.archive_despite_consumers,
                 pre_move,
+                in_run_directory,
             )
             .err()
         });
@@ -1051,6 +1056,7 @@ fn finalize_archive_action(
     archive_without_verify: bool,
     archive_despite_consumers: bool,
     pre_move: Option<PreMoveGate<'_>>,
+    in_run_directory: bool,
 ) -> Result<(), CliError> {
     report.set_consumer_warnings(consumers::filter_ignored_archive_warnings(
         root,
@@ -1068,16 +1074,17 @@ fn finalize_archive_action(
     let mut prepare_archive = || {
         let directory = validate_archive_directory(destination)?;
         report.archive_directory = Some(directory.display().to_string());
-        let (_, source_name) = input_parent(path)?;
-        let project = archive_name_fragment(&report.project_name);
-        let source_name = archive_name_fragment(&source_name.to_string_lossy());
-        let seconds = now_unix_nanos()?.div_euclid(NANOS_PER_SECOND);
-        let prefix = format!("{project}-{seconds}-");
-        let suffix = format!("-{source_name}");
+        input_parent(path)?;
+        let relative = archive_relative_path(path, root);
         if report.dry_run || verify_policy.is_some() {
-            require_archive_git_ignore(&directory.join(format!("{prefix}000000000000{suffix}")))?;
+            let run = if in_run_directory {
+                directory.clone()
+            } else {
+                directory.join("00000000-000000")
+            };
+            require_archive_run_git_ignore(&run, &relative)?;
         }
-        Ok::<_, CliError>((directory, prefix, suffix))
+        Ok::<_, CliError>((directory, relative))
     };
     let prepared = prepare_archive();
     let Some((file, original)) = archive_source else {
@@ -1112,7 +1119,7 @@ fn finalize_archive_action(
             "Import succeeded. Could not archive the dotenv source ({error})."
         ))
     };
-    let (directory, prefix, suffix) = prepared.map_err(archive_failure)?;
+    let (directory, relative) = prepared.map_err(archive_failure)?;
     let verified_policy_name = verify_policy.map(|(name, _)| name.to_owned());
     if let Some((name, limit)) = verify_policy {
         let verification = ArchiveVerification { context, store, name, limit };
@@ -1160,12 +1167,10 @@ fn finalize_archive_action(
         return Err(archive_failure(metadata_invalid_error("archive id generation failed")));
     };
     let operation_id = operation_id.into_string();
-    // The copy's name is fixed, from the operation id, before anything moves,
-    // so the PENDING row can say where a moved source is.
-    let token = operation_id
-        .strip_prefix(locket_core::id::ArchiveOperationId::PREFIX)
-        .unwrap_or(&operation_id);
-    let staged = match archive_destination(&directory, &format!("{prefix}{token}{suffix}")) {
+    // The copy's path is fixed before anything moves, so the PENDING row can
+    // say where a moved source is. Directories this archive creates for it
+    // are removed again if the archive does not stand.
+    let (staged, created) = match archive_destination(&directory, in_run_directory, &relative) {
         Ok(staged) => staged,
         Err(error) => {
             audit.release(context);
@@ -1187,6 +1192,7 @@ fn finalize_archive_action(
         audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Pending)
     {
         audit.release(context);
+        remove_created_directories(&created);
         return Err(archive_failure(metadata_invalid_error(format!(
             "the ENV_ARCHIVE audit row could not be written, so the file was not moved: {error}"
         ))));
@@ -1197,6 +1203,7 @@ fn finalize_archive_action(
         return Err(archive_failure(metadata_invalid_error("stopped after the PENDING row")));
     }
     let rolled_back = |audit: &mut EnvArchiveAudit, store: &mut Store, outcome, error: CliError| {
+        remove_created_directories(&created);
         let rollback = audit.record(context, store, target, &archive, outcome);
         audit.release(context);
         let recorded = match rollback {
@@ -1253,6 +1260,7 @@ fn finalize_archive_action(
         return Err(archive_failure(metadata_invalid_error(match restored {
             Ok(()) => {
                 let _ignored = fs::remove_file(&staged);
+                remove_created_directories(&created);
                 format!(
                     "{} was not archived and is back in place: the ENV_ARCHIVE SUCCESS row could not be written ({error}); its operation stays PENDING, which records no archive",
                     path.display()
@@ -1337,6 +1345,17 @@ pub mod archive_test_seam {
         static STOP_AFTER_PENDING: Cell<bool> = const { Cell::new(false) };
         static FAIL_RESTORE: Cell<bool> = const { Cell::new(false) };
         static LOSE_TERMINAL_REPLY: Cell<bool> = const { Cell::new(false) };
+        static STAMP: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Names this thread's archive timestamp directories `stamp` instead of
+    /// the current time.
+    pub fn set_stamp(stamp: &str) {
+        STAMP.with(|slot| *slot.borrow_mut() = Some(stamp.to_owned()));
+    }
+
+    pub(super) fn stamp() -> Option<String> {
+        STAMP.with(|slot| slot.borrow().clone())
     }
 
     /// Turns the next committed `SUCCESS` row's reply into an error, as a
@@ -2752,9 +2771,17 @@ fn format_name_set(names: &BTreeSet<String>) -> String {
     }
 }
 
-/// Creates the archive directory and returns the path of the copy named
-/// `name` in it, checked like the copy itself. Nothing is written yet.
-fn archive_destination(directory: &Path, name: &str) -> Result<PathBuf, CliError> {
+/// Creates the archive directory, claims a new timestamp directory in it
+/// (unless `in_run_directory`: the archive directory is already the run's
+/// timestamp directory), and creates the parents of `relative` there, one
+/// level at a time, each 0700 and none a symbolic link. Returns the copy's
+/// path, checked like the copy itself, and the directories created,
+/// outermost first. Nothing is written yet.
+fn archive_destination(
+    directory: &Path,
+    in_run_directory: bool,
+    relative: &Path,
+) -> Result<(PathBuf, Vec<PathBuf>), CliError> {
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
     #[cfg(unix)]
@@ -2763,9 +2790,152 @@ fn archive_destination(directory: &Path, name: &str) -> Result<PathBuf, CliError
         directories.mode(0o700);
     }
     directories.create(directory)?;
-    let archived = validate_archive_directory(directory)?.canonicalize()?.join(name);
-    require_archive_git_ignore(&archived)?;
-    Ok(archived)
+    let base = validate_archive_directory(directory)?.canonicalize()?;
+    let mut created = Vec::new();
+    let archived = (|| {
+        let run = if in_run_directory {
+            base
+        } else {
+            let run = claim_run_directory(&base, &archive_stamp()?)?;
+            created.push(run.clone());
+            run
+        };
+        let mut parent = run.clone();
+        for component in relative.parent().into_iter().flat_map(Path::components) {
+            parent.push(component);
+            if create_private_directory(&parent, false)? {
+                created.push(parent.clone());
+            }
+        }
+        require_archive_run_git_ignore(&run, relative)?;
+        Ok::<_, CliError>(run.join(relative))
+    })();
+    match archived {
+        Ok(archived) => Ok((archived, created)),
+        Err(error) => {
+            remove_created_directories(&created);
+            Err(error)
+        }
+    }
+}
+
+/// Removes directories an archive created that are still empty, innermost
+/// first. A directory holding anything stays.
+fn remove_created_directories(created: &[PathBuf]) {
+    for directory in created.iter().rev() {
+        let _ignored = fs::remove_dir(directory);
+    }
+}
+
+/// Where a source goes under its run's timestamp directory: its path
+/// relative to the project root, or its bare name when it is outside the
+/// root or the relative path is not plain.
+fn archive_relative_path(path: &Path, root: Option<&Path>) -> PathBuf {
+    let name = PathBuf::from(path.file_name().unwrap_or_else(|| OsStr::new(".env")));
+    let Some(root) = root else { return name };
+    let canonical = || {
+        let parent = path.parent()?.canonicalize().ok()?;
+        let relative = parent.strip_prefix(root.canonicalize().ok()?).ok()?;
+        Some(relative.join(path.file_name()?))
+    };
+    let plain = |relative: &PathBuf| {
+        relative.file_name().is_some()
+            && relative.components().all(|component| matches!(component, Component::Normal(_)))
+    };
+    path.strip_prefix(root)
+        .ok()
+        .map(Path::to_path_buf)
+        .filter(plain)
+        .or_else(|| canonical().filter(plain))
+        .unwrap_or(name)
+}
+
+/// The UTC `YYYYMMDD-HHMMSS` name of a run's timestamp directory.
+pub(crate) fn archive_stamp() -> Result<String, CliError> {
+    #[cfg(test)]
+    if let Some(stamp) = archive_test_seam::stamp() {
+        return Ok(stamp);
+    }
+    let seconds = now_unix_nanos()?.div_euclid(NANOS_PER_SECOND);
+    format_archive_stamp(seconds).ok_or(CliError::Time)
+}
+
+fn format_archive_stamp(seconds: i64) -> Option<String> {
+    let seconds = u64::try_from(seconds).ok()?;
+    let (year, month, day) = crate::support::time::days_to_ymd(seconds / 86_400)?;
+    let time = seconds % 86_400;
+    let (hour, minute, second) = (time / 3_600, time % 3_600 / 60, time % 60);
+    Some(format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}"))
+}
+
+/// Creates a new timestamp directory `<base>/<stamp>`, 0700, for one run's
+/// archives. A name another run already holds gets `-2`, `-3`, … instead;
+/// a symbolic link there is refused.
+pub(crate) fn claim_run_directory(base: &Path, stamp: &str) -> io::Result<PathBuf> {
+    const MAX_ATTEMPTS: usize = 1000;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let name = if attempt == 1 { stamp.to_owned() } else { format!("{stamp}-{attempt}") };
+        let run = base.join(name);
+        if create_private_directory(&run, false)? {
+            return Ok(run);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} already holds {MAX_ATTEMPTS} archive runs named {stamp}", base.display()),
+    ))
+}
+
+/// Creates one directory, 0700, without following a symbolic link at
+/// `path`, and returns whether it was created rather than already there.
+/// An existing symbolic link or non-directory is refused. With `restrict`
+/// an existing directory is set to 0700 through a no-follow handle.
+#[cfg(unix)]
+pub(crate) fn create_private_directory(path: &Path, restrict: bool) -> io::Result<bool> {
+    use std::os::unix::fs::DirBuilderExt;
+    let created = match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} must be a directory, not a symbolic link",
+            path.display()
+        )));
+    }
+    if created && let Some(parent) = path.parent() {
+        // The new entry is durable before anything is archived under it.
+        fs::File::open(parent)?.sync_all()?;
+    }
+    if restrict {
+        use rustix::fs::{Mode, OFlags};
+        let directory = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rustix::fs::fchmod(&directory, Mode::from_raw_mode(0o700))?;
+    }
+    Ok(created)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_directory(path: &Path, _restrict: bool) -> io::Result<bool> {
+    let created = match fs::create_dir(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} must be a directory, not a symbolic link",
+            path.display()
+        )));
+    }
+    Ok(created)
 }
 
 /// Copies the dotenv source to `archived`, which must not exist yet. The
@@ -2845,6 +3015,15 @@ fn git_worktree_root(directory: &Path) -> io::Result<Option<&Path>> {
         }
     }
     Ok(None)
+}
+
+/// Inside a Git worktree, Git must ignore both the run's timestamp
+/// directory and the copy in it. The copy keeps its dotenv name, which the
+/// project's own `.env` rule may ignore wherever it sits, so the directory is
+/// what shows the archive location itself is ignored.
+fn require_archive_run_git_ignore(run: &Path, relative: &Path) -> Result<(), CliError> {
+    require_archive_git_ignore(run)?;
+    require_archive_git_ignore(&run.join(relative))
 }
 
 fn require_archive_git_ignore(backup: &Path) -> Result<(), CliError> {
@@ -3017,6 +3196,95 @@ mod restore_tests {
         assert!(restore_archived_source(&staged, &path, &original).is_err());
         assert_eq!(fs::read_to_string(&path)?, "NEW=1\n");
         assert_eq!(fs::read_dir(&project)?.count(), 1);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod archive_path_tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::Path;
+
+    use super::{
+        archive_destination, archive_relative_path, archive_test_seam, claim_run_directory,
+        format_archive_stamp,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn mode(path: &Path) -> std::io::Result<u32> {
+        Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    #[test]
+    fn the_stamp_is_utc_year_month_day_hour_minute_second() {
+        assert_eq!(format_archive_stamp(1_795_907_702).as_deref(), Some("20261128-231502"));
+        assert_eq!(format_archive_stamp(0).as_deref(), Some("19700101-000000"));
+        assert_eq!(format_archive_stamp(-1), None);
+    }
+
+    #[test]
+    fn the_relative_path_is_kept_only_when_it_is_plain() -> TestResult {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path().join("project");
+        fs::create_dir_all(root.join("apps/web"))?;
+        let nested = root.join("apps/web/.env");
+        assert_eq!(archive_relative_path(&nested, Some(&root)), Path::new("apps/web/.env"));
+        // A root reached through another spelling still gives the relative path.
+        let spelled = root.join("apps/../apps/web/.env");
+        assert_eq!(archive_relative_path(&spelled, Some(&root)), Path::new("apps/web/.env"));
+        assert_eq!(archive_relative_path(&nested, None), Path::new(".env"));
+        let outside = workspace.path().join(".env.staging");
+        assert_eq!(archive_relative_path(&outside, Some(&root)), Path::new(".env.staging"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_archive_keeps_its_relative_path_under_a_private_timestamp_directory() -> TestResult {
+        let workspace = tempfile::tempdir()?;
+        let base = workspace.path().canonicalize()?.join("backups");
+        archive_test_seam::set_stamp("20261128-231502");
+        let (staged, created) = archive_destination(&base, false, Path::new("svc/api/.env"))?;
+        let run = base.join("20261128-231502");
+        assert_eq!(staged, run.join("svc/api/.env"));
+        assert_eq!(created, [run.clone(), run.join("svc"), run.join("svc/api")]);
+        for directory in [&base, &run, &run.join("svc"), &run.join("svc/api")] {
+            assert_eq!(mode(directory)?, 0o700, "{}", directory.display());
+        }
+        assert!(!staged.exists(), "nothing is written before the copy");
+
+        // Another run in the same second gets `-2`; the first stays untouched.
+        let (second, created) = archive_destination(&base, false, Path::new(".env"))?;
+        assert_eq!(second, base.join("20261128-231502-2/.env"));
+        assert_eq!(created, [base.join("20261128-231502-2")]);
+        assert_eq!(claim_run_directory(&base, "20261128-231502")?, base.join("20261128-231502-3"));
+
+        // Within one run, a second file reuses the run and creates only what is new.
+        let (third, created) = archive_destination(&run, true, Path::new("svc/web/.env"))?;
+        assert_eq!(third, run.join("svc/web/.env"));
+        assert_eq!(created, [run.join("svc/web")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_symbolic_link_in_a_timestamp_or_relative_directory_is_refused() -> TestResult {
+        let workspace = tempfile::tempdir()?;
+        let base = workspace.path().canonicalize()?.join("backups");
+        let outside = workspace.path().canonicalize()?.join("outside");
+        fs::create_dir_all(&base)?;
+        fs::create_dir_all(&outside)?;
+        symlink(&outside, base.join("20261128-231502"))?;
+        assert!(claim_run_directory(&base, "20261128-231502").is_err());
+
+        let run = base.join("20261128-235959");
+        fs::create_dir(&run)?;
+        symlink(&outside, run.join("svc"))?;
+        let error = archive_destination(&run, true, Path::new("svc/api/.env"))
+            .err()
+            .ok_or("a symbolic link was followed")?;
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
         Ok(())
     }
 }

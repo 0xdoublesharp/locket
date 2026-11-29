@@ -16,8 +16,8 @@ use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_
 use crate::commands::project::status::{FleetEnvFile, ReadyBy, fleet_env_file};
 use crate::commands::secrets::import::{
     AdvisorySummary, ConsumerWarning, archive_consumer_warnings,
-    archive_if_matching_grant_requests, archive_name_fragment, import_and_archive_if_matching,
-    summarize_advisories,
+    archive_if_matching_grant_requests, archive_name_fragment, archive_stamp, claim_run_directory,
+    create_private_directory, import_and_archive_if_matching, summarize_advisories,
 };
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, confirmation_failed_error, tty_required_error};
@@ -28,7 +28,8 @@ pub struct ArchiveArgs {
     /// Archive every env file that `status --fleet` marks ready, after one confirmation.
     #[arg(long, required = true)]
     pub fleet: bool,
-    /// Directory that receives one 0700 subdirectory per project.
+    /// Directory that receives one 0700 subdirectory per project, holding one
+    /// timestamp directory per run.
     #[arg(long, value_name = "DIR", default_value = "~/.locket-archive")]
     pub archive_root: PathBuf,
     /// Also archive every live env file of this project without a verified run
@@ -322,11 +323,21 @@ pub fn archive_fleet(
             return Err(error);
         }
     };
+    // Every file of a project in this run shares one timestamp directory,
+    // claimed when its first file is archived.
+    let stamp = match archive_stamp() {
+        Ok(stamp) => stamp,
+        Err(error) => {
+            writeln!(output, "nothing was moved")?;
+            return Err(error);
+        }
+    };
+    let mut runs = BTreeMap::new();
     let results = locket_platform::with_cached_root_kek(|| {
         plan.targets
             .iter()
             .map(|target| {
-                let result = archive_one(context, target);
+                let result = archive_one(context, target, &stamp, &mut runs);
                 if let Some(grants) = &grants {
                     grants.revoke_used();
                 }
@@ -345,7 +356,12 @@ pub fn archive_fleet(
                 Ok(result)
             })
             .collect::<Result<Vec<_>, CliError>>()
-    })?;
+    });
+    // A timestamp directory that received nothing is not kept.
+    for run in runs.values().flatten() {
+        let _ignored = std::fs::remove_dir(run);
+    }
+    let results = results?;
     let count = |status| results.iter().filter(|result| result.status == status).count();
     writeln!(
         output,
@@ -381,7 +397,15 @@ fn request_archive_grants(
     request_grant_batch(context, requests, batch_ttl_seconds(120, 30, targets.len()))
 }
 
-fn archive_one(context: &RuntimeContext, target: &ArchiveTarget) -> ArchiveResult {
+/// Archives one file into its project's timestamp directory for this run.
+/// `runs` holds each destination's claimed directory (`None` when it could
+/// not be created), so later files of the project reuse it.
+fn archive_one(
+    context: &RuntimeContext,
+    target: &ArchiveTarget,
+    stamp: &str,
+    runs: &mut BTreeMap<String, Option<PathBuf>>,
+) -> ArchiveResult {
     let result = |status, archived_to, reason, mismatched_names| ArchiveResult {
         target: target.clone(),
         status,
@@ -392,8 +416,18 @@ fn archive_one(context: &RuntimeContext, target: &ArchiveTarget) -> ArchiveResul
     };
     // The import refuses symbolic links anywhere in the destination path, so
     // pass a path whose prefix is resolved (temporary and home directories may
-    // sit behind one) and whose archive root and project directory are not links.
-    let destination = match prepare_archive_directory(Path::new(&target.destination)) {
+    // sit behind one) and whose archive root, project and timestamp
+    // directories are not links.
+    let claimed = match runs.get(&target.destination) {
+        Some(claimed) => claimed.clone().ok_or_else(|| "an earlier file failed".to_owned()),
+        None => {
+            let claimed = prepare_archive_directory(Path::new(&target.destination), stamp)
+                .map_err(|error| error.to_string());
+            runs.insert(target.destination.clone(), claimed.clone().ok());
+            claimed
+        }
+    };
+    let destination = match claimed {
         Ok(path) => path,
         Err(error) => {
             return result(
@@ -443,11 +477,13 @@ fn archive_one(context: &RuntimeContext, target: &ArchiveTarget) -> ArchiveResul
     }
 }
 
-/// Creates `<archive root>/<project>` as 0700 directories and returns the path
-/// with the archive root's parent resolved. Symbolic links in that parent,
-/// such as `/var` -> `/private/var`, are followed; an archive root or project
-/// directory that is itself a symbolic link is refused.
-fn prepare_archive_directory(destination: &Path) -> std::io::Result<PathBuf> {
+/// Creates `<archive root>/<project>` as 0700 directories, claims a new
+/// timestamp directory `<stamp>` (or `<stamp>-2`, …) in it, and returns that
+/// directory's path with the archive root's parent resolved. Symbolic links
+/// in that parent, such as `/var` -> `/private/var`, are followed; an archive
+/// root, project or timestamp directory that is itself a symbolic link is
+/// refused.
+fn prepare_archive_directory(destination: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid archive path");
     let project = destination.file_name().ok_or_else(invalid)?;
     let archive_root = destination.parent().ok_or_else(invalid)?;
@@ -458,7 +494,7 @@ fn prepare_archive_directory(destination: &Path) -> std::io::Result<PathBuf> {
     create_private_directory(&archive_root, false)?;
     let destination = archive_root.join(project);
     create_private_directory(&destination, true)?;
-    Ok(destination)
+    claim_run_directory(&destination, stamp)
 }
 
 #[cfg(unix)]
@@ -470,50 +506,4 @@ fn create_prefix(path: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_prefix(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
-}
-
-/// Creates one directory without following a symbolic link at `path`, and
-/// with `restrict` sets an existing one to 0700 through a no-follow handle.
-#[cfg(unix)]
-fn create_private_directory(path: &Path, restrict: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(std::io::Error::other(format!(
-            "{} must be a directory, not a symbolic link",
-            path.display()
-        )));
-    }
-    if restrict {
-        use rustix::fs::{Mode, OFlags};
-        let directory = rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        rustix::fs::fchmod(&directory, Mode::from_raw_mode(0o700))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn create_private_directory(path: &Path, _restrict: bool) -> std::io::Result<()> {
-    match std::fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(std::io::Error::other(format!(
-            "{} must be a directory, not a symbolic link",
-            path.display()
-        )));
-    }
-    Ok(())
 }

@@ -34,7 +34,8 @@ pub struct MigrateArgs {
     /// Seconds a finite check may run during `fleet verify` (1 to 600).
     #[arg(long, value_name = "SECONDS", default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=600))]
     pub verify_timeout: u64,
-    /// Directory that receives one 0700 subdirectory per project.
+    /// Directory that receives one 0700 subdirectory per project, holding one
+    /// timestamp directory per run.
     #[arg(long, value_name = "DIR", default_value = "~/.locket-archive")]
     pub archive_root: PathBuf,
     /// Projects whose live env files are archived without a verified run (repeatable).
