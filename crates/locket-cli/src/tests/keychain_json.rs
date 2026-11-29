@@ -313,3 +313,45 @@ fn a_run_with_shared_values_reads_the_root_once() -> Result<(), Box<dyn std::err
     assert_eq!(keychain.legacy.loads(), 0);
     Ok(())
 }
+
+/// A run refused before any value is needed (an unapproved or unknown
+/// policy) reads no Keychain item.
+#[test]
+fn a_refused_run_reads_no_keychain_item() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = project(&directory)?;
+    let (code, text) =
+        run(&context, &["policy", "add", "deploy", "--", test_shell(), "-c", "exit 0"])?;
+    assert_eq!(code, 0, "{text}");
+    // Edit the command after approval: it needs `policy refresh` again.
+    let toml_path = directory.path().join("locket.toml");
+    let toml = fs::read_to_string(&toml_path)?;
+    fs::write(&toml_path, toml.replace("exit 0", "exit 1"))?;
+    let denied = || -> Result<i64, Box<dyn std::error::Error>> {
+        let store = locket_store::Store::open(&context.store_path)?;
+        Ok(store.connection().query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY' AND status = 'DENIED'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let before = denied()?;
+
+    for policy in ["deploy", "no-such-policy"] {
+        keychain.reset();
+        let cli = Cli::try_parse_from(["locket", "run", policy])?;
+        let result = run_with_context(cli, &fresh(&context), &mut Vec::new());
+        let error = result.err().ok_or("a refused run succeeded")?.to_string();
+        if policy == "deploy" {
+            assert!(error.contains("locket policy refresh deploy"), "{error}");
+        }
+        assert_eq!(
+            (keychain.root.loads(), keychain.legacy.loads()),
+            (0, 0),
+            "{policy}: a refused run read the Keychain"
+        );
+    }
+    // A fresh process holds no audit key, so it records no DENIED row.
+    assert_eq!(denied()?, before);
+    Ok(())
+}

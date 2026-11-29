@@ -3522,16 +3522,21 @@ fn load_command_policy_with_extra_args_or_audit_denial(
                 CliError::Typed { kind: LocketError::AccessDenied, .. } => "policy_unapproved",
                 _ => "policy_rejected",
             };
-            let profile = default_profile(store, &resolved.config).ok();
-            let _ignored = write_runtime_policy_denial_audit_if_available(
-                context,
-                store,
-                resolved,
-                profile.as_ref(),
-                None,
-                policy_name,
-                reason,
-            );
+            // The refusal is metadata-only: record it with a key this
+            // process already holds, but never read the Keychain (or show a
+            // dialog) just to say a run was refused.
+            if context.master_key_cache.get(resolved.config.project_id.as_str()).is_some() {
+                let profile = default_profile(store, &resolved.config).ok();
+                let _ignored = write_runtime_policy_denial_audit_if_available(
+                    context,
+                    store,
+                    resolved,
+                    profile.as_ref(),
+                    None,
+                    policy_name,
+                    reason,
+                );
+            }
             Err(error)
         }
     }

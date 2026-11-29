@@ -113,20 +113,16 @@ fn e2e_policy_run_missing_policy_exits_policy_not_found() -> Result<(), Box<dyn 
             .connection()
             .query_row("SELECT COUNT(*) FROM runtime_sessions", [], |row| row.get(0))?;
     assert_eq!(run_count, 0, "failed policy lookup must not create a runtime session");
-
-    // Even though the policy could not be loaded, a metadata-only DENIED
-    // audit row must be written so the rejection is visible in the chain.
-    let metadata: String = store.connection().query_row(
-        "SELECT metadata_json FROM audit_log WHERE action = 'RUN_POLICY' AND status = 'DENIED'
-         ORDER BY sequence DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )?;
-    let metadata_json: serde_json::Value = serde_json::from_str(&metadata)?;
-    assert_eq!(metadata_json["status"], "DENIED");
-    assert_eq!(metadata_json["failure_reason"], "policy_not_found");
-    assert_eq!(metadata_json["policy_id"], "nonexistent-policy");
-    assert_eq!(metadata_json["command"], "run");
+    let denied = || -> Result<i64, Box<dyn std::error::Error>> {
+        Ok(store.connection().query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'RUN_POLICY' AND status = 'DENIED'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    // The refusal comes before any vault key is needed, and the CLI reads
+    // none (no Keychain dialog) just to record it: no DENIED row.
+    assert_eq!(denied()?, 0);
     Ok(())
 }
 
