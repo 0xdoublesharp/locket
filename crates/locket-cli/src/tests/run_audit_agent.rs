@@ -404,7 +404,7 @@ fn a_shared_secret_policy_still_reserves_its_audit_row_in_the_agent() -> TestRes
     let reserved = agent.live_run_audits();
     fs::write(&release, "")?;
     let result = child.join().map_err(|_| "run thread panicked")?;
-    let loads = fixture.keys.loads();
+    let prompted = fixture.keys.prompted_loads();
     agent.stop()?;
     let (code, output) = result?;
     assert_eq!(code, 0, "{output}");
@@ -412,8 +412,9 @@ fn a_shared_secret_policy_still_reserves_its_audit_row_in_the_agent() -> TestRes
     // A local writer never reserves, so a live reservation mid-run shows the
     // audit key stayed in the agent.
     assert_eq!(reserved?, 1, "the run's audit row must be reserved in the agent");
-    // The agent also delivers the `@shared` value: no keychain read at all.
-    assert_eq!(loads, 0, "{loads} keychain reads");
+    // The keys refuse silent reads, so the agent also delivers the `@shared`
+    // value: no keychain dialog at all.
+    assert_eq!(prompted, 0, "{prompted} prompted keychain reads");
     let rows = run_policy_rows(&fixture.context)?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "SUCCESS");

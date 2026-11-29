@@ -765,7 +765,11 @@ fn run_policy_status(
                 resolved,
                 &profile,
                 &approved,
-                PrepareOptions { protect_output: redaction.is_some(), agent_probe },
+                PrepareOptions {
+                    protect_output: redaction.is_some(),
+                    agent_probe,
+                    agent_values_first: mode.verification,
+                },
             )
         })
         .inspect_err(|error| audit_denial(&mut store, denial_failure_reason(error)))?;
@@ -1394,9 +1398,13 @@ impl AgentProbe {
 struct PrepareOptions {
     /// Child output is redacted.
     protect_output: bool,
-    /// How the agent's hold on the vault is learned. An agent that holds it
-    /// unlocked delivers every value, so the run reads no OS keychain item.
+    /// How the agent's hold on the vault is learned.
     agent_probe: AgentProbe,
+    /// Verification runs (`fleet verify`, `import --verify-policy`) take
+    /// values from an agent that holds the vault, under their batched grants.
+    /// Other runs decrypt locally when every key loads without a keychain
+    /// dialog, and use the agent only when one would be needed.
+    agent_values_first: bool,
 }
 
 fn prepare_policy_execution(
@@ -1416,10 +1424,8 @@ fn prepare_policy_execution(
     check_policy_secret_availability(store, &selections)?;
     ensure_agent_running_for_execution(context)?;
     let agent_unlocked = options.agent_probe.unlocked(context, resolved, profile);
-    // Name a locked Global Vault before any grant request or value read.
-    for project in shared_projects(&selections) {
-        require_shared_vault_unlocked(context, project)?;
-    }
+    let agent_values =
+        agent_delivers_values(context, profile, &selections, agent_unlocked, options)?;
     let parent_env = std::env::vars()
         .map(|(name, value)| (name, locket_exec::env_value(value)))
         .collect::<locket_exec::EnvMap>();
@@ -1431,6 +1437,7 @@ fn prepare_policy_execution(
         approved,
         &selections,
         &parent_env,
+        agent_values,
         agent_unlocked,
     )?;
     // Every value is read while preparing; the reference grant ends with it.
@@ -1521,17 +1528,16 @@ fn prepare_policy_sources(
     approved: &ApprovedRunPolicy,
     selections: &[PolicySecretSelection],
     parent_env: &locket_exec::EnvMap,
+    agent_values: bool,
     agent_unlocked: bool,
 ) -> Result<(Option<AgentPolicyAccess>, locket_exec::EnvMap), CliError> {
     let policy = &approved.effective.policy;
     // The IDE source needs a grant for its session map and reference lookups.
     let has_ide_source = policy_has_ide_source(policy);
-    // An agent that already holds this vault unlocked delivers the values,
-    // so the run never reads the OS keychain.
     let agent_access = if policy.require_agent
         || policy_command_has_lk_references(policy)
         || has_ide_source
-        || agent_unlocked
+        || agent_values
     {
         Some(prepare_agent_policy_access(
             context,
@@ -1557,6 +1563,44 @@ fn prepare_policy_sources(
         ide_ctx.as_ref(),
     )?;
     Ok((agent_access, external_env))
+}
+
+/// Names a locked Global Vault before any grant request or value read, then
+/// says whether the agent, which holds the vault when `agent_unlocked`,
+/// delivers the values.
+fn agent_delivers_values(
+    context: &RuntimeContext,
+    profile: &ProfileRecord,
+    selections: &[PolicySecretSelection],
+    agent_unlocked: bool,
+    options: PrepareOptions,
+) -> Result<bool, CliError> {
+    for project in shared_projects(selections) {
+        require_shared_vault_unlocked(context, project)?;
+    }
+    Ok(agent_unlocked
+        && (options.agent_values_first || !local_keys_load_silently(context, profile, selections)))
+}
+
+/// Whether every vault key the local value path needs loads without a
+/// keychain dialog. A run with no stored value needs none.
+fn local_keys_load_silently(
+    context: &RuntimeContext,
+    profile: &ProfileRecord,
+    selections: &[PolicySecretSelection],
+) -> bool {
+    let mut projects = selections
+        .iter()
+        .filter_map(|selection| selection.selected.as_ref())
+        .map(|secret| secret.project_id.as_str())
+        .collect::<BTreeSet<_>>();
+    // `@shared` delivery also proves access to the consuming vault.
+    if !shared_projects(selections).is_empty() {
+        projects.insert(profile.project_id.as_str());
+    }
+    projects.into_iter().all(|project| {
+        crate::runtime::key_access::load_master_key_silently(context, project).is_some()
+    })
 }
 
 fn check_policy_secret_availability(

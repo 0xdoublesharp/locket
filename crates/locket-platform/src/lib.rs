@@ -157,9 +157,39 @@ impl Drop for KeychainInteractionGuard {
     }
 }
 
-/// Returns whether `LOCKET_NO_PROMPT` requests non-interactive execution.
+thread_local! {
+    /// Depth of [`without_keyring_prompts`] scopes on this thread.
+    static SILENT_KEYRING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns whether OS keychain prompts are disabled: by `LOCKET_NO_PROMPT`, or
+/// on this thread by a [`without_keyring_prompts`] scope.
 #[must_use]
 pub fn keyring_prompts_disabled() -> bool {
+    SILENT_KEYRING_DEPTH.with(|depth| depth.get() > 0) || no_prompt_env()
+}
+
+/// Runs `operation` with OS keychain prompts disabled on this thread.
+///
+/// As with `LOCKET_NO_PROMPT=1`, an item that would need a dialog fails with
+/// [`PlatformError::KeyringInteractionRequired`] instead of showing one.
+pub fn without_keyring_prompts<T>(operation: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SILENT_KEYRING_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    // The scope ends before the interaction guard drops, so that guard can
+    // allow keychain interaction again.
+    without_keyring_user_interaction(|| {
+        SILENT_KEYRING_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        let _reset = Reset;
+        operation()
+    })
+}
+
+fn no_prompt_env() -> bool {
     std::env::var("LOCKET_NO_PROMPT").is_ok_and(|value| {
         let normalized = value.trim();
         !normalized.is_empty()

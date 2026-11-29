@@ -1,9 +1,12 @@
 //! Agent-first value delivery and policy approval.
 //!
-//! With the agent holding the vault unlocked, `locket run` takes every value,
-//! `@shared` ones included, from the agent, and policy approval writes its
-//! index rows and `POLICY_UPDATE` audit through the agent. The CLI reads no
-//! keychain item. Without an agent, both keep the local path.
+//! A run or approval first tries its local keys with keychain prompts
+//! disabled. When they load silently it decrypts and approves locally, at no
+//! prompt. When a key would need a dialog and the agent holds the vault
+//! unlocked, the run takes every value, `@shared` ones included, from the
+//! agent, and approval writes its index rows and `POLICY_UPDATE` audit
+//! through the agent, so no keychain dialog shows. Without an agent, both
+//! keep the local path.
 #![cfg(unix)]
 #[allow(unused_imports)]
 use super::*;
@@ -107,11 +110,12 @@ fn agent_unlocked_run_takes_values_from_the_agent_without_keychain_reads() -> Te
         cli(&fresh(&fixture.agent), &["run", "check"])
     };
     let result = flow();
-    let loads = fixture.keys.loads();
+    let prompted = fixture.keys.prompted_loads();
     agent.stop()?;
     let (code, output) = result?;
     assert_eq!(code, 0, "{output}");
-    assert_eq!(loads, 0, "an agent-unlocked run must not read the keychain");
+    // Each local key is tried silently first; the refused tries show no dialog.
+    assert_eq!(prompted, 0, "an agent-unlocked run must show no keychain dialog");
     assert_eq!(dumped(dir, "API_KEY")?, API_VALUE);
     let resolved = audit_rows(&fixture.local, "RESOLVE_REFERENCE")?;
     assert_eq!(resolved.len(), 1, "the agent delivered the value: {resolved:?}");
@@ -154,11 +158,11 @@ fn agent_unlocked_run_takes_shared_values_from_the_agent() -> TestResult {
         cli(&fresh(&fixture.agent), &["run", "check"])
     };
     let result = flow();
-    let loads = fixture.keys.loads();
+    let prompted = fixture.keys.prompted_loads();
     agent.stop()?;
     let (code, output) = result?;
     assert_eq!(code, 0, "{output}");
-    assert_eq!(loads, 0, "`@shared` delivery through the agent must not read the keychain");
+    assert_eq!(prompted, 0, "`@shared` delivery through the agent must show no keychain dialog");
     assert_eq!(dumped(dir, "API_KEY")?, API_VALUE);
     assert_eq!(dumped(dir, "LINKED_TOKEN")?, SHARED_VALUE);
     assert_eq!(dumped(dir, "GLOBAL_TOKEN")?, SHARED_VALUE);
@@ -279,7 +283,7 @@ fn agent_unlocked_policy_setup_fleet_approves_without_keychain_reads() -> TestRe
         cli(&fleet.reader(&["", "approve 4 policies"]), &["policy", "setup", "--fleet"])?;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("approved_policies: 4"), "{out}");
-    assert_eq!(fleet.keys.loads(), 0, "approval through the agent must not read the keychain");
+    assert_eq!(fleet.keys.prompted_loads(), 0, "agent approval must show no keychain dialog");
     assert_eq!(fleet.fleet.state("alpha")?, "staged");
     assert_eq!(fleet.fleet.state("beta")?, "staged");
     assert_eq!(policy_index_names(&alpha)?, ["dev", "dev", "test", "test"]);
@@ -290,7 +294,7 @@ fn agent_unlocked_policy_setup_fleet_approves_without_keychain_reads() -> TestRe
     // The agent-approved policies are runnable.
     let (code, out) = cli(&fresh(&beta), &["run", "test"])?;
     assert_eq!(code, 0, "{out}");
-    assert_eq!(fleet.keys.loads(), 0);
+    assert_eq!(fleet.keys.prompted_loads(), 0);
     Ok(())
 }
 
@@ -315,7 +319,7 @@ fn agent_unlocked_policy_refresh_all_approves_without_keychain_reads() -> TestRe
     let (code, out) = cli(&confirmed, &["policy", "refresh", "--all"])?;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("approved_policies: 1"), "{out}");
-    assert_eq!(fleet.keys.loads(), 0, "approval through the agent must not read the keychain");
+    assert_eq!(fleet.keys.prompted_loads(), 0, "agent approval must show no keychain dialog");
     assert_eq!(policy_index_names(&alpha)?, ["check"]);
     let rows = policy_update_rows(&fleet.fleet.base)?;
     assert_eq!(rows.len(), audited + 1, "{rows:?}");
@@ -324,7 +328,7 @@ fn agent_unlocked_policy_refresh_all_approves_without_keychain_reads() -> TestRe
     assert_eq!(fleet.live_grants()?, 0);
     let (code, out) = cli(&fresh(&alpha), &["run", "check"])?;
     assert_eq!(code, 0, "{out}");
-    assert_eq!(fleet.keys.loads(), 0);
+    assert_eq!(fleet.keys.prompted_loads(), 0);
     Ok(())
 }
 
@@ -393,5 +397,59 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
     assert_eq!(stale_index?, Vec::<String>::new());
     assert_eq!(current?["approved"], json!(["check"]));
     assert_eq!(index?, ["check"]);
+    Ok(())
+}
+
+#[test]
+fn a_silently_readable_keychain_keeps_run_and_approval_local() -> TestResult {
+    let fixture = fixture()?;
+    let dir = fixture.project.path();
+    let agent = FixtureAgent::start(&fixture.agent)?;
+    FixtureAgent::unlock(&fixture.agent)?;
+    fixture.keys.reset_counts();
+    let flow = || -> TestResult<(u8, String)> {
+        let script = dump_script(dir, &["API_KEY"]);
+        cli(&fresh(&fixture.agent), &["policy", "add", "check", "--", "/bin/sh", "-c", &script])?;
+        cli(&fresh(&fixture.agent), &["policy", "require", "check", "API_KEY"])?;
+        cli(&fresh(&fixture.agent), &["run", "check"])
+    };
+    let result = flow();
+    let prompted = fixture.keys.prompted_loads();
+    agent.stop()?;
+    let (code, output) = result?;
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(dumped(dir, "API_KEY")?, API_VALUE);
+    // The local keys loaded silently, so the agent delivered no value.
+    assert_eq!(audit_rows(&fixture.local, "RESOLVE_REFERENCE")?.len(), 0);
+    let rows = policy_update_rows(&fixture.local)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(prompted, 0, "every key loaded without a dialog");
+    Ok(())
+}
+
+#[test]
+fn a_keychain_that_requires_interaction_uses_the_agent_without_a_dialog() -> TestResult {
+    let fixture = fixture()?;
+    let dir = fixture.project.path();
+    let agent = FixtureAgent::start(&fixture.agent)?;
+    FixtureAgent::unlock(&fixture.agent)?;
+    fixture.keys.start_requiring_interaction();
+    let flow = || -> TestResult<(u8, String)> {
+        let script = dump_script(dir, &["API_KEY"]);
+        cli(&fresh(&fixture.agent), &["policy", "add", "check", "--", "/bin/sh", "-c", &script])?;
+        cli(&fresh(&fixture.agent), &["policy", "require", "check", "API_KEY"])?;
+        cli(&fresh(&fixture.agent), &["run", "check"])
+    };
+    let result = flow();
+    let prompted = fixture.keys.prompted_loads();
+    agent.stop()?;
+    let (code, output) = result?;
+    assert_eq!(code, 0, "{output}");
+    assert_eq!(prompted, 0, "a dialog-requiring keychain must not show a dialog");
+    assert_eq!(dumped(dir, "API_KEY")?, API_VALUE);
+    // The keys refuse silent reads and no read prompted, so the agent
+    // delivered the value and wrote both approvals.
+    assert_eq!(audit_rows(&fixture.local, "RESOLVE_REFERENCE")?.len(), 1);
+    assert_eq!(policy_update_rows(&fixture.local)?.len(), 2);
     Ok(())
 }

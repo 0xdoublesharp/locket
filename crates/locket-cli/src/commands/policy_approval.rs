@@ -1,11 +1,12 @@
 //! Writes approved command policy index rows and their `POLICY_UPDATE` audit.
 //!
-//! When the agent holds the project vault unlocked, the rows are written by
-//! the agent's `ApproveCommandPolicies` with its audit key, so approval reads
-//! no OS keychain item. The human's typed confirmation stays in the CLI; the
-//! `ApplyPolicy` grant that authorizes the agent write is requested only
-//! after it. Without such an agent, the CLI loads the audit key and writes
-//! the rows itself.
+//! When the project's audit key loads without any keychain dialog, the CLI
+//! writes the rows itself, at no prompt. Otherwise, when the agent holds the
+//! project vault unlocked, the agent's `ApproveCommandPolicies` writes them
+//! with its audit key, so approval shows no keychain dialog. The human's
+//! typed confirmation stays in the CLI; the `ApplyPolicy` grant that
+//! authorizes the agent write is requested only after it. Without either,
+//! the CLI loads the audit key as before, which may show a dialog.
 
 use locket_agent::{
     ApproveCommandPoliciesRequest, ApproveCommandPoliciesResponse, GrantAction, GrantBinding,
@@ -21,6 +22,7 @@ use crate::commands::exec::run::{agent_invoke, revoke_agent_grant};
 use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
 use crate::commands::policy::{policy_json, policy_update_metadata};
 use crate::runtime::error::typed_cli_error;
+use crate::runtime::key_access::load_project_key_silently;
 use crate::{
     CliError, LOCKET_TOML, ResolvedProject, RuntimeContext, default_profile, load_project_key,
     metadata_invalid_error, now_unix_nanos, open_store,
@@ -52,9 +54,10 @@ impl Drop for AgentApproval {
 }
 
 impl PolicyIndexWriter {
-    /// Gets ready to approve policies of `resolved`: takes or requests the
-    /// agent grant when the agent holds the vault unlocked, otherwise loads
-    /// the audit key. Returns `None` when the project is not registered.
+    /// Gets ready to approve policies of `resolved`: loads the audit key
+    /// when it needs no keychain dialog, else takes or requests the agent
+    /// grant when the agent holds the vault unlocked, else loads the audit
+    /// key interactively. Returns `None` when the project is not registered.
     ///
     /// Call it after the user confirmed: the grant request may verify the
     /// user, and either path fails here, before any file is written.
@@ -66,6 +69,11 @@ impl PolicyIndexWriter {
         let store = open_store(context)?;
         if store.get_project(project_id)?.is_none() {
             return Ok(None);
+        }
+        if let Some(audit_key) =
+            load_project_key_silently(context, &store, project_id, KeyPurpose::Audit)
+        {
+            return Ok(Some(Self::Local { store, audit_key }));
         }
         if agent_holds_vault(context, project_id)? {
             let request = approval_grant_request(&store, resolved)?;
@@ -234,8 +242,9 @@ fn approval_grant(
 }
 
 /// Asks the agent once for the approval grant of every project in
-/// `projects` it holds unlocked, so approving several projects costs one
-/// user verification. Call it after the typed confirmation.
+/// `projects` whose audit key needs a keychain dialog and which the agent
+/// holds unlocked, so approving several projects costs at most one user
+/// verification. Call it after the typed confirmation.
 pub fn request_approval_grants<'a>(
     context: &RuntimeContext,
     projects: impl IntoIterator<Item = &'a ResolvedProject>,
@@ -244,7 +253,10 @@ pub fn request_approval_grants<'a>(
     let mut requests = Vec::new();
     for resolved in projects {
         let project_id = resolved.config.project_id.as_str();
-        if store.get_project(project_id)?.is_some() && agent_holds_vault(context, project_id)? {
+        if store.get_project(project_id)?.is_some()
+            && load_project_key_silently(context, &store, project_id, KeyPurpose::Audit).is_none()
+            && agent_holds_vault(context, project_id)?
+        {
             requests.push(approval_grant_request(&store, resolved)?);
         }
     }
