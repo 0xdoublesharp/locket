@@ -706,15 +706,6 @@ fn select_secret(
     Ok((effective.secret, effective.linked))
 }
 
-pub(super) fn preferred_active_secret(secrets: Vec<SecretRecord>) -> Option<SecretRecord> {
-    // Reverse the order so ties keep the first row, as in reference resolution.
-    secrets
-        .into_iter()
-        .rev()
-        .filter(|secret| secret.state == "active")
-        .max_by_key(|secret| source_precedence(&secret.source))
-}
-
 pub(super) fn version_is_resolvable(
     version: &SecretVersionRecord,
     pinned: bool,
@@ -790,10 +781,6 @@ fn decrypt_secret(
         aad_schema_version: blob.aad_schema_version,
     };
     decrypt_secret_value_v1(&profile_secret_key, &encrypted, &value_aad, &wrap_aad)
-}
-
-const fn source_precedence(source: &str) -> u8 {
-    locket_core::source_precedence(source)
 }
 
 const fn corrupt_db() -> ResolveFailure {

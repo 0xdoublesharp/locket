@@ -4718,6 +4718,75 @@ async fn policy_doctor_validates_candidate_references_without_values()
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn policy_doctor_accepts_a_reference_served_by_a_shared_link()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::server::{AgentSocketState, dispatch};
+
+    let directory = tempfile::tempdir()?;
+    let store_path = directory.path().join("store.db");
+    let mut store = locket_store::Store::open(&store_path)?;
+    store.initialize_schema()?;
+    store.insert_project_if_absent("p-doctor-link", "doctor project", 1)?;
+    store.insert_profile_if_absent("prof-dev", "p-doctor-link", "dev", false, 1)?;
+    store.insert_project_if_absent("p-shared", "@shared", 1)?;
+    store.insert_profile_if_absent("prof-shared", "p-shared", "default", false, 1)?;
+    // No local row: the name resolves only through its `@shared` link.
+    store.connection().execute_batch(
+        "INSERT INTO secrets(
+           id, project_id, profile_id, name, source, origin, required, current_version,
+           state, created_at, updated_at
+         )
+         VALUES ('sec-shared', 'p-shared', 'prof-shared', 'GLOBAL_DB', 'user-local',
+                 'manual', 0, 1, 'active', 1, 1);
+         INSERT INTO secret_versions(secret_id, version, source, origin, state, created_at)
+         VALUES ('sec-shared', 1, 'user-local', 'manual', 'current', 1);
+         INSERT INTO secret_links(
+           id, project_id, profile_id, local_name, target_project_id, target_profile_id,
+           target_secret_id, created_at, updated_at
+         )
+         VALUES ('lk_link_doctor', 'p-doctor-link', 'prof-dev', 'DATABASE_URL', 'p-shared',
+                 'prof-shared', 'sec-shared', 1, 1);",
+    )?;
+    drop(store);
+
+    let state = AgentSocketState::locked("test-version");
+    unlock_profile_test_state(&state, "p-doctor-link").await;
+    let request = RequestEnvelope::new(
+        "doctor-link",
+        AgentMethod::PolicyDoctor,
+        json!({
+            "project_id": "p-doctor-link",
+            "profile_id": "prof-dev",
+            "store_path": store_path,
+            "policy": {
+                "project_id": "p-doctor-link",
+                "name": "deploy",
+                "command_kind": "argv",
+                "command_preview": "echo lk://dev/DATABASE_URL",
+                "required_secrets": ["DATABASE_URL"],
+                "optional_secrets": [],
+                "allowed_secrets": ["DATABASE_URL"],
+                "confirm": false,
+                "require_user_verification": false,
+                "require_agent": true,
+                "allow_remote_docker": false,
+                "ttl_seconds": 600,
+                "env_mode": "minimal",
+                "override_mode": "locket",
+                "updated_at_unix_nanos": 10,
+            },
+            "references": ["lk://dev/DATABASE_URL"],
+        }),
+    );
+    let ResponseEnvelope::Success(success) = dispatch(&request, &state).await else {
+        return Err("PolicyDoctor must return a report".into());
+    };
+    assert_eq!(success.payload["status"], "pass", "{}", success.payload);
+    assert_eq!(success.payload["references_ok"], 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn policy_doctor_reports_denied_and_missing_references()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::server::{AgentSocketState, dispatch};
