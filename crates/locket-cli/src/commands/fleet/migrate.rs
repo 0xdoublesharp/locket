@@ -24,9 +24,10 @@ pub struct MigrateArgs {
     /// step you decline or that fails.
     #[arg(long, required = true)]
     pub fleet: bool,
-    /// Agent unlock lifetime in seconds for `unlock --all`.
-    #[arg(long, value_name = "SECONDS", default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
-    pub ttl: u64,
+    /// Agent unlock lifetime in seconds for `unlock --all`. Defaults to the
+    /// configured `agent.unlock_ttl`, as plain `locket unlock` does.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    pub ttl: Option<u64>,
     /// How long a dev server must stay up during `fleet verify` (1s to 600s).
     #[arg(long, value_name = "DURATION", default_value = "20s", value_parser = crate::parse_verify_for)]
     pub verify_for: Duration,
@@ -93,7 +94,7 @@ fn run_step(
             keychain::migrate_command(context, output, false)
         }
         1 => {
-            let unlock = UnlockArgs { all: true, ttl: Some(args.ttl), ..UnlockArgs::default() };
+            let unlock = UnlockArgs { all: true, ttl: args.ttl, ..UnlockArgs::default() };
             lock::unlock_command(context, output, &unlock).map(|()| 0)
         }
         2 => {
