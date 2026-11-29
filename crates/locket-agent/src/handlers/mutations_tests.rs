@@ -2511,6 +2511,54 @@ async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_te
 }
 
 #[tokio::test]
+async fn a_concurrent_archive_request_on_the_same_grant_cannot_slip_in_before_the_hold()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    let request = |operation_id: &str| RecordEnvArchiveRequest {
+        scope: fixture.scope.clone(),
+        source_file: ".env".into(),
+        verified_policy: None,
+        archive_without_verify: true,
+        outcome: EnvArchiveOutcome::Pending,
+        operation_id: operation_id.into(),
+        archive_path: None,
+    };
+    let spawn = |request: RecordEnvArchiveRequest| {
+        let envelope = envelope(AgentMethod::RecordEnvArchive, &request);
+        let state = state.clone();
+        tokio::spawn(async move { handle_record_env_archive(&envelope, &state, NOW).await })
+    };
+    // Distinct operation ids, so the store's one-PENDING-row-per-operation
+    // rule cannot be what refuses the second request.
+    let pause = super::archive_seam::pause("lk_archive_concurrent_first");
+    let first = spawn(request("lk_archive_concurrent_first"));
+    pause.reached.notified().await;
+    let second = spawn(request("lk_archive_concurrent_second"));
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second.is_finished(), "the second request ran while the first held the unlock cache");
+    pause.release.notify_one();
+
+    let ResponseEnvelope::Success(recorded) = first.await? else {
+        panic!("the first PENDING row failed")
+    };
+    assert_eq!(recorded.payload["recorded"], true);
+    assert_eq!(code(second.await?), "GrantRequired");
+    let pending: Vec<String> = fixture
+        .store()
+        .connection()
+        .prepare("SELECT metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert!(pending[0].contains("lk_archive_concurrent_first"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_repeated_terminal_archive_row_returns_the_recorded_outcome_without_a_second_row()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
