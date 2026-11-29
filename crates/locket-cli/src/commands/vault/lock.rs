@@ -36,6 +36,20 @@ const MAX_ALL_PROJECTS: usize = 256;
 struct VaultTarget {
     profile: ProfileRecord,
     explicit: bool,
+    /// The project's name, or its id when the store has no name for it.
+    name: String,
+}
+
+/// The name `lock` and `unlock` print for `project_id`: the stored project
+/// name, or the id when there is none.
+fn vault_name(store: &Store, project_id: &str) -> String {
+    store
+        .get_project(project_id)
+        .ok()
+        .flatten()
+        .map(|project| project.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| project_id.to_owned())
 }
 
 const fn unlock_method(source: MasterKeySource) -> &'static str {
@@ -64,9 +78,10 @@ pub fn lock_command(
         if targets.is_empty() {
             lock_agent(context, None)?;
         }
-        run_vault_batch(output, &targets, LOCK_COMMAND, "locked", |output, profile| {
-            lock_agent(context, Some(&profile.project_id))?;
-            writeln!(output, "project_id: {}", profile.project_id)?;
+        run_vault_batch(output, &targets, LOCK_COMMAND, "locked", |output, target| {
+            lock_agent(context, Some(&target.profile.project_id))?;
+            writeln!(output, "project: {}", target.name)?;
+            writeln!(output, "project_id: {}", target.profile.project_id)?;
             Ok(())
         })?;
         writeln!(output, "agent: locked")?;
@@ -83,9 +98,10 @@ pub fn lock_command(
             &targets,
             LOCK_COMMAND,
             "locked (metadata only)",
-            |output, profile| {
-                writeln!(output, "project_id: {}", profile.project_id)?;
-                lock_direct(context, store, profile)
+            |output, target| {
+                writeln!(output, "project: {}", target.name)?;
+                writeln!(output, "project_id: {}", target.profile.project_id)?;
+                lock_direct(context, store, &target.profile)
             },
         )?;
     }
@@ -224,13 +240,15 @@ fn unlock_vaults(
         if let Some(batch) = batch {
             agent = batch.keychain;
         }
-        run_vault_batch(output, &targets, UNLOCK_COMMAND, "unlocked", |output, profile| {
+        run_vault_batch(output, &targets, UNLOCK_COMMAND, "unlocked", |output, target| {
+            let profile = &target.profile;
             if !unlocked_as_batch {
                 agent = merge_agent_report(
                     agent.take(),
                     unlock_agent(context, profile, ttl, args.verify_user)?,
                 );
             }
+            writeln!(output, "project: {}", target.name)?;
             writeln!(output, "project_id: {}", profile.project_id)?;
             writeln!(output, "active_profile: {} ({})", profile.name, profile.id)?;
             writeln!(output, "agent: unlocked")?;
@@ -252,7 +270,11 @@ fn unlock_vaults(
         &targets,
         UNLOCK_COMMAND,
         "unlocked (metadata only)",
-        |output, profile| unlock_direct(context, output, &mut store, profile, args.verify_user),
+        |output, target| {
+            unlock_direct(context, output, &mut store, &target.profile, args.verify_user)?;
+            writeln!(output, "project: {}", target.name)?;
+            Ok(())
+        },
     )?;
     Ok(Some(KeychainAccessReport::default()))
 }
@@ -269,16 +291,20 @@ fn unlock_all(
     let mut unresolved = Vec::new();
     for project in store.list_projects()? {
         match project_profile(store, &project.id) {
-            Ok(profile) => targets.push(VaultTarget { profile, explicit: false }),
-            Err(error) => unresolved.push((project.id, error.to_string())),
+            Ok(profile) => targets.push(VaultTarget {
+                profile,
+                explicit: false,
+                name: vault_name(store, &project.id),
+            }),
+            Err(error) => unresolved.push((vault_name(store, &project.id), error.to_string())),
         }
     }
     if targets.is_empty() && unresolved.is_empty() {
         return Err(project_not_found_error());
     }
     if targets.is_empty() {
-        for (id, reason) in &unresolved {
-            writeln!(output, "vault {id}: skipped ({reason})")?;
+        for (name, reason) in &unresolved {
+            writeln!(output, "vault {name}: skipped ({reason})")?;
         }
         return Err(project_not_found_error());
     }
@@ -317,14 +343,15 @@ fn unlock_all(
     };
     for target in &targets {
         let id = &target.profile.project_id;
+        let name = &target.name;
         if let Some((_, reason)) = batch.skipped.iter().find(|(skipped, _)| skipped == id) {
-            writeln!(output, "vault {id}: skipped ({reason})")?;
+            writeln!(output, "vault {name}: skipped ({reason})")?;
         } else {
-            writeln!(output, "vault {id}: unlocked")?;
+            writeln!(output, "vault {name}: unlocked")?;
         }
     }
-    for (id, reason) in &unresolved {
-        writeln!(output, "vault {id}: skipped ({reason})")?;
+    for (name, reason) in &unresolved {
+        writeln!(output, "vault {name}: skipped ({reason})")?;
     }
     writeln!(output, "unlocked: {}", targets.len() - batch.skipped.len())?;
     writeln!(output, "skipped: {}", batch.skipped.len() + unresolved.len())?;
@@ -418,6 +445,7 @@ fn vault_targets(
         targets.push(VaultTarget {
             profile: default_profile(store, &current.config)?,
             explicit: false,
+            name: vault_name(store, current.config.project_id.as_str()),
         });
     }
 
@@ -443,7 +471,7 @@ fn vault_targets(
             )));
         }
         let profile = project_profile(store, &project.id)?;
-        targets.push(VaultTarget { profile, explicit });
+        targets.push(VaultTarget { profile, explicit, name: vault_name(store, &project.id) });
     }
     Ok(targets)
 }
@@ -469,23 +497,22 @@ fn run_vault_batch<W: Write>(
     targets: &[VaultTarget],
     command: &str,
     success: &str,
-    mut run: impl FnMut(&mut W, &ProfileRecord) -> Result<(), CliError>,
+    mut run: impl FnMut(&mut W, &VaultTarget) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let batch = targets.len() > 1;
     for (index, target) in targets.iter().enumerate() {
-        let id = &target.profile.project_id;
-        if let Err(error) = run(output, &target.profile) {
+        let name = &target.name;
+        if let Err(error) = run(output, target) {
             if batch {
-                let _ = writeln!(output, "vault {id}: {command} failed");
+                let _ = writeln!(output, "vault {name}: {command} failed");
                 for skipped in &targets[index + 1..] {
-                    let _ =
-                        writeln!(output, "vault {}: {command} skipped", skipped.profile.project_id);
+                    let _ = writeln!(output, "vault {}: {command} skipped", skipped.name);
                 }
             }
             return Err(error);
         }
         if batch {
-            writeln!(output, "vault {id}: {success}")?;
+            writeln!(output, "vault {name}: {success}")?;
         }
     }
     Ok(())
