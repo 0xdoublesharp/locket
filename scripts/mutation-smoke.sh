@@ -46,7 +46,7 @@ set -euo pipefail
 #   MUTATION_AREAS     comma-separated areas (default: all, or the arguments)
 #   MUTATION_OUT_DIR   output root (default: /Volumes/Scratch/locket/mutants/<run>
 #                      when /Volumes/Scratch exists, else $TMPDIR/locket-mutants/<run>)
-#   MUTATION_JOBS      parallel mutant jobs (default: a quarter of the job budget)
+#   MUTATION_JOBS      parallel mutant jobs (default: a third of the job budget)
 #   MUTATION_TIMEOUT   per-command timeout in seconds (default: cargo-mutants
 #                      sets it from the baseline run)
 #   MUTATION_CARGO     the real cargo to use (default: first non-proxy cargo on PATH)
@@ -209,7 +209,7 @@ fi
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
 
 budget="${CARGO_JOBS:-${COMPUTE_JOBS:-$(cargo_jobs)}}"
-mutant_jobs="${MUTATION_JOBS:-$((budget / 4))}"
+mutant_jobs="${MUTATION_JOBS:-$((budget / 3))}"
 [[ "${mutant_jobs}" -ge 1 ]] || mutant_jobs=1
 per_job=$((budget / mutant_jobs))
 [[ "${per_job}" -ge 1 ]] || per_job=1
