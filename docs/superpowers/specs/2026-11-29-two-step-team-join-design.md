@@ -45,6 +45,7 @@ Notation: `O` owner device public keys (signing + sealing), `D` joiner device pu
    - Joiner `y` → writes `join-confirm-<I>.lkcnf`: `confirm(project_id, I, H(transcript))` signed by `D`, where the transcript is `(O, D, Na, Nb)`. Joiner `n` → writes a signed `reject` instead and stops.
    - Owner `y` → records approval. The owner's agent **finalizes only when it holds both** its own approval and a valid joiner confirmation signed by the bound `D` over the same transcript hash. Finalization rechecks, atomically with the add, that the invite is still open, unexpired and bound to `D`; adds `D` (role and profiles from the invite); marks the invite `used`; then publishes.
    - The joiner pins `O` only after its own approval **and** a package signed by `O` that names `D` as a recipient and references `I` (the finalization evidence).
+   - Expiry gates the owner's finalization, not package delivery. A joiner that approved keeps waiting after the invite expires for up to 7 days (resumable with the same `team join <code>`) and accepts a package that references `I` and whose owner-signed finalization time is before the invite's expiry. If none arrives, it reports "no valid package from the owner arrived" rather than "the owner never finalized".
    - Owner `n`, a signed joiner `reject`, or expiry → invite `rejected`/`expired`, nothing is pinned or added, and the owner is told to send a new code. A joiner still waiting at expiry reports that the owner never finalized.
    - Limit: the confirmation proves that the holder of the bound key approved. Without a phrase collision that is the real joiner; with a collision (2⁻⁴⁴), an attacker holding the candidate key can sign it. The two-sided rule still means a sloppy `y` on one side can't add a device the other human rejected.
 
@@ -117,7 +118,7 @@ joiner rejects.
 The expiry message can be wrong. In a TLC trace with no collision, both humans
 approve and the owner adds the device and consumes the invite. The deadline
 then passes before publication, so the joiner times out even though the owner
-finalized. Report that the joiner received no valid package before expiry.
+finalized. Resolved in step 5: expiry gates finalization, not delivery; the joiner accepts a late package whose signed finalization time precedes expiry, and otherwise reports that no valid package arrived.
 
 The model uses one project, invite, join attempt, attacker key, and shared
 deadline. It uses symbolic cryptography, assumes honest phrase comparison, and
