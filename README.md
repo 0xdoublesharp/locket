@@ -114,22 +114,21 @@ Development builds use a separate development vault. Debug builds and anything s
 
 ## Quick Start
 
-Start with a personal Global Vault (`@shared`) for keys you use across projects and AI agents, with no project folder required:
+From an application folder, run:
+
+```bash
+locket setup
+locket run dev
+```
+
+Setup previews dotenv files and variable names, then reviews the detected commands. A fresh project with only simple policies can approve them together after reviewing their scripts, including lifecycle hooks. Setup keeps the dotenv files and existing vault values. Replace `dev` with the command name shown in your review.
+
+For keys you use across projects and AI agents, create a personal Global Vault (`@shared`) from any folder:
 
 ```bash
 locket shared init
 locket ai mcp
 ```
-
-Or initialize Locket inside an application folder and migrate your project variables:
-
-```bash
-locket init --name my-app --profile dev
-locket import .env
-locket run -- npm run dev
-```
-
-The first new command asks you to approve its exact arguments, working directory, and variable names. Approval saves a command in `locket.toml`. Later runs can use its saved name, for example `locket run dev`. Interactive setup can detect common package scripts; `locket setup` shows the next action for your project.
 
 Import validates the whole file before writing any values. It supports quoted multiline values, empty strings, comments, and `export KEY=...`; duplicate names use the last assignment with a warning. Variable expansion is rejected by default. Use `locket import .env --literal` only when dollar expressions should remain literal text. Nothing in the file is executed. Review skipped entries before replacing values with `--overwrite`. Removal of the original requires a separate confirmation after a complete successful import; desktop imports keep it.
 
@@ -156,15 +155,15 @@ In the desktop app, pick **Start with Global Vault (`@shared`)** or **Connect a 
 ### Project Setup
 
 ```bash
-locket init [--name <name>] [--profile <profile>] [--recovery-code]
-locket new --from-template <name>
-locket setup [status|agent|share]
-locket bootstrap
-locket status
+locket setup [--name <name>] [--profile <profile>] [--recovery-code]
+locket setup --from-template <name>
+locket setup status
+locket setup agent
+locket setup share
 locket emit-example
 ```
 
-`locket setup` shows the next missing action. In an interactive terminal it can offer to import an existing `.env` and approve a detected development command. It never starts a project script during setup. `locket init` creates the project configuration, prepares the local vault, updates `.gitignore`, and creates a managed `.env.example` block. Each project has its own master key and device identity. Pass `--recovery-code` when you want an offline backup code during setup; otherwise you can add or rotate one later with `locket recovery rotate`.
+Setup creates a `dev` profile by default. It prepares the vault, updates `.gitignore`, and creates a managed `.env.example` block. In an initialized project, setup shows the project checklist and offers the next missing step. Pass `--recovery-code` to create an offline backup code during setup, or run `locket recovery rotate` later.
 
 ### Secrets And Profiles
 

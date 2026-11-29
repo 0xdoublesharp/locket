@@ -17,7 +17,7 @@ Locket stores project and Global Vault (`@shared`) secrets locally and injects t
 
 ## Onboarding a repository
 
-0. Before `locket init`, preview key names with `locket env keys .env` or list workspace dotenv files with `locket env scan`. The scan skips templates and non-dotenv suffixes and prints `locket=yes` or `locket=no`. Use `locket env scan --remaining` for a migration work queue. It lists `staged_project_roots` and `uninitialized_project_roots` and keeps the counts for `migrated`, `staged`, and `uninitialized` projects. `locket import --dry-run` requires an initialized `locket.toml`.
+0. Before `locket setup`, preview key names with `locket env keys .env` or list workspace dotenv files with `locket env scan`. The scan skips templates and non-dotenv suffixes and prints `locket=yes` or `locket=no`. Use `locket env scan --remaining` for a migration work queue. It lists `staged_project_roots` and `uninitialized_project_roots` and keeps the counts for `migrated`, `staged`, and `uninitialized` projects. `locket import --dry-run` requires an initialized `locket.toml`.
 1. Check the installed binary and repository context.
 
 ```sh
@@ -25,10 +25,10 @@ locket --version
 locket ai context
 ```
 
-2. Initialize the repository with `locket init`. If `.env.example` already exists without Locket markers, `locket init` preserves it byte-for-byte, and automatic refreshes leave unmarked templates untouched.
+2. Have the user run `locket setup` in their terminal to review the dotenv key names, commands, and scripts. Setup keeps the original dotenv files and existing vault values. For an initialized project, `locket setup` shows the checklist and `locket setup status` reports metadata and the next action. Setup preserves an existing unmanaged `.env.example`.
 3. To adopt an existing `.env.example` later without duplicating documented keys, run `locket emit-example`. Locket appends a managed block containing only undocumented active keys and live `shared-link` aliases. Pass `--replace` only when the user explicitly asks to overwrite the file.
-4. Do not run `locket init --recovery-code` inside an agent transcript; recovery codes belong directly in the user's terminal or desktop app.
-5. If `locket init` warns that the existing recovery envelope belongs to a previous vault key, or `locket doctor --json` reports `recovery_envelope_freshness` as `warn` (stale), the envelope cannot recover this vault. Plain `locket recovery rotate` refuses such an envelope. Hand the user `locket recovery rotate --reseal` to run in their own terminal: it needs a typed confirmation and shows a new recovery code, and it keeps the old envelope as `envelope.bin.replaced-<time>`. After a side-by-side rebuild, reseal only once the new home is live. A `recovery_envelope_freshness` of `info` only means no envelope exists yet.
+4. Do not run `locket setup --recovery-code` inside an agent transcript; recovery codes belong directly in the user's terminal or desktop app.
+5. If `locket setup` warns that the existing recovery envelope belongs to a previous vault key, or `locket doctor --json` reports `recovery_envelope_freshness` as `warn` (stale), the envelope cannot recover this vault. Plain `locket recovery rotate` refuses such an envelope. Hand the user `locket recovery rotate --reseal` to run in their own terminal: it needs a typed confirmation and shows a new recovery code, and it keeps the old envelope as `envelope.bin.replaced-<time>`. After a side-by-side rebuild, reseal only once the new home is live. A `recovery_envelope_freshness` of `info` only means no envelope exists yet.
 
 ## Importing `.env` files and linking `@shared` secrets
 

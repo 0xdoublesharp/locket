@@ -73,6 +73,14 @@ Policy source of truth:
 - `policy add`, `policy allow`, `policy require`, and `policy edit` update `locket.toml` first. In an interactive terminal (`LOCKET_NO_PROMPT` unset and stdin attached to a TTY), they refresh the local SQLite approval index in the same user-visible operation. In non-interactive runs (`LOCKET_NO_PROMPT=1` or non-TTY stdin), they leave the SQLite approval index unchanged and report `approval: pending` so new or edited policies require explicit human approval via `locket policy refresh <name>` or Locket Desktop before execution. `policy delete` always requires typed confirmation of the policy name before updating `locket.toml` and removing the index entry.
 - If `locket.toml` and SQLite disagree, `locket.toml` wins after a successful parse; invalid TOML fails closed and leaves the prior SQLite index read-only for diagnostics only.
 
+## Setup approval
+
+Start with `locket setup` in a fresh project. It previews the command, profile, vault variable names, and script body or standalone Make recipe. Package script reviews include any defined pre- and post-task hooks. The one-time `y/N` review requires a terminal on stdin and stderr and honors `LOCKET_NO_PROMPT`.
+
+The short review applies only to a policy document generated during setup when `locket.toml` did not already exist. Every command must be a detected package script or Make target from a regular manifest, use argv, and use the project's own vault with a non-dangerous profile. Migration tasks, shared links, reference substitution, external sources, variable contracts, path scopes, ACLs, and non-default execution settings require the typed policy-name review.
+
+Setup rechecks the configuration and detected commands after confirmation. Simple approvals record `approval: "setup_simple"` and the SHA-256 of the script text shown in the `POLICY_UPDATE` audit row. The approval digest covers the Locket policy. Later script changes alone do not invalidate that digest.
+
 ## Readiness probes
 
 A service policy may declare where it reports that it is ready, so a `--verify-for` run proves more than "the process stayed up":
