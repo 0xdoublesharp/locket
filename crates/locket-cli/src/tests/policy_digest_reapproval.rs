@@ -483,3 +483,37 @@ fn run_policy_rows(ctx: &RuntimeContext) -> TestResult<Vec<(String, serde_json::
         .map(|(status, metadata)| Ok((status, serde_json::from_str(&metadata)?)))
         .collect()
 }
+
+#[test]
+fn fleet_verify_with_nothing_staged_says_why_and_points_at_approval() -> TestResult {
+    let (fleet, _projects) = approved_fleet(&["alpha", "beta"])?;
+    forget_approvals(&fleet.base)?;
+    fleet.project("gamma")?;
+    assert_eq!(fleet.state("gamma")?, "needs_policy");
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify"])?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("fleet_verify: 0 staged: 2 pending approval, 1 need a policy"), "{out}");
+    assert!(
+        out.contains("next: locket policy refresh --all --project alpha --project beta"),
+        "{out}"
+    );
+    assert!(out.contains("next: locket policy setup --fleet"), "{out}");
+    assert!(!out.contains("archive"), "{out}");
+    assert!(!out.contains("passed: 0/0"), "{out}");
+
+    let (code, out) = cli(&fleet.base, &["fleet", "verify", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    let verify: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(verify["results"], json!([]), "{verify}");
+    assert_eq!(verify["states"], json!({"pending_approval": 2, "needs_policy": 1}), "{verify}");
+    assert_eq!(
+        verify["next"],
+        json!([
+            "locket policy refresh --all --project alpha --project beta",
+            "locket policy setup --fleet"
+        ]),
+        "{verify}"
+    );
+    Ok(())
+}

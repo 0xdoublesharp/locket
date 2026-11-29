@@ -1504,15 +1504,11 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
     let mut repairs = Vec::new();
     let mut create_profiles = Vec::new();
     let mut ignore_files = Vec::new();
-    let mut refresh_projects = Vec::new();
     let mut nested_projects = Vec::new();
     for row in &summary.rows {
         let selector = crate::support::handoff::shell_quote(&row.name);
         for profile in &row.broken_profiles {
             repairs.push(format!("locket profile create {profile} --project {selector}"));
-        }
-        if !row.pending_policies.is_empty() {
-            refresh_projects.push(format!("--project {selector}"));
         }
         let mut missing_profiles = std::collections::BTreeSet::new();
         let mut template_paths = Vec::new();
@@ -1567,9 +1563,19 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
             });
         }
     }
-    let refresh = (!refresh_projects.is_empty())
-        .then(|| format!("locket policy refresh --all {}", refresh_projects.join(" ")));
+    let refresh = refresh_command(&summary.rows);
     FleetNextCommands { repairs, create_profiles, ignore_files, refresh, nested_projects }
+}
+
+/// `locket policy refresh --all --project …` for every row with pending
+/// policies (`next_refresh`), or `None` when no row has any.
+pub(crate) fn refresh_command(rows: &[FleetProjectRow]) -> Option<String> {
+    let projects: Vec<String> = rows
+        .iter()
+        .filter(|row| !row.pending_policies.is_empty())
+        .map(|row| format!("--project {}", crate::support::handoff::shell_quote(&row.name)))
+        .collect();
+    (!projects.is_empty()).then(|| format!("locket policy refresh --all {}", projects.join(" ")))
 }
 
 fn unmanaged_dir_json(entry: &UnmanagedEnvDir) -> Value {

@@ -17,7 +17,7 @@ use crate::commands::exec::run::{
 };
 use crate::commands::grant_batch::{GrantBatch, batch_ttl_seconds, request_grant_batch};
 use crate::commands::project::detect::{PolicyCommandTarget, resolve_underlying_command_line};
-use crate::commands::project::status::FleetEnvFile;
+use crate::commands::project::status::{FleetEnvFile, FleetProjectRow};
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::CliError;
 use crate::{
@@ -71,6 +71,46 @@ pub struct VerifyPlan {
     pub metadata_only: bool,
     pub runs: Vec<VerifyRunPlan>,
     pub skipped: Vec<VerifySkip>,
+    /// Selected projects by `status --fleet` state; only `staged` ones run.
+    pub states: BTreeMap<&'static str, usize>,
+    /// Commands to run next, from the states.
+    pub next: Vec<String>,
+}
+
+/// `status --fleet` states in the order `fleet verify` lists them, with
+/// their text labels.
+const STATE_LABELS: &[(&str, &str)] = &[
+    ("pending_approval", "pending approval"),
+    ("needs_policy", "need a policy"),
+    ("broken_profiles", "with missing profiles"),
+    ("ready_to_archive", "ready to archive"),
+    ("archived", "archived"),
+    ("missing_root", "missing their root"),
+];
+
+/// What to run after `fleet verify`, given the selected projects' states.
+/// Archiving is suggested only when some project is or may become ready.
+fn next_commands(rows: &[FleetProjectRow], states: &BTreeMap<&'static str, usize>) -> Vec<String> {
+    let count = |state: &str| states.get(state).copied().unwrap_or(0);
+    let mut next = Vec::new();
+    if count("staged") > 0 {
+        next.push("locket status --fleet".to_owned());
+        next.push("locket archive --fleet".to_owned());
+        return next;
+    }
+    if let Some(refresh) = crate::commands::project::status::refresh_command(rows) {
+        next.push(refresh);
+    }
+    if count("needs_policy") > 0 || count("pending_approval") > 0 {
+        next.push("locket policy setup --fleet".to_owned());
+    }
+    if count("ready_to_archive") > 0 {
+        next.push("locket archive --fleet".to_owned());
+    }
+    if next.is_empty() || count("broken_profiles") > 0 || count("missing_root") > 0 {
+        next.push("locket status --fleet".to_owned());
+    }
+    next
 }
 
 /// Result of one verification run.
@@ -102,6 +142,10 @@ pub struct VerifyOutcome {
     pub not_started: Vec<VerifyRunPlan>,
     /// Container stacks started by service runs, left running.
     pub docker_stacks: Vec<VerifyRunPlan>,
+    /// Selected projects by `status --fleet` state before the runs.
+    pub states: BTreeMap<&'static str, usize>,
+    /// Commands to run next.
+    pub next: Vec<String>,
 }
 
 impl VerifyOutcome {
@@ -120,8 +164,15 @@ pub fn plan_fleet_verify(
     context: &RuntimeContext,
     selectors: &[String],
 ) -> Result<VerifyPlan, CliError> {
-    let mut plan = VerifyPlan { metadata_only: true, runs: Vec::new(), skipped: Vec::new() };
-    for row in select_rows(context, selectors)? {
+    let rows = select_rows(context, selectors)?;
+    let mut states = BTreeMap::new();
+    for row in &rows {
+        *states.entry(row.state).or_insert(0) += 1;
+    }
+    let next = next_commands(&rows, &states);
+    let mut plan =
+        VerifyPlan { metadata_only: true, runs: Vec::new(), skipped: Vec::new(), states, next };
+    for row in rows {
         if row.state != "staged" {
             continue;
         }
@@ -281,7 +332,25 @@ pub fn fleet_verify(
                 skip.project, skip.file, skip.profile, skip.reason
             )?;
         }
-        writeln!(output, "fleet_verify: {}", plural(plan.runs.len(), "run", "runs"))?;
+        if plan.states.get("staged").is_none_or(|staged| *staged == 0) {
+            // Nothing can run: say why, and never point at archiving alone.
+            let others: Vec<String> = STATE_LABELS
+                .iter()
+                .filter_map(|(state, label)| {
+                    plan.states.get(state).map(|count| format!("{count} {label}"))
+                })
+                .collect();
+            if others.is_empty() {
+                writeln!(output, "fleet_verify: 0 staged: no registered projects")?;
+            } else {
+                writeln!(output, "fleet_verify: 0 staged: {}", others.join(", "))?;
+            }
+            for command in &plan.next {
+                writeln!(output, "next: {command}")?;
+            }
+        } else {
+            writeln!(output, "fleet_verify: {}", plural(plan.runs.len(), "run", "runs"))?;
+        }
     }
     let mut outcome = VerifyOutcome {
         results: Vec::new(),
@@ -289,7 +358,12 @@ pub fn fleet_verify(
         aborted: false,
         not_started: Vec::new(),
         docker_stacks: Vec::new(),
+        states: plan.states.clone(),
+        next: plan.next.clone(),
     };
+    if plan.states.get("staged").is_none_or(|staged| *staged == 0) {
+        return Ok(outcome);
+    }
     // One approval covers every run's agent grants.
     let grants = request_verify_grants(context, &plan.runs, args)?;
     let mut runs = plan.runs.into_iter();
