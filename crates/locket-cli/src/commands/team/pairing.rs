@@ -170,6 +170,14 @@ pub(super) fn invite(
         None
     };
     members::confirm_dangerous_profiles(context, output, &store, project, &names)?;
+    let allow_automatic_dangerous = new_folder.is_some()
+        && dangerous
+        && ask(
+            context,
+            output,
+            "Allow future automatic delivery of dangerous profiles through this folder? [y/N]",
+        )?
+        .eq_ignore_ascii_case("y");
     require_user_verification(
         context,
         "team invite",
@@ -195,7 +203,7 @@ pub(super) fn invite(
         .map_err(failure)?;
     let key_root = device::device_private_key_root(context)?;
     if let Some(folder) = new_folder {
-        team_sync::configure_folder(&store, project, &folder, &key_root, dangerous)
+        team_sync::configure_folder(&store, project, &folder, &key_root, allow_automatic_dangerous)
             .map_err(failure)?;
         delivery = (DeliveryHint::Folder, Some(folder));
     }
