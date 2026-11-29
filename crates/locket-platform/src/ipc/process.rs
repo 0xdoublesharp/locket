@@ -115,7 +115,14 @@ fn parent_process_id_of(pid: u32) -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 fn parent_process_id_of(pid: u32) -> Option<u32> {
-    let output = Command::new("/bin/ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output();
+    use std::os::unix::process::CommandExt as _;
+    // Its own process group, so a terminal Ctrl-C to the caller's foreground
+    // group cannot cut the lookup short.
+    let output = Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .output();
     let output = output.ok().filter(|output| output.status.success())?;
     String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }

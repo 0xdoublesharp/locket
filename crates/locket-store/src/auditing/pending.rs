@@ -9,6 +9,10 @@
 //!
 //! The next writer that holds the project's audit key appends each pending
 //! row with its original timestamp and `delayed: true`, then deletes the file.
+//! Any process of the user can write into the directory, so a pending file is
+//! untrusted: only `SUCCESS` and `FAILED` rows are accepted, and the flush
+//! always records `observed_by_agent: false`, since no agent observed a
+//! spooled run.
 //! Appending is idempotent on the run id, so two writers flushing at once, or
 //! a flush that stopped before deleting a file, never leave a second row.
 
@@ -193,8 +197,17 @@ impl Store {
             if row.project_id != project_id {
                 continue;
             }
+            if !matches!(row.status.as_str(), "SUCCESS" | "FAILED") {
+                flush.kept += 1;
+                continue;
+            }
             let mut metadata = row.metadata;
             metadata["delayed"] = json!(true);
+            // No agent observed a spooled run, whatever the file claims.
+            metadata["observed_by_agent"] = json!(false);
+            if let Some(object) = metadata.as_object_mut() {
+                object.remove("observed_uptime_ms");
+            }
             let write = AuditWrite {
                 project_id: &row.project_id,
                 profile_id: Some(&row.profile_id),

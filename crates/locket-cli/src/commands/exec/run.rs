@@ -2516,9 +2516,15 @@ pub fn agent_rpc_deadline(method: locket_agent::AgentMethod) -> std::time::Durat
         | AgentMethod::RequestGrantBatch
         | AgentMethod::PrepareExec
         | AgentMethod::RegisterClient => USER_VERIFICATION_RPC_DEADLINE,
+        // Sent between the spawn and the wait; a slow agent must not stall
+        // supervision of the running child.
+        AgentMethod::ObserveRunChild => OBSERVE_RUN_CHILD_RPC_DEADLINE,
         _ => default_rpc_deadline(),
     }
 }
+
+/// Deadline for reporting a spawned child; the run goes on unobserved after it.
+pub const OBSERVE_RUN_CHILD_RPC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Verifier deadline (120 s) plus margin for the agent's reply.
 pub const USER_VERIFICATION_RPC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(150);

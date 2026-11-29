@@ -722,13 +722,9 @@ pub async fn handle_reserve_run_audit(
         let audit_key = unwrap_audit_key_with_master(&store, &typed.project_id, &master)
             .map_err(|_| storage())?;
         drop(store);
-        flush_pending_run_audits(
-            state,
-            &typed.store_path,
-            &identity,
-            &typed.project_id,
-            &audit_key,
-        );
+        // Pending rows are flushed once the unlock cache is released, below.
+        let flush = (typed.store_path.clone(), identity.clone(), typed.project_id.clone());
+        let flush_key = audit_key.clone();
         let reservation_id = locket_core::id::GrantId::generate()
             .map_err(|_| storage())?
             .as_str()
@@ -755,6 +751,7 @@ pub async fn handle_reserve_run_audit(
         if !inserted {
             return Err(failure("ResourceExhausted", "too many pending run audit reservations"));
         }
+        flush_pending_run_audits(state, &flush.0, &flush.1, &flush.2, &flush_key);
         Ok(ReserveRunAuditResponse {
             reservation_id,
             expires_at_unix_nanos: expires_at.to_string(),

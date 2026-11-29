@@ -1990,7 +1990,11 @@ fn a_pending_run_audit_is_appended_once_with_its_timestamp_and_then_removed()
         }),
         timestamp: 1_000,
     };
-    let path = write_pending_run_audit(&store_path, &pending("lk_run_spooled", "lk_proj_test"))?;
+    // A pending file is untrusted: an observation it claims is dropped.
+    let mut claimed = pending("lk_run_spooled", "lk_proj_test");
+    claimed.metadata["observed_by_agent"] = json!(true);
+    claimed.metadata["observed_uptime_ms"] = json!(30_000);
+    let path = write_pending_run_audit(&store_path, &claimed)?;
     // Writing the same run again keeps the first file.
     assert_eq!(
         write_pending_run_audit(&store_path, &pending("lk_run_spooled", "lk_proj_test"))?,
@@ -2022,6 +2026,8 @@ fn a_pending_run_audit_is_appended_once_with_its_timestamp_and_then_removed()
     assert_eq!(timestamp, 1_000);
     assert_eq!(metadata["delayed"], true);
     assert_eq!(metadata["run_id"], "lk_run_spooled");
+    assert_eq!(metadata["observed_by_agent"], false, "{metadata}");
+    assert!(metadata.get("observed_uptime_ms").is_none(), "{metadata}");
     assert!(fixture.store.verify_audit_chain_read_only("lk_proj_test", &key)?.hmac_ok);
 
     // A file left behind by a flush that stopped before deleting it is
@@ -2035,5 +2041,13 @@ fn a_pending_run_audit_is_appended_once_with_its_timestamp_and_then_removed()
         |row| row.get(0),
     )?;
     assert_eq!(rows, 2);
+    // Only SUCCESS and FAILED rows are accepted; anything else stays put.
+    let mut odd = pending("lk_run_odd", "lk_proj_test");
+    odd.status = "PENDING".to_owned();
+    odd.metadata["status"] = json!("PENDING");
+    let odd_path = write_pending_run_audit(&store_path, &odd)?;
+    let flushed = fixture.store.flush_pending_run_audits(&store_path, "lk_proj_test", &key);
+    assert_eq!((flushed.appended, flushed.kept), (0, 1));
+    assert!(odd_path.exists());
     Ok(())
 }

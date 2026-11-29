@@ -393,13 +393,20 @@ mod listener {
     static ANCESTORS: OnceLock<Vec<u32>> = OnceLock::new();
 
     /// Whether `pid` is one of Locket's ancestors. The ancestor set is read
-    /// once, on the first signal that needs it.
+    /// on the first signal that needs it and kept once a walk reached PID 1.
+    /// A walk cut short (a parent that could not be read) is not kept, and
+    /// every sender then counts as an ancestor, so Locket falls back to not
+    /// forwarding rather than forwarding the terminal's own Ctrl-C.
     pub(super) fn is_ancestor(pid: u32) -> bool {
-        ANCESTORS
-            .get_or_init(|| {
-                locket_platform::ancestor_process_ids(std::process::id(), MAX_ANCESTOR_DEPTH)
-            })
-            .contains(&pid)
+        if let Some(ancestors) = ANCESTORS.get() {
+            return ancestors.contains(&pid);
+        }
+        let ancestors =
+            locket_platform::ancestor_process_ids(std::process::id(), MAX_ANCESTOR_DEPTH);
+        if ancestors.last() != Some(&1) {
+            return true;
+        }
+        ANCESTORS.get_or_init(|| ancestors).contains(&pid)
     }
 
     /// Adds the handler-time flag once the listener's handlers are in place,
