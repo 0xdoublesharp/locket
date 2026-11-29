@@ -910,8 +910,10 @@ fn authorize_run_invocation(
         None
     };
     let user_verification = if policy.require_user_verification {
-        let request =
-            LocalUserVerificationRequest::new("run", format!("authorize policy {}", policy.name));
+        let request = LocalUserVerificationRequest::new(
+            "run",
+            format!("run the approved command {} (profile {})", policy.name, profile.name),
+        );
         match context.user_verifier.verify_user(&request) {
             Ok(verified) => Some(verified),
             Err(

@@ -1781,7 +1781,7 @@ async fn handle_unlock(
             .as_ref()
             .and_then(|opened| opened.store.get_project(&payload.project_id).ok().flatten());
         let label = project.as_ref().map_or(payload.project_id.as_str(), |project| &project.name);
-        let reason = format!("Unlock the Locket vault ({label})");
+        let reason = format!("unlock the Locket vault of project {label}");
         match state.verify_local_user(envelope, "unlock", reason).await {
             Ok(verification) => verification,
             Err(response) => return response,
@@ -2722,6 +2722,31 @@ async fn list_audit(
     Ok(crate::audit::list_audit(&store, payload, audit_key.as_ref().map(AsRef::as_ref))?)
 }
 
+/// The Touch ID or password prompt for one grant. It reads after macOS's
+/// "locket is trying to …" and names the project and profile from the
+/// agent's own store, never client text; ids are a fallback only when the
+/// store cannot name them. A dangerous profile is called out.
+fn grant_prompt_reason(
+    store: Option<&Store>,
+    payload: &crate::grant::RequestGrantPayload,
+) -> String {
+    let project = store
+        .and_then(|store| store.get_project(&payload.project_id).ok().flatten())
+        .map_or_else(|| payload.project_id.clone(), |project| project.name);
+    let profile = store
+        .and_then(|store| store.list_profiles(&payload.project_id).ok())
+        .and_then(|profiles| profiles.into_iter().find(|profile| profile.id == payload.profile_id));
+    let profile_label = match &profile {
+        Some(profile) if profile.dangerous => format!("dangerous profile {}", profile.name),
+        Some(profile) => format!("profile {}", profile.name),
+        None if payload.profile_id == crate::BUNDLE_PROJECT_GRANT_SCOPE => {
+            "all profiles".to_owned()
+        }
+        None => format!("profile {}", payload.profile_id),
+    };
+    format!("{} for Locket project {project} ({profile_label})", payload.action.prompt_phrase())
+}
+
 async fn handle_request_grant(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
@@ -2738,9 +2763,9 @@ async fn handle_request_grant(
             Err(response) => return response,
         };
     let verification = if authorized.requires_verification() {
-        let reason = format!(
-            "Approve {:?} for Locket project {} and profile {}",
-            authorized.payload.action, authorized.payload.project_id, authorized.payload.profile_id
+        let reason = grant_prompt_reason(
+            authorized.secret.as_ref().and_then(SecretGrantCheck::store),
+            &authorized.payload,
         );
         match state.verify_local_user(envelope, "request_grant", reason).await {
             Ok(verification) => Some(verification),
@@ -3032,10 +3057,7 @@ pub async fn authorize_secret_grant(
     if !check.required {
         return Ok(None);
     }
-    let reason = format!(
-        "Approve {:?} for Locket project {} and profile {}",
-        payload.action, payload.project_id, payload.profile_id
-    );
+    let reason = grant_prompt_reason(check.store(), payload);
     let verification = state.verify_local_user(envelope, "request_grant", reason).await?;
     finish_secret_grant(envelope, state, payload, check, Some(verification)).await
 }

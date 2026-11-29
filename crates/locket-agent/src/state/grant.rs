@@ -97,6 +97,31 @@ pub enum GrantAction {
 }
 
 impl GrantAction {
+    /// What approving this action lets Locket do, as a verb phrase that reads
+    /// after macOS's "locket is trying to …" in a Touch ID or password prompt.
+    #[must_use]
+    pub const fn prompt_phrase(self) -> &'static str {
+        match self {
+            Self::TeamSync => "sync team secrets",
+            Self::RunPolicy => "run an approved command",
+            Self::PrepareExec => "prepare an approved command",
+            Self::ResolveReference => "give secret values to an approved command",
+            Self::ScanKnownValues => "scan output for known secret values",
+            Self::Reveal => "show a secret value",
+            Self::Copy => "copy a secret value",
+            Self::Redact => "hide secret values in output",
+            Self::Export => "export secret values",
+            Self::SetSecret => "change a secret",
+            Self::CreateProfile => "create a profile",
+            Self::DeleteSecret => "delete a secret",
+            Self::CopySecretToShared => "copy a secret to the Global Vault",
+            Self::LinkSecret => "link a secret to the Global Vault",
+            Self::UnlinkSecret => "unlink a secret from the Global Vault",
+            Self::ImportDotenv => "import .env values",
+            Self::ApplyPolicy => "approve command policies",
+        }
+    }
+
     pub(crate) const fn is_desktop_crud(self) -> bool {
         matches!(
             self,

@@ -266,7 +266,7 @@ pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BatchNames) -> Strin
     let mut projects: Vec<&str> = Vec::new();
     let mut dangerous: Vec<String> = Vec::new();
     for grant in authorized {
-        *actions.entry(format!("{:?}", grant.payload.action)).or_default() += 1;
+        *actions.entry(grant.payload.action.prompt_phrase().to_owned()).or_default() += 1;
         let project = grant.payload.project_id.as_str();
         let label = names.projects.get(project).map_or(project, String::as_str);
         if !projects.contains(&label) {
@@ -282,16 +282,20 @@ pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BatchNames) -> Strin
     }
     let actions = actions
         .iter()
-        .map(|(action, count)| format!("{count} {action}"))
+        .map(
+            |(action, count)| {
+                if *count == 1 { action.clone() } else { format!("{action} ({count})") }
+            },
+        )
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("; ");
     let shown = projects.iter().take(3).copied().collect::<Vec<_>>().join(", ");
     let projects = match projects.len() {
         1 => format!("project {shown}"),
         count @ 2..=3 => format!("{count} projects ({shown})"),
         count => format!("{count} projects ({shown}, and {} more)", count - 3),
     };
-    let noun = if total == 1 { "grant" } else { "grants" };
+    let noun = if total == 1 { "action" } else { "actions" };
     let shown = dangerous.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
     let dangerous = match dangerous.len() {
         0 => String::new(),
@@ -299,7 +303,7 @@ pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BatchNames) -> Strin
         2..=3 => format!(", including dangerous profiles {shown}"),
         count => format!(", including dangerous profiles {shown}, and {} more", count - 3),
     };
-    format!("Approve {total} Locket {noun} ({actions}) for {projects}{dangerous}")
+    format!("approve {total} Locket {noun} for {projects}{dangerous}: {actions}")
 }
 
 #[cfg(test)]

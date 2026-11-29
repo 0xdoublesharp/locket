@@ -192,7 +192,7 @@ async fn a_batch_across_projects_verifies_once_and_issues_scoped_grants() {
         fixture.verifications(),
         [LocalUserVerificationRequest::new(
             "request_grant_batch",
-            "Approve 5 Locket grants (4 ImportDotenv, 1 ResolveReference) for 3 projects (Alpha, Beta, Gamma)",
+            "approve 5 Locket actions for 3 projects (Alpha, Beta, Gamma): give secret values to an approved command; import .env values (4)",
         )],
     );
     let issued = success.payload["grants"].as_array().unwrap();
@@ -367,11 +367,11 @@ fn the_prompt_summarizes_long_project_lists() {
     };
     assert_eq!(
         super::batch_reason(&grants, &names),
-        "Approve 5 Locket grants (5 ImportDotenv) for 5 projects (Alpha, b, c, and 2 more)"
+        "approve 5 Locket actions for 5 projects (Alpha, b, c, and 2 more): import .env values (5)"
     );
     assert_eq!(
         super::batch_reason(&grants[..1], &names),
-        "Approve 1 Locket grant (1 ImportDotenv) for project Alpha"
+        "approve 1 Locket action for project Alpha: import .env values"
     );
 }
 
@@ -417,7 +417,7 @@ async fn policy_approval_grants_across_projects_share_one_verification() {
         fixture.verifications(),
         [LocalUserVerificationRequest::new(
             "request_grant_batch",
-            "Approve 3 Locket grants (3 ApplyPolicy) for 3 projects (Alpha, Beta, Gamma), including dangerous profile Alpha/prod",
+            "approve 3 Locket actions for 3 projects (Alpha, Beta, Gamma), including dangerous profile Alpha/prod: approve command policies (3)",
         )],
     );
     let binding = test_process_binding();
@@ -470,7 +470,7 @@ async fn the_prompt_names_every_dangerous_profile_in_the_batch() {
         fixture.verifications(),
         [LocalUserVerificationRequest::new(
             "request_grant_batch",
-            "Approve 3 Locket grants (3 ImportDotenv) for 2 projects (Alpha, Beta), including dangerous profile Alpha/prod",
+            "approve 3 Locket actions for 2 projects (Alpha, Beta), including dangerous profile Alpha/prod: import .env values (3)",
         )],
     );
 }
@@ -490,4 +490,29 @@ async fn a_storeless_item_does_not_drop_the_audit_of_a_later_item() {
     let rows = fixture.grant_rows();
     // The handle a later item holds audits every grant of its project.
     assert_eq!(rows.len(), 3, "every item is audited: {rows:?}");
+}
+
+#[tokio::test]
+async fn a_single_grant_prompt_names_the_action_project_and_profile_in_plain_words() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    for (item, expected) in [
+        (
+            item("one", "ImportDotenv"),
+            "import .env values for Locket project Alpha (profile default)",
+        ),
+        (
+            item("two", "ResolveReference"),
+            "give secret values to an approved command for Locket project Beta (profile default)",
+        ),
+    ] {
+        let request = RequestEnvelope::new("single", AgentMethod::RequestGrant, item);
+        let response =
+            crate::dispatch_with_peer(&request, &fixture.state, Some(test_peer(&fixture.state)))
+                .await;
+        assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+        let reasons: Vec<String> =
+            fixture.verifications().into_iter().map(|request| request.reason).collect();
+        assert_eq!(reasons.last().map(String::as_str), Some(expected), "{reasons:?}");
+        assert!(reasons.iter().all(|reason| !reason.contains("lk_proj_")), "{reasons:?}");
+    }
 }

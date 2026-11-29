@@ -426,7 +426,7 @@ fn exec_respects_live_project_lock_with_key_present() -> Result<(), Box<dyn std:
 
         expect_locked()?;
         run(&["unlock", "--verify-user"])?;
-        assert_eq!(prompts.try_recv()?.reason, "Unlock the Locket vault (app)");
+        assert_eq!(prompts.try_recv()?.reason, "unlock the Locket vault of project app");
         assert_eq!(status()?["lock_state"], "unlocked");
         exec()?;
         assert!(received.is_file());
