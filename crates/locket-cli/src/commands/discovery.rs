@@ -236,6 +236,10 @@ pub fn error_json(error: &CliError) -> Value {
             "UnlockRequired".to_owned(),
             "master key not found; run `locket unlock` from an interactive terminal or unlock in Locket Desktop".to_owned(),
         ),
+        // Metadata-only, and the recovery hint is the useful part.
+        CliError::Platform(locket_platform::PlatformError::RootWrappingKeyMissing) => {
+            ("KeychainUnavailable".to_owned(), error.to_string())
+        }
         CliError::Platform(
             locket_platform::PlatformError::LocalUserVerificationFailed
             | locket_platform::PlatformError::LocalUserVerificationUnavailable,

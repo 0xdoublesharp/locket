@@ -2000,7 +2000,7 @@ fn resolve_batch_keys(
                         return Err(error_response(
                             envelope,
                             classify_platform_error(&error),
-                            "master key store unavailable",
+                            &master_key_store_error_message(&error),
                         ));
                     }
                 }
@@ -2210,9 +2210,12 @@ impl ResolvedMasterKey {
 }
 
 /// Loads the master key for `project_id` from the OS keychain, falling
-/// back to the passphrase envelope when a passphrase is supplied and
-/// the keychain has no entry. Returns the unwrapped key bytes plus the
-/// `UnlockMethod` that should be recorded on the cached entry.
+/// back to the passphrase envelope when a passphrase is supplied and the
+/// keychain has no entry, or cannot serve one (no usable keychain, or a
+/// missing root wrapping key) while the project has a passphrase envelope.
+/// A keychain that refused interaction never falls back. Returns the
+/// unwrapped key bytes plus the `UnlockMethod` that should be recorded on
+/// the cached entry.
 fn resolve_master_key(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
@@ -2221,7 +2224,7 @@ fn resolve_master_key(
 ) -> Result<ResolvedMasterKey, ResponseEnvelope> {
     match state.master_key_store.load_master_key(project_id) {
         Ok(bytes) => Ok(ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain }),
-        Err(PlatformError::MasterKeyNotFound) => {
+        Err(error) if passphrase_envelope_may_unlock(&error, state, project_id) => {
             let Some(passphrase) = passphrase else {
                 if envelope.kind == AgentMethod::UnlockBatch.as_str()
                     && state.passphrase_store.contains_project(project_id).unwrap_or(false)
@@ -2232,10 +2235,15 @@ fn resolve_master_key(
                         "unlock batch requires an interactive passphrase",
                     ));
                 }
+                let reason = if matches!(error, PlatformError::MasterKeyNotFound) {
+                    "no master key in OS keychain"
+                } else {
+                    "the OS keychain cannot provide the master key"
+                };
                 return Err(error_response(
                     envelope,
                     "UnlockRequired",
-                    "no master key in OS keychain; supply a passphrase to unlock from the fallback envelope",
+                    &format!("{reason}; supply a passphrase to unlock from the fallback envelope"),
                 ));
             };
             match state.passphrase_store.load_master_key(project_id, passphrase.as_bytes()) {
@@ -2260,8 +2268,38 @@ fn resolve_master_key(
         Err(error) => Err(error_response(
             envelope,
             classify_platform_error(&error),
-            "master key store unavailable",
+            &master_key_store_error_message(&error),
         )),
+    }
+}
+
+/// Whether the passphrase envelope is worth trying after the keychain
+/// returned `error`: always when it has no entry (the caller explains how to
+/// supply a passphrase), and when it cannot serve one while the project has
+/// an envelope. Never after a refused interaction.
+fn passphrase_envelope_may_unlock(
+    error: &PlatformError,
+    state: &AgentSocketState,
+    project_id: &str,
+) -> bool {
+    match error {
+        PlatformError::MasterKeyNotFound => true,
+        PlatformError::RootWrappingKeyMissing => {
+            state.passphrase_store.contains_project(project_id).unwrap_or(false)
+        }
+        other if other.is_keychain_unavailable() => {
+            state.passphrase_store.contains_project(project_id).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Metadata-only message for a master-key load failure. A missing root
+/// wrapping key keeps its recovery hint.
+fn master_key_store_error_message(error: &PlatformError) -> String {
+    match error {
+        PlatformError::RootWrappingKeyMissing => error.to_string(),
+        _ => "master key store unavailable".to_owned(),
     }
 }
 

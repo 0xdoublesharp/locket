@@ -29,9 +29,11 @@ pub fn sibling_lock_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-/// Exclusive hold on a lock file, across processes (`File::lock`) and across
-/// threads of this process (per lock path). Released on drop. Not
-/// re-entrant: acquiring the same path twice on one thread deadlocks.
+/// Exclusive hold on a lock file, released on drop.
+///
+/// Excludes other processes (`File::lock`) and other threads of this process
+/// (per lock path). Not re-entrant: acquiring the same path twice on one
+/// thread deadlocks.
 #[derive(Debug)]
 pub struct ExclusiveFileLock {
     file: Option<fs::File>,
@@ -86,10 +88,11 @@ pub fn retry_interrupted(mut operation: impl FnMut() -> io::Result<()>) -> io::R
     }
 }
 
-/// A small text file held under its sibling lock (`<name>.lock`) for one
-/// read-modify-write. Every writer takes the same lock, so an edit made
-/// between another writer's read and write is never lost; writes replace
-/// the file atomically, so lockless readers always see one whole version.
+/// A small text file held under its sibling lock (`<name>.lock`).
+///
+/// Every writer takes the same lock for its whole read-modify-write, so an
+/// edit made between another writer's read and write is never lost. Writes
+/// replace the file atomically, so lockless readers see one whole version.
 #[derive(Debug)]
 pub struct LockedTextFile {
     path: PathBuf,
@@ -195,21 +198,20 @@ mod tests {
         const PER: usize = 10;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("nested").join("counter.txt");
+        let increment = || -> Result<(), PlatformError> {
+            for _ in 0..PER {
+                let file = LockedTextFile::lock(&path)?;
+                let count: usize = file.read()?.as_deref().unwrap_or("0").parse().unwrap_or(0);
+                std::thread::yield_now();
+                file.write(&(count + 1).to_string())?;
+            }
+            Ok(())
+        };
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..THREADS)
-                .map(|_| {
-                    scope.spawn(|| -> Result<(), PlatformError> {
-                        for _ in 0..PER {
-                            let file = LockedTextFile::lock(&path)?;
-                            let count: usize =
-                                file.read()?.as_deref().unwrap_or("0").parse().unwrap_or(0);
-                            std::thread::yield_now();
-                            file.write(&(count + 1).to_string())?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
+            let mut workers = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                workers.push(scope.spawn(increment));
+            }
             workers
                 .into_iter()
                 .try_for_each(|worker| worker.join().map_err(|_| PlatformError::MemoryPoisoned)?)

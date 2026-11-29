@@ -228,7 +228,8 @@ fn restore_keys(
     validate_recovery_metadata(project_id, kdf, envelope)?;
     let previous_master = match context.key_store.load_master_key(project_id) {
         Ok(key) => Some(key),
-        Err(PlatformError::MasterKeyNotFound) => None,
+        // A wrapped entry whose root is gone cannot be read back either.
+        Err(PlatformError::MasterKeyNotFound | PlatformError::RootWrappingKeyMissing) => None,
         Err(error) => return Err(error.into()),
     };
     if !force && previous_master.is_some() {

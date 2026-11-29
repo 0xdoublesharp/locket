@@ -1739,3 +1739,51 @@ fn cli_config_set_and_agent_settings_writes_in_separate_processes_keep_both_edit
     assert_eq!(table_value(&config, "agent", "unlock_ttl").as_deref(), Some(last_agent.as_str()));
     Ok(())
 }
+
+/// On a machine with no usable keychain, `locket init` keeps the vault key in
+/// the passphrase envelope; `locket unlock` through the agent then asks for
+/// that passphrase instead of failing with `KeychainUnavailable`.
+#[cfg(unix)]
+#[test]
+fn unlock_through_the_agent_uses_the_passphrase_envelope_without_a_keychain()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use locket_platform::{MockMasterKeyStore, MockMasterKeyStoreFailure};
+
+    use super::agent_fixture::FixtureAgent;
+
+    let directory = tempdir()?;
+    let keychain = MockMasterKeyStore::default();
+    keychain.set_store_failure(Some(MockMasterKeyStoreFailure::KeychainUnavailable))?;
+    keychain.set_load_failure(Some(MockMasterKeyStoreFailure::KeychainUnavailable))?;
+    let context = test_context_with_key_store(&directory, Arc::new(keychain));
+    let project = init_project_in(&context, "app")?;
+    let project_id = crate::require_project(&project)?.config.project_id.to_string();
+    assert!(project.passphrase_store.contains_project(&project_id)?);
+    // Short socket path: macOS limits Unix socket paths to about 104 bytes.
+    let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let project = RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..project };
+    let agent = FixtureAgent::start(&project)?;
+
+    let mut output = Vec::new();
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "unlock", "--project", &project_id])?,
+        &project,
+        &mut output,
+    );
+    let unlocked = agent.is_unlocked(&project_id);
+    agent.stop()?;
+    let output = String::from_utf8(output)?;
+    result?;
+    assert!(unlocked?, "{output}");
+    let row = crate::open_store(&project)?
+        .list_exportable_audit_rows(&project_id)?
+        .into_iter()
+        .rfind(|row| row.action == "UNLOCK")
+        .ok_or("missing unlock audit row")?;
+    let metadata: serde_json::Value = serde_json::from_str(&row.metadata_json)?;
+    assert_eq!(metadata["method"], "Passphrase");
+    Ok(())
+}

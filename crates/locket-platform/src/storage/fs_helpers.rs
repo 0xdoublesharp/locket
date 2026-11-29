@@ -82,11 +82,12 @@ pub fn write_user_only_file(path: &Path, contents: &[u8]) -> Result<(), Platform
     Ok(())
 }
 
-/// Creates `path` with `contents` only if nothing exists there, publishing
-/// it whole: the bytes are written and synced to a temporary file in the
-/// same directory, which is then linked or moved into place without
-/// replacing an existing entry. The new file is mode `0644` on Unix, for
-/// project files that are shared rather than private.
+/// Creates `path` with `contents` only if nothing exists there.
+///
+/// The bytes are written and synced to a temporary file in the same
+/// directory, which is then linked or moved into place without replacing an
+/// existing entry, so readers never see a partial file. The new file is mode
+/// `0644` on Unix, for project files that are shared rather than private.
 ///
 /// # Errors
 ///

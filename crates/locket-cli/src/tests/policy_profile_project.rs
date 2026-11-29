@@ -2708,6 +2708,19 @@ fn error_json_surfaces_unlock_required_for_keyring_interaction() {
 }
 
 #[test]
+fn error_json_keeps_the_recovery_hint_for_a_missing_root_wrapping_key() {
+    let err = crate::CliError::Platform(locket_platform::PlatformError::RootWrappingKeyMissing);
+    let json = crate::commands::discovery::error_json(&err);
+    assert_eq!(json["error"]["code"], serde_json::json!("KeychainUnavailable"));
+    assert_eq!(
+        json["error"]["exit_code"],
+        serde_json::json!(locket_core::LocketError::KeychainUnavailable.exit_code())
+    );
+    let msg = json["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("root:local-v1") && msg.contains("locket recover"), "{msg}");
+}
+
+#[test]
 fn profile_list_flags_keyless_orphan_and_create_project_repairs_remotely()
 -> Result<(), Box<dyn std::error::Error>> {
     let workspace = tempdir()?;

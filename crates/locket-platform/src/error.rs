@@ -100,3 +100,21 @@ pub enum PlatformError {
     #[error("degraded audit log encoding failed: {0}")]
     DegradedAuditEncoding(serde_json::Error),
 }
+
+impl PlatformError {
+    /// Returns `true` when the OS keychain itself is unusable: no default
+    /// keychain or store, or the platform refused storage access for a reason
+    /// other than a needed user approval. A refused interaction is
+    /// [`Self::KeyringInteractionRequired`] instead, and is not unavailable.
+    #[must_use]
+    pub const fn is_keychain_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Keyring(
+                keyring_core::Error::NoStorageAccess(_)
+                    | keyring_core::Error::PlatformFailure(_)
+                    | keyring_core::Error::NoDefaultStore
+            )
+        )
+    }
+}

@@ -843,3 +843,181 @@ fn each_keychain_interaction_phrase_is_recognized_on_its_own() {
     }
     assert!(!is_keyring_interaction_error("disk full", true));
 }
+
+#[test]
+fn a_missing_default_keychain_is_unavailable_not_an_interaction_refusal() {
+    use super::map_keyring_get_error_with_mode;
+
+    for prompts_disabled in [false, true] {
+        for message in ["A default keychain could not be found.", "error code -25307"] {
+            let error =
+                keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other(message)));
+            let mapped = map_keyring_get_error_with_mode(error, prompts_disabled);
+            assert!(mapped.is_keychain_unavailable(), "{message}: {mapped:?}");
+        }
+        let refused = keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other(
+            "User interaction is not allowed.",
+        )));
+        let mapped = map_keyring_get_error_with_mode(refused, prompts_disabled);
+        assert!(matches!(mapped, PlatformError::KeyringInteractionRequired), "{mapped:?}");
+        assert!(!mapped.is_keychain_unavailable());
+    }
+    assert!(PlatformError::Keyring(keyring_core::Error::NoDefaultStore).is_keychain_unavailable());
+    assert!(!PlatformError::MasterKeyNotFound.is_keychain_unavailable());
+}
+
+#[test]
+fn loading_a_wrapped_entry_without_its_root_is_root_wrapping_key_missing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let roots = std::sync::Arc::new(MapStore::with(&[(super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])]));
+    let store = WrappedMasterKeyStore::new(
+        wrapped_file(dir.path()),
+        std::sync::Arc::clone(&roots),
+        MapStore::default(),
+    );
+    store.store_master_key("lk_proj_a", &[1; KEY_LEN])?;
+    roots.delete_master_key(super::ROOT_KEK_ACCOUNT)?;
+    let error = store.load_master_key("lk_proj_a").err();
+    assert!(matches!(error, Some(PlatformError::RootWrappingKeyMissing)), "{error:?}");
+    assert!(error.is_some_and(|error| error.to_string().contains("locket recover")));
+    // A project with neither a wrapped entry nor a legacy item is still missing.
+    assert!(matches!(store.load_master_key("lk_proj_b"), Err(PlatformError::MasterKeyNotFound)));
+    Ok(())
+}
+
+#[test]
+fn the_migrate_dialog_bound_matches_the_reads_migration_makes() -> TestResult {
+    use crate::{
+        KeychainAccessReport, legacy_migration_keychain_reads_bound, with_keychain_access_report,
+    };
+
+    let legacy = [("lk_proj_l1", [0x11; KEY_LEN]), ("lk_proj_l2", [0x12; KEY_LEN])];
+    let ids = ["lk_proj_l1".to_owned(), "lk_proj_l2".to_owned()];
+    let migrate = |root: &[(&str, KeyBytes)], existing: Option<(&str, KeyBytes)>| {
+        let dir = tempfile::tempdir()?;
+        let store = WrappedMasterKeyStore::new(
+            wrapped_file(dir.path()),
+            MapStore::with(root),
+            MapStore::with(&legacy),
+        );
+        if let Some((project, key)) = existing {
+            store.store_master_key(project, &key)?;
+        }
+        let entries = store.wrapped_project_ids()?.len();
+        let (report, counts) = with_keychain_access_report(|| store.migrate_legacy_keys(&ids));
+        assert_eq!(report?.count(crate::LegacyKeyMigrationStatus::Migrated), 2);
+        Ok::<(KeychainAccessReport, usize), Box<dyn std::error::Error>>((counts, entries))
+    };
+    let root = [(super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])];
+
+    // An existing root and an empty file: the root is read before the lock
+    // and again under it, so the bound includes both reads.
+    let (counts, entries) = migrate(&root, None)?;
+    assert_eq!(counts.root_reads, 2);
+    assert_eq!(counts.reads(), 4);
+    assert_eq!(legacy_migration_keychain_reads_bound(ids.len(), entries), 4);
+
+    // An existing root and existing entries: the pre-lock root unwraps an
+    // entry, so it is not read again.
+    let (counts, entries) = migrate(&root, Some(("lk_proj_other", [3; KEY_LEN])))?;
+    assert_eq!(counts.reads(), 3);
+    assert_eq!(legacy_migration_keychain_reads_bound(ids.len(), entries), 3);
+
+    // No root yet: it is created, then read once under the lock.
+    let (counts, entries) = migrate(&[], None)?;
+    assert_eq!((counts.root_creates, counts.reads()), (1, 3));
+    assert!(counts.reads() <= legacy_migration_keychain_reads_bound(ids.len(), entries) as u64);
+
+    assert_eq!(legacy_migration_keychain_reads_bound(0, 0), 0);
+    Ok(())
+}
+
+mod relocation {
+    use super::*;
+    use crate::{WrappedKeysRelocation, relocate_wrapped_keys_file, wrapped_keys_location_status};
+
+    const OLD_DOC: &str = r#"{"schema_version":1,"entries":{}}"#;
+
+    fn paths(dir: &Path) -> (PathBuf, PathBuf) {
+        (
+            dir.join("Local").join(WRAPPED_MASTER_KEYS_FILE),
+            dir.join("Roaming").join("data").join(WRAPPED_MASTER_KEYS_FILE),
+        )
+    }
+
+    #[test]
+    fn moves_a_valid_old_file_and_keeps_it_renamed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (old, new) = paths(dir.path());
+        fs::create_dir_all(old.parent().ok_or("parent")?)?;
+        fs::write(&old, OLD_DOC)?;
+        let outcome = relocate_wrapped_keys_file(&old, &new, 1_700_000_000)?;
+        let backup = old.with_file_name("master-keys.v1.json.moved-1700000000");
+        assert_eq!(outcome, WrappedKeysRelocation::Moved { backup: backup.clone() });
+        assert_eq!(fs::read_to_string(&new)?, OLD_DOC);
+        assert!(!old.exists());
+        assert_eq!(fs::read_to_string(&backup)?, OLD_DOC);
+        let status = wrapped_keys_location_status(&old, &new);
+        assert_eq!(status.moved_backup.as_deref(), Some(backup.as_path()));
+        assert!(!status.old_present && status.current_present);
+        // A second run finds nothing left to move.
+        assert_eq!(
+            relocate_wrapped_keys_file(&old, &new, 1_700_000_001)?,
+            WrappedKeysRelocation::NothingToMove
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_both_files_when_the_new_one_exists() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (old, new) = paths(dir.path());
+        fs::create_dir_all(old.parent().ok_or("parent")?)?;
+        fs::create_dir_all(new.parent().ok_or("parent")?)?;
+        fs::write(&old, OLD_DOC)?;
+        let current =
+            r#"{"schema_version":1,"entries":{"lk_proj_a":{"nonce":"n","ciphertext":"c"}}}"#;
+        fs::write(&new, current)?;
+        assert_eq!(relocate_wrapped_keys_file(&old, &new, 1)?, WrappedKeysRelocation::StaleOldCopy);
+        assert_eq!(fs::read_to_string(&new)?, current);
+        assert_eq!(fs::read_to_string(&old)?, OLD_DOC);
+        let status = wrapped_keys_location_status(&old, &new);
+        assert!(status.old_present && status.current_present && status.moved_backup.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_an_unreadable_old_file_and_moves_nothing() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (old, new) = paths(dir.path());
+        fs::create_dir_all(old.parent().ok_or("parent")?)?;
+        fs::write(&old, "not json")?;
+        assert_eq!(
+            relocate_wrapped_keys_file(&old, &new, 1)?,
+            WrappedKeysRelocation::OldUnreadable
+        );
+        assert!(!new.exists());
+        assert_eq!(fs::read_to_string(&old)?, "not json");
+        assert_eq!(
+            relocate_wrapped_keys_file(&dir.path().join("absent.json"), &new, 1)?,
+            WrappedKeysRelocation::NothingToMove
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_moves_the_old_file_before_its_first_lockless_read() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (old, new) = paths(dir.path());
+        fs::create_dir_all(old.parent().ok_or("parent")?)?;
+        let roots = MapStore::with(&[(super::super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])]);
+        let seed = WrappedMasterKeyStore::new(old.clone(), roots, MapStore::default());
+        seed.store_master_key("lk_proj_a", &[1; KEY_LEN])?;
+        let roots = MapStore::with(&[(super::super::ROOT_KEK_ACCOUNT, [9; KEY_LEN])]);
+        let store = WrappedMasterKeyStore::new(new.clone(), roots, MapStore::default())
+            .with_relocation_from(old.clone());
+        assert_eq!(*store.load_master_key("lk_proj_a")?, [1; KEY_LEN]);
+        assert!(new.exists() && !old.exists());
+        Ok(())
+    }
+}

@@ -179,7 +179,9 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
 
     let (code, text) = run(&context, &["keychain", "migrate"])?;
     assert_eq!(code, 0, "{text}");
-    let notice = text.find("this will show up to 4 Keychain dialogs once; later unlocks need 1");
+    // Three pending vaults, plus the root read before and again under the
+    // lock while the wrapped file is empty.
+    let notice = text.find("this will show up to 5 Keychain dialogs once; later unlocks need 1");
     let first_outcome = text.find("vault lk_proj_");
     assert!(notice.is_some() && notice < first_outcome, "{text}");
     assert!(text.contains("vault lk_proj_legacy_00 (legacy-00): migrated"), "{text}");
@@ -201,6 +203,32 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("vault lk_proj_refused (refused): failed"), "{text}");
     assert!(text.contains("already_wrapped=2"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn keychain_migrate_notice_counts_both_reads_of_an_existing_root()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = Keychain::context(&directory);
+    seed_legacy_vaults(&context, &keychain, 2)?;
+    // Another binary already created the root; no key is wrapped yet.
+    keychain.root.store_master_key(locket_platform::ROOT_KEK_ITEM, &[5; locket_crypto::KEY_LEN])?;
+    keychain.reset();
+
+    let (code, text) = run(&context, &["keychain", "migrate"])?;
+    assert_eq!(code, 0, "{text}");
+    // The root is read before the lock and again under it, so the notice
+    // names every dialog the run can show.
+    assert!(
+        text.contains("this will show up to 4 Keychain dialogs once; later unlocks need 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("keychain: reads=4 (root=2 legacy=2) migrated=2 cli=4 agent=0"),
+        "{text}"
+    );
+    assert_eq!(keychain.root.loads() + keychain.legacy.loads(), 4);
     Ok(())
 }
 
