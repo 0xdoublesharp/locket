@@ -159,7 +159,10 @@ pub fn plan_fleet_archive(
                     profile: file.target_profile.clone(),
                     ready_by: file.ready_by.map(ReadyBy::as_str),
                     archive_without_verify: skip_unverified
-                        && file.ready_by != Some(ReadyBy::VerifiedRun),
+                        && !matches!(
+                            file.ready_by,
+                            Some(ReadyBy::VerifiedRun | ReadyBy::EnvProbe)
+                        ),
                     new_keys: file.missing_keys_in_profile.unwrap_or(0),
                     destination: destination.clone(),
                     advisory_warnings,
@@ -265,6 +268,8 @@ pub fn archive_fleet(
     for target in &plan.targets {
         let basis = if target.archive_without_verify {
             "without_verify".to_owned()
+        } else if target.ready_by == Some(ReadyBy::EnvProbe.as_str()) {
+            ReadyBy::EnvProbe.label().to_owned()
         } else {
             format!("ready_by {}", target.ready_by.unwrap_or("-"))
         };

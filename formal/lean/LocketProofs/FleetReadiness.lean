@@ -16,7 +16,9 @@ Models the archive-readiness rules behind `locket status --fleet`, all in
   resolved target profile and the per-profile run counts of `count_policy_runs_by_profile`
   (`RUN_POLICY`/`EXEC` rows grouped by `profile_id`; `verified` counts `RUN_POLICY` rows with
   status `SUCCESS` whose `policy_digest` is the digest of the command as the live `locket.toml`
-  holds it and as it was approved, so an edit or removal without a refresh stops counting).
+  holds it and as it was approved, so an edit or removal without a refresh stops counting;
+  `envProbes` counts passing `fleet verify --env-only` rows for a current digest, which are
+  neither attempts nor verified runs).
   Target-profile resolution (`env_file_profile_hint`, custom suffixes) and the key-name count
   (`count_missing_env_keys`) are inputs.
 * `projectState` mirrors the state chain in `inspect_fleet_project`, including the
@@ -30,6 +32,7 @@ below from the Rust functions and asserts the same literals. The state chain is 
 /-- Mirrors `ReadyBy`. -/
 inductive ReadyBy where
   | verifiedRun
+  | envProbe
   | namesMatch
   deriving DecidableEq, Repr
 
@@ -40,6 +43,7 @@ structure FleetEnvFile where
   /-- `none` when the file could not be read. -/
   missingKeysInProfile : Option Nat
   targetProfileVerifiedRuns : Nat
+  targetProfileEnvProbes : Nat
   runnableLocally : Bool
 
 /-- Mirrors `file_ready_by`. -/
@@ -47,6 +51,7 @@ def fileReadyBy (file : FleetEnvFile) : Option ReadyBy :=
   if file.isNonDotenv || file.targetProfileMissing || file.missingKeysInProfile != some 0 then
     none
   else if file.targetProfileVerifiedRuns > 0 then some .verifiedRun
+  else if file.targetProfileEnvProbes > 0 then some .envProbe
   else if file.runnableLocally then none
   else some .namesMatch
 
@@ -75,28 +80,57 @@ theorem readyBy_verifiedRun_iff (file : FleetEnvFile) :
     | none => simp
     | some n =>
       cases n <;> by_cases runs : 0 < file.targetProfileVerifiedRuns <;>
-        cases file.runnableLocally <;> simp [runs]
+        by_cases probes : 0 < file.targetProfileEnvProbes <;>
+        cases file.runnableLocally <;> simp [runs, probes]
 
-theorem readyBy_namesMatch_iff (file : FleetEnvFile) :
-    fileReadyBy file = some .namesMatch ↔
-      file.complete ∧ file.targetProfileVerifiedRuns = 0 ∧ file.runnableLocally = false := by
+/-- An env probe makes a complete file ready only when no verified run does. -/
+theorem readyBy_envProbe_iff (file : FleetEnvFile) :
+    fileReadyBy file = some .envProbe ↔
+      file.complete ∧ file.targetProfileVerifiedRuns = 0 ∧ 0 < file.targetProfileEnvProbes := by
   unfold fileReadyBy FleetEnvFile.complete
   cases file.isNonDotenv <;> cases file.targetProfileMissing <;>
     cases h : file.missingKeysInProfile with
     | none => simp
     | some n =>
       cases n <;> by_cases runs : 0 < file.targetProfileVerifiedRuns <;>
-        cases file.runnableLocally <;> simp [runs] <;> omega
+        by_cases probes : 0 < file.targetProfileEnvProbes <;>
+        cases file.runnableLocally <;> simp [runs, probes] <;> omega
 
-/-- A file whose target profile runs locally becomes ready only through a verified run. -/
-theorem runnable_file_ready_only_by_verified_run (file : FleetEnvFile)
+theorem readyBy_namesMatch_iff (file : FleetEnvFile) :
+    fileReadyBy file = some .namesMatch ↔
+      file.complete ∧ file.targetProfileVerifiedRuns = 0 ∧ file.targetProfileEnvProbes = 0 ∧
+        file.runnableLocally = false := by
+  unfold fileReadyBy FleetEnvFile.complete
+  cases file.isNonDotenv <;> cases file.targetProfileMissing <;>
+    cases h : file.missingKeysInProfile with
+    | none => simp
+    | some n =>
+      cases n <;> by_cases runs : 0 < file.targetProfileVerifiedRuns <;>
+        by_cases probes : 0 < file.targetProfileEnvProbes <;>
+        cases file.runnableLocally <;> simp [runs, probes] <;> omega
+
+/-- A file whose target profile runs locally becomes ready only through run evidence: a
+verified run or a passing env probe, never a key-name match. -/
+theorem runnable_file_ready_only_by_run_evidence (file : FleetEnvFile)
     (runnable : file.runnableLocally = true) (ready : ReadyBy)
-    (isReady : fileReadyBy file = some ready) : ready = .verifiedRun := by
+    (isReady : fileReadyBy file = some ready) : ready = .verifiedRun ∨ ready = .envProbe := by
   cases ready with
-  | verifiedRun => rfl
+  | verifiedRun => exact Or.inl rfl
+  | envProbe => exact Or.inr rfl
   | namesMatch =>
     have := (readyBy_namesMatch_iff file).mp isReady
     simp [runnable] at this
+
+/-- Without a passing env probe, a runnable file becomes ready only through a verified run. -/
+theorem runnable_file_without_probe_ready_only_by_verified_run (file : FleetEnvFile)
+    (runnable : file.runnableLocally = true) (noProbe : file.targetProfileEnvProbes = 0)
+    (ready : ReadyBy) (isReady : fileReadyBy file = some ready) : ready = .verifiedRun := by
+  cases runnable_file_ready_only_by_run_evidence file runnable ready isReady with
+  | inl h => exact h
+  | inr h =>
+    subst h
+    have := (readyBy_envProbe_iff file).mp isReady
+    omega
 
 /-! ## Local runnability -/
 
@@ -133,6 +167,7 @@ theorem isDeployedName_congr (a b : ProfileName) (same : eqIgnoreAsciiCase a b =
 structure RunCounts where
   attempts : Nat
   verified : Nat
+  envProbes : Nat
 
 /-- Observations of one live env file. -/
 structure EnvFileObs where
@@ -148,11 +183,12 @@ structure EnvFileObs where
 runs. Non-dotenv files skip the key count. -/
 def classifyEnvFile (defaultProfile : ProfileName) (runs : ProfileName → RunCounts)
     (obs : EnvFileObs) : FleetEnvFile :=
-  let counts : RunCounts := if obs.targetExists then runs obs.targetProfile else ⟨0, 0⟩
+  let counts : RunCounts := if obs.targetExists then runs obs.targetProfile else ⟨0, 0, 0⟩
   { isNonDotenv := obs.isNonDotenv
     targetProfileMissing := !obs.targetExists
     missingKeysInProfile := if obs.isNonDotenv then some 0 else obs.missingKeys
     targetProfileVerifiedRuns := counts.verified
+    targetProfileEnvProbes := counts.envProbes
     runnableLocally := profileRunnableLocally obs.targetProfile defaultProfile counts.attempts }
 
 def fileReady (defaultProfile : ProfileName) (runs : ProfileName → RunCounts)
@@ -167,25 +203,28 @@ theorem ready_file_complete (defaultProfile : ProfileName) (runs : ProfileName �
   unfold FleetEnvFile.complete classifyEnvFile at h
   cases nd : obs.isNonDotenv <;> cases ex : obs.targetExists <;> simp_all
 
-/-- A file targeting the default profile becomes ready only through a verified run, whatever
-the default profile is named: the default profile is what `locket run` uses, so it is always
-runnable locally, even when it is named `prod`, `production`, `staging`, or `stage`. -/
-theorem default_profile_ready_only_by_verified_run (defaultProfile : ProfileName)
+/-- A file targeting the default profile becomes ready only through run evidence (a verified
+run or a passing env probe), whatever the default profile is named: the default profile is what
+`locket run` uses, so it is always runnable locally, even when it is named `prod`,
+`production`, `staging`, or `stage`. -/
+theorem default_profile_ready_only_by_run_evidence (defaultProfile : ProfileName)
     (runs : ProfileName → RunCounts) (obs : EnvFileObs)
     (targetsDefault : eqIgnoreAsciiCase obs.targetProfile defaultProfile = true)
     (ready : ReadyBy) (isReady : fileReady defaultProfile runs obs = some ready) :
-    ready = .verifiedRun := by
-  apply runnable_file_ready_only_by_verified_run _ _ ready isReady
+    ready = .verifiedRun ∨ ready = .envProbe := by
+  apply runnable_file_ready_only_by_run_evidence _ _ ready isReady
   simp [classifyEnvFile, profileRunnableLocally, targetsDefault]
 
-/-- With default profile `prod`, a complete `.env` is not ready with no runs and is ready by a
-verified run once one passes. The same file is ready by key names when `prod` is not the
-default profile. -/
-theorem deployed_named_default_profile_ready_only_by_verified_run :
-    fileReady "prod".toList (fun _ => ⟨0, 0⟩) ⟨false, "prod".toList, true, some 0⟩ = none ∧
-      fileReady "prod".toList (fun _ => ⟨1, 1⟩) ⟨false, "prod".toList, true, some 0⟩ =
+/-- With default profile `prod`, a complete `.env` is not ready with no runs, is ready by an
+env probe once one passes, and by a verified run once one passes, which outranks the probe.
+The same file is ready by key names when `prod` is not the default profile. -/
+theorem deployed_named_default_profile_ready_only_by_run_evidence :
+    fileReady "prod".toList (fun _ => ⟨0, 0, 0⟩) ⟨false, "prod".toList, true, some 0⟩ = none ∧
+      fileReady "prod".toList (fun _ => ⟨0, 0, 1⟩) ⟨false, "prod".toList, true, some 0⟩ =
+        some .envProbe ∧
+      fileReady "prod".toList (fun _ => ⟨1, 1, 1⟩) ⟨false, "prod".toList, true, some 0⟩ =
         some .verifiedRun ∧
-      fileReady "dev".toList (fun _ => ⟨0, 0⟩) ⟨false, "prod".toList, true, some 0⟩ =
+      fileReady "dev".toList (fun _ => ⟨0, 0, 0⟩) ⟨false, "prod".toList, true, some 0⟩ =
         some .namesMatch := by
   decide +kernel
 
@@ -198,7 +237,8 @@ theorem runs_are_per_profile (defaultProfile : ProfileName) (runs runs' : Profil
 def recordRun (runs : ProfileName → RunCounts) (profile : ProfileName) (verified : Bool) :
     ProfileName → RunCounts :=
   fun p => if p = profile then
-    ⟨(runs p).attempts + 1, (runs p).verified + if verified then 1 else 0⟩ else runs p
+    ⟨(runs p).attempts + 1, (runs p).verified + if verified then 1 else 0, (runs p).envProbes⟩
+  else runs p
 
 /-- A run under profile `A`, verified or not, never changes the readiness of a file that
 targets a different profile. In particular it never makes that file ready. -/
@@ -338,18 +378,21 @@ def readyCode : Option ReadyBy → Nat
   | none => 0
   | some .verifiedRun => 1
   | some .namesMatch => 2
+  | some .envProbe => 3
 
 def boolGrid : List Bool := [false, true]
 def missingKeysGrid : List (Option Nat) := [none, some 0, some 1]
 def verifiedRunsGrid : List Nat := [0, 1]
+def envProbesGrid : List Nat := [0, 1]
 
-/-- `file_ready_by` over 2 × 2 × 3 × 2 × 2 = 48 inputs, one base-4 digit each, in the order
+/-- `file_ready_by` over 2 × 2 × 3 × 2 × 2 × 2 = 96 inputs, one base-4 digit each, in the order
 `is_non_dotenv`, `target_profile_missing`, `missing_keys_in_profile`,
-`target_profile_verified_runs`, `runnable_locally`. -/
+`target_profile_verified_runs`, `target_profile_env_probes`, `runnable_locally`. -/
 def fileReadyByVector : Nat :=
   packDigits 4 <| boolGrid.flatMap fun nd => boolGrid.flatMap fun missing =>
     missingKeysGrid.flatMap fun keys => verifiedRunsGrid.flatMap fun runs =>
-      boolGrid.map fun runnable => readyCode (fileReadyBy ⟨nd, missing, keys, runs, runnable⟩)
+      envProbesGrid.flatMap fun probes => boolGrid.map fun runnable =>
+        readyCode (fileReadyBy ⟨nd, missing, keys, runs, probes, runnable⟩)
 
 def profileGrid : List ProfileName :=
   ["dev", "DEV", "Prod", "production", "STAGING", "stage", "admin", "preview"].map String.toList
@@ -361,7 +404,8 @@ def profileRunnableVector : Nat :=
   packDigits 2 <| profileGrid.flatMap fun p => defaultProfileGrid.flatMap fun d =>
     attemptsGrid.map fun a => if profileRunnableLocally p d a then 1 else 0
 
-theorem fileReadyByVector_value : fileReadyByVector = 0x008500000000000000000000 := by
+theorem fileReadyByVector_value :
+    fileReadyByVector = 0x8f550000000000000000000000000000000000000000 := by
   decide +kernel
 
 theorem profileRunnableVector_value : profileRunnableVector = 0xdd300055 := by
