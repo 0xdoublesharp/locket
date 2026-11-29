@@ -113,7 +113,7 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 | WP4 one-step `setup` | merged; clippy + core/store/platform/CLI/agent suites (2,449) pass on the merge; policy model TLC passes (4,840 states). Any non-simple policy sends the whole batch to full review; `setup` makes passkey registration opt-in (plain `init` unchanged) |
 | WP5 team join design | done: v2 spec, verified model (`a22a79c0`), recheck applied (`d930ca8f`); gate passed |
 | WP6 team join implementation (core, agent, CLI) | merged with independent-review fixes; suites (2,489) pass on the merge |
-| WP6b desktop invite/approve dialog | in progress |
+| WP6b desktop invite/approve dialog | merged; Tauri security check, desktop clippy + Rust tests, 461 UI tests, typecheck and lint pass |
 | Follow-up (not scheduled) | `team sync` conflict UX (local value wins, one prompt) — orthogonal to pairing, would change `team sync now` JSON; needs its own small design |
 
 ### Branch gates (2026-11-29)
