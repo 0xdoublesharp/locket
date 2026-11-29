@@ -107,7 +107,7 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 | WP | State |
 |---|---|
 | WP2 command surface + deletions | merged (`135f37b0`); `hook install/status/scan-push` (Git scanner hooks, mislabelled "shell hook" in old help) restored in `1a715745` |
-| WP2b legacy automation-client cleanup | in progress |
+| WP2b legacy automation-client cleanup | merged; deletion restricted to `automation-client:<id>` Keychain accounts and `<store>/automation-clients/<id>.key` |
 | WP1 renewing unlock | merged (`01c92a9a`); agent+CLI suites, clippy, TLC model/canary and all trace replays pass on the merge |
 | WP3 unlock when needed; `run --` | in progress |
 | WP4 one-step `setup` | in progress |
