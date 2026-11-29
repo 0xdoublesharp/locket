@@ -726,9 +726,12 @@ struct PurgeArgs {
 
 #[derive(Debug, Args)]
 struct ListArgs {
-    /// Select the Global Vault.
-    #[arg(long, value_parser = [commands::discovery::GLOBAL_VAULT])]
+    /// Project id, name, trusted root, or @shared.
+    #[arg(long)]
     project: Option<String>,
+    /// Profile to list (default: the project's default profile).
+    #[arg(long)]
+    profile: Option<String>,
     /// Include deleted sources and deprecated version counts.
     #[arg(long)]
     all: bool,

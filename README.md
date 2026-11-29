@@ -173,7 +173,7 @@ locket set <KEY> [--source user-local|machine-local|team-managed]
 locket env keys .env
 locket env scan [--remaining]
 locket import .env [--overwrite] [--literal] [--keep | --archive <DIR> [--archive-if-matching] [--verify-policy <POLICY> [--verify-timeout <seconds> | --verify-for <duration>]]]
-locket list [--all]
+locket list [--all] [--project <PROJECT>] [--profile <name>]
 locket get <KEY>
 locket get <KEY> --reveal
 locket rotate <KEY> [--grace-ttl <duration>]
