@@ -2,9 +2,10 @@ use data_encoding::BASE64URL_NOPAD;
 use locket_core::LocketError;
 use locket_crypto::{KeyPurpose, derive_recovery_key_v1, open_recovery_entry_v1, wrap_dek_v1};
 use locket_platform::{
-    LocalDevicePrivateKeyStorage, PlatformError, RecoveryEnvelope, RecoveryEnvelopeEntry,
-    RecoveryKdfToml, WrappedLocalFileDevicePrivateKeyStorage, load_recovery_state,
-    save_recovery_state, secure_directory, write_user_only_file,
+    ExclusiveFileLock, LocalDevicePrivateKeyStorage, PlatformError, RecoveryEnvelope,
+    RecoveryEnvelopeEntry, RecoveryKdfToml, WrappedLocalFileDevicePrivateKeyStorage,
+    decode_recovery_state, load_recovery_state, save_recovery_state, secure_directory,
+    write_user_only_file,
 };
 use locket_store::{AuditWrite, Store};
 use serde_json::json;
@@ -144,18 +145,68 @@ pub fn recovery_rotate_command(
     Ok(())
 }
 
-fn lock_recovery(context: &RuntimeContext) -> Result<fs::File, CliError> {
+/// Takes `recovery.lock`, which every read-modify-write of a recovery
+/// envelope holds. Not re-entrant, and never held across a prompt.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn lock_recovery(context: &RuntimeContext) -> Result<ExclusiveFileLock, CliError> {
     let root = crate::commands::team::device::device_private_key_root(context)?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    Ok(ExclusiveFileLock::acquire(&root.join("recovery.lock"))?)
+}
+
+/// Raw `envelope.bin` bytes read before an interactive recovery-code prompt,
+/// so a writer can confirm under [`lock_recovery`] that nothing replaced the
+/// envelope while the prompt was open.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) struct RecoveryEnvelopeSnapshot {
+    recovery_dir: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl RecoveryEnvelopeSnapshot {
+    /// Reads `recovery_dir/envelope.bin` and decodes it.
+    pub(crate) fn read(
+        recovery_dir: PathBuf,
+    ) -> Result<(Self, RecoveryKdfToml, RecoveryEnvelope), CliError> {
+        let invalid = |error: &dyn std::fmt::Display| {
+            metadata_invalid_error(format!("recovery/envelope.bin: {error}"))
+        };
+        let bytes = fs::read(recovery_dir.join("envelope.bin")).map_err(|error| invalid(&error))?;
+        let (kdf, envelope) = decode_recovery_state(&bytes).map_err(|error| invalid(&error))?;
+        Ok((Self { recovery_dir, bytes }, kdf, envelope))
     }
-    let lock = options.open(root.join("recovery.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+
+    /// Takes [`lock_recovery`] and checks that `envelope.bin` still holds the
+    /// snapshot bytes. Hold the returned lock through the write.
+    pub(crate) fn lock_unchanged(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<ExclusiveFileLock, CliError> {
+        let lock = lock_recovery(context)?;
+        // A deleted envelope counts as changed.
+        let unchanged = match fs::read(self.recovery_dir.join("envelope.bin")) {
+            Ok(current) => current == self.bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !unchanged {
+            return Err(metadata_invalid_error(
+                "recovery envelope changed while reading the recovery code; retry",
+            ));
+        }
+        Ok(lock)
+    }
+
+    /// Writes `envelope` under `kdf` (the metadata the snapshot held) while
+    /// the caller holds the lock from [`Self::lock_unchanged`].
+    pub(crate) fn save(
+        &self,
+        _lock: &ExclusiveFileLock,
+        kdf: &RecoveryKdfToml,
+        envelope: &RecoveryEnvelope,
+    ) -> Result<(), CliError> {
+        save_recovery_state(&self.recovery_dir, kdf, envelope)
+            .map_err(|error| metadata_invalid_error(format!("save recovery envelope: {error}")))
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +237,9 @@ fn restore_keys(
     let previous_master = match context.key_store.load_master_key(project_id) {
         Ok(key) => Some(key),
         Err(PlatformError::MasterKeyNotFound) => None,
+        // RootWrappingKeyMissing stops here, before any write: the key could
+        // not be stored without the root, and the rollback would delete the
+        // wrapped entry that restoring the original root would still open.
         Err(error) => return Err(error.into()),
     };
     if !force && previous_master.is_some() {

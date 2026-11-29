@@ -1210,3 +1210,128 @@ fn recovery_rotate_creates_first_envelope_without_reading_an_old_code()
     assert_eq!(kdf.kdf_profile_id, envelope.kdf_profile_id);
     Ok(())
 }
+
+/// Answers the recovery-code prompt with `code`, but first rewrites
+/// `envelope.bin` as a concurrent writer would, and records what it wrote.
+struct ChangeEnvelopeDuringPrompt {
+    recovery_dir: std::path::PathBuf,
+    code: String,
+    written: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl crate::runtime::prompts::RecoveryCodeReader for ChangeEnvelopeDuringPrompt {
+    fn read_recovery_code(
+        &self,
+        _prompt: &str,
+    ) -> Result<zeroize::Zeroizing<String>, crate::CliError> {
+        let (kdf, mut envelope) = locket_platform::load_recovery_state(&self.recovery_dir)?;
+        envelope.created_at_unix_nanos += 1;
+        locket_platform::save_recovery_state(&self.recovery_dir, &kdf, &envelope)?;
+        *self.written.lock().map_err(|_| crate::corrupt_db_error("poisoned"))? =
+            Some(fs::read(self.recovery_dir.join("envelope.bin"))?);
+        Ok(zeroize::Zeroizing::new(self.code.clone()))
+    }
+}
+
+fn init_with_recovery_code(
+    context: &RuntimeContext,
+) -> Result<(String, Arc<ChangeEnvelopeDuringPrompt>), Box<dyn std::error::Error>> {
+    let mut output = Vec::new();
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "init",
+            "--recovery-code",
+            "--no-device",
+            "--no-passkey",
+            "--name",
+            "app",
+            "--profile",
+            "dev",
+        ])?,
+        context,
+        &mut output,
+    )?;
+    let code = recovery_code_from_output(&String::from_utf8(output)?)?.to_owned();
+    let reader = Arc::new(ChangeEnvelopeDuringPrompt {
+        recovery_dir: context.cwd.join(".locket").join("recovery"),
+        code: code.clone(),
+        written: std::sync::Mutex::new(None),
+    });
+    Ok((code, reader))
+}
+
+fn concurrent_envelope(
+    reader: &ChangeEnvelopeDuringPrompt,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let written = reader.written.lock().map_err(|_| "poisoned")?.clone();
+    Ok(written.ok_or("the prompt never ran")?)
+}
+
+#[test]
+fn client_key_recovery_write_detects_an_envelope_changed_during_the_prompt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let (_, reader) = init_with_recovery_code(&context)?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "add", "ci", "--", "cargo", "test"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let changing = RuntimeContext { recovery_code_reader: reader.clone(), ..context.clone() };
+    let result = run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "client",
+            "create",
+            "managed_file",
+            "--storage",
+            "wrapped-local-file",
+            "--action",
+            "run-policy",
+            "--policy",
+            "ci",
+        ])?,
+        &changing,
+        &mut Vec::new(),
+    );
+    assert_error_contains(result, "recovery envelope changed while reading the recovery code");
+    // The concurrent version is kept, not overwritten with the stale one.
+    let envelope_path = context.cwd.join(".locket/recovery/envelope.bin");
+    assert_eq!(fs::read(&envelope_path)?, concurrent_envelope(&reader)?);
+    Ok(())
+}
+
+#[test]
+fn device_replacement_detects_an_envelope_changed_during_the_prompt_before_replacing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let (_, reader) = init_with_recovery_code(&context)?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "device", "init"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let resolved = crate::require_project(&context)?;
+    let project_id = resolved.config.project_id.as_str();
+    let before = crate::open_store(&context)?
+        .get_active_local_device(project_id)?
+        .ok_or("missing local device")?;
+
+    let changing = RuntimeContext { recovery_code_reader: reader.clone(), ..context.clone() };
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "device", "init", "--force"])?,
+        &changing,
+        &mut Vec::new(),
+    );
+    assert_error_contains(result, "recovery envelope changed while reading the recovery code");
+    let envelope_path = context.cwd.join(".locket/recovery/envelope.bin");
+    assert_eq!(fs::read(&envelope_path)?, concurrent_envelope(&reader)?);
+    let after = crate::open_store(&context)?
+        .get_active_local_device(project_id)?
+        .ok_or("the local device was removed")?;
+    assert_eq!(after.id, before.id, "the device was replaced despite the stale envelope");
+    Ok(())
+}

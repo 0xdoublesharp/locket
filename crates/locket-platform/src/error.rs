@@ -21,7 +21,7 @@ pub enum PlatformError {
     /// still holds wrapped project keys. A new root would orphan every one of
     /// them, so none is created.
     #[error(
-        "the OS Keychain item root:local-v1 is missing, but master-keys.v1.json still holds wrapped vault keys that only it can unwrap; restore the original root:local-v1 item, or recover each vault with its recovery code using `locket recover`"
+        "the OS Keychain item root:local-v1 is missing, but master-keys.v1.json still holds wrapped vault keys that only it can unwrap; restore the original root:local-v1 item (for example from a Keychain or Time Machine backup), or move master-keys.v1.json aside and then re-create each vault with `locket recover` (its recovery code) or `locket init` and a fresh import of its .env files"
     )]
     RootWrappingKeyMissing,
     /// Stored key material was malformed.
@@ -99,4 +99,22 @@ pub enum PlatformError {
     /// Degraded-audit log JSON serialization failed.
     #[error("degraded audit log encoding failed: {0}")]
     DegradedAuditEncoding(serde_json::Error),
+}
+
+impl PlatformError {
+    /// Returns `true` when the OS keychain itself is unusable: no default
+    /// keychain or store, or the platform refused storage access for a reason
+    /// other than a needed user approval. A refused interaction is
+    /// [`Self::KeyringInteractionRequired`] instead, and is not unavailable.
+    #[must_use]
+    pub const fn is_keychain_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Keyring(
+                keyring_core::Error::NoStorageAccess(_)
+                    | keyring_core::Error::PlatformFailure(_)
+                    | keyring_core::Error::NoDefaultStore
+            )
+        )
+    }
 }

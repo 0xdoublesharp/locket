@@ -472,6 +472,9 @@ fn collect_diagnostics(
     checks.push(check_degraded_audit_log(context));
     checks.push(check_pending_run_audits(context));
     checks.extend(check_master_key_wrapping(context, prune_legacy_keychain, prune_dry_run));
+    checks.extend(locket_platform::windows_wrapped_keys_locations().and_then(|(old, current)| {
+        wrapped_keys_location_check(&locket_platform::wrapped_keys_location_status(&old, &current))
+    }));
     for check in SKIPPED_LOCKED_CHECKS {
         checks.push(DiagnosticCheck::skip(check, "locked-safe metadata-only invocation"));
     }
@@ -514,6 +517,41 @@ fn check_master_key_wrapping(
     vec![wrapping, check_legacy_only(context, &wrapped)]
 }
 
+/// Reports the one-time Windows move of `master-keys.v1.json` from Local to
+/// Roaming app data: a notice after the move, a warning while an old copy is
+/// still in place. `None` when there is nothing to say.
+fn wrapped_keys_location_check(
+    status: &locket_platform::WrappedKeysLocationStatus,
+) -> Option<DiagnosticCheck> {
+    const NAME: &str = "wrapped_keys_location";
+    let (old, current) = (status.old.display(), status.current.display());
+    if status.old_present && status.current_present {
+        return Some(DiagnosticCheck::warn(
+            NAME,
+            format!(
+                "stale wrapped key file at {old}; Locket uses {current}. Remove the old copy once unlocks work"
+            ),
+        ));
+    }
+    if status.old_present {
+        return Some(DiagnosticCheck::warn(
+            NAME,
+            format!(
+                "wrapped key file is still at {old} and was not moved to {current} (it does not parse, or LOCKET_HOME points elsewhere)"
+            ),
+        ));
+    }
+    status.moved_backup.as_ref().map(|backup| {
+        DiagnosticCheck::pass(
+            NAME,
+            format!(
+                "moved wrapped keys from Local to Roaming app data ({current}); the old copy is kept at {}",
+                backup.display()
+            ),
+        )
+    })
+}
+
 fn check_legacy_only(
     context: &RuntimeContext,
     wrapped: &std::collections::BTreeSet<String>,
@@ -549,36 +587,54 @@ fn check_legacy_keychain_prune(
     migration: &dyn locket_platform::LegacyKeychainMigration,
     dry_run: bool,
 ) -> DiagnosticCheck {
+    // Legacy items of records that were not migrated from them (a vault
+    // rebuilt under the same project id) are kept and listed.
+    let kept = |report: &locket_platform::LegacyKeyPruneReport| {
+        format!(
+            "kept_unrelated_legacy={} kept_projects=[{}]",
+            report.kept_unrelated_legacy,
+            report.kept_project_ids.join(", ")
+        )
+    };
     match migration.prune_verified_legacy_keys(dry_run) {
         Ok(report) if report.dry_run && report.failed == 0 => DiagnosticCheck::pass(
             "master_key_wrapping",
             format!(
-                "dry_run=yes verified={} would_prune_projects=[{}]",
+                "dry_run=yes verified={} would_prune_projects=[{}] {}",
                 report.verified_wrapped,
-                report.verified_project_ids.join(", ")
+                report.verified_project_ids.join(", "),
+                kept(&report)
             ),
         ),
         Ok(report) if report.dry_run => DiagnosticCheck::warn(
             "master_key_wrapping",
             format!(
-                "dry_run=yes verified={} failed={} would_prune_projects=[{}] (failed entries would be kept)",
+                "dry_run=yes verified={} failed={} would_prune_projects=[{}] {} (failed entries would be kept)",
                 report.verified_wrapped,
                 report.failed,
-                report.verified_project_ids.join(", ")
+                report.verified_project_ids.join(", "),
+                kept(&report)
             ),
         ),
         Ok(report) if report.failed == 0 => DiagnosticCheck::pass(
             "master_key_wrapping",
             format!(
-                "verified={} pruned_legacy={} already_absent={}",
-                report.verified_wrapped, report.pruned_legacy, report.already_absent
+                "verified={} pruned_legacy={} already_absent={} {}",
+                report.verified_wrapped,
+                report.pruned_legacy,
+                report.already_absent,
+                kept(&report)
             ),
         ),
         Ok(report) => DiagnosticCheck::warn(
             "master_key_wrapping",
             format!(
-                "verified={} pruned_legacy={} already_absent={} failed={} (unverified legacy entries were kept)",
-                report.verified_wrapped, report.pruned_legacy, report.already_absent, report.failed
+                "verified={} pruned_legacy={} already_absent={} failed={} {} (unverified legacy entries were kept)",
+                report.verified_wrapped,
+                report.pruned_legacy,
+                report.already_absent,
+                report.failed,
+                kept(&report)
             ),
         ),
         Err(locket_platform::PlatformError::KeyringInteractionRequired) => {
@@ -1425,4 +1481,42 @@ fn path_hash(path: &Path) -> String {
 
     let digest = Sha256::digest(path.to_string_lossy().as_bytes());
     format_hex(&digest)
+}
+
+#[cfg(test)]
+mod wrapped_keys_location_tests {
+    use super::*;
+
+    fn check(dir: &Path) -> Option<DiagnosticCheck> {
+        let old = dir.join("Local").join(locket_platform::WRAPPED_MASTER_KEYS_FILE);
+        let current = dir.join("Roaming").join(locket_platform::WRAPPED_MASTER_KEYS_FILE);
+        wrapped_keys_location_check(&locket_platform::wrapped_keys_location_status(&old, &current))
+    }
+
+    #[test]
+    fn doctor_notes_a_move_once_and_warns_about_a_stale_old_copy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let old = directory.path().join("Local").join(locket_platform::WRAPPED_MASTER_KEYS_FILE);
+        let current =
+            directory.path().join("Roaming").join(locket_platform::WRAPPED_MASTER_KEYS_FILE);
+        assert!(check(directory.path()).is_none(), "nothing to report without an old file");
+
+        fs::create_dir_all(directory.path().join("Local"))?;
+        fs::write(&old, r#"{"schema_version":1,"entries":{}}"#)?;
+        let pending = check(directory.path()).ok_or("missing pending warning")?;
+        assert_eq!(pending.status, CheckStatus::Warn);
+
+        locket_platform::relocate_wrapped_keys_file(&old, &current, 42)?;
+        let moved = check(directory.path()).ok_or("missing move notice")?;
+        assert_eq!(moved.status, CheckStatus::Pass);
+        assert!(moved.detail.contains("master-keys.v1.json.moved-42"), "{}", moved.detail);
+        assert!(!moved.detail.contains('\n'));
+
+        fs::write(&old, r#"{"schema_version":1,"entries":{}}"#)?;
+        let stale = check(directory.path()).ok_or("missing stale warning")?;
+        assert_eq!(stale.status, CheckStatus::Warn);
+        assert!(stale.detail.starts_with("stale wrapped key file"), "{}", stale.detail);
+        Ok(())
+    }
 }

@@ -2028,7 +2028,7 @@ fn resolve_batch_keys(
                     Err(error) => {
                         return Err(KeyLoadError::new(
                             classify_platform_error(&error),
-                            "master key store unavailable",
+                            master_key_store_error_message(&error),
                         ));
                     }
                 }
@@ -2257,12 +2257,12 @@ impl AgentSocketState {
 /// A key load failure, mapped to an error response once the load returns.
 struct KeyLoadError {
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
 }
 
 impl KeyLoadError {
-    const fn new(code: &'static str, message: &'static str) -> Self {
-        Self { code, message }
+    fn new(code: &'static str, message: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self { code, message: message.into() }
     }
 }
 
@@ -2276,7 +2276,7 @@ async fn load_keys_off_runtime<T: Send + 'static>(
 ) -> Result<T, ResponseEnvelope> {
     match tokio::task::spawn_blocking(load).await {
         Ok(Ok(loaded)) => Ok(loaded),
-        Ok(Err(error)) => Err(error_response(envelope, error.code, error.message)),
+        Ok(Err(error)) => Err(error_response(envelope, error.code, &error.message)),
         Err(_) => {
             Err(error_response(envelope, "KeychainUnavailable", "master key load did not complete"))
         }
@@ -2284,10 +2284,12 @@ async fn load_keys_off_runtime<T: Send + 'static>(
 }
 
 /// Loads the master key for `project_id` from the OS keychain, falling
-/// back to the passphrase envelope when a passphrase is supplied and
-/// the keychain has no entry. Returns the unwrapped key bytes plus the
-/// `UnlockMethod` that should be recorded on the cached entry. Blocks; call it
-/// through [`load_keys_off_runtime`].
+/// back to the passphrase envelope when a passphrase is supplied and the
+/// keychain has no entry, or cannot serve one (no usable keychain, or a
+/// missing root wrapping key) while the project has a passphrase envelope.
+/// A keychain that refused interaction never falls back. Returns the
+/// unwrapped key bytes plus the `UnlockMethod` that should be recorded on
+/// the cached entry. Blocks; call it through [`load_keys_off_runtime`].
 fn resolve_master_key(
     keys: &KeySources,
     batch: bool,
@@ -2296,7 +2298,7 @@ fn resolve_master_key(
 ) -> Result<ResolvedMasterKey, KeyLoadError> {
     match keys.master.load_master_key(project_id) {
         Ok(bytes) => Ok(ResolvedMasterKey { bytes, method: UnlockMethod::OsKeychain }),
-        Err(PlatformError::MasterKeyNotFound) => {
+        Err(error) if passphrase_envelope_may_unlock(&error, &keys.passphrase, project_id) => {
             let Some(passphrase) = passphrase else {
                 if batch && keys.passphrase.contains_project(project_id).unwrap_or(false) {
                     return Err(KeyLoadError::new(
@@ -2304,9 +2306,14 @@ fn resolve_master_key(
                         "unlock batch requires an interactive passphrase",
                     ));
                 }
+                let reason = if matches!(error, PlatformError::MasterKeyNotFound) {
+                    "no master key in OS keychain"
+                } else {
+                    "the OS keychain cannot provide the master key"
+                };
                 return Err(KeyLoadError::new(
                     "UnlockRequired",
-                    "no master key in OS keychain; supply a passphrase to unlock from the fallback envelope",
+                    format!("{reason}; supply a passphrase to unlock from the fallback envelope"),
                 ));
             };
             match keys.passphrase.load_master_key(project_id, passphrase.as_bytes()) {
@@ -2325,9 +2332,40 @@ fn resolve_master_key(
                 )),
             }
         }
-        Err(error) => {
-            Err(KeyLoadError::new(classify_platform_error(&error), "master key store unavailable"))
+        Err(error) => Err(KeyLoadError::new(
+            classify_platform_error(&error),
+            master_key_store_error_message(&error),
+        )),
+    }
+}
+
+/// Whether the passphrase envelope is worth trying after the keychain
+/// returned `error`: always when it has no entry (the caller explains how to
+/// supply a passphrase), and when it cannot serve one while the project has
+/// an envelope. Never after a refused interaction.
+fn passphrase_envelope_may_unlock(
+    error: &PlatformError,
+    passphrase: &PassphraseFallbackMasterKeyStore,
+    project_id: &str,
+) -> bool {
+    match error {
+        PlatformError::MasterKeyNotFound => true,
+        PlatformError::RootWrappingKeyMissing => {
+            passphrase.contains_project(project_id).unwrap_or(false)
         }
+        other if other.is_keychain_unavailable() => {
+            passphrase.contains_project(project_id).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Metadata-only message for a master-key load failure. A missing root
+/// wrapping key keeps its recovery hint.
+fn master_key_store_error_message(error: &PlatformError) -> String {
+    match error {
+        PlatformError::RootWrappingKeyMissing => error.to_string(),
+        _ => "master key store unavailable".to_owned(),
     }
 }
 

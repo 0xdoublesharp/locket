@@ -3052,6 +3052,11 @@ fn append_agent_log(
     message: &str,
 ) -> Result<(), CliError> {
     prepare_agent_log_dir(context)?;
+    // Held across rotation and append so concurrent writers never rotate twice
+    // or append to a file another writer just renamed.
+    let lock = locket_platform::ExclusiveFileLock::acquire(&locket_platform::sibling_lock_path(
+        &agent_log_path(context),
+    ))?;
     rotate_agent_logs_if_needed(context)?;
     let entry = json!({
         "timestamp": now_unix_nanos()?,
@@ -3067,7 +3072,9 @@ fn append_agent_log(
     set_user_only_file_options(&mut options);
     let mut file = options.open(&log_path)?;
     writeln!(file, "{entry}")?;
+    drop(file);
     set_user_only_file_permissions(&log_path)?;
+    drop(lock);
     Ok(())
 }
 
@@ -3451,19 +3458,23 @@ pub(crate) fn external_env_source_label(source: &ExternalEnvSource) -> String {
 
 pub(crate) fn write_project_config(path: &Path, config: &ProjectConfig) -> Result<(), CliError> {
     let content = toml::to_string_pretty(config)?;
-    if path.exists() {
-        let mut document = locket_platform::PolicyFileDocument::read(path)
-            .map_err(|error| metadata_invalid_error(error.to_string()))?;
-        let replacement: toml::Value = toml::from_str(&content)?;
-        if let (Some(current), Some(fields)) = (document.as_table_mut(), replacement.as_table()) {
-            for (key, value) in fields {
-                current.insert(key.clone(), value.clone());
-            }
+    if !path.exists() {
+        // Publish a whole file, and only if no other writer created one first.
+        match locket_platform::publish_new_file(path, content.as_bytes()) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
         }
-        document.save().map_err(|error| metadata_invalid_error(error.to_string()))?;
-    } else {
-        fs::write(path, content)?;
     }
+    let mut document = locket_platform::PolicyFileDocument::read(path)
+        .map_err(|error| metadata_invalid_error(error.to_string()))?;
+    let replacement: toml::Value = toml::from_str(&content)?;
+    if let (Some(current), Some(fields)) = (document.as_table_mut(), replacement.as_table()) {
+        for (key, value) in fields {
+            current.insert(key.clone(), value.clone());
+        }
+    }
+    document.save().map_err(|error| metadata_invalid_error(error.to_string()))?;
     Ok(())
 }
 

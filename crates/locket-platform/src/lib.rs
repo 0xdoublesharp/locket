@@ -44,8 +44,8 @@ pub use device_private_key::{
     PrivateKeyBytes, WrappedLocalFileDevicePrivateKeyStorage,
 };
 pub use error::PlatformError;
-pub use fs_helpers::{secure_directory, write_user_only_file};
-pub use instance::{INSTANCE_ENV, LocketInstance};
+pub use fs_helpers::{publish_new_file, secure_directory, write_user_only_file};
+pub use instance::{INSTANCE_ENV, LocketInstance, locket_home_override};
 pub use keychain_access::{
     CountingKeychainStore, KeychainAccessReport, KeychainItem, with_keychain_access_report,
 };
@@ -58,8 +58,10 @@ pub use master_key::{
     KeyringMasterKeyStore, LegacyKeyMigrationOutcome, LegacyKeyMigrationReport,
     LegacyKeyMigrationStatus, LegacyKeyPruneReport, LegacyKeychainMigration, MasterKeyStore,
     MemoryMasterKeyStore, MockMasterKeyStore, MockMasterKeyStoreFailure, ROOT_KEK_ITEM,
-    WRAPPED_MASTER_KEYS_FILE, WRAPPED_MASTER_KEYS_LOCK_FILE, WrappedMasterKeyStore,
-    with_cached_root_kek,
+    WRAPPED_MASTER_KEYS_FILE, WRAPPED_MASTER_KEYS_LOCK_FILE, WrappedKeysLocationStatus,
+    WrappedKeysRelocation, WrappedMasterKeyStore, legacy_migration_keychain_reads_bound,
+    relocate_wrapped_keys_file, windows_wrapped_keys_locations, with_cached_root_kek,
+    wrapped_keys_location_status,
 };
 pub use memory_lock::{
     LockedBytes, MemoryLockHardening, lock_process_memory, memory_lock_hardening_state,
@@ -86,6 +88,9 @@ pub use session::{
 };
 #[cfg(target_os = "macos")]
 pub use storage::clipboard::{clear_if_unchanged, write_concealed_secret, write_plain_text};
+pub use storage::file_lock::{
+    ExclusiveFileLock, LockedTextFile, read_optional_text, sibling_lock_path,
+};
 pub use storage::fs_helpers::open_regular_file;
 pub use storage::policy_file::{
     PolicyFileDocument, PolicyFileError, SECRET_FILE_IGNORE_PATTERNS, ensure_secret_file_ignores,
@@ -175,21 +180,22 @@ pub fn keyring_prompts_disabled() -> bool {
 /// On macOS this invokes `SecKeychainSetUserInteractionAllowed` so non-interactive
 /// invocations fail immediately with `errSecInteractionNotAllowed` instead of blocking
 /// on a hidden Keychain ACL dialog. On other platforms this is a no-op.
+#[cfg(target_os = "macos")]
 pub fn set_keyring_user_interaction_allowed(allowed: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(mut state) = MACOS_KEYCHAIN_INTERACTION_STATE.lock() {
-            state.previous_allowed = allowed;
-            if state.depth == 0 {
-                set_macos_keychain_interaction_allowed(allowed);
-            }
+    if let Ok(mut state) = MACOS_KEYCHAIN_INTERACTION_STATE.lock() {
+        state.previous_allowed = allowed;
+        if state.depth == 0 {
+            set_macos_keychain_interaction_allowed(allowed);
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = allowed;
-    }
 }
+
+/// Controls whether OS keychain operations in this process may show modal UI dialogs.
+///
+/// On macOS this invokes `SecKeychainSetUserInteractionAllowed`. On this
+/// platform it is a no-op.
+#[cfg(not(target_os = "macos"))]
+pub const fn set_keyring_user_interaction_allowed(_allowed: bool) {}
 
 /// Runs `operation` with OS keychain UI dialogs disabled for the duration of the call.
 ///

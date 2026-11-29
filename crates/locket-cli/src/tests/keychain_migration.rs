@@ -179,7 +179,9 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
 
     let (code, text) = run(&context, &["keychain", "migrate"])?;
     assert_eq!(code, 0, "{text}");
-    let notice = text.find("this will show up to 4 Keychain dialogs once; later unlocks need 1");
+    // Three pending vaults, plus the root read before and again under the
+    // lock while the wrapped file is empty.
+    let notice = text.find("this will show up to 5 Keychain dialogs once; later unlocks need 1");
     let first_outcome = text.find("vault lk_proj_");
     assert!(notice.is_some() && notice < first_outcome, "{text}");
     assert!(text.contains("vault lk_proj_legacy_00 (legacy-00): migrated"), "{text}");
@@ -201,6 +203,32 @@ fn keychain_migrate_prints_the_dialog_budget_and_per_vault_outcomes()
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("vault lk_proj_refused (refused): failed"), "{text}");
     assert!(text.contains("already_wrapped=2"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn keychain_migrate_notice_counts_both_reads_of_an_existing_root()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = Keychain::context(&directory);
+    seed_legacy_vaults(&context, &keychain, 2)?;
+    // Another binary already created the root; no key is wrapped yet.
+    keychain.root.store_master_key(locket_platform::ROOT_KEK_ITEM, &[5; locket_crypto::KEY_LEN])?;
+    keychain.reset();
+
+    let (code, text) = run(&context, &["keychain", "migrate"])?;
+    assert_eq!(code, 0, "{text}");
+    // The root is read before the lock and again under it, so the notice
+    // names every dialog the run can show.
+    assert!(
+        text.contains("this will show up to 4 Keychain dialogs once; later unlocks need 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("keychain: reads=4 (root=2 legacy=2) migrated=2 cli=4 agent=0"),
+        "{text}"
+    );
+    assert_eq!(keychain.root.loads() + keychain.legacy.loads(), 4);
     Ok(())
 }
 
@@ -683,4 +711,71 @@ mod older_agent {
         }
         Ok(())
     }
+}
+
+#[test]
+fn recover_without_the_root_wrapping_key_stops_before_touching_wrapped_entries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = Keychain::context(&directory);
+    let mut output = Vec::new();
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "init",
+            "--recovery-code",
+            "--no-device",
+            "--no-passkey",
+            "--name",
+            "app",
+        ])?,
+        &context,
+        &mut output,
+    )?;
+    let code = recovery_code_from_output(&String::from_utf8(output)?)?.to_owned();
+    context.key_store.store_master_key("lk_proj_other", &[4; locket_crypto::KEY_LEN])?;
+    keychain.root.delete_master_key(locket_platform::ROOT_KEK_ITEM)?;
+    let wrapped_path = directory.path().join(locket_platform::WRAPPED_MASTER_KEYS_FILE);
+    let before = fs::read(&wrapped_path)?;
+
+    let recovering = context_with_recovery_code(&fresh(&context), &format!("{code}\n"));
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "recover", "--force"])?,
+        &recovering,
+        &mut Vec::new(),
+    );
+    assert!(
+        matches!(result, Err(crate::CliError::Platform(PlatformError::RootWrappingKeyMissing))),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&wrapped_path)?, before, "recover changed the wrapped key file");
+    Ok(())
+}
+
+#[test]
+fn doctor_prune_keeps_the_legacy_item_of_a_vault_rebuilt_under_its_project_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = Keychain::context(&directory);
+    let ids = seed_legacy_vaults(&context, &keychain, 2)?;
+    run(&context, &["keychain", "migrate"])?;
+    // The first vault is rebuilt with a new key under the same project id;
+    // its legacy item is now an older store's only copy.
+    context.key_store.store_master_key(&ids[0], &[0x77; locket_crypto::KEY_LEN])?;
+
+    for args in [
+        &["doctor", "--prune-legacy-keychain", "--dry-run"][..],
+        &["doctor", "--prune-legacy-keychain"],
+    ] {
+        let (_, text) = run(&fresh(&context), args)?;
+        let expected = format!("kept_unrelated_legacy=1 kept_projects=[{}]", ids[0]);
+        assert!(text.contains(&expected), "{text}");
+    }
+    let legacy = keychain.legacy.items.lock().map_err(|_| "poisoned")?;
+    let reference = legacy.get(&ids[0]).map(|key| **key);
+    let migrated_kept = legacy.contains_key(&ids[1]);
+    drop(legacy);
+    assert_eq!(reference, Some([0; locket_crypto::KEY_LEN]));
+    assert!(!migrated_kept, "the migrated vault's legacy item is pruned");
+    Ok(())
 }

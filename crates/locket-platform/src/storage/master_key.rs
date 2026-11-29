@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use data_encoding::BASE64URL_NOPAD;
 use keyring_core::Entry;
 use locket_crypto::{
     KEY_LEN, KeyBytes, NONCE_LEN, WrappedKeyMaterial, append_canonical_field, append_u16_le,
-    generate_key, unwrap_key_material_v1, wrap_key_material_v1,
+    generate_key, legacy_master_key_fingerprint_v1, unwrap_key_material_v1,
+    verify_legacy_master_key_fingerprint_v1, wrap_key_material_v1,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -131,18 +133,37 @@ struct WrappedMasterKeyFile {
 struct WrappedMasterKeyRecord {
     nonce: String,
     ciphertext: String,
+    /// Set when the key was wrapped from the project's legacy
+    /// `master:<project_id>` Keychain item. Fresh keys are never marked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migrated_from_legacy: bool,
+    /// [`legacy_master_key_fingerprint_v1`] of the legacy key, under the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_fingerprint: Option<String>,
+}
+
+/// Where a wrapped key came from. Only a key wrapped from the project's
+/// legacy item lets prune delete that item.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyProvenance {
+    /// A key Locket generated or restored (`store_master_key`).
+    Fresh,
+    /// A key read from the legacy `master:<project_id>` item.
+    Legacy,
+}
+
+fn parse_wrapped_file(bytes: &[u8]) -> Result<WrappedMasterKeyFile, PlatformError> {
+    let parsed: WrappedMasterKeyFile =
+        serde_json::from_slice(bytes).map_err(|_| PlatformError::InvalidMasterKey)?;
+    if parsed.schema_version != ROOT_WRAP_SCHEMA_V1 {
+        return Err(PlatformError::InvalidMasterKey);
+    }
+    Ok(parsed)
 }
 
 fn read_wrapped_file(path: &Path) -> Result<WrappedMasterKeyFile, PlatformError> {
     match fs::read(path) {
-        Ok(bytes) => {
-            let parsed: WrappedMasterKeyFile =
-                serde_json::from_slice(&bytes).map_err(|_| PlatformError::InvalidMasterKey)?;
-            if parsed.schema_version != ROOT_WRAP_SCHEMA_V1 {
-                return Err(PlatformError::InvalidMasterKey);
-            }
-            Ok(parsed)
-        }
+        Ok(bytes) => parse_wrapped_file(&bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WrappedMasterKeyFile {
             schema_version: ROOT_WRAP_SCHEMA_V1,
             entries: BTreeMap::new(),
@@ -160,14 +181,50 @@ fn wrap_project_key(
     root_kek: &KeyBytes,
     project_id: &str,
     master_key: &KeyBytes,
+    provenance: KeyProvenance,
 ) -> Result<WrappedMasterKeyRecord, PlatformError> {
     let aad = root_wrap_aad_v1(project_id)?;
     let wrapped = wrap_key_material_v1(root_kek, master_key, &aad)
         .map_err(|_| PlatformError::InvalidMasterKey)?;
+    let legacy_fingerprint = match provenance {
+        KeyProvenance::Fresh => None,
+        KeyProvenance::Legacy => Some(
+            BASE64URL_NOPAD.encode(
+                &legacy_master_key_fingerprint_v1(root_kek, project_id, master_key)
+                    .map_err(|_| PlatformError::InvalidMasterKey)?,
+            ),
+        ),
+    };
     Ok(WrappedMasterKeyRecord {
         nonce: BASE64URL_NOPAD.encode(&wrapped.nonce),
         ciphertext: BASE64URL_NOPAD.encode(&wrapped.ciphertext),
+        migrated_from_legacy: provenance == KeyProvenance::Legacy,
+        legacy_fingerprint,
     })
+}
+
+/// Whether `record` provably holds the key of the project's legacy item: it
+/// is marked as migrated and its fingerprint matches `unwrapped`, the key it
+/// unwraps to under `root_kek`. The legacy item itself is never read.
+fn proves_legacy_copy(
+    root_kek: &KeyBytes,
+    project_id: &str,
+    record: &WrappedMasterKeyRecord,
+    unwrapped: &KeyBytes,
+) -> bool {
+    record.migrated_from_legacy
+        && record
+            .legacy_fingerprint
+            .as_ref()
+            .and_then(|encoded| BASE64URL_NOPAD.decode(encoded.as_bytes()).ok())
+            .is_some_and(|fingerprint| {
+                verify_legacy_master_key_fingerprint_v1(
+                    root_kek,
+                    project_id,
+                    unwrapped,
+                    &fingerprint,
+                )
+            })
 }
 
 fn unwrap_project_key(
@@ -201,6 +258,10 @@ pub struct WrappedMasterKeyStore<R, L> {
     file_path: PathBuf,
     root_store: CountingKeychainStore<R>,
     legacy_store: CountingKeychainStore<L>,
+    /// Earlier location of the wrapped key file, moved into `file_path` on
+    /// first use (see [`relocate_wrapped_keys_file`]).
+    relocate_from: Option<PathBuf>,
+    relocated: AtomicBool,
 }
 
 impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
@@ -212,7 +273,30 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             file_path,
             root_store: CountingKeychainStore::new(root_store, KeychainItem::Root),
             legacy_store: CountingKeychainStore::new(legacy_store, KeychainItem::Legacy),
+            relocate_from: None,
+            relocated: AtomicBool::new(false),
         }
+    }
+
+    /// Moves a wrapped key file left at `old_file` by an earlier release into
+    /// this store's location before its first read or write, as
+    /// [`relocate_wrapped_keys_file`] describes.
+    #[must_use]
+    pub fn with_relocation_from(mut self, old_file: PathBuf) -> Self {
+        self.relocate_from = Some(old_file);
+        self
+    }
+
+    /// Runs the one-time move, if one is configured and has not yet run in
+    /// this process. An error leaves it pending, so the next call retries.
+    fn ensure_relocated(&self) -> Result<(), PlatformError> {
+        let Some(old_file) = &self.relocate_from else { return Ok(()) };
+        if self.relocated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        relocate_wrapped_keys_file(old_file, &self.file_path, unix_seconds_now())?;
+        self.relocated.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Path of the `master-keys.v1.json` file this store reads and writes.
@@ -230,6 +314,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     /// Takes the cross-process lock that every read-modify-write of the
     /// wrapped key file, and every root creation, holds.
     fn lock(&self) -> Result<WrappedKeysLock, PlatformError> {
+        self.ensure_relocated()?;
         WrappedKeysLock::acquire(&self.lock_path())
     }
 
@@ -237,6 +322,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
     /// atomically, so a lockless read sees one whole version; use it only
     /// for decisions that are re-checked under the lock or are read-only.
     fn read_wrapped_doc(&self) -> Result<WrappedMasterKeyFile, PlatformError> {
+        self.ensure_relocated()?;
         read_wrapped_file(&self.file_path)
     }
 
@@ -354,6 +440,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         project_id: &str,
         master_key: &KeyBytes,
         only_if_absent: bool,
+        provenance: KeyProvenance,
     ) -> Result<bool, PlatformError> {
         let preloaded = self.try_load_root_kek()?;
         let lock = self.lock()?;
@@ -362,7 +449,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             return Ok(false);
         }
         let kek = self.root_kek_locked(&lock, preloaded, &doc)?;
-        let record = wrap_project_key(&kek, project_id, master_key)?;
+        let record = wrap_project_key(&kek, project_id, master_key, provenance)?;
         doc.entries.insert(project_id.to_owned(), record);
         write_wrapped_file(&self.file_path, &doc)?;
         drop(lock);
@@ -383,7 +470,7 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             return Ok(false);
         }
         let kek = self.root_kek_locked(&lock, preloaded, &doc)?;
-        let record = wrap_project_key(&kek, project_id, legacy_key)?;
+        let record = wrap_project_key(&kek, project_id, legacy_key, KeyProvenance::Legacy)?;
         verify_wrapped_record(&kek, project_id, Some(&record), legacy_key)?;
         doc.entries.insert(project_id.to_owned(), record);
         write_wrapped_file(&self.file_path, &doc)?;
@@ -393,7 +480,12 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
         Ok(true)
     }
 
-    /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly.
+    /// Never deletes a legacy entry unless the wrapped copy unwraps cleanly
+    /// and provably holds that legacy key: the record must be marked as
+    /// migrated from it and carry a matching fingerprint. A record created
+    /// fresh under the same project id (a rebuilt vault) keeps the legacy
+    /// item, which may be another store's only copy. The legacy item is
+    /// never read, so prune costs no per-vault dialog.
     ///
     /// The root is read before the lock (it can raise a dialog). The wrapped
     /// file is then re-read and every verify-and-delete runs under one lock
@@ -409,11 +501,16 @@ impl<R: MasterKeyStore, L: MasterKeyStore> WrappedMasterKeyStore<R, L> {
             let doc = read_wrapped_file(&self.file_path)?;
             let mut report = LegacyKeyPruneReport { dry_run, ..LegacyKeyPruneReport::default() };
             for (project_id, record) in &doc.entries {
-                if unwrap_project_key(&kek, project_id, record).is_err() {
+                let Ok(unwrapped) = unwrap_project_key(&kek, project_id, record) else {
                     report.failed += 1;
                     continue;
-                }
+                };
                 report.verified_wrapped += 1;
+                if !proves_legacy_copy(&kek, project_id, record, &unwrapped) {
+                    report.kept_unrelated_legacy += 1;
+                    report.kept_project_ids.push(project_id.clone());
+                    continue;
+                }
                 report.verified_project_ids.push(project_id.clone());
                 if dry_run {
                     continue;
@@ -444,6 +541,191 @@ fn verify_wrapped_record(
     Ok(())
 }
 
+/// Upper bound on the Keychain reads, and so dialogs, of a legacy migration.
+///
+/// [`LegacyKeychainMigration::migrate_legacy_keys`] for `pending` vaults with
+/// no wrapped entry reads each legacy item once and the root once, plus,
+/// while the wrapped file holds no entries (`wrapped_entries == 0`), the root
+/// a second time under the lock. That re-read is what keeps a root replaced
+/// after the first read from ever wrapping a key, so it is counted rather
+/// than skipped.
+#[must_use]
+pub const fn legacy_migration_keychain_reads_bound(
+    pending: usize,
+    wrapped_entries: usize,
+) -> usize {
+    if pending == 0 {
+        return 0;
+    }
+    pending.saturating_add(if wrapped_entries == 0 { 2 } else { 1 })
+}
+
+/// Outcome of [`relocate_wrapped_keys_file`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WrappedKeysRelocation {
+    /// No file at the old location; nothing to do.
+    NothingToMove,
+    /// The old file was copied into place and kept, renamed to `backup`.
+    Moved {
+        /// The old file's new name, `master-keys.v1.json.moved-<unix seconds>`.
+        backup: PathBuf,
+    },
+    /// The new file already exists and is used; the old one is stale.
+    StaleOldCopy,
+    /// The old file is not a valid wrapped key file, so it was left alone.
+    OldUnreadable,
+}
+
+/// Moves a wrapped key file from an earlier release's location, once.
+///
+/// Under the wrapped-key lock beside `new_file`, and only while `new_file` is
+/// absent: verifies that `old_file` parses,
+/// copies its exact bytes into place atomically, then renames `old_file` to
+/// `<name>.moved-<now_unix_secs>` rather than deleting it. When both exist,
+/// `new_file` wins and nothing changes.
+///
+/// # Errors
+///
+/// Returns [`PlatformError::Io`] when the files cannot be read, the new
+/// directory cannot be created, or the copy cannot be written.
+pub fn relocate_wrapped_keys_file(
+    old_file: &Path,
+    new_file: &Path,
+    now_unix_secs: u64,
+) -> Result<WrappedKeysRelocation, PlatformError> {
+    if !old_file.exists() {
+        return Ok(WrappedKeysRelocation::NothingToMove);
+    }
+    if let Some(directory) = new_file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(directory)?;
+    }
+    let lock = WrappedKeysLock::acquire(&new_file.with_extension("lock"))?;
+    if new_file.exists() {
+        return Ok(WrappedKeysRelocation::StaleOldCopy);
+    }
+    let bytes = match fs::read(old_file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(WrappedKeysRelocation::NothingToMove);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if parse_wrapped_file(&bytes).is_err() {
+        return Ok(WrappedKeysRelocation::OldUnreadable);
+    }
+    write_user_only_file(new_file, &bytes)?;
+    let backup = moved_wrapped_keys_backup(old_file, now_unix_secs);
+    // The copy is in place; a failed rename only leaves a stale old copy.
+    let outcome = match fs::rename(old_file, &backup) {
+        Ok(()) => WrappedKeysRelocation::Moved { backup },
+        Err(_) => WrappedKeysRelocation::StaleOldCopy,
+    };
+    drop(lock);
+    Ok(outcome)
+}
+
+fn moved_wrapped_keys_backup(old_file: &Path, now_unix_secs: u64) -> PathBuf {
+    let mut name = old_file.file_name().map_or_else(std::ffi::OsString::new, Into::into);
+    name.push(format!(".moved-{now_unix_secs}"));
+    old_file.with_file_name(name)
+}
+
+fn unix_seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Returns the old location to move from when `file_path` is the current
+/// wrapped key file of `locations` (`(old, current)`). Directories that
+/// resolve to the same place match even when spelled differently; any other
+/// directory never moves anything.
+fn relocation_source_for(
+    file_path: &Path,
+    locations: Option<(PathBuf, PathBuf)>,
+) -> Option<PathBuf> {
+    let (old, current) = locations?;
+    if old == current {
+        return None;
+    }
+    let same_directory = || match (file_path.parent(), current.parent()) {
+        (Some(left), Some(right)) => {
+            matches!((fs::canonicalize(left), fs::canonicalize(right)), (Ok(a), Ok(b)) if a == b)
+        }
+        _ => false,
+    };
+    let same =
+        file_path == current || (file_path.file_name() == current.file_name() && same_directory());
+    same.then_some(old)
+}
+
+/// What `doctor` reports about a wrapped key file's earlier location.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WrappedKeysLocationStatus {
+    /// The file Locket reads now.
+    pub current: PathBuf,
+    /// The earlier location.
+    pub old: PathBuf,
+    /// Whether a file is still at `old`.
+    pub old_present: bool,
+    /// Whether a file is at `current`.
+    pub current_present: bool,
+    /// The most recent `<old>.moved-<seconds>` backup a move left behind.
+    pub moved_backup: Option<PathBuf>,
+}
+
+/// Inspects `old_file` and `new_file` without changing either.
+#[must_use]
+pub fn wrapped_keys_location_status(old_file: &Path, new_file: &Path) -> WrappedKeysLocationStatus {
+    let prefix = old_file
+        .file_name()
+        .map(|name| format!("{}.moved-", name.to_string_lossy()))
+        .unwrap_or_default();
+    let moved_backup = old_file
+        .parent()
+        .and_then(|dir| fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let seconds: u64 = name.strip_prefix(&prefix)?.parse().ok()?;
+            Some((seconds, entry.path()))
+        })
+        .max_by_key(|(seconds, _)| *seconds)
+        .map(|(_, path)| path);
+    WrappedKeysLocationStatus {
+        current: new_file.to_path_buf(),
+        old: old_file.to_path_buf(),
+        old_present: old_file.exists(),
+        current_present: new_file.exists(),
+        moved_backup,
+    }
+}
+
+/// The 0.3.20 Windows location of the wrapped key file (`%LOCALAPPDATA%`)
+/// and the current one (beside `store.db` in Roaming app data), when they
+/// differ.
+#[cfg(windows)]
+#[must_use]
+pub fn windows_wrapped_keys_locations() -> Option<(PathBuf, PathBuf)> {
+    let dirs = LocketInstance::current().project_dirs()?;
+    (dirs.data_local_dir() != dirs.data_dir()).then(|| {
+        (
+            dirs.data_local_dir().join(WRAPPED_MASTER_KEYS_FILE),
+            dirs.data_dir().join(WRAPPED_MASTER_KEYS_FILE),
+        )
+    })
+}
+
+/// The 0.3.20 Windows location of the wrapped key file and the current one.
+/// Always `None` off Windows, where the file never moved.
+#[cfg(not(windows))]
+#[must_use]
+pub const fn windows_wrapped_keys_locations() -> Option<(PathBuf, PathBuf)> {
+    None
+}
+
 /// Summary returned by [`LegacyKeychainMigration::prune_verified_legacy_keys`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LegacyKeyPruneReport {
@@ -451,8 +733,15 @@ pub struct LegacyKeyPruneReport {
     pub dry_run: bool,
     /// Wrapped project keys verified to unwrap under `root:local-v1`.
     pub verified_wrapped: usize,
-    /// Project IDs verified under `root:local-v1` (candidates for legacy removal).
+    /// Project IDs whose record unwraps and was migrated from their legacy
+    /// item (candidates for legacy removal).
     pub verified_project_ids: Vec<String>,
+    /// Records that unwrap but were not provably migrated from the legacy
+    /// item (created fresh, or with a missing or mismatched fingerprint);
+    /// any legacy item for them is kept and never read.
+    pub kept_unrelated_legacy: usize,
+    /// Project IDs counted in `kept_unrelated_legacy`.
+    pub kept_project_ids: Vec<String>,
     /// Legacy `master:<project_id>` Keychain entries deleted after verification.
     pub pruned_legacy: usize,
     /// Verified projects whose legacy Keychain entry was already absent.
@@ -632,19 +921,27 @@ impl<R: MasterKeyStore, L: MasterKeyStore> MasterKeyStore for WrappedMasterKeySt
         project_id: &str,
         master_key: &KeyBytes,
     ) -> Result<(), PlatformError> {
-        self.save_wrapped_entry(project_id, master_key, false).map(|_| ())
+        self.save_wrapped_entry(project_id, master_key, false, KeyProvenance::Fresh).map(|_| ())
     }
 
     fn load_master_key(&self, project_id: &str) -> Result<Zeroizing<KeyBytes>, PlatformError> {
         if let Some(record) = self.read_wrapped_doc()?.entries.remove(project_id) {
-            let kek = self.load_root_kek()?;
+            // A wrapped entry without its root is not a missing vault key:
+            // only the original root (or the recovery code) can open it.
+            let kek = self.load_root_kek().map_err(|error| match error {
+                PlatformError::MasterKeyNotFound => PlatformError::RootWrappingKeyMissing,
+                other => other,
+            })?;
             return unwrap_project_key(&kek, project_id, &record);
         }
         // Fallback for legacy pre-0.3.18 per-project Keychain items: load once and
         // auto-migrate a wrapped copy under `root:local-v1` (keeping the legacy item intact).
         // Never replace an entry another writer saved after the read above.
         let legacy_key = self.legacy_store.load_master_key(project_id)?;
-        if matches!(self.save_wrapped_entry(project_id, &legacy_key, true), Ok(true)) {
+        if matches!(
+            self.save_wrapped_entry(project_id, &legacy_key, true, KeyProvenance::Legacy),
+            Ok(true)
+        ) {
             record_keychain_access(|report| report.migrated += 1);
         }
         Ok(legacy_key)
@@ -810,15 +1107,22 @@ impl std::fmt::Debug for KeyringMasterKeyStore {
 
 impl KeyringMasterKeyStore {
     /// Keeps wrapped keys in `data_dir/master-keys.v1.json`.
+    ///
+    /// On Windows, when `data_dir` is the instance's own data directory, a
+    /// file 0.3.20 left in Local app data is moved here on first use. Any
+    /// other directory (`LOCKET_HOME`, tests) never moves it.
     #[must_use]
     pub fn in_data_dir(data_dir: &Path) -> Self {
-        Self {
-            wrapped: WrappedMasterKeyStore::new(
-                data_dir.join(WRAPPED_MASTER_KEYS_FILE),
-                RawKeyringStore { root_mode: true },
-                RawKeyringStore { root_mode: false },
-            ),
+        let file_path = data_dir.join(WRAPPED_MASTER_KEYS_FILE);
+        let mut wrapped = WrappedMasterKeyStore::new(
+            file_path.clone(),
+            RawKeyringStore { root_mode: true },
+            RawKeyringStore { root_mode: false },
+        );
+        if let Some(old) = relocation_source_for(&file_path, windows_wrapped_keys_locations()) {
+            wrapped = wrapped.with_relocation_from(old);
         }
+        Self { wrapped }
     }
 
     /// Keeps wrapped keys beside `store_path` (the runtime data directory).
@@ -832,10 +1136,10 @@ impl KeyringMasterKeyStore {
     /// instance's platform data directory. Returns `None` when neither resolves.
     #[must_use]
     pub fn default_location() -> Option<Self> {
-        if let Some(home) = std::env::var_os("LOCKET_HOME")
-            && !home.is_empty()
+        if let Some(home) =
+            std::env::current_dir().ok().and_then(|cwd| crate::instance::locket_home_override(&cwd))
         {
-            return Some(Self::in_data_dir(Path::new(&home)));
+            return Some(Self::in_data_dir(&home));
         }
         LocketInstance::current().project_dirs().map(|dirs| Self::in_data_dir(dirs.data_dir()))
     }
@@ -929,6 +1233,9 @@ pub enum MockMasterKeyStoreFailure {
     MemoryPoisoned,
     /// Return [`PlatformError::KeyringInteractionRequired`].
     KeyringInteractionRequired,
+    /// Return what the macOS store reports on a machine with no default
+    /// keychain (`errSecNoDefaultKeychain`), mapped as a real load maps it.
+    KeychainUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -939,12 +1246,20 @@ struct MockMasterKeyStoreFailures {
 }
 
 impl MockMasterKeyStoreFailure {
-    const fn into_platform_error(self) -> PlatformError {
+    fn into_platform_error(self) -> PlatformError {
         match self {
             Self::MasterKeyNotFound => PlatformError::MasterKeyNotFound,
             Self::InvalidMasterKey => PlatformError::InvalidMasterKey,
             Self::MemoryPoisoned => PlatformError::MemoryPoisoned,
             Self::KeyringInteractionRequired => PlatformError::KeyringInteractionRequired,
+            Self::KeychainUnavailable => map_keyring_get_error_with_mode(
+                keyring_core::Error::PlatformFailure(Box::new(io::Error::other(
+                    "A default keychain could not be found.",
+                ))),
+                // The stricter mode, where any message naming the keychain
+                // would otherwise count as a refused interaction.
+                true,
+            ),
         }
     }
 }
@@ -1050,6 +1365,12 @@ pub fn decode_key(encoded: &[u8]) -> Result<Zeroizing<KeyBytes>, PlatformError> 
 
 pub fn is_keyring_interaction_error(message: &str, prompts_disabled: bool) -> bool {
     let lower = message.to_ascii_lowercase();
+    // A machine with no keychain at all (errSecNoDefaultKeychain) needs no
+    // approval; with prompts disabled, its message would otherwise match
+    // the broad "keychain" check below.
+    if is_missing_keychain_message(&lower) {
+        return false;
+    }
     lower.contains("interaction is not allowed")
         || lower.contains("interaction not allowed")
         || lower.contains("user canceled")
@@ -1063,6 +1384,12 @@ pub fn is_keyring_interaction_error(message: &str, prompts_disabled: bool) -> bo
                 || lower.contains("authorization")
                 || lower.contains("keychain")
                 || lower.contains("locked")))
+}
+
+fn is_missing_keychain_message(lower: &str) -> bool {
+    lower.contains("-25307")
+        || lower.contains("default keychain could not be found")
+        || lower.contains("no default keychain")
 }
 
 pub fn map_keyring_get_error_with_mode(

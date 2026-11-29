@@ -572,7 +572,7 @@ fn unlock_agent(
     };
     match invoke(None) {
         Err(CliError::Typed { kind: LocketError::UnlockRequired, message })
-            if message.contains("no master key in OS keychain")
+            if message.contains("supply a passphrase to unlock from the fallback envelope")
                 && context.passphrase_store.contains_project(&profile.project_id)? =>
         {
             let passphrase = context.passphrase_reader.existing_passphrase()?;

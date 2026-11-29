@@ -1653,3 +1653,137 @@ fn assert_typed_config_error<T>(
     assert!(message.contains(expected_message), "{message}");
     Ok(())
 }
+
+/// A CLI `config set` in another process and the agent's `WriteConfig` edit
+/// one `config.toml`; each side checks before every write that its own last
+/// edit survived, so any lost update (or a torn read) fails the test.
+#[cfg(unix)]
+#[test]
+fn cli_config_set_and_agent_settings_writes_in_separate_processes_keep_both_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::agent_fixture::FixtureAgent;
+
+    const CHILD: &str = "LOCKET_CONFIG_RACE_CHILD";
+    const ROUNDS: usize = 60;
+    fn table_value(config: &toml::Table, section: &str, key: &str) -> Option<String> {
+        config.get(section)?.get(key)?.as_str().map(str::to_owned)
+    }
+    if let Some(config_path) = std::env::var_os(CHILD) {
+        let directory = tempdir()?;
+        let context =
+            RuntimeContext { config_path: config_path.into(), ..test_context(&directory) };
+        for round in 0..ROUNDS {
+            let current = crate::commands::config::spec::read_user_config(&context)?;
+            if round > 0 {
+                let expected = format!("ed{}", round - 1);
+                let actual = table_value(&current, "editor", "default");
+                assert_eq!(actual.as_deref(), Some(expected.as_str()), "CLI edit was lost");
+            }
+            let value = format!("ed{round}");
+            run_with_context(
+                Cli::try_parse_from(["locket", "config", "set", "editor.default", &value])?,
+                &context,
+                &mut Vec::new(),
+            )?;
+        }
+        return Ok(());
+    }
+
+    let directory = tempdir()?;
+    let project = init_project_in(&test_context(&directory), "app")?;
+    // Short socket path: macOS limits Unix socket paths to about 104 bytes.
+    let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let project = RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..project };
+    let project_id = crate::require_project(&project)?.config.project_id.to_string();
+    let agent = FixtureAgent::start(&project)?;
+    FixtureAgent::unlock(&project)?;
+
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["cli_config_set_and_agent_settings_writes_in_separate_processes", "--nocapture"])
+        .env(CHILD, &project.config_path)
+        .spawn()?;
+    let mut agent_result = Ok(());
+    for round in 0..ROUNDS {
+        if round > 0 {
+            let current = crate::commands::config::spec::read_user_config(&project)?;
+            let expected = format!("{round}m");
+            if table_value(&current, "agent", "unlock_ttl").as_deref() != Some(expected.as_str()) {
+                agent_result = Err(format!("agent edit was lost before round {round}"));
+                break;
+            }
+        }
+        let payload = json!({
+            "config_path": project.config_path,
+            "store_path": project.store_path,
+            "project_id": project_id,
+            "changes": {"agent_unlock_ttl": format!("{}m", round + 1)},
+        });
+        let _: serde_json::Value = crate::commands::exec::run::agent_invoke(
+            &project,
+            locket_agent::AgentMethod::WriteConfig,
+            &payload,
+            "write settings",
+        )?;
+    }
+    let child_status = child.wait()?;
+    agent.stop()?;
+    agent_result?;
+    assert!(child_status.success(), "the CLI child lost an edit or failed");
+    let config = crate::commands::config::spec::read_user_config(&project)?;
+    let last_cli = format!("ed{}", ROUNDS - 1);
+    let last_agent = format!("{ROUNDS}m");
+    assert_eq!(table_value(&config, "editor", "default").as_deref(), Some(last_cli.as_str()));
+    assert_eq!(table_value(&config, "agent", "unlock_ttl").as_deref(), Some(last_agent.as_str()));
+    Ok(())
+}
+
+/// On a machine with no usable keychain, `locket init` keeps the vault key in
+/// the passphrase envelope; `locket unlock` through the agent then asks for
+/// that passphrase instead of failing with `KeychainUnavailable`.
+#[cfg(unix)]
+#[test]
+fn unlock_through_the_agent_uses_the_passphrase_envelope_without_a_keychain()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use locket_platform::{MockMasterKeyStore, MockMasterKeyStoreFailure};
+
+    use super::agent_fixture::FixtureAgent;
+
+    let directory = tempdir()?;
+    let keychain = MockMasterKeyStore::default();
+    keychain.set_store_failure(Some(MockMasterKeyStoreFailure::KeychainUnavailable))?;
+    keychain.set_load_failure(Some(MockMasterKeyStoreFailure::KeychainUnavailable))?;
+    let context = test_context_with_key_store(&directory, Arc::new(keychain));
+    let project = init_project_in(&context, "app")?;
+    let project_id = crate::require_project(&project)?.config.project_id.to_string();
+    assert!(project.passphrase_store.contains_project(&project_id)?);
+    // Short socket path: macOS limits Unix socket paths to about 104 bytes.
+    let agent_dir = tempfile::Builder::new().prefix("a").rand_bytes(4).tempdir()?;
+    fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
+    let project = RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..project };
+    let agent = FixtureAgent::start(&project)?;
+
+    let mut output = Vec::new();
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "unlock", "--project", &project_id])?,
+        &project,
+        &mut output,
+    );
+    let unlocked = agent.is_unlocked(&project_id);
+    agent.stop()?;
+    let output = String::from_utf8(output)?;
+    result?;
+    assert!(unlocked?, "{output}");
+    let row = crate::open_store(&project)?
+        .list_exportable_audit_rows(&project_id)?
+        .into_iter()
+        .rfind(|row| row.action == "UNLOCK")
+        .ok_or("missing unlock audit row")?;
+    let metadata: serde_json::Value = serde_json::from_str(&row.metadata_json)?;
+    assert_eq!(metadata["method"], "Passphrase");
+    Ok(())
+}

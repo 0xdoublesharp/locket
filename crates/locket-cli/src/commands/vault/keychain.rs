@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use locket_core::LocketError;
 use locket_platform::{
     KeychainAccessReport, LegacyKeyMigrationStatus, PlatformError, ROOT_KEK_ITEM,
-    with_keychain_access_report,
+    legacy_migration_keychain_reads_bound, with_keychain_access_report,
 };
 use serde_json::json;
 
@@ -48,10 +48,11 @@ pub fn migrate_command(
         .filter(|id| !context.passphrase_store.contains_project(id).unwrap_or(false))
         .count();
     if pending > 0 {
-        // One dialog per unwrapped vault, plus root:local-v1 itself.
+        // One dialog per unwrapped vault, plus root:local-v1 itself (read a
+        // second time under the lock while no key is wrapped yet).
         let notice = format!(
             "this will show up to {} Keychain dialogs once; later unlocks need 1",
-            pending + 1
+            legacy_migration_keychain_reads_bound(pending, wrapped.len())
         );
         if json_output {
             writeln!(io::stderr(), "locket: {notice}")?;
