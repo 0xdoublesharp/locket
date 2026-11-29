@@ -606,6 +606,37 @@ fn a_makefile_that_includes_the_env_file_keeps_it_until_the_warning_is_ignored()
     Ok(())
 }
 
+/// A policy that reads `.env` through `external_env_sources` needs it at run
+/// time, so `archive --fleet` keeps the file with a blocking warning naming
+/// the policy.
+#[test]
+fn a_policy_file_source_keeps_the_env_file() -> TestResult {
+    let fleet = Fleet::new()?;
+    let alpha = ready_project(&fleet, "alpha")?;
+    let toml_path = alpha.cwd.join("locket.toml");
+    let source = fs::read_to_string(&toml_path)?;
+    assert!(source.contains("[commands.test]\n"), "{source}");
+    fs::write(
+        &toml_path,
+        source.replace(
+            "[commands.test]\n",
+            "[commands.test]\nexternal_env_sources = [{ file = \".env\" }]\n",
+        ),
+    )?;
+    super::approve_test_policy(&alpha, "test")?;
+    let archive_root = fleet.root().join("archive");
+    let (code, out) = archive_without_verify(&fleet, &archive_root)?;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("stays: alpha/.env (archive warnings: "), "{out}");
+    assert!(
+        out.contains("locket.toml policy test reads .env through external_env_sources"),
+        "{out}"
+    );
+    assert!(alpha.cwd.join(".env").exists());
+    assert!(!archive_root.exists());
+    Ok(())
+}
+
 #[test]
 fn a_symlinked_archive_root_or_project_directory_is_refused() -> TestResult {
     use std::os::unix::fs::{PermissionsExt, symlink};

@@ -1150,6 +1150,44 @@ fn env_archive_metadata(
     Ok(rows.iter().map(|row| serde_json::from_str(row)).collect::<Result<_, _>>()?)
 }
 
+/// `locket run` reads a policy's `{ file = ".env" }` source at run time, so a
+/// plain `import --archive` keeps the file with a blocking warning naming the
+/// policy, in a dry run and a real run.
+#[test]
+fn plain_import_archive_keeps_a_file_a_policy_reads_as_an_external_source()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = tempdir()?;
+    let context = test_context(&project);
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &[])?;
+    let config = project.path().join(crate::LOCKET_TOML);
+    let existing = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        format!(
+            "{existing}\n[commands.dev]\nargv = [\"make\", \"dev\"]\noptional_secrets = [\"TOKEN\"]\nexternal_env_sources = [{{ file = \".env\" }}]\n"
+        ),
+    )?;
+    let canary = "policy-source-fixture";
+    let source = project.path().join(".env");
+    fs::write(&source, format!("TOKEN={canary}\n"))?;
+    for options in [&["--dry-run"][..], &[][..]] {
+        let mut args = vec!["import", ".env", "--archive", "backups", "--json"];
+        args.extend_from_slice(options);
+        let (code, report) = run_env_json(&context, &args, &[canary])?;
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["delete_env"], "kept", "{report}");
+        let warnings = report["archive_consumer_warnings"].as_array().ok_or("warnings")?;
+        assert!(
+            warnings.iter().any(|warning| warning.as_str().is_some_and(|warning| warning
+                .starts_with("locket.toml policy dev reads .env through external_env_sources"))),
+            "{report}"
+        );
+        assert!(source.is_file());
+        assert!(!project.path().join("backups").exists());
+    }
+    Ok(())
+}
+
 #[test]
 fn plain_import_archive_refuses_unignored_consumers_before_the_move()
 -> Result<(), Box<dyn std::error::Error>> {

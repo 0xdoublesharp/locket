@@ -365,8 +365,9 @@ moves the dotenv source into the archive directory, and when a dry run reports
 * the consumer check, the rest of `ImportReport::archive_blocker` (`requestBlocker`): once the
   values clear, a blocking consumer warning (`ConsumerWarningKind::Blocking` in
   `consumers.rs`: a Makefile include or recipe read, a Compose `env_file` or interpolation, a
-  script that reads, rewrites or recreates the file, a loader that throws when it is missing,
-  or an incomplete scan) not suppressed by `[import] ignore_warnings` keeps the file unless
+  script that reads, rewrites or recreates the file, a loader that throws when it is missing or
+  reads only the file (Python `dotenv_values`), a `locket.toml` policy whose
+  `external_env_sources` names the file, or an incomplete scan) not suppressed by `[import] ignore_warnings` keeps the file unless
   `--archive-despite-consumers` is given. Advisory warnings (dependency-only notes, loaders that
   tolerate a missing file) are reported and never read by the gate. Both modes, and each
   `archive --fleet` plan and pre-move re-check, run it before anything moves;

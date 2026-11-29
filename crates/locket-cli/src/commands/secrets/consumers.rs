@@ -30,13 +30,15 @@ pub enum ConsumerWarningKind {
     /// The consumer needs the file or would bring plaintext back: a Makefile
     /// include or recipe read, a script that reads, sources, rewrites or
     /// recreates it, a Compose `env_file` or interpolation, a loader that
-    /// throws when it is missing, or an incomplete scan. Blocks an archive
-    /// unless ignored or overridden.
+    /// throws when it is missing or reads only the file (Python
+    /// `dotenv_values`), a `locket.toml` policy whose `external_env_sources`
+    /// names the file, or an incomplete scan. Blocks an archive unless
+    /// ignored or overridden.
     Blocking,
     /// The consumer tolerates a missing file and takes the values `locket run`
     /// injects: a dependency-only note, or a loader such as `dotenv/config`,
-    /// Python `load_dotenv`, or a framework's mode-file auto-load. Reported,
-    /// never blocks.
+    /// Python `load_dotenv` (not `dotenv_values`, which reads only the file),
+    /// or a framework's mode-file auto-load. Reported, never blocks.
     Advisory,
 }
 
@@ -162,6 +164,9 @@ pub(super) fn detect_archive_consumers(
         truncated_depth: false,
         truncated_budget: false,
     };
+    if let Some(project_root) = project_root.as_deref() {
+        scan.policy_file_sources(project_root);
+    }
     for dir in parent.ancestors().take(MAX_ANCESTORS + 1) {
         let Ok(directory) = InputDirectory::open(dir) else { break };
         scan.directory(&directory, dir);
@@ -336,6 +341,43 @@ impl ConsumerScan<'_> {
 
     fn advise(&mut self, message: String) {
         self.warn(ConsumerWarningKind::Advisory, message);
+    }
+
+    /// Blocks for every `locket.toml` policy whose `external_env_sources`
+    /// lists the source as a `{ file = "..." }` entry: `locket run` reads
+    /// that file at run time and fails once it is archived. Entries resolve
+    /// against the project root, as the run resolves them; absolute entries,
+    /// which the run refuses, are not consumers.
+    fn policy_file_sources(&mut self, project_root: &Path) {
+        let Ok(text) = std::fs::read_to_string(project_root.join(crate::LOCKET_TOML)) else {
+            return;
+        };
+        let Ok(document) = locket_core::PolicyDocument::from_toml_str(&text) else { return };
+        let source_name = self
+            .source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .escape_debug()
+            .to_string();
+        for (name, policy) in &document.commands {
+            let reads_source = policy.external_env_sources.iter().any(|source| {
+                let locket_core::ExternalEnvSource::File(declared) = source else {
+                    return false;
+                };
+                if declared.is_absolute() {
+                    return false;
+                }
+                let candidate = project_root.join(declared);
+                normalized_path(&candidate) == self.source
+                    || candidate.canonicalize().is_ok_and(|resolved| resolved == self.source)
+            });
+            if reads_source {
+                self.block(format!(
+                    "locket.toml policy {name} reads {source_name} through external_env_sources at run time; remove that file source (the vault serves the values once imported) before archiving"
+                ));
+            }
+        }
     }
 
     fn directory(&mut self, directory: &InputDirectory, dir: &Path) {
@@ -638,12 +680,21 @@ impl ConsumerScan<'_> {
             let path = relative_display(self.root, &dir.join(file));
             if is_code {
                 if ext == "py" {
-                    // `load_dotenv()` returns False and `dotenv_values()` an
-                    // empty mapping when the file is missing.
+                    // `load_dotenv()` fills `os.environ` and returns False when
+                    // the file is missing, so values `locket run` injects still
+                    // reach the code. `dotenv_values()` returns only what the
+                    // file holds, never the process environment, so code that
+                    // reads its mapping breaks once the file is archived.
                     if python_file_loads_env(&text, &matches_source, implicit_dotenv) {
-                        self.advise(format!(
-                            "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
-                        ));
+                        if contains_ident_token(&text, "dotenv_values") {
+                            self.block(format!(
+                                "{path} reads {source_name} with dotenv_values(), which never falls back to the process environment; read os.environ instead before archiving"
+                            ));
+                        } else {
+                            self.advise(format!(
+                                "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                            ));
+                        }
                     }
                 } else {
                     self.check_js_script_text(
@@ -2076,6 +2127,14 @@ mod tests {
         fs::create_dir(&scripts)?;
         fs::write(scripts.join("seed.mjs"), "import 'dotenv/config';\n")?;
         fs::write(scripts.join("load.py"), "from dotenv import load_dotenv\nload_dotenv()\n")?;
+        fs::write(
+            scripts.join("values.py"),
+            "from dotenv import dotenv_values\nconfig = dotenv_values()\n",
+        )?;
+        fs::write(
+            scripts.join("both.py"),
+            "from dotenv import load_dotenv, dotenv_values\nload_dotenv()\nconfig = dotenv_values('../.env')\n",
+        )?;
         fs::write(scripts.join("strict.mjs"), "process.loadEnvFile('.env');\n")?;
         fs::write(scripts.join("source.sh"), "#!/usr/bin/env bash\nsource ../.env\n")?;
 
@@ -2098,6 +2157,46 @@ mod tests {
         assert_eq!(kind_of("Cargo.toml depends on dotenvy"), Advisory);
         assert_eq!(kind_of("scripts/seed.mjs loads .env"), Advisory);
         assert_eq!(kind_of("scripts/load.py loads .env"), Advisory);
+        // `dotenv_values()` returns only the file's mapping, so it blocks, even
+        // beside `load_dotenv()` in the same file.
+        assert_eq!(kind_of("scripts/values.py reads .env with dotenv_values()"), Blocking);
+        assert_eq!(kind_of("scripts/both.py reads .env with dotenv_values()"), Blocking);
+        Ok(())
+    }
+
+    #[test]
+    fn a_policy_file_source_naming_the_archive_source_blocks() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::create_dir(root.join("api"))?;
+        fs::write(root.join(".env"), "TOKEN=fixture\n")?;
+        fs::write(root.join("api/.env"), "TOKEN=fixture\n")?;
+        fs::write(root.join(".env.other"), "TOKEN=fixture\n")?;
+        fs::write(
+            root.join("locket.toml"),
+            "schema_version = 1\n\n[commands.dev]\nargv = [\"make\", \"dev\"]\nexternal_env_sources = [\"parent\", { file = \".env\" }]\n\n[commands.api]\nargv = [\"make\", \"api\"]\nexternal_env_sources = [{ file = \"./api/../api/.env\" }]\n",
+        )?;
+        let blocking = |source: &str| {
+            super::detect_archive_consumers(&root.join(source), Some(root), &BTreeSet::new())
+                .into_iter()
+                .filter(|warning| warning.message.starts_with("locket.toml policy "))
+                .map(|warning| (warning.kind, warning.message))
+                .collect::<Vec<_>>()
+        };
+        let root_env = blocking(".env");
+        assert_eq!(root_env.len(), 1, "{root_env:?}");
+        assert_eq!(root_env[0].0, ConsumerWarningKind::Blocking);
+        assert!(
+            root_env[0].1.starts_with(
+                "locket.toml policy dev reads .env through external_env_sources at run time;"
+            ),
+            "{root_env:?}"
+        );
+        let api_env = blocking("api/.env");
+        assert_eq!(api_env.len(), 1, "{api_env:?}");
+        assert!(api_env[0].1.starts_with("locket.toml policy api reads .env"), "{api_env:?}");
+        assert_eq!(blocking(".env.other"), Vec::new());
         Ok(())
     }
 
