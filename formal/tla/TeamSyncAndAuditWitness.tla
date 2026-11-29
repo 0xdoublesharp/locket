@@ -38,6 +38,7 @@ Init ==
                 keyEpoch |-> 1,
                 revokedAt |-> [d \in Recipients |-> 0],
                 changes |-> <<>>,
+                firstOutbox |-> [d \in Recipients |-> 0],
                 packages |-> [d \in Recipients |-> <<>>],
                 reconciled |-> [d \in Recipients |-> 0],
                 draft |-> Absent]
@@ -54,6 +55,7 @@ Membership ==
            IN team' = [team EXCEPT !.roles[d] = role,
                                    !.keyEpoch = epoch,
                                    !.revokedAt[d] = IF revoked THEN epoch ELSE @,
+                                   !.firstOutbox[d] = IF revoked THEN 0 ELSE epoch,
                                    !.changes = Append(@, [actor |-> actor, roles |-> team.roles,
                                                           target |-> d, result |-> role,
                                                           before |-> team.keyEpoch, after |-> epoch])]
@@ -63,6 +65,7 @@ PreparePackage ==
     /\ \E actor \in Devices, d \in Recipients:
         /\ ActiveAdmin(team.roles, actor)
         /\ team.roles[d] = "developer"
+        /\ team.firstOutbox[d] = 0
         /\ Len(team.packages[d]) < 2
         /\ team' = [team EXCEPT !.draft =
             <<[recipient |-> d, roles |-> team.roles, keyEpoch |-> team.keyEpoch,
@@ -82,6 +85,17 @@ Publish ==
                                          version |-> draft.prev + 1, prev |-> draft.prev])]
                   ELSE [team EXCEPT !.draft = Absent]
 
+\* Enrollment queues the first package at the current key epoch. Delivery
+\* can lag the transaction and still requires the recipient to have access.
+PublishFirstPackage ==
+    \E d \in Recipients:
+        /\ team.firstOutbox[d] > 0
+        /\ team.roles[d] = "developer"
+        /\ team.packages[d] = <<>>
+        /\ team' = [team EXCEPT !.firstOutbox[d] = 0,
+                               !.packages[d] = <<[sealedTo |-> d, keyEpoch |-> team.firstOutbox[d],
+                                                   version |-> 1, prev |-> 0]>>]
+
 Reconcile ==
     \E d, addressedDevice \in Recipients:
       \E i \in 1..Len(team.packages[addressedDevice]):
@@ -92,7 +106,7 @@ Reconcile ==
 
 TeamStep ==
     /\ scenario = "team"
-    /\ Membership \/ PreparePackage \/ Publish \/ Reconcile
+    /\ Membership \/ PreparePackage \/ Publish \/ PublishFirstPackage \/ Reconcile
     /\ UNCHANGED <<audit, roster, scenario>>
 
 PublishRemoval ==
@@ -224,6 +238,7 @@ TypeInvariant ==
     /\ team.roles \in [Devices -> Roles]
     /\ team.keyEpoch \in 1..(Cardinality(Recipients) + 1)
     /\ team.revokedAt \in [Recipients -> 0..team.keyEpoch]
+    /\ team.firstOutbox \in [Recipients -> 0..team.keyEpoch]
     /\ \A d \in Recipients:
         /\ (team.revokedAt[d] > 0) = (team.roles[d] = "revoked")
         /\ Len(team.packages[d]) <= 2
@@ -286,6 +301,17 @@ RevokedDeviceExcludedFromNewEpochs ==
         team.revokedAt[d] > 0 =>
             \A i \in 1..Len(team.packages[d]): team.packages[d][i].keyEpoch < team.revokedAt[d]
 
+FirstPublicationTracksEnrollment ==
+    /\ team.firstOutbox[Member] = 0
+    /\ \A d \in Recipients \ {Member}:
+         /\ (team.firstOutbox[d] > 0) =
+                (team.roles[d] = "developer" /\ team.packages[d] = <<>>)
+         /\ \A i \in 1..Len(team.changes):
+              LET change == team.changes[i]
+              IN (change.target = d /\ change.result = "developer") =>
+                  /\ (team.firstOutbox[d] > 0 => team.firstOutbox[d] = change.after)
+                  /\ (Len(team.packages[d]) > 0 => Head(team.packages[d]).keyEpoch = change.after)
+
 OnlyActiveAdminChangesMembership ==
     \A i \in 1..Len(team.changes):
         LET change == team.changes[i]
@@ -315,4 +341,13 @@ GuardMembershipTransition ==
         /\ ActiveAdmin(team.roles, Last(team.changes').actor)
 
 MembershipRequiresAdmin == [][GuardMembershipTransition]_vars
+
+GuardFirstDelivery ==
+    \A d \in Recipients \ {Member}:
+        (team.packages[d] = <<>> /\ team.packages'[d] # <<>>) =>
+            /\ team.roles[d] = "developer"
+            /\ team.firstOutbox[d] > 0
+            /\ team.firstOutbox'[d] = 0
+
+FirstDeliveryRequiresOutbox == [][GuardFirstDelivery]_vars
 ====
