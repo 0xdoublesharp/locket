@@ -8,6 +8,16 @@ use crate::PROTOCOL_VERSION;
 use crate::error::ProtocolError;
 use crate::method::AgentMethod;
 
+// Agents of the same release built before operation-bound unlocks must
+// reject these requests instead of silently ignoring the reason.
+pub const EXECUTION_UNLOCK_CLIENT_VERSION: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "/execution-unlock");
+
+pub fn is_execution_unlock(method: AgentMethod, payload: &Value) -> bool {
+    matches!(method, AgentMethod::Unlock | AgentMethod::UnlockBatch)
+        && payload.get("reason_detail").is_some_and(Value::is_string)
+}
+
 /// JSON request envelope sent after the v1 length prefix.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RequestEnvelope {
@@ -64,8 +74,11 @@ impl RequestEnvelope {
     /// (see [`binds_client_version`]) carry this build's version.
     #[must_use]
     pub fn new(id: impl Into<String>, method: AgentMethod, payload: Value) -> Self {
-        let client_version =
-            binds_client_version(method, &payload).then(|| crate::BUILD_VERSION.to_owned());
+        let client_version = if is_execution_unlock(method, &payload) {
+            Some(EXECUTION_UNLOCK_CLIENT_VERSION.to_owned())
+        } else {
+            binds_client_version(method, &payload).then(|| crate::BUILD_VERSION.to_owned())
+        };
         Self {
             v: PROTOCOL_VERSION,
             id: id.into(),
@@ -88,8 +101,8 @@ impl RequestEnvelope {
 
 /// Whether a `method` request with `payload` binds to the client's version.
 ///
-/// These are the agent-routed writes the CLI makes after it checks the
-/// running agent's version, and `UnlockBatch` with `all`.
+/// This covers protected writes, `UnlockBatch` with `all`, and unlocks that
+/// carry a reason for a specific execution.
 #[must_use]
 pub fn binds_client_version(method: AgentMethod, payload: &Value) -> bool {
     match method {
@@ -101,7 +114,10 @@ pub fn binds_client_version(method: AgentMethod, payload: &Value) -> bool {
         | AgentMethod::ReserveRunAudit
         | AgentMethod::RecordRunPolicy
         | AgentMethod::ApproveCommandPolicies => true,
-        AgentMethod::UnlockBatch => payload.get("all").and_then(Value::as_bool) == Some(true),
+        AgentMethod::UnlockBatch if payload.get("all").and_then(Value::as_bool) == Some(true) => {
+            true
+        }
+        AgentMethod::Unlock | AgentMethod::UnlockBatch => is_execution_unlock(method, payload),
         _ => false,
     }
 }

@@ -160,6 +160,23 @@ impl FixtureAgent {
         Ok(Self { shutdown, state: handle_state, handle })
     }
 
+    /// Seed the policy metadata a non-daemon fixture uses for launch grants.
+    pub(super) fn seed_policy_metadata(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let project = crate::require_project(context)?;
+        let document = crate::read_policy_document(&project.root.join(crate::LOCKET_TOML))?;
+        self.state.command_policies.try_lock()?.extend(document.commands.values().map(|policy| {
+            locket_agent::CommandPolicySnapshot::from_policy(
+                project.config.project_id.as_str(),
+                policy,
+                0,
+            )
+        }));
+        Ok(())
+    }
+
     pub(super) fn unlock(context: &RuntimeContext) -> Result<(), Box<dyn std::error::Error>> {
         let resolved = crate::require_project(context)?;
         Self::unlock_vault(context, resolved.config.project_id.as_str())

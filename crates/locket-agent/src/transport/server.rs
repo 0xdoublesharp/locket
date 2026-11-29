@@ -1516,6 +1516,8 @@ struct UnlockPayload {
     #[serde(default)]
     verify_user: bool,
     #[serde(default)]
+    reason_detail: Option<String>,
+    #[serde(default)]
     ttl_seconds: Option<u64>,
     #[serde(default, alias = "idle_timeout_seconds")]
     idle_seconds: Option<u64>,
@@ -1534,6 +1536,7 @@ struct UnlockBatchPayload {
     projects: Vec<UnlockPayload>,
     #[serde(default)]
     verify_user: bool,
+    reason_detail: Option<String>,
     /// Set by `locket unlock --all`: accepts up to `MAX_UNLOCK_ALL_PROJECTS`
     /// vaults under one root wrapping-key read, and skips vaults that have no
     /// OS Keychain key instead of failing the batch.
@@ -1672,7 +1675,14 @@ async fn dispatch_prepared(
 ) -> ResponseEnvelope {
     // A write bound to a client version runs only on that agent version, so a
     // version check the CLI made cannot be outlived by an agent restart.
-    if envelope.client_version.as_deref().is_some_and(|client| client != crate::BUILD_VERSION) {
+    let method = envelope.method();
+    if envelope.client_version.as_deref().is_some_and(|client| {
+        client != crate::BUILD_VERSION
+            && !(client == crate::envelope::EXECUTION_UNLOCK_CLIENT_VERSION
+                && method.as_ref().is_ok_and(|method| {
+                    crate::envelope::is_execution_unlock(*method, &envelope.payload)
+                }))
+    }) {
         return error_response(
             envelope,
             AGENT_VERSION_MISMATCH,
@@ -1687,7 +1697,6 @@ async fn dispatch_prepared(
     if envelope.payload.get("auth").is_some() {
         return error_response(envelope, "AccessDenied", "automation clients were removed in 0.4");
     }
-    let method = envelope.method();
     // Keep store validation and key insertion ordered with session locks.
     let unlock_session = if matches!(method, Ok(AgentMethod::Unlock | AgentMethod::UnlockBatch)) {
         Some(state.session_gate.lock().await)
@@ -2044,6 +2053,7 @@ async fn handle_unlock(
     let cached_expiry = state.unlock_expiry(&payload.project_id).await;
     if payload.reuse_cached
         && !payload.verify_user
+        && payload.reason_detail.is_none()
         && payload.passphrase.is_none()
         && let Some(expires_at) = cached_expiry
     {
@@ -2053,23 +2063,12 @@ async fn handle_unlock(
         ));
     }
 
-    let Ok(verification_required) = state.verification_required(
-        unlock_store.as_ref().map(|opened| &opened.store),
-        &payload.project_id,
-        &["unlock"],
-    ) else {
-        return error_response(
-            envelope,
-            "AccessDenied",
-            "could not read unlock verification policy",
-        );
+    let reason = match unlock_verification_reason(envelope, state, &payload, unlock_store.as_ref())
+    {
+        Ok(reason) => reason,
+        Err(response) => return response,
     };
-    let verification = if payload.verify_user || verification_required {
-        let project = unlock_store
-            .as_ref()
-            .and_then(|opened| opened.store.get_project(&payload.project_id).ok().flatten());
-        let label = project.as_ref().map_or(payload.project_id.as_str(), |project| &project.name);
-        let reason = format!("unlock the Locket vault of project {label}");
+    let verification = if let Some(reason) = reason {
         match state.verify_local_user(envelope, "unlock", reason).await {
             Ok(verification) => verification,
             Err(response) => return response,
@@ -2152,6 +2151,7 @@ struct PreparedUnlockBatch {
     store: Store,
     identity: StoreFileIdentity,
     verification_reason: Option<String>,
+    execution_verification: Option<UserVerificationAudit>,
 }
 
 async fn handle_unlock_batch(
@@ -2178,7 +2178,9 @@ async fn handle_unlock_batch(
             "keychain": keychain,
         }));
     }
-    let verification = if let Some(reason) = batch.verification_reason.as_deref() {
+    let verification = if let Some(verification) = batch.execution_verification.take() {
+        verification
+    } else if let Some(reason) = batch.verification_reason.as_deref() {
         state.verify_local_user(envelope, "unlock_batch", reason).await.map_err(|_| {
             error_response(
                 envelope,
@@ -2218,37 +2220,11 @@ async fn prepare_unlock_batch(
 ) -> Result<PreparedUnlockBatch, ResponseEnvelope> {
     let mut request: UnlockBatchPayload = serde::Deserialize::deserialize(&envelope.payload)
         .map_err(|_| error_response(envelope, "ProtocolError", "invalid UnlockBatch payload"))?;
+    validate_unlock_batch(envelope, &request)?;
     let batch_size = request.projects.len();
-    let limit = if request.all { MAX_UNLOCK_ALL_PROJECTS } else { MAX_UNLOCK_BATCH_PROJECTS };
-    if !(1..=limit).contains(&batch_size) {
-        return Err(error_response(
-            envelope,
-            "MetadataInvalid",
-            if request.all {
-                "unlock --all accepts 1 to 256 vaults"
-            } else {
-                "unlock batch requires 1 to 8 vaults"
-            },
-        ));
-    }
-    let mut project_ids = BTreeSet::new();
     let limits = configured_unlock_limits(envelope, state)?;
     for project in &mut request.projects {
-        if project.project_id.trim().is_empty() || !project_ids.insert(project.project_id.clone()) {
-            return Err(error_response(
-                envelope,
-                "MetadataInvalid",
-                "unlock batch requires nonempty, unique project IDs",
-            ));
-        }
         apply_unlock_limits(envelope, project, limits)?;
-        if request.all && project.passphrase.is_some() {
-            return Err(error_response(
-                envelope,
-                "MetadataInvalid",
-                "unlock --all does not accept passphrases",
-            ));
-        }
     }
 
     let now = current_unix_nanos();
@@ -2256,8 +2232,11 @@ async fn prepare_unlock_batch(
     let mut batch_store = None;
     for mut payload in request.projects {
         let opened = batch_unlock_store(envelope, state, &payload, now).await?;
-        let (label, required) =
+        let (mut label, required) =
             batch_unlock_project(envelope, state, &opened, &payload.project_id)?;
+        if request.reason_detail.is_some() {
+            label = execution_unlock_label(envelope, &opened, &payload.project_id)?;
+        }
         let passphrase = payload.passphrase.take();
         if let Some((_, identity)) = &batch_store {
             if identity != &opened.identity {
@@ -2273,6 +2252,16 @@ async fn prepare_unlock_batch(
         let required = required || payload.verify_user;
         pending_items.push((payload, opened.context, passphrase, label, required));
     }
+    // A verified execution unlock should not start a Keychain load before
+    // showing the operation-bound reason, even for a batch of vaults.
+    let execution_verification = if let Some(detail) = request.reason_detail.as_deref() {
+        let labels =
+            pending_items.iter().map(|(_, _, _, label, _)| label.clone()).collect::<Vec<_>>();
+        let reason = execution_unlock_reason(&labels, detail);
+        Some(state.verify_local_user(envelope, "unlock_batch", reason).await?)
+    } else {
+        None
+    };
     let keys = state.key_sources();
     let all = request.all;
     let (prepared, keychain) = load_keys_off_runtime(envelope, move || {
@@ -2299,7 +2288,59 @@ async fn prepare_unlock_batch(
         store,
         identity,
         verification_reason: verification_required.then(|| batch_unlock_reason(&labels)),
+        execution_verification,
     })
+}
+
+fn validate_unlock_batch(
+    envelope: &RequestEnvelope,
+    request: &UnlockBatchPayload,
+) -> Result<(), ResponseEnvelope> {
+    let batch_size = request.projects.len();
+    let limit = if request.all { MAX_UNLOCK_ALL_PROJECTS } else { MAX_UNLOCK_BATCH_PROJECTS };
+    if !(1..=limit).contains(&batch_size) {
+        return Err(error_response(
+            envelope,
+            "MetadataInvalid",
+            if request.all {
+                "unlock --all accepts 1 to 256 vaults"
+            } else {
+                "unlock batch requires 1 to 8 vaults"
+            },
+        ));
+    }
+    if request.reason_detail.is_some() && (request.all || batch_size > 2) {
+        return Err(error_response(
+            envelope,
+            "MetadataInvalid",
+            "execution unlock requires explicit vaults",
+        ));
+    }
+    let mut project_ids = BTreeSet::new();
+    for project in &request.projects {
+        if project.reason_detail.is_some() {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "unlock batch reason belongs to the batch",
+            ));
+        }
+        if project.project_id.trim().is_empty() || !project_ids.insert(&project.project_id) {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "unlock batch requires nonempty, unique project IDs",
+            ));
+        }
+        if request.all && project.passphrase.is_some() {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "unlock --all does not accept passphrases",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A batch vault awaiting key resolution: payload, audit context, passphrase,
@@ -2411,6 +2452,103 @@ fn batch_unlock_project(
             error_response(envelope, "AccessDenied", "could not read unlock verification policy")
         })?;
     Ok((project.name, required))
+}
+
+fn unlock_verification_reason(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    payload: &UnlockPayload,
+    opened: Option<&OpenUnlockStore>,
+) -> Result<Option<String>, ResponseEnvelope> {
+    let verification_required = state
+        .verification_required(opened.map(|opened| &opened.store), &payload.project_id, &["unlock"])
+        .map_err(|()| {
+            error_response(envelope, "AccessDenied", "could not read unlock verification policy")
+        })?;
+    if let Some(detail) = payload.reason_detail.as_deref() {
+        let opened = opened.ok_or_else(|| {
+            error_response(envelope, "AccessDenied", "execution unlock requires a vault database")
+        })?;
+        let label = execution_unlock_label(envelope, opened, &payload.project_id)?;
+        return Ok(Some(execution_unlock_reason(&[label], detail)));
+    }
+    Ok((payload.verify_user || verification_required).then(|| {
+        let project =
+            opened.and_then(|opened| opened.store.get_project(&payload.project_id).ok().flatten());
+        let label = project.as_ref().map_or(payload.project_id.as_str(), |project| &project.name);
+        format!("unlock the Locket vault of project {label}")
+    }))
+}
+
+/// Resolve the vault and profile in the pinned store. A caller-supplied
+/// reason can describe the recipient, but cannot choose the vault's label.
+fn execution_unlock_label(
+    envelope: &RequestEnvelope,
+    opened: &OpenUnlockStore,
+    project_id: &str,
+) -> Result<String, ResponseEnvelope> {
+    let corrupt =
+        || error_response(envelope, "CorruptDb", "could not read execution unlock metadata");
+    let project =
+        opened.store.get_project(project_id).map_err(|_| corrupt())?.ok_or_else(|| {
+            error_response(envelope, "ProjectNotFound", "execution unlock vault was not found")
+        })?;
+    let profile = opened
+        .store
+        .list_profiles(project_id)
+        .map_err(|_| corrupt())?
+        .into_iter()
+        .find(|profile| Some(&profile.id) == opened.context.profile_id.as_ref())
+        .ok_or_else(|| {
+            error_response(envelope, "ProfileNotFound", "execution unlock requires a vault profile")
+        })?;
+    if profile.dangerous {
+        return Err(error_response(
+            envelope,
+            "UnlockRequired",
+            "dangerous profiles require an explicit unlock",
+        ));
+    }
+    let vault = if project.name == "@shared" && project_id.starts_with("lk_proj_shared_") {
+        "Global Vault".to_owned()
+    } else {
+        sanitize_unlock_text(&project.name, 48)
+    };
+    Ok(format!("{vault} ({})", sanitize_unlock_text(&profile.name, 32)))
+}
+
+fn execution_unlock_reason(labels: &[String], detail: &str) -> String {
+    let names = labels.join(", ");
+    let detail = sanitize_unlock_text(detail, 224);
+    let (vaults, secrets) = if labels.len() == 1 { ("vault", "its") } else { ("vaults", "their") };
+    format!("unlock the Locket {vaults} {names} and give {secrets} secrets to {detail}")
+}
+
+fn sanitize_unlock_text(value: &str, limit: usize) -> String {
+    let mut chars = value.chars().filter(|character| {
+        !character.is_control()
+            && !matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    });
+    let mut text: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        text.push_str("...");
+    }
+    text
+}
+
+#[cfg(test)]
+#[test]
+fn execution_unlock_reason_names_the_targets_and_bounds_untrusted_detail() {
+    let labels = vec!["app (dev)".to_owned(), "Global Vault (default)".to_owned()];
+    let detail = format!("npm run dev\n\u{1b}\u{202e}{}", "é".repeat(300));
+    let reason = execution_unlock_reason(&labels, &detail);
+    assert!(reason.starts_with(
+        "unlock the Locket vaults app (dev), Global Vault (default) and give their secrets to npm run dev"
+    ));
+    assert!(!reason.chars().any(char::is_control));
+    assert!(!reason.contains('\u{202e}'));
+    assert_eq!(reason.chars().filter(|character| *character == 'é').count(), 213);
+    assert!(reason.ends_with("..."));
 }
 
 fn batch_unlock_reason(labels: &[String]) -> String {
@@ -3710,6 +3848,17 @@ mod client_version_tests {
             serde_json::json!({"projects": [], "all": true}),
         );
         assert_eq!(all.client_version.as_deref(), Some(crate::BUILD_VERSION));
+        for method in [AgentMethod::Unlock, AgentMethod::UnlockBatch] {
+            let request = RequestEnvelope::new(
+                "execution",
+                method,
+                serde_json::json!({"reason_detail": "npm run dev"}),
+            );
+            assert_eq!(
+                request.client_version.as_deref(),
+                Some(crate::envelope::EXECUTION_UNLOCK_CLIENT_VERSION),
+            );
+        }
         for (method, payload) in [
             (AgentMethod::UnlockBatch, serde_json::json!({"projects": []})),
             (AgentMethod::Unlock, serde_json::json!({})),

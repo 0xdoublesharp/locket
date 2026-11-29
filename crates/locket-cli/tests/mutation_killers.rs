@@ -533,7 +533,7 @@ argv = ["/bin/echo", "unrelated-command"]
         )?;
         let _fixture = start_fixture_agent(root)?;
         let output = command(root)
-            .args(["run", "--redact-output", "--", "/bin/sh", "-c", &script])
+            .args(["run", "--redact-output", "serve"])
             .env("SERVICE_TOKEN", short_value)
             .output()?;
         let stdout = String::from_utf8(output.stdout)?;
@@ -592,12 +592,7 @@ allow_commands = ["{allowed_command}"]
             );
             fs::write(root.join("locket.toml"), &policy)?;
             let mut run = command(root);
-            run.current_dir(&work_dir).env("HOME", root).args([
-                "run",
-                "--",
-                "/bin/echo",
-                "child-started",
-            ]);
+            run.current_dir(&work_dir).env("HOME", root).args(["run", "make", "child-started"]);
             let output = output_with_deadline(&mut run)?;
             let stdout = String::from_utf8(output.stdout)?;
             let stderr = String::from_utf8(output.stderr)?;
@@ -1091,6 +1086,7 @@ env_mode = "strict"
         let store = initialize_project_store(root)?;
         seed_fixture_audit_key(&store, root)?;
         fs::create_dir(root.join("apps"))?;
+        fs::write(root.join("apps/Makefile"), "child-started:\n\t@echo child-started\n")?;
         fs::write(
             root.join("locket.toml"),
             format!(
@@ -1102,7 +1098,7 @@ env_mode = "strict"
         let transcript = run_in_fixture_terminal(
             root,
             Path::new("apps"),
-            &["run", "--", "/bin/echo", "child-started"],
+            &["run", "make", "child-started"],
             &[("type 'approve dev'", "approve dev")],
         )?;
         let approval: Value =

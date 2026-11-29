@@ -294,7 +294,10 @@ env_mode = "strict"
         directory.path(),
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
     )?;
-    let agent = TestAgent::start(&context)?;
+    let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
+    let agent = super::agent_fixture::FixtureAgent::start(&context)?;
+    agent.seed_policy_metadata(&context)?;
+    super::agent_fixture::FixtureAgent::unlock(&context)?;
     let blocked = run_with_context(
         Cli::try_parse_from(["locket", "run", "deploy"])?,
         &context,
@@ -375,7 +378,10 @@ fn run_argv_break_glass_warns_and_records_metadata_only() -> Result<(), Box<dyn 
         directory.path(),
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
     )?;
-    let agent = TestAgent::start(&context)?;
+    let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
+    let agent = super::agent_fixture::FixtureAgent::start(&context)?;
+    agent.seed_policy_metadata(&context)?;
+    super::agent_fixture::FixtureAgent::unlock(&context)?;
     let Some(crate::Command::Run(args)) =
         Cli::try_parse_from(["locket", "run", "--allow-insecure-argv", "deploy"])?.command
     else {
@@ -502,7 +508,10 @@ fn e2e_policy_run_require_agent_resolves_required_secret_via_agent()
         directory.path(),
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
     )?;
-    let agent = TestAgent::start(&context)?;
+    let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
+    let agent = super::agent_fixture::FixtureAgent::start(&context)?;
+    agent.seed_policy_metadata(&context)?;
+    super::agent_fixture::FixtureAgent::unlock(&context)?;
     run_with_context(Cli::try_parse_from(["locket", "run", "deploy"])?, &context, &mut Vec::new())?;
     agent.stop()?;
 
@@ -518,6 +527,295 @@ fn e2e_policy_run_require_agent_resolves_required_secret_via_agent()
     };
     assert!(metadata_rows.iter().any(|row| row.contains("DATABASE_URL")));
     assert!(!metadata_rows.iter().any(|row| row.contains("postgres://localhost/app")));
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) struct ExecutionVerifier {
+    pub(super) prompts: std::sync::mpsc::Sender<locket_platform::LocalUserVerificationRequest>,
+    pub(super) allow: bool,
+}
+
+#[cfg(unix)]
+impl locket_platform::LocalUserVerifier for ExecutionVerifier {
+    fn verify_user(
+        &self,
+        request: &locket_platform::LocalUserVerificationRequest,
+    ) -> Result<locket_platform::LocalUserVerification, PlatformError> {
+        self.prompts
+            .send(request.clone())
+            .map_err(|_| PlatformError::LocalUserVerificationUnavailable)?;
+        let verifier = if self.allow {
+            MemoryLocalUserVerifier::allowing()
+        } else {
+            MemoryLocalUserVerifier::cancelled()
+        };
+        verifier.verify_user(request)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn approved_named_run_verifies_on_lock_and_cancel_never_spawns()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::agent_fixture::{FixtureAgent, RefusingKeyStore};
+    use crate::runtime::prompts::with_auto_unlock_gate;
+
+    for require_agent in [false, true] {
+        for allow in [false, true] {
+            let directory = tempdir()?;
+            let keys = Arc::new(RefusingKeyStore::default());
+            let context = test_context_with_key_store(&directory, keys.clone());
+            for args in [
+                vec![
+                    "locket",
+                    "init",
+                    "--name",
+                    "app",
+                    "--profile",
+                    "dev",
+                    "--no-device",
+                    "--no-passkey",
+                ],
+                vec!["locket", "set", "TOKEN"],
+                vec![
+                    "locket",
+                    "policy",
+                    "add",
+                    "check",
+                    "--",
+                    test_shell(),
+                    "-c",
+                    "test -n \"$TOKEN\" && touch started",
+                ],
+                vec!["locket", "policy", "require", "check", "TOKEN"],
+            ] {
+                run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())?;
+            }
+            if require_agent {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(context.cwd.join("locket.toml"))?
+                    .write_all(b"require_agent = true\n")?;
+                approve_test_policy(&context, "check")?;
+            }
+            let context = RuntimeContext {
+                agent_data_dir: Some(directory.path().into()),
+                master_key_cache: crate::runtime::context::MasterKeyCache::new(),
+                ..context
+            };
+            keys.start_requiring_interaction();
+            fs::set_permissions(
+                directory.path(),
+                <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+            )?;
+            let (sender, prompts) = std::sync::mpsc::channel();
+            let agent = FixtureAgent::start_with(&context, |state| {
+                state.with_user_verifier(Arc::new(ExecutionVerifier { prompts: sender, allow }))
+            })?;
+            agent.seed_policy_metadata(&context)?;
+            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let Some(crate::Command::Run(args)) =
+                    Cli::try_parse_from(["locket", "run", "check"])?.command
+                else {
+                    return Err("run must parse".into());
+                };
+                let mut diagnostics = Vec::new();
+                let mut run = |gate| {
+                    with_auto_unlock_gate(gate, || {
+                        crate::commands::exec::run::run_command_with_diagnostics(
+                            &context,
+                            &mut Vec::new(),
+                            &mut diagnostics,
+                            &args,
+                        )
+                    })
+                };
+                let locked = run(false).err().ok_or("locked run without TTY must fail")?;
+                assert_eq!(
+                    locked.exit_code(),
+                    locket_core::LocketError::UnlockRequired.exit_code()
+                );
+                assert!(locked.to_string().contains("locket unlock --project app"));
+                assert!(prompts.try_recv().is_err());
+                assert!(!directory.path().join("started").exists());
+
+                let result = run(true);
+                assert_eq!(result.is_ok(), allow, "{result:?}");
+                if let Err(error) = result {
+                    assert_eq!(
+                        error.exit_code(),
+                        locket_core::LocketError::UnlockRequired.exit_code()
+                    );
+                    assert!(error.to_string().contains("verification failed or is unavailable"));
+                }
+                assert_eq!(directory.path().join("started").exists(), allow);
+                let verification = prompts.try_recv()?;
+                assert!(verification.reason.contains("app (dev)"), "{verification:?}");
+                assert!(verification.reason.contains("policy check"), "{verification:?}");
+                assert!(verification.reason.contains(test_shell()), "{verification:?}");
+                assert!(!verification.reason.contains("touch started"));
+                assert!(prompts.try_recv().is_err());
+                assert_eq!(keys.prompted_loads(), usize::from(allow));
+                let diagnostics = String::from_utf8(diagnostics)?;
+                assert!(
+                    diagnostics.starts_with(
+                        "Vault app is locked; confirm with Touch ID to unlock it for "
+                    )
+                );
+                assert_eq!(diagnostics.lines().count(), 1, "{diagnostics}");
+                Ok(())
+            })();
+            agent.stop()?;
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dangerous_ad_hoc_get_and_mcp_never_request_automatic_unlock()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::agent_fixture::ScriptedAgent;
+    use crate::runtime::prompts::with_auto_unlock_gate;
+    use locket_agent::{AgentMethod, ErrorEnvelope, ResponseEnvelope};
+
+    let directory = tempdir()?;
+    let context = test_context_with_key_store_and_confirmation(
+        &directory,
+        Arc::new(MemoryMasterKeyStore::default()),
+        "run check",
+    );
+    for args in [
+        vec!["locket", "init", "--name", "app", "--profile", "dev", "--no-device", "--no-passkey"],
+        vec!["locket", "set", "TOKEN"],
+        vec!["locket", "policy", "add", "check", "--", test_true()],
+        vec!["locket", "policy", "require", "check", "TOKEN"],
+    ] {
+        run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())?;
+    }
+    let path = context.cwd.join("locket.toml");
+    let mut source = fs::read_to_string(&path)?;
+    source.push_str("require_agent = true\n");
+    fs::write(path, source)?;
+    approve_test_policy(&context, "check")?;
+    let (project_id, _) = test_project_id_and_master_key(&context)?;
+    let store = crate::open_store(&context)?;
+    let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
+    let status = json!({"project_id": project_id, "lock_state": "locked",
+        "agent_version": env!("CARGO_PKG_VERSION")});
+    let agent = ScriptedAgent::status_then(
+        &context,
+        status,
+        ResponseEnvelope::Error(ErrorEnvelope::new(
+            "denied",
+            "UnlockRequired",
+            "vault locked",
+            false,
+        )),
+    )?;
+    with_auto_unlock_gate(true, || -> Result<(), Box<dyn std::error::Error>> {
+        for command in ["run", "exec"] {
+            let args = ["locket", command, "--secret", "TOKEN", "--", test_true()];
+            let error = run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())
+                .err()
+                .ok_or("locked ad-hoc run must fail")?;
+            assert_eq!(error.exit_code(), locket_core::LocketError::UnlockRequired.exit_code());
+        }
+        let locked_local_key = RuntimeContext {
+            key_store: Arc::new(UnavailableMasterKeyStore),
+            master_key_cache: crate::runtime::context::MasterKeyCache::new(),
+            ..context.clone()
+        };
+        let error = run_with_context(
+            Cli::try_parse_from(["locket", "get", "TOKEN", "--reveal", "--force"])?,
+            &locked_local_key,
+            &mut Vec::new(),
+        )
+        .err()
+        .ok_or("reveal without a key must fail")?;
+        assert_eq!(error.exit_code(), locket_core::LocketError::UnlockRequired.exit_code());
+
+        store.set_profile_dangerous(&project_id, "dev", true)?;
+        let error = run_with_context(
+            Cli::try_parse_from(["locket", "run", "check"])?,
+            &context,
+            &mut Vec::new(),
+        )
+        .err()
+        .ok_or("dangerous profile must be unlocked explicitly")?;
+        assert_eq!(error.exit_code(), locket_core::LocketError::UnlockRequired.exit_code());
+
+        let request = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"locket_run","arguments":{"policy":"check"}}}
+"#;
+        let mut output = Vec::new();
+        crate::commands::mcp::serve(&mut request.as_slice(), &mut output, &context)?;
+        assert!(String::from_utf8(output)?.contains("unknown MCP tool"));
+        Ok(())
+    })?;
+    assert!(!agent.methods().iter().any(|method| {
+        method == AgentMethod::Unlock.as_str() || method == AgentMethod::UnlockBatch.as_str()
+    }));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unlock_request_uses_manual_vault_ttl_and_does_not_retry_a_second_time()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::agent_fixture::ScriptedAgent;
+    use crate::runtime::prompts::with_auto_unlock_gate;
+    use locket_agent::{AgentMethod, ResponseEnvelope, SuccessEnvelope};
+
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let cli =
+        |args: &[&str]| Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()));
+    for args in [
+        &["init", "--name", "app", "--no-device", "--no-passkey"][..],
+        &["policy", "add", "check", "--", test_true()],
+    ] {
+        run_with_context(cli(args)?, &context, &mut Vec::new())?;
+    }
+    let path = context.cwd.join("locket.toml");
+    let mut source = fs::read_to_string(&path)?;
+    source.push_str("require_agent = true\n");
+    fs::write(path, source)?;
+    approve_test_policy(&context, "check")?;
+    fs::write(&context.config_path, "[agent]\nunlock_ttl = '37m'\n")?;
+    let (project_id, _) = test_project_id_and_master_key(&context)?;
+    let context = RuntimeContext { agent_data_dir: Some(directory.path().into()), ..context };
+    let status = json!({"project_id": project_id, "lock_state": "locked",
+        "agent_version": env!("CARGO_PKG_VERSION")});
+    let (sender, request) = std::sync::mpsc::channel();
+    let agent = ScriptedAgent::start(
+        &context,
+        Box::new(move |method, payload| {
+            if method == AgentMethod::Unlock.as_str() {
+                let _ignored = sender.send(payload.clone());
+            }
+            ResponseEnvelope::Success(SuccessEnvelope::new("status", status.clone()))
+        }),
+    )?;
+    let result = with_auto_unlock_gate(true, || {
+        run_with_context(
+            cli(&["run", "check"]).map_err(std::io::Error::other)?,
+            &context,
+            &mut Vec::new(),
+        )
+    });
+    let error = result.err().ok_or("the retry must still fail when the agent stays locked")?;
+    assert_eq!(error.exit_code(), locket_core::LocketError::UnlockRequired.exit_code());
+    let payload = request.try_recv()?;
+    assert_eq!(payload["verify_user"], true);
+    assert_eq!(payload["ttl_seconds"], 2_220);
+    assert!(
+        payload["reason_detail"].as_str().is_some_and(|reason| reason.contains("policy check"))
+    );
+    assert!(request.try_recv().is_err());
+    assert!(!agent.methods().iter().any(|method| method == AgentMethod::RequestGrant.as_str()));
     Ok(())
 }
 
@@ -813,75 +1111,6 @@ env_mode = "passthrough"
     assert_eq!(metadata_json["status"], "SUCCESS");
     assert_eq!(metadata_json["policy_id"], "passthrough_check");
     Ok(())
-}
-
-#[cfg(unix)]
-struct TestAgent {
-    shutdown: Arc<tokio::sync::Notify>,
-    handle: std::thread::JoinHandle<Result<(), String>>,
-}
-
-#[cfg(unix)]
-impl TestAgent {
-    fn start(context: &RuntimeContext) -> Result<Self, Box<dyn std::error::Error>> {
-        let socket_path = crate::agent_socket_path(context);
-        let config = locket_agent::AgentSocketConfig::new(socket_path, "test-agent".to_owned());
-        // Share the CLI runtime's master-key store with the agent so
-        // the agent can find the master key that `locket init` wrote.
-        let passphrase_store = Arc::new(context.passphrase_store.clone());
-        let state = locket_agent::AgentSocketState::with_stores(
-            "test-agent",
-            locket_agent::current_process_uid(),
-            context.key_store.clone(),
-            passphrase_store,
-        )
-        .with_canonical_store_path(context.store_path.clone());
-        let shutdown = Arc::new(tokio::sync::Notify::new());
-        let shutdown_signal = shutdown.clone();
-        let (ready_sender, ready_receiver) =
-            std::sync::mpsc::channel::<Result<(), locket_agent::SocketServerError>>();
-        let handle = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())?;
-            runtime.block_on(async move {
-                let listener = match locket_agent::bind_socket_listener(&config) {
-                    Ok(listener) => {
-                        let _ignored = ready_sender.send(Ok(()));
-                        listener
-                    }
-                    Err(error) => {
-                        let _ignored = ready_sender.send(Err(error));
-                        return Ok(());
-                    }
-                };
-                loop {
-                    tokio::select! {
-                        () = shutdown_signal.notified() => return Ok(()),
-                        accepted = listener.accept() => {
-                            let (stream, _addr) = accepted.map_err(|error| error.to_string())?;
-                            let connection_state = state.clone();
-                            tokio::spawn(async move {
-                                let _outcome = locket_agent::handle_connection(
-                                    stream,
-                                    connection_state,
-                                ).await;
-                            });
-                        }
-                    }
-                }
-            })
-        });
-        ready_receiver.recv()??;
-        Ok(Self { shutdown, handle })
-    }
-
-    fn stop(self) -> Result<(), Box<dyn std::error::Error>> {
-        self.shutdown.notify_waiters();
-        self.handle.join().map_err(|_| "agent thread panicked")??;
-        Ok(())
-    }
 }
 
 #[test]

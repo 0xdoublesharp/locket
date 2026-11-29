@@ -14,6 +14,51 @@ pub fn prompts_disabled() -> bool {
     })
 }
 
+/// Automatic unlock requires a human-facing terminal and explicit verification.
+pub fn automatic_unlock_allowed() -> bool {
+    #[cfg(test)]
+    if let Some(allowed) = TEST_AUTO_UNLOCK.with(std::cell::Cell::get) {
+        return allowed;
+    }
+    automatic_unlock_gate(io::stdin().is_terminal(), io::stderr().is_terminal(), |name| {
+        std::env::var_os(name).is_some()
+    })
+}
+
+fn automatic_unlock_gate(stdin: bool, stderr: bool, is_set: impl Fn(&str) -> bool) -> bool {
+    stdin
+        && stderr
+        && !["LOCKET_NO_PROMPT", "LOCKET_NO_AUTO_UNLOCK", "CI"].iter().any(|name| is_set(name))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AUTO_UNLOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn with_auto_unlock_gate<T>(allowed: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_AUTO_UNLOCK.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_AUTO_UNLOCK.replace(Some(allowed)));
+    run()
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_unlock_requires_both_terminals_and_every_opt_out_unset() {
+    assert!(automatic_unlock_gate(true, true, |_| false));
+    assert!(!automatic_unlock_gate(false, true, |_| false));
+    assert!(!automatic_unlock_gate(true, false, |_| false));
+    for flag in ["LOCKET_NO_PROMPT", "LOCKET_NO_AUTO_UNLOCK", "CI"] {
+        assert!(!automatic_unlock_gate(true, true, |name| name == flag));
+    }
+}
+
 fn require_prompts_enabled(reason: &str) -> Result<(), CliError> {
     if prompts_disabled() {
         return Err(tty_required_error(format!(

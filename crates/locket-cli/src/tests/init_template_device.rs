@@ -5566,7 +5566,7 @@ fn setup_reports_import_detected_command_missing_input_and_ready_states()
     assert!(text.contains("Existing .env found"));
     assert!(text.contains("command: not approved"));
     assert!(!text.contains("setup-synthetic-canary"));
-    assert!(setup()?.contains("next_action: locket run -- npm run dev"));
+    assert!(setup()?.contains("next_action: locket policy add dev -- npm run dev"));
 
     let path = context.cwd.join("locket.toml");
     let config = fs::read_to_string(&path)?;

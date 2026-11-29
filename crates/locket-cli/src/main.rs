@@ -486,6 +486,13 @@ impl Command {
     // Both spellings use the same dispatch path, including context-free commands.
     fn into_dispatch(self) -> Self {
         match self {
+            Self::Run(args) if args.policy.is_empty() && !args.argv.is_empty() => {
+                Self::Exec(ExecArgs {
+                    selection: args.exec_selection,
+                    output_redaction: args.output_redaction,
+                    command: args.argv,
+                })
+            }
             Self::Check { command: Some(command) } => match command {
                 CheckCommand::Scan(args) => Self::Scan(args),
                 CheckCommand::Duplicates(args) => Self::Duplicates(args),
@@ -908,6 +915,21 @@ pub struct OutputRedactionArgs {
 /// Arguments for the `locket exec` command.
 #[derive(Debug, Args)]
 pub struct ExecArgs {
+    /// Which vault values to inject into the ad-hoc command.
+    #[command(flatten)]
+    pub selection: ExecSelection,
+    /// Child output redaction flags.
+    #[command(flatten)]
+    pub output_redaction: OutputRedactionArgs,
+    /// Command and arguments after `--`.
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
+}
+
+/// Secret selection for an ad-hoc invocation.
+#[derive(Debug, Default, Args)]
+#[group(id = "exec_selection", multiple = true)]
+pub struct ExecSelection {
     /// Select a registered project by ID, name, or root, including `@shared`.
     #[arg(long)]
     pub project: Option<String>,
@@ -929,12 +951,6 @@ pub struct ExecArgs {
     /// names are still recorded in the EXEC audit row.
     #[arg(long)]
     pub force: bool,
-    /// Child output redaction flags.
-    #[command(flatten)]
-    pub output_redaction: OutputRedactionArgs,
-    /// Command and arguments after `--`.
-    #[arg(last = true, required = true)]
-    pub command: Vec<String>,
 }
 
 /// Arguments for the `locket run` command.
@@ -942,20 +958,24 @@ pub struct ExecArgs {
 #[command(after_help = "With one argument, runs [commands.<policy>] from locket.toml.\n\
                         With a supported runner and target, such as `locket run npm dev`,\n\
                         Locket expands the runner command and applies any matching path scope.\n\
+                        With -- and no policy, use --secret or --all to inject secrets into an ad-hoc command.\n\
                         Secret ACLs in [secrets.<NAME>] can further limit delivery by command identity,\n\
                         structured argv pattern, and project-relative path.\n\n\
                         Ctrl-C reaches the child; Locket waits for it and audits how it ended.\n\
                         An interrupted run counts as verified after 15s of uptime.")]
 #[allow(clippy::struct_excessive_bools)]
 pub struct RunArgs {
+    /// Which vault values to inject when the command follows `--`.
+    #[command(flatten)]
+    pub exec_selection: ExecSelection,
     /// Permit lk:// substitution into process arguments visible to ps and /proc.
-    #[arg(long)]
+    #[arg(long, requires = "named_run")]
     pub allow_insecure_argv: bool,
     /// Child output redaction flags.
     #[command(flatten)]
     pub output_redaction: OutputRedactionArgs,
     /// Replace a secret env value with a host-bound HTTP proxy token. Repeat for more hosts.
-    #[arg(long, value_name = "SECRET_NAME=HOST_PATTERN")]
+    #[arg(long, requires = "named_run", value_name = "SECRET_NAME=HOST_PATTERN")]
     pub egress_host: Vec<String>,
     /// Permit CONNECT tunnels to hosts outside the binding allowlist.
     #[arg(long, requires = "egress_host")]
@@ -969,21 +989,21 @@ pub struct RunArgs {
     /// Verify a long-running command such as a dev server: interrupt it after this long
     /// (for example 20s or 2m; 1s to 600s) and record a verified run if it stayed up.
     /// Put it before a runner name, as in `locket run --verify-for 20s npm dev`.
-    #[arg(long, value_name = "DURATION", value_parser = parse_verify_for)]
+    #[arg(long, requires = "named_run", value_name = "DURATION", value_parser = parse_verify_for)]
     pub verify_for: Option<Duration>,
     /// When the run ends, print the Keychain reads it made as one
     /// `keychain: reads=N ...` line on stderr (stdout belongs to the child).
     /// Put it before the policy or runner name.
-    #[arg(long)]
+    #[arg(long, requires = "named_run")]
     pub report_keychain: bool,
     /// Command policy name, or a runner adapter such as npm, pnpm, yarn, bun, cargo, make, just, task, poetry, uv, or python.
-    #[arg(default_value = "")]
+    #[arg(default_value = "", group = "named_run", conflicts_with = "exec_selection")]
     pub policy: String,
     /// Runner target and arguments. For example, `locket run npm dev` executes `npm run dev`.
     #[arg(allow_hyphen_values = true)]
     pub runner_args: Vec<String>,
-    /// Exact command arguments after --. New commands require interactive approval.
-    #[arg(last = true, allow_hyphen_values = true)]
+    /// Ad-hoc command or extra policy arguments after --.
+    #[arg(last = true)]
     pub argv: Vec<String>,
 }
 
