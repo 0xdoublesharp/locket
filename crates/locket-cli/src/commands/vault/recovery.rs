@@ -12,11 +12,12 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-use crate::runtime::error::typed_cli_error;
+use crate::runtime::error::{confirmation_failed_error, tty_required_error, typed_cli_error};
 use crate::runtime::key_access::{MasterKeySource, load_project_key_with_master};
+use crate::runtime::prompts::prompts_disabled;
 use crate::runtime::user_verification::{UserVerificationAudit, require_user_verification};
 use crate::{
     CliError, RecoverArgs, RecoveryCommand, ResolvedProject, RuntimeContext, format_hex,
@@ -58,7 +59,8 @@ pub fn recovery_command(
     command: RecoveryCommand,
 ) -> Result<(), CliError> {
     match command {
-        RecoveryCommand::Rotate => recovery_rotate_command(context, output),
+        RecoveryCommand::Rotate(args) if args.reseal => recovery_reseal_command(context, output),
+        RecoveryCommand::Rotate(_) => recovery_rotate_command(context, output),
     }
 }
 
@@ -97,6 +99,15 @@ pub fn recovery_rotate_command(
             .map_err(|error| metadata_invalid_error(format!("recovery kdf salt: {error}")))?;
         let old_root =
             derive_recovery_key_v1(&old_code_bytes, &old_salt, old_kdf.to_crypto_params())?;
+        // Never carry forward an envelope whose master key no longer opens
+        // this vault, such as one an earlier `init` left behind.
+        let (old_master, _) =
+            read_master_recovery_key(project_id, &old_kdf, &old_envelope, &old_root)?;
+        require_current_vault_key(context, project_id, &old_master, |_| {
+            metadata_invalid_error(
+                "this envelope holds a previous vault key and cannot recover this vault; use `locket recovery rotate --reseal` to seal the current key under a new code; nothing was changed",
+            )
+        })?;
         let mut entries = rewrap_recovery_entries(
             &old_envelope,
             &old_kdf.kdf_profile_id,
@@ -137,12 +148,213 @@ pub fn recovery_rotate_command(
         &new_kdf.kdf_profile_id,
         timestamp,
         user_verification,
+        false,
     )?;
     // The old code remains valid through audit commit. An unsuccessful rename
     // leaves the old envelope in place, including after a process restart.
     fs::rename(staged.path().join("envelope.bin"), envelope_path)?;
     writeln!(output, "recovery_code_rotate: success")?;
     Ok(())
+}
+
+/// `locket recovery rotate --reseal`: seals the vault's current master key
+/// and device keys under a new recovery code without reading the old code.
+///
+/// For an envelope that holds a previous vault key (for example one an
+/// earlier `init` left behind). The previous `envelope.bin` is kept unchanged
+/// as `envelope.bin.replaced-<UTC time>` next to the new one; its KDF
+/// metadata is embedded in it, so no separate KDF file exists to keep.
+pub fn recovery_reseal_command(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    let resolved = require_project(context)?;
+    let project_id = resolved.config.project_id.as_str();
+    confirm_reseal(context, output, &resolved.config.name)?;
+    let user_verification = require_user_verification(
+        context,
+        "recovery rotate --reseal",
+        "Seal the current vault key under a new recovery code",
+    )?;
+    let (master_key, _source) = load_master_key(context, project_id)?;
+    require_current_vault_key(context, project_id, &master_key, |error| {
+        metadata_invalid_error(format!(
+            "the loaded master key does not open this vault's keys ({error}); nothing was changed"
+        ))
+    })?;
+
+    let recovery_dir = recovery_dir(&resolved);
+    let _lock = lock_recovery(context)?;
+    let envelope_path = recovery_dir.join("envelope.bin");
+    // Raw bytes: a corrupt envelope must not block replacing it.
+    let previous = match fs::symlink_metadata(&envelope_path) {
+        Ok(metadata) if metadata.is_file() => Some(fs::read(&envelope_path)?),
+        Ok(_) => return Err(metadata_invalid_error("recovery envelope must be a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let dropped_client_keys = previous.as_deref().map_or(0, count_client_key_entries);
+
+    let timestamp = now_unix_nanos()?;
+    let code_bytes = generate_recovery_code_bytes()?;
+    let salt = generate_recovery_salt()?;
+    let kdf_profile_id = format!("lk_kdf_{}", format_hex(&salt[..16]));
+    let new_kdf = RecoveryKdfToml::new_v1(kdf_profile_id, &salt, timestamp);
+    let new_root = derive_recovery_key_v1(&code_bytes, &salt, new_kdf.to_crypto_params())?;
+    let mut entries = vec![seal_recovery_envelope_entry(
+        &new_root,
+        &new_kdf.kdf_profile_id,
+        "master_key",
+        project_id,
+        master_key.as_ref(),
+    )?];
+    replace_device_recovery_entries(context, &resolved, &new_kdf, &new_root, &mut entries)?;
+    let new_envelope = RecoveryEnvelope {
+        kdf_profile_id: new_kdf.kdf_profile_id.clone(),
+        created_at_unix_nanos: i128::from(timestamp),
+        entries,
+    };
+
+    display_recovery_code(context, output, &resolved.config.name, &code_bytes)?;
+    secure_directory(&recovery_dir)?;
+    let staged = tempfile::Builder::new().prefix(".rotate-").tempdir_in(&recovery_dir)?;
+    save_recovery_state(staged.path(), &new_kdf, &new_envelope)
+        .map_err(|error| metadata_invalid_error(format!("stage recovery envelope: {error}")))?;
+    let replaced = previous
+        .as_deref()
+        .map(|bytes| write_replaced_envelope_copy(&recovery_dir, bytes, timestamp))
+        .transpose()?;
+    let audited = open_store(context).and_then(|mut store| {
+        write_recovery_rotate_audit(
+            context,
+            &mut store,
+            &resolved,
+            &new_kdf.kdf_profile_id,
+            timestamp,
+            user_verification,
+            true,
+        )
+    });
+    if let Err(error) = audited {
+        if let Some(replaced) = &replaced {
+            let _ = fs::remove_file(replaced);
+        }
+        return Err(error);
+    }
+    fs::rename(staged.path().join("envelope.bin"), &envelope_path)?;
+    if let Some(replaced) = replaced.as_deref().and_then(Path::file_name) {
+        writeln!(output, "previous_envelope: .locket/recovery/{}", replaced.to_string_lossy())?;
+    }
+    if dropped_client_keys > 0 {
+        writeln!(
+            output,
+            "note: {dropped_client_keys} automation client key entries were sealed under the previous code and stay only in the replaced copy"
+        )?;
+    }
+    writeln!(output, "recovery_code_rotate: success (resealed)")?;
+    Ok(())
+}
+
+/// Refuses without an interactive terminal, explains the reseal, and reads
+/// the typed confirmation `reseal <project name>`.
+fn confirm_reseal(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    project_name: &str,
+) -> Result<(), CliError> {
+    let expected = format!("reseal {project_name}");
+    if prompts_disabled() || !context.confirmation_reader.is_interactive() {
+        return Err(tty_required_error(format!(
+            "recovery rotate --reseal replaces the recovery code and needs the typed confirmation `{expected}` in an interactive terminal; rerun it from a TTY"
+        )));
+    }
+    writeln!(
+        output,
+        "recovery rotate --reseal: seals this vault's current master key under a new recovery code"
+    )?;
+    writeln!(
+        output,
+        "the previous envelope is kept as .locket/recovery/envelope.bin.replaced-<time>; its code opens only that copy"
+    )?;
+    output.flush()?;
+    let answer =
+        context.confirmation_reader.read_confirmation(&format!("type `{expected}` to confirm"))?;
+    if answer.trim() != expected {
+        return Err(confirmation_failed_error(format!(
+            "confirmation did not match `{expected}`; nothing was changed"
+        )));
+    }
+    Ok(())
+}
+
+/// Automation client key entries in a raw envelope. Entry kinds are readable
+/// without the code; entries sealed under an old code cannot be carried over.
+fn count_client_key_entries(bytes: &[u8]) -> usize {
+    decode_recovery_state(bytes).map_or(0, |(_, envelope)| {
+        envelope
+            .entries
+            .iter()
+            .filter(|entry| automation_client_id_from_recovery_entry(entry).is_some())
+            .count()
+    })
+}
+
+/// Checks that `master_key` opens this vault's audit key. `mismatch` builds
+/// the error for a key that does not.
+fn require_current_vault_key(
+    context: &RuntimeContext,
+    project_id: &str,
+    master_key: &locket_crypto::KeyBytes,
+    mismatch: impl FnOnce(&CliError) -> CliError,
+) -> Result<(), CliError> {
+    let store = open_store(context)?;
+    if store.get_key_by_scope(project_id, None, KeyPurpose::Audit.as_str())?.is_none() {
+        return Err(metadata_invalid_error(
+            "this vault has no project keys in the local store; run `locket init` first",
+        ));
+    }
+    match load_project_key_with_master(&store, project_id, KeyPurpose::Audit, master_key) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(mismatch(&error)),
+    }
+}
+
+/// Writes `bytes` as `envelope.bin.replaced-<YYYYMMDDTHHMMSS>` (UTC), mode
+/// 0600, never replacing an existing file; a second copy in the same second
+/// gets a `-2`, `-3`, ... suffix.
+fn write_replaced_envelope_copy(
+    recovery_dir: &Path,
+    bytes: &[u8],
+    timestamp: i64,
+) -> Result<PathBuf, CliError> {
+    let stamp = crate::support::time::unix_nanos_to_rfc3339(timestamp)
+        .map(|text| text.chars().take(19).filter(|c| !matches!(c, '-' | ':')).collect::<String>())
+        .ok_or(CliError::Time)?;
+    for attempt in 1..=100_u32 {
+        let name = if attempt == 1 {
+            format!("envelope.bin.replaced-{stamp}")
+        } else {
+            format!("envelope.bin.replaced-{stamp}-{attempt}")
+        };
+        let path = recovery_dir.join(name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        if let Err(error) = written {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error.into());
+        }
+        return Ok(path);
+    }
+    Err(metadata_invalid_error("too many replaced recovery envelopes with the same timestamp"))
 }
 
 /// Takes `recovery.lock`, which every read-modify-write of a recovery
@@ -830,6 +1042,7 @@ fn write_recovery_rotate_audit(
     kdf_profile_id: &str,
     timestamp: i64,
     user_verification: UserVerificationAudit,
+    reseal: bool,
 ) -> Result<(), CliError> {
     let audit_key =
         load_project_key(context, store, resolved.config.project_id.as_str(), KeyPurpose::Audit)?;
@@ -844,6 +1057,7 @@ fn write_recovery_rotate_audit(
         "kdf_profile_id": kdf_profile_id,
         "device_id": device_id,
         "user_verification": user_verification,
+        "reseal": reseal,
     });
     let audit = AuditWrite {
         project_id: resolved.config.project_id.as_str(),

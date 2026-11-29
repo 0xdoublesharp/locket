@@ -836,6 +836,11 @@ pub struct RunArgs {
     /// Put it before a runner name, as in `locket run --verify-for 20s npm dev`.
     #[arg(long, value_name = "DURATION", value_parser = parse_verify_for)]
     pub verify_for: Option<Duration>,
+    /// When the run ends, print the Keychain reads it made as one
+    /// `keychain: reads=N ...` line on stderr (stdout belongs to the child).
+    /// Put it before the policy or runner name.
+    #[arg(long)]
+    pub report_keychain: bool,
     /// Command policy name, or a runner adapter such as npm, pnpm, yarn, bun, cargo, make, just, task, poetry, uv, or python.
     #[arg(default_value = "")]
     pub policy: String,
@@ -1925,7 +1930,17 @@ struct RecoverArgs {
 #[derive(Clone, Copy, Debug, Subcommand)]
 enum RecoveryCommand {
     /// Rotate the recovery code.
-    Rotate,
+    Rotate(RecoveryRotateArgs),
+}
+
+#[derive(Clone, Copy, Debug, Args)]
+struct RecoveryRotateArgs {
+    /// Seal the vault's current master key under a new recovery code without
+    /// the old code, for an envelope that holds a previous vault key. Keeps
+    /// the previous envelope as `envelope.bin.replaced-<UTC time>`. Needs a
+    /// typed confirmation in an interactive terminal.
+    #[arg(long)]
+    reseal: bool,
 }
 
 #[derive(Debug, Args)]

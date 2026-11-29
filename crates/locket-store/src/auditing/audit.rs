@@ -933,6 +933,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "required",
     "required_update",
     "required_secret_names",
+    "reseal",
     "restored_entry_counts",
     "restored_entry_kinds",
     "revoked_at",

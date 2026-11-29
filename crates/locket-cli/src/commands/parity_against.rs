@@ -36,15 +36,22 @@ pub(super) fn against_command(
     args: &ParityArgs,
     file: &Path,
 ) -> Result<u8, CliError> {
-    let report = match against_report(context, args, file) {
+    let (result, keychain) = crate::runtime::keychain_report::with_keychain_counts(|| {
+        against_report(context, args, file)
+    });
+    let mut report = match result {
         Ok(report) => report,
         Err(error) if args.json => {
-            return crate::commands::discovery::write_json_result(output, Err(error));
+            let mut value = crate::commands::discovery::error_json(&error);
+            value["keychain"] = keychain.to_json();
+            crate::commands::discovery::write_json_result(output, Ok(value))?;
+            return Ok(error.exit_code());
         }
         Err(error) => return Err(error),
     };
     let code = u8::from(!report["in_sync"].as_bool().unwrap_or(false));
     if args.json {
+        report["keychain"] = keychain.to_json();
         serde_json::to_writer(&mut *output, &report)?;
         writeln!(output)?;
         return Ok(code);

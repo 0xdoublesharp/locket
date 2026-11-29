@@ -574,6 +574,23 @@ pub fn run_command_with_diagnostics(
     diagnostics: &mut impl Write,
     run_args: &RunArgs,
 ) -> Result<(), CliError> {
+    if !run_args.report_keychain {
+        return run_and_score(context, output, diagnostics, run_args);
+    }
+    let (result, keychain) = crate::runtime::keychain_report::with_keychain_counts(|| {
+        run_and_score(context, output, diagnostics, run_args)
+    });
+    // Reported on every exit path; the run's own error still wins.
+    let written = keychain.write_line(diagnostics);
+    result.and(written)
+}
+
+fn run_and_score(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    diagnostics: &mut impl Write,
+    run_args: &RunArgs,
+) -> Result<(), CliError> {
     let resolved = require_project(context)?;
     let mode = RunMode {
         verification: false,
@@ -2563,19 +2580,37 @@ fn agent_invoke_endpoint_value(
     payload: serde_json::Value,
     operation: &'static str,
 ) -> Result<serde_json::Value, CliError> {
-    use locket_agent::{RequestEnvelope, ResponseEnvelope};
+    use crate::runtime::keychain_report::{record_agent_unlock_reply, record_agent_unlock_unknown};
+    use locket_agent::{AgentMethod, RequestEnvelope, ResponseEnvelope};
 
-    if method == locket_agent::AgentMethod::Unlock && !crate::runtime::prompts::prompts_disabled() {
+    if method == AgentMethod::Unlock && !crate::runtime::prompts::prompts_disabled() {
         let _ =
             writeln!(io::stderr(), "locket: waiting for vault unlock (Touch ID or password)...");
     }
     let timeout = agent_rpc_deadline(method);
     let request = RequestEnvelope::new(format!("run-{operation}"), method, payload);
-    match crate::commands::agent::exchange_agent_request(socket_path, request, Some(timeout))
-        .map_err(|error| agent_exchange_error(method, operation, &error))?
-    {
-        ResponseEnvelope::Success(success) => Ok(success.payload),
+    // The agent reads the Keychain for unlock requests and reports the reads
+    // in their success payload; any other outcome leaves them unknown.
+    let unlock = matches!(method, AgentMethod::Unlock | AgentMethod::UnlockBatch);
+    let response =
+        crate::commands::agent::exchange_agent_request(socket_path, request, Some(timeout))
+            .map_err(|error| {
+                if unlock {
+                    record_agent_unlock_unknown();
+                }
+                agent_exchange_error(method, operation, &error)
+            })?;
+    match response {
+        ResponseEnvelope::Success(success) => {
+            if unlock {
+                record_agent_unlock_reply(&success.payload);
+            }
+            Ok(success.payload)
+        }
         ResponseEnvelope::Error(error) => {
+            if unlock {
+                record_agent_unlock_unknown();
+            }
             Err(crate::commands::agent::agent_error_envelope_to_cli(&error))
         }
     }

@@ -36,6 +36,8 @@ enum CheckStatus {
     Warn,
     Fail,
     Skip,
+    /// Worth knowing, but not a problem: never a warning or a failure.
+    Info,
 }
 
 /// Who reads the check details: the local terminal, or a shareable bundle
@@ -70,6 +72,10 @@ impl DiagnosticCheck {
     fn skip(name: &'static str, detail: impl Into<String>) -> Self {
         Self { name, status: CheckStatus::Skip, critical: false, detail: detail.into() }
     }
+
+    fn info(name: &'static str, detail: impl Into<String>) -> Self {
+        Self { name, status: CheckStatus::Info, critical: false, detail: detail.into() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -78,6 +84,7 @@ struct DiagnosticCounts {
     warn: u32,
     fail: u32,
     skip: u32,
+    info: u32,
     critical_fail: u32,
 }
 
@@ -93,6 +100,7 @@ impl DiagnosticCounts {
                 }
             }
             CheckStatus::Skip => self.skip += 1,
+            CheckStatus::Info => self.info += 1,
         }
     }
 
@@ -134,6 +142,7 @@ impl DiagnosticReport {
                 "warn": self.counts.warn,
                 "fail": self.counts.fail,
                 "skip": self.counts.skip,
+                "info": self.counts.info,
                 "critical_fail": self.counts.critical_fail,
             },
             "checks": self.checks.iter().map(|check| {
@@ -201,17 +210,21 @@ pub fn doctor_command(
             options.dry_run,
         );
     }
-    flush_pending_run_audits_if_available(context);
-    let report = collect_diagnostics(
-        context,
-        options.prune_runtime_session_secret_names,
-        options.prune_legacy_keychain,
-        options.dry_run,
-        DetailScope::Local,
-    );
-    write_doctor_audit_if_available(context, &report)?;
+    let (result, keychain) = crate::runtime::keychain_report::with_keychain_counts(|| {
+        flush_pending_run_audits_if_available(context);
+        let report = collect_diagnostics(
+            context,
+            options.prune_runtime_session_secret_names,
+            options.prune_legacy_keychain,
+            options.dry_run,
+            DetailScope::Local,
+        );
+        write_doctor_audit_if_available(context, &report).map(|()| report)
+    });
+    let report = result?;
     if options.json {
         let mut value = report.as_json();
+        value["keychain"] = keychain.to_json();
         crate::runtime::locket_home::annotate_json(context, &mut value);
         value["exit_code"] = Value::from(report.exit_code());
         value["metadata_only"] = Value::Bool(true);
@@ -464,6 +477,11 @@ fn collect_diagnostics(
                         &store,
                         project.config.project_id.as_str(),
                     ));
+                    checks.push(check_recovery_envelope_freshness(
+                        &store,
+                        &project.root,
+                        project.config.project_id.as_str(),
+                    ));
                 }
                 Err(error) => checks.push(DiagnosticCheck::fail(
                     "store_open_schema_bootstrap",
@@ -517,6 +535,63 @@ fn collect_diagnostics(
     }
 
     DiagnosticReport::new(checks)
+}
+
+/// Flags a recovery envelope sealed before this vault's current master key.
+///
+/// The project-scoped audit and metadata key rows are written when the master
+/// key is generated (`init`, including a resumed `init` that generates a new
+/// key), with the same timestamp init stamps on a new envelope; `recovery
+/// rotate` stamps a later one. Profile key rows are not compared, because a
+/// profile created later is legitimately newer than the envelope. Needs no
+/// recovery code and reads no Keychain item.
+fn check_recovery_envelope_freshness(
+    store: &locket_store::Store,
+    root: &Path,
+    project_id: &str,
+) -> DiagnosticCheck {
+    const NAME: &str = "recovery_envelope_freshness";
+    let envelope = match locket_platform::load_recovery_envelope(
+        &root.join(".locket").join("recovery"),
+    ) {
+        Ok(envelope) => envelope,
+        Err(locket_platform::PlatformError::Io(error))
+            if error.kind() == io::ErrorKind::NotFound =>
+        {
+            return DiagnosticCheck::info(
+                NAME,
+                "no recovery envelope; `locket recovery rotate` creates one and shows its code once",
+            );
+        }
+        Err(error) => {
+            return DiagnosticCheck::warn(
+                NAME,
+                format!("recovery envelope is unreadable: {error}"),
+            );
+        }
+    };
+    let mut key_created_at: Option<i64> = None;
+    for purpose in [KeyPurpose::ProjectMetadata, KeyPurpose::Audit] {
+        match store.get_key_by_scope(project_id, None, purpose.as_str()) {
+            Ok(Some(row)) => {
+                key_created_at =
+                    Some(key_created_at.map_or(row.created_at, |at| at.min(row.created_at)));
+            }
+            Ok(None) => {}
+            Err(error) => return DiagnosticCheck::warn(NAME, error.to_string()),
+        }
+    }
+    let Some(key_created_at) = key_created_at else {
+        return DiagnosticCheck::skip(NAME, "no project key rows in the local store");
+    };
+    if envelope.created_at_unix_nanos < i128::from(key_created_at) {
+        DiagnosticCheck::warn(
+            NAME,
+            "stale: the recovery envelope was sealed before this vault's current master key, so it likely holds a previous vault key and will not recover this vault; run `locket recovery rotate --reseal` to seal the current key under a new code",
+        )
+    } else {
+        DiagnosticCheck::pass(NAME, "sealed at or after this vault's current master key")
+    }
 }
 
 /// Reports wrapped-key state for stores that keep legacy per-project Keychain
@@ -1584,12 +1659,13 @@ fn write_doctor_report(output: &mut impl Write, report: &DiagnosticReport) -> Re
     }
     writeln!(
         output,
-        "summary: pass={} warn={} fail={} skip={} critical_fail={}",
+        "summary: pass={} warn={} fail={} skip={} critical_fail={} info={}",
         report.counts.pass,
         report.counts.warn,
         report.counts.fail,
         report.counts.skip,
-        report.counts.critical_fail
+        report.counts.critical_fail,
+        report.counts.info
     )?;
     Ok(())
 }
@@ -1676,6 +1752,7 @@ const fn status_label(status: CheckStatus) -> &'static str {
         CheckStatus::Warn => "warn",
         CheckStatus::Fail => "fail",
         CheckStatus::Skip => "skip",
+        CheckStatus::Info => "info",
     }
 }
 
