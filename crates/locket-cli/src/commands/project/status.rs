@@ -1267,7 +1267,10 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
         let mut missing_profiles = std::collections::BTreeSet::new();
         let mut template_paths = Vec::new();
         for file in row.env_files_on_disk.iter().filter(|file| file.target_profile_missing) {
-            if !file.is_non_dotenv && missing_profiles.insert(file.target_profile.as_str()) {
+            if !file.is_non_dotenv
+                && !file.empty
+                && missing_profiles.insert(file.target_profile.as_str())
+            {
                 create_profiles.push(format!(
                     "locket profile create {} --project {selector}",
                     crate::support::handoff::shell_quote(&file.target_profile)
@@ -1446,7 +1449,7 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
                     .parent()
                     .map_or_else(String::new, |folder| folder.display().to_string());
                 tags.push(format!(
-                    "conflict: {} also defined by another '{}' file; run `locket init --here` in {folder} for a nested project, or compare values with `locket parity --against {} --profile {}`",
+                    "conflict: {} also defined by another '{}' file; run `locket init --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
                     file.conflict_keys.join(", "),
                     file.target_profile,
                     crate::support::handoff::shell_quote(&file.rel_path),

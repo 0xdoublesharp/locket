@@ -1346,8 +1346,8 @@ enum KeychainCommand {
     /// leaves legacy items in place, and is safe to rerun.
     ///
     /// Every vault still on a legacy per-project Keychain item costs one
-    /// dialog the first time any differently signed build (a rebuild or a new
-    /// release) reads it. The single root:local-v1 item helps only once a
+    /// dialog the first time any differently signed build (such as a rebuild)
+    /// reads it. The single root:local-v1 item helps only once a
     /// vault is wrapped; this command wraps them all in one pass.
     ///
     /// Alternative: rebuild a vault from its .env files. `locket init` beside
