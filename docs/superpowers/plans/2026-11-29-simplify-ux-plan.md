@@ -110,7 +110,7 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 | WP2b legacy automation-client cleanup | merged; deletion restricted to `automation-client:<id>` Keychain accounts and `<store>/automation-clients/<id>.key` |
 | WP1 renewing unlock | merged (`01c92a9a`); agent+CLI suites, clippy, TLC model/canary and all trace replays pass on the merge |
 | WP3 unlock when needed; `run --` | in progress |
-| WP4 one-step `setup` | in progress |
+| WP4 one-step `setup` | merged; clippy + core/store/platform/CLI/agent suites (2,449) pass on the merge; policy model TLC passes (4,840 states). Any non-simple policy sends the whole batch to full review; `setup` makes passkey registration opt-in (plain `init` unchanged) |
 | WP5 team join design | done: v2 spec, verified model (`a22a79c0`), recheck applied (`d930ca8f`); gate passed |
 | WP6 team join implementation (core, agent, CLI) | in progress |
 | WP6b desktop invite/approve dialog | after WP6 |
