@@ -145,6 +145,17 @@ class MutationSmokeTests(unittest.TestCase):
             self.assertIn("unknown mutation area: no_such_area", result.stderr)
             self.assertEqual(invocations, [])
 
+    def test_arguments_after_a_separator_reach_every_cargo_mutants_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            result, invocations = self.run_script(
+                directory, "fleet_readiness", "run_supervision", "--", "--iterate",
+                "--", "--bin", "locket")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(invocations), 2)
+            for call in invocations:
+                self.assertEqual(call["arguments"][-4:], ["--iterate", "--", "--bin", "locket"])
+
     def test_missed_mutants_in_one_area_still_run_the_rest(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = pathlib.Path(directory)

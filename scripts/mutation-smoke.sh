@@ -4,10 +4,12 @@ set -euo pipefail
 # mutation-smoke.sh - run cargo-mutants over the security-critical *areas*
 # called out in docs/specs/testing.md:43 and docs/specs/engineering.md:34.
 #
-# Usage: scripts/mutation-smoke.sh [area ...]
+# Usage: scripts/mutation-smoke.sh [area ...] [-- cargo-mutants args ...]
 #
 # With no arguments every area runs. MUTATION_AREAS=a,b selects areas the
-# same way. Every selected area runs even when an earlier one has missed
+# same way. Arguments after `--` go to every cargo-mutants run, for example
+# `-- --iterate` to retest only what an earlier run in the same
+# MUTATION_OUT_DIR did not catch. Every selected area runs even when an earlier one has missed
 # mutants; the script exits with the first nonzero cargo-mutants status.
 #
 # The spec requires mutation coverage on policy evaluation, env merge, typed
@@ -162,7 +164,18 @@ summarize_area() {
   done
 }
 
-selected_text="$(select_areas "$@")"
+area_args=()
+extra_args=()
+while [[ "$#" -gt 0 ]]; do
+  if [[ "$1" == "--" ]]; then
+    shift
+    extra_args=("$@")
+    break
+  fi
+  area_args+=("$1")
+  shift
+done
+selected_text="$(select_areas ${area_args[@]+"${area_args[@]}"})"
 selected_areas=()
 while IFS= read -r entry; do
   [[ -n "${entry}" ]] && selected_areas+=("${entry}")
@@ -269,7 +282,8 @@ for entry in "${selected_areas[@]}"; do
   "${mutants_cmd[@]}" \
     "${file_args[@]}" \
     "${common_args[@]}" \
-    --output "${out_root}/${area}" || area_status=$?
+    --output "${out_root}/${area}" \
+    ${extra_args[@]+"${extra_args[@]}"} || area_status=$?
   summarize_area "${area}" "${out_root}/${area}"
   if [[ "${area_status}" -ne 0 && "${status}" -eq 0 ]]; then
     status="${area_status}"
