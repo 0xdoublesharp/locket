@@ -3,6 +3,11 @@
 //! side-by-side home) the default home, the counts plain `doctor` reports,
 //! and the confirmed delete of
 //! `doctor --prune-legacy-keychain --include-unrelated`.
+//!
+//! That delete never removes the only key of a current vault. It deletes
+//! orphans and items another wrapped key replaces after one typed
+//! confirmation, and the items an `--old-store` still needs to open its
+//! vaults only after a second, separate one that retires the old store.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -33,6 +38,10 @@ pub struct OldStoreView {
     pub projects: BTreeMap<String, String>,
     /// Project ids with a wrapped key in its `master-keys.v1.json`.
     pub wrapped: BTreeSet<String>,
+    /// Of those, the entries with the shape of a key migrated from the
+    /// legacy item and the `migrated_from_legacy` mark (read from the file
+    /// alone; see [`locket_platform::wrapped_entries_marked_from_legacy`]).
+    pub wrapped_from_legacy: BTreeSet<String>,
 }
 
 /// One legacy item and what each store knows about it.
@@ -51,8 +60,11 @@ pub struct LegacyItemRow {
     /// `None` without `--old-store`; otherwise whether its `store.db` has
     /// this project.
     pub old_store_vault: Option<bool>,
-    /// The old store has a wrapped key for it (so it does not need the item).
+    /// The old store has a wrapped key for it.
     pub old_store_wrapped: bool,
+    /// That wrapped key is well formed and marked as migrated from this
+    /// item, so the old store opens the vault without the item.
+    pub old_store_wrapped_from_legacy: bool,
     /// `None` outside a side-by-side home; otherwise whether the default
     /// home's `store.db` has this project.
     pub default_home_vault: Option<bool>,
@@ -87,11 +99,48 @@ impl LegacyItemRow {
         self.current_vault && !self.current_wrapped
     }
 
-    /// The old store has the vault and no wrapped key, so it still needs
-    /// this item to open it.
+    /// The old store has the vault and no well-formed wrapped key marked as
+    /// migrated from this item, so it may still need the item to open it.
+    /// An unmarked or malformed wrapped entry counts as needing it.
     pub fn old_store_needs_it(&self) -> bool {
-        self.old_store_vault == Some(true) && !self.old_store_wrapped
+        self.old_store_vault == Some(true) && !self.old_store_wrapped_from_legacy
     }
+
+    /// What `--include-unrelated` does with this item. Each item has
+    /// exactly one disposition; the only key of a current vault wins over
+    /// everything else.
+    pub fn disposition(&self) -> Disposition {
+        if self.is_only_current_key() {
+            Disposition::KeptOnlyKey
+        } else if self.old_store_needs_it() {
+            Disposition::OldStoreNeeds
+        } else if self.old_store_vault == Some(true) {
+            Disposition::WrappedInOldStore
+        } else if self.is_orphan() {
+            Disposition::Orphan
+        } else {
+            Disposition::WrappedHere
+        }
+    }
+}
+
+/// What `doctor --prune-legacy-keychain --include-unrelated` does with one
+/// legacy item.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Disposition {
+    /// The only key of a current vault: never deleted.
+    KeptOnlyKey,
+    /// In no store: deleted after the first confirmation.
+    Orphan,
+    /// The old store holds a wrapped key migrated from it: deleted after the
+    /// first confirmation.
+    WrappedInOldStore,
+    /// The current store holds its own wrapped key and no old store
+    /// references it: deleted after the first confirmation.
+    WrappedHere,
+    /// The old store still needs it: deleted only after the second,
+    /// retirement confirmation.
+    OldStoreNeeds,
 }
 
 /// Classifies every legacy item in `inventory`, sorted by project id.
@@ -120,6 +169,8 @@ pub fn classify(
                 current_marked_legacy: wrapped_mark.copied().unwrap_or(false),
                 old_store_vault: old.map(|old| old.projects.contains_key(project_id)),
                 old_store_wrapped: old.is_some_and(|old| old.wrapped.contains(project_id)),
+                old_store_wrapped_from_legacy: old
+                    .is_some_and(|old| old.wrapped_from_legacy.contains(project_id)),
                 default_home_vault: default_home.map(|home| home.projects.contains_key(project_id)),
                 default_home_wrapped: default_home
                     .is_some_and(|home| home.wrapped.contains(project_id)),
@@ -204,16 +255,22 @@ pub fn read_store_view(dir: &Path, require_store: bool) -> Result<OldStoreView, 
     } else {
         BTreeMap::new()
     };
-    let wrapped = match std::fs::read(dir.join(locket_platform::WRAPPED_MASTER_KEYS_FILE)) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?
-            .get("entries")
-            .and_then(Value::as_object)
-            .map(|entries| entries.keys().cloned().collect())
-            .unwrap_or_default(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
-        Err(error) => return Err(error.into()),
-    };
-    Ok(OldStoreView { projects, wrapped })
+    let (wrapped, wrapped_from_legacy) =
+        match std::fs::read(dir.join(locket_platform::WRAPPED_MASTER_KEYS_FILE)) {
+            Ok(bytes) => (
+                serde_json::from_slice::<Value>(&bytes)?
+                    .get("entries")
+                    .and_then(Value::as_object)
+                    .map(|entries| entries.keys().cloned().collect())
+                    .unwrap_or_default(),
+                locket_platform::wrapped_entries_marked_from_legacy(&bytes),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (BTreeSet::new(), BTreeSet::new())
+            }
+            Err(error) => return Err(error.into()),
+        };
+    Ok(OldStoreView { projects, wrapped, wrapped_from_legacy })
 }
 
 const fn yes_no(value: bool) -> &'static str {
@@ -224,7 +281,10 @@ const fn yes_no(value: bool) -> &'static str {
 pub fn row_line(row: &LegacyItemRow) -> String {
     let old = match row.old_store_vault {
         None => "n/a",
-        Some(true) if row.old_store_wrapped => "references (wrapped there)",
+        Some(true) if row.old_store_wrapped_from_legacy => "references (wrapped there)",
+        Some(true) if row.old_store_wrapped => {
+            "references (wrapped there, not marked as migrated from this item)"
+        }
         Some(true) => "references (needs this item)",
         Some(false) => "no",
     };
@@ -288,36 +348,6 @@ fn write_listing(
             summary.matching_current_vault, summary.kept_unrelated, summary.orphans
         )?;
     }
-    let only_key: Vec<&LegacyItemRow> =
-        rows.iter().filter(|row| row.is_only_current_key()).collect();
-    let remedy = if context.key_store.side_by_side_home().is_some() {
-        "rebuild it here with `locket init` first, or keep it"
-    } else {
-        "run `locket keychain migrate` first, or keep it"
-    };
-    for row in &only_key {
-        writeln!(
-            output,
-            "WARNING: vault {} in the current store has no wrapped key; master:{} is its only key here and deleting it makes that vault unopenable ({remedy})",
-            row.project_id, row.project_id
-        )?;
-    }
-    let old_needs: Vec<&LegacyItemRow> =
-        rows.iter().filter(|row| row.old_store_needs_it()).collect();
-    for row in &old_needs {
-        writeln!(
-            output,
-            "warning: the old store still references {} without a wrapped key; it can no longer open that vault once master:{} is deleted",
-            row.project_id, row.project_id
-        )?;
-    }
-    if rows.iter().any(|row| row.old_store_vault == Some(true) && row.old_store_wrapped) {
-        writeln!(
-            output,
-            "note: the old store also references some of these vaults, but holds wrapped keys for them"
-        )?;
-    }
-
     if crate::commands::default_home::is_side_by_side(context) {
         let used = default_home.map_or_else(String::new, |_| {
             format!("{} item(s) are used by the default home; ", summary.used_by_default_home)
@@ -330,19 +360,175 @@ fn write_listing(
     Ok(())
 }
 
+/// The `--include-unrelated` delete plan: each legacy item's disposition,
+/// grouped. Dry runs and real runs print it with the same functions.
+struct PrunePlan<'a> {
+    kept: Vec<&'a LegacyItemRow>,
+    orphans: Vec<&'a LegacyItemRow>,
+    wrapped_in_old_store: Vec<&'a LegacyItemRow>,
+    wrapped_here: Vec<&'a LegacyItemRow>,
+    old_store_needs: Vec<&'a LegacyItemRow>,
+}
+
+impl<'a> PrunePlan<'a> {
+    fn new(rows: &'a [LegacyItemRow]) -> Self {
+        let mut plan = Self {
+            kept: Vec::new(),
+            orphans: Vec::new(),
+            wrapped_in_old_store: Vec::new(),
+            wrapped_here: Vec::new(),
+            old_store_needs: Vec::new(),
+        };
+        for row in rows {
+            match row.disposition() {
+                Disposition::KeptOnlyKey => plan.kept.push(row),
+                Disposition::Orphan => plan.orphans.push(row),
+                Disposition::WrappedInOldStore => plan.wrapped_in_old_store.push(row),
+                Disposition::WrappedHere => plan.wrapped_here.push(row),
+                Disposition::OldStoreNeeds => plan.old_store_needs.push(row),
+            }
+        }
+        plan
+    }
+
+    /// Items the first confirmation deletes, in project id order.
+    fn first_step(&self) -> Vec<&'a LegacyItemRow> {
+        let mut rows: Vec<&LegacyItemRow> = self
+            .orphans
+            .iter()
+            .chain(&self.wrapped_in_old_store)
+            .chain(&self.wrapped_here)
+            .copied()
+            .collect();
+        rows.sort_by(|left, right| left.project_id.cmp(&right.project_id));
+        rows
+    }
+
+    /// `orphans 2, wrapped in old store 5, old store needs 34, kept 0`, with
+    /// `wrapped here N` only when there are some.
+    fn summary(&self) -> String {
+        let wrapped_here = if self.wrapped_here.is_empty() {
+            String::new()
+        } else {
+            format!(", wrapped here {}", self.wrapped_here.len())
+        };
+        format!(
+            "orphans {}, wrapped in old store {}{wrapped_here}, old store needs {}, kept {}",
+            self.orphans.len(),
+            self.wrapped_in_old_store.len(),
+            self.old_store_needs.len(),
+            self.kept.len()
+        )
+    }
+}
+
+fn display_name(row: &LegacyItemRow) -> &str {
+    row.name.as_deref().unwrap_or(&row.project_id)
+}
+
+const fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// The typed confirmation of the first step.
+fn first_confirmation(count: usize) -> String {
+    format!("delete {count} legacy items")
+}
+
+/// The typed confirmation of the retirement step.
+fn retire_confirmation(count: usize) -> String {
+    format!("retire old store: delete {count} keys it needs")
+}
+
+/// What is printed directly above the first prompt: the kept items, the
+/// counts, and what the first step deletes.
+fn write_first_step(
+    output: &mut impl Write,
+    plan: &PrunePlan<'_>,
+    remedy: &str,
+) -> Result<(), CliError> {
+    writeln!(output)?;
+    for row in &plan.kept {
+        writeln!(
+            output,
+            "kept: only key of current vault {} (master:{}); {remedy}",
+            display_name(row),
+            row.project_id
+        )?;
+    }
+    writeln!(output, "plan: {}", plan.summary())?;
+    let first = plan.first_step().len();
+    if first > 0 {
+        writeln!(
+            output,
+            "step 1: delete {first} legacy item{} that no store needs: orphans {}, wrapped in old store {}, wrapped here {}",
+            plural(first),
+            plan.orphans.len(),
+            plan.wrapped_in_old_store.len(),
+            plan.wrapped_here.len()
+        )?;
+    }
+    Ok(())
+}
+
+/// What is printed directly above the retirement prompt: the items the old
+/// store needs, what deleting them does, and the count.
+fn write_retire_step(
+    output: &mut impl Write,
+    plan: &PrunePlan<'_>,
+    old_store: Option<&Path>,
+) -> Result<(), CliError> {
+    let count = plan.old_store_needs.len();
+    let old = old_store.map_or_else(String::new, |dir| format!(" ({})", dir.display()));
+    writeln!(output)?;
+    for row in &plan.old_store_needs {
+        writeln!(output, "old store needs: master:{} name={}", row.project_id, display_name(row))?;
+    }
+    writeln!(
+        output,
+        "warning: the old store{old} has no wrapped key migrated from the {count} item{} above; deleting them retires it, and it can no longer open those vaults except through their recovery codes or backups",
+        plural(count)
+    )?;
+    writeln!(output, "step 2: retire old store: delete {count} key{} it needs", plural(count))?;
+    Ok(())
+}
+
+/// Deletes `rows` and reports the counts under `label`. Returns whether any
+/// delete failed.
+fn delete_rows(
+    migration: &dyn LegacyKeychainMigration,
+    output: &mut impl Write,
+    rows: &[&LegacyItemRow],
+    label: &str,
+) -> Result<bool, CliError> {
+    let ids: Vec<String> = rows.iter().map(|row| row.project_id.clone()).collect();
+    let report = migration.delete_legacy_items(&ids)?;
+    writeln!(output, "{label}deleted: {}", report.deleted.len())?;
+    writeln!(output, "{label}already_absent: {}", report.already_absent.len())?;
+    writeln!(output, "{label}failed: {}", report.failed.len())?;
+    for (project_id, reason) in &report.failed {
+        writeln!(output, "{label}failed: master:{project_id}: {reason}")?;
+    }
+    Ok(!report.failed.is_empty())
+}
+
 /// Runs `doctor --prune-legacy-keychain --include-unrelated`: lists every
-/// legacy item, then, unless `dry_run`, deletes exactly those after the
-/// typed confirmation `delete <N> legacy items`. Returns the exit code.
-/// A side-by-side home also lists what its default home still uses, and
-/// refuses to delete.
+/// legacy item and the plan, then, unless `dry_run`, deletes in two typed
+/// steps. The only key of a current vault is never deleted. The first step
+/// (`delete <N> legacy items`) deletes orphans and items another wrapped key
+/// replaces (in the old store, migrated from the item, or in the current
+/// store). The second (`retire old store: delete <M> keys it needs`) deletes
+/// the items the `--old-store` still needs; declining it keeps them. Returns
+/// the exit code. A side-by-side home lists what its default home still
+/// uses, and refuses to delete.
 ///
 /// The caller holds the agent startup exclusion (version gate and lease).
 ///
 /// # Errors
 ///
 /// Returns an error when the items cannot be listed (Linux, Windows), a
-/// store cannot be read, confirmation is refused or impossible (no TTY),
-/// or the delete cannot take the wrapped-key lock.
+/// store cannot be read, the first confirmation is refused or impossible
+/// (no TTY), or a delete cannot take the wrapped-key lock.
 pub fn prune_including_unrelated(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -376,12 +562,37 @@ pub fn prune_including_unrelated(
         writeln!(output, "nothing to delete")?;
         return Ok(0);
     }
-    if dry_run {
+    if crate::commands::default_home::is_side_by_side(context) {
+        // Only reached with --dry-run: the delete was refused above.
         writeln!(output, "dry_run: yes (nothing deleted)")?;
         return Ok(0);
     }
-    let expected = format!("delete {} legacy items", rows.len());
+    let plan = PrunePlan::new(&rows);
+    let first = plan.first_step();
+    let retire = plan.old_store_needs.len();
+    let remedy = "wrap it with `locket keychain migrate` or rebuild the vault first";
+    write_first_step(output, &plan, remedy)?;
+    if dry_run {
+        if !first.is_empty() {
+            writeln!(output, "step 1 confirmation: `{}`", first_confirmation(first.len()))?;
+        }
+        if retire > 0 {
+            write_retire_step(output, &plan, old_store)?;
+            writeln!(output, "step 2 confirmation: `{}`", retire_confirmation(retire))?;
+        }
+        writeln!(output, "dry_run: yes (nothing deleted)")?;
+        return Ok(0);
+    }
+    if first.is_empty() && retire == 0 {
+        writeln!(output, "nothing to delete")?;
+        return Ok(0);
+    }
     if !context.confirmation_reader.is_interactive() {
+        let expected = if first.is_empty() {
+            retire_confirmation(retire)
+        } else {
+            first_confirmation(first.len())
+        };
         return Err(typed_cli_error(
             LocketError::UserVerificationFailed,
             format!(
@@ -389,29 +600,49 @@ pub fn prune_including_unrelated(
             ),
         ));
     }
-    let answer =
-        context.confirmation_reader.read_confirmation(&format!("type `{expected}` to confirm"))?;
-    if answer.trim() != expected {
-        return Err(typed_cli_error(
-            LocketError::UserVerificationFailed,
-            format!("confirmation did not match `{expected}`; nothing was deleted"),
-        ));
+    let mut failed = false;
+    if !first.is_empty() {
+        let expected = first_confirmation(first.len());
+        output.flush()?;
+        let answer = context
+            .confirmation_reader
+            .read_confirmation(&format!("type `{expected}` to confirm"))?;
+        if answer.trim() != expected {
+            return Err(typed_cli_error(
+                LocketError::UserVerificationFailed,
+                format!("confirmation did not match `{expected}`; nothing was deleted"),
+            ));
+        }
+        failed |= delete_rows(migration, output, &first, "")?;
     }
-    let ids: Vec<String> = rows.iter().map(|row| row.project_id.clone()).collect();
-    let report = migration.delete_legacy_items(&ids)?;
-    writeln!(output, "deleted: {}", report.deleted.len())?;
-    writeln!(output, "already_absent: {}", report.already_absent.len())?;
-    writeln!(output, "failed: {}", report.failed.len())?;
-    for (project_id, reason) in &report.failed {
-        writeln!(output, "failed: master:{project_id}: {reason}")?;
+    if retire > 0 {
+        write_retire_step(output, &plan, old_store)?;
+        let expected = retire_confirmation(retire);
+        output.flush()?;
+        let answer = context
+            .confirmation_reader
+            .read_confirmation(&format!("type `{expected}` to confirm"))?;
+        if answer.trim() == expected {
+            failed |= delete_rows(migration, output, &plan.old_store_needs, "retire_old_store: ")?;
+        } else {
+            writeln!(
+                output,
+                "retire_old_store: declined; kept the {retire} item{} the old store needs",
+                plural(retire)
+            )?;
+        }
     }
-    Ok(u8::from(!report.failed.is_empty()))
+    Ok(u8::from(failed))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CurrentStoreView, LegacyItemCounts, OldStoreView, classify, counts, row_line};
+    use super::{
+        CurrentStoreView, Disposition, LegacyItemCounts, OldStoreView, PrunePlan, classify, counts,
+        row_line,
+    };
     use locket_platform::LegacyKeychainInventory;
+    use std::collections::BTreeSet;
 
     fn inventory(ids: &[&str]) -> LegacyKeychainInventory {
         LegacyKeychainInventory::from_accounts(ids.iter().map(|id| format!("master:{id}")))
@@ -452,6 +683,7 @@ mod tests {
                 .map(|(id, name)| (id.to_owned(), name.to_owned()))
                 .into(),
             wrapped: ["lk_w".to_owned()].into(),
+            wrapped_from_legacy: ["lk_w".to_owned()].into(),
         };
         let rows = classify(
             &inventory(&["lk_x", "lk_w", "lk_z"]),
@@ -481,6 +713,7 @@ mod tests {
                 .map(|(id, name)| (id.to_owned(), name.to_owned()))
                 .into(),
             wrapped: ["lk_w".to_owned()].into(),
+            wrapped_from_legacy: BTreeSet::new(),
         };
         let rows = classify(
             &inventory(&["lk_d", "lk_w", "lk_z"]),
@@ -511,6 +744,62 @@ mod tests {
                 used_by_default_home: 2,
             }
         );
+        Ok(())
+    }
+
+    /// Each item has one disposition, and the only key of a current vault
+    /// wins even when the old store also needs it or wraps it. An old-store
+    /// entry that is not marked as migrated from the item counts as needed.
+    #[test]
+    fn dispositions_keep_only_keys_and_send_unmarked_old_store_entries_to_retirement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let current = CurrentStoreView {
+            projects: [("lk_only", "only"), ("lk_only_old", "only-old"), ("lk_new", "new")]
+                .map(|(id, name)| (id.to_owned(), name.to_owned()))
+                .into(),
+            wrapped_marks: [("lk_new", false), ("lk_here", false)]
+                .map(|(id, mark)| (id.to_owned(), mark))
+                .into(),
+        };
+        let old = OldStoreView {
+            projects: ["lk_only_old", "lk_new", "lk_marked", "lk_unmarked", "lk_bare"]
+                .map(|id| (id.to_owned(), format!("old-{id}")))
+                .into(),
+            wrapped: ["lk_only_old", "lk_marked", "lk_unmarked"].map(str::to_owned).into(),
+            wrapped_from_legacy: ["lk_only_old", "lk_marked"].map(str::to_owned).into(),
+        };
+        let ids = [
+            "lk_only",
+            "lk_only_old",
+            "lk_new",
+            "lk_marked",
+            "lk_unmarked",
+            "lk_bare",
+            "lk_here",
+            "lk_orphan",
+        ];
+        let rows = classify(&inventory(&ids), &current, Some(&old), None);
+        let disposition = |id: &str| {
+            rows.iter().find(|row| row.project_id == id).map(super::LegacyItemRow::disposition)
+        };
+        assert_eq!(disposition("lk_only"), Some(Disposition::KeptOnlyKey));
+        assert_eq!(disposition("lk_only_old"), Some(Disposition::KeptOnlyKey));
+        assert_eq!(disposition("lk_new"), Some(Disposition::OldStoreNeeds));
+        assert_eq!(disposition("lk_marked"), Some(Disposition::WrappedInOldStore));
+        assert_eq!(disposition("lk_unmarked"), Some(Disposition::OldStoreNeeds));
+        assert_eq!(disposition("lk_bare"), Some(Disposition::OldStoreNeeds));
+        assert_eq!(disposition("lk_here"), Some(Disposition::WrappedHere));
+        assert_eq!(disposition("lk_orphan"), Some(Disposition::Orphan));
+        let unmarked = rows.iter().find(|row| row.project_id == "lk_unmarked").ok_or("row")?;
+        assert!(row_line(unmarked).contains("not marked as migrated from this item"));
+        let plan = PrunePlan::new(&rows);
+        assert_eq!(
+            plan.summary(),
+            "orphans 1, wrapped in old store 1, wrapped here 1, old store needs 3, kept 2"
+        );
+        let first: BTreeSet<&str> =
+            plan.first_step().iter().map(|row| row.project_id.as_str()).collect();
+        assert_eq!(first, ["lk_here", "lk_marked", "lk_orphan"].into());
         Ok(())
     }
 }

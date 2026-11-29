@@ -285,6 +285,33 @@ fn processes_in_two_homes_racing_to_create_the_root_share_one_root() -> TestResu
     Ok(())
 }
 
+/// Only well-formed entries marked as migrated from a legacy item count, read
+/// from the file alone; a file that does not parse counts none.
+#[test]
+fn wrapped_entries_marked_from_legacy_checks_the_shape_and_mark_only() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let legacy = MapStore::with(&[("lk_proj_migrated", [4; KEY_LEN])]);
+    let store = WrappedMasterKeyStore::new(wrapped_file(dir.path()), MapStore::default(), legacy);
+    store.migrate_legacy_keys(&["lk_proj_migrated".to_owned()])?;
+    store.store_master_key("lk_proj_fresh", &[5; KEY_LEN])?;
+    let bytes = fs::read(wrapped_file(dir.path()))?;
+    assert_eq!(
+        super::wrapped_entries_marked_from_legacy(&bytes),
+        ["lk_proj_migrated".to_owned()].into()
+    );
+
+    let mut doc: serde_json::Value = serde_json::from_slice(&bytes)?;
+    doc["entries"]["lk_proj_short"] = doc["entries"]["lk_proj_migrated"].clone();
+    doc["entries"]["lk_proj_short"]["ciphertext"] = "AAAA".into();
+    doc["entries"]["lk_proj_no_print"] = doc["entries"]["lk_proj_migrated"].clone();
+    doc["entries"]["lk_proj_no_print"].as_object_mut().ok_or("entry")?.remove("legacy_fingerprint");
+    let marked = super::wrapped_entries_marked_from_legacy(&serde_json::to_vec(&doc)?);
+    assert_eq!(marked, ["lk_proj_migrated".to_owned()].into());
+    assert!(super::wrapped_entries_marked_from_legacy(b"{\"entries\":{}}").is_empty());
+    assert!(super::wrapped_entries_marked_from_legacy(b"not json").is_empty());
+    Ok(())
+}
+
 #[test]
 fn prune_keeps_legacy_items_whose_wrapped_copy_fails_and_reports_delete_errors() -> TestResult {
     let dir = tempfile::tempdir()?;

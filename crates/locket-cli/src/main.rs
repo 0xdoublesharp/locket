@@ -475,14 +475,18 @@ struct DoctorArgs {
     #[arg(long, requires = "prune_legacy_keychain")]
     dry_run: bool,
     /// With --prune-legacy-keychain: list every legacy `master:<project_id>`
-    /// item (macOS), including ones prune keeps and orphans, then delete
-    /// exactly those after the typed confirmation `delete <N> legacy items`.
-    /// Needs a TTY; --dry-run only lists. A side-by-side `LOCKET_HOME` only
-    /// lists, and also shows the items its default home still uses.
+    /// item (macOS), including ones prune keeps and orphans, and the delete
+    /// plan. The only key of a current vault is never deleted. Orphans and
+    /// items another wrapped key replaces go after the typed confirmation
+    /// `delete <N> legacy items`; items --old-store still needs go only after
+    /// a second one, `retire old store: delete <M> keys it needs`. Needs a
+    /// TTY; --dry-run only lists. A side-by-side `LOCKET_HOME` only lists,
+    /// and also shows the items its default home still uses.
     #[arg(long, requires = "prune_legacy_keychain")]
     include_unrelated: bool,
-    /// With --include-unrelated: an old Locket home whose store.db (opened
-    /// read-only) names projects and shows which items it still references.
+    /// With --include-unrelated: an old Locket home whose store.db and
+    /// master-keys.v1.json (opened read-only) name projects and show which
+    /// items it still needs; deleting those retires it in a second step.
     #[arg(long, value_name = "DIR", requires = "include_unrelated")]
     old_store: Option<PathBuf>,
     /// Print the report as JSON.

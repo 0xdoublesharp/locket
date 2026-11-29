@@ -706,6 +706,32 @@ pub const fn legacy_migration_keychain_reads_bound(
     pending.saturating_add(if wrapped_entries == 0 { 2 } else { 1 })
 }
 
+/// Project ids of the wrapped key file entries shaped like keys migrated
+/// from legacy items.
+///
+/// Each such entry has a nonce and ciphertext of the
+/// lengths Locket writes, the `migrated_from_legacy` mark, and a fingerprint
+/// of the right length. Reads neither the root nor any Keychain item, so the
+/// fingerprint itself is not verified. A file that does not parse as a
+/// wrapped key file yields no ids.
+#[must_use]
+pub fn wrapped_entries_marked_from_legacy(bytes: &[u8]) -> BTreeSet<String> {
+    let Ok(doc) = parse_wrapped_file(bytes) else { return BTreeSet::new() };
+    let decoded_len =
+        |encoded: &str| BASE64URL_NOPAD.decode(encoded.as_bytes()).ok().map(|b| b.len());
+    doc.entries
+        .into_iter()
+        .filter(|(_, record)| {
+            record.migrated_from_legacy
+                && decoded_len(&record.nonce) == Some(NONCE_LEN)
+                && decoded_len(&record.ciphertext) == Some(KEY_LEN + locket_crypto::TAG_LEN)
+                && record.legacy_fingerprint.as_deref().and_then(decoded_len)
+                    == Some(locket_crypto::FINGERPRINT_LEN)
+        })
+        .map(|(project_id, _)| project_id)
+        .collect()
+}
+
 /// Outcome of [`relocate_wrapped_keys_file`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WrappedKeysRelocation {

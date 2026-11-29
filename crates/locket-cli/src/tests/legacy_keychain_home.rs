@@ -176,11 +176,19 @@ fn include_unrelated_lists_every_item_and_its_dry_run_deletes_nothing()
     assert!(text.contains("matching_current_vault=4 kept_unrelated=1 orphans=2"), "{text}");
     assert!(
         text.contains(&format!(
-            "WARNING: vault {} in the current store has no wrapped key",
+            "kept: only key of current vault legacy-03 (master:{}); wrap it with `locket keychain migrate` or rebuild the vault first\n",
             ids[3]
         )),
         "{text}"
     );
+    assert!(
+        text.contains(
+            "plan: orphans 2, wrapped in old store 0, wrapped here 3, old store needs 0, kept 1\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("step 1 confirmation: `delete 5 legacy items`\n"), "{text}");
+    assert!(!text.contains("step 2"), "{text}");
     assert!(text.contains("dry_run: yes (nothing deleted)"), "{text}");
     assert_eq!(legacy_ids(&keychain)?.len(), 6);
     assert_eq!(keychain.legacy.loads(), 0);
@@ -192,7 +200,7 @@ fn include_unrelated_deletes_exactly_the_listed_items_after_the_typed_confirmati
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let (keychain, context) = listed_context(&directory, false);
-    six_legacy_items(&context, &keychain)?;
+    let ids = six_legacy_items(&context, &keychain)?;
     let args = ["doctor", "--prune-legacy-keychain", "--include-unrelated"];
 
     let error = run_error(
@@ -200,17 +208,18 @@ fn include_unrelated_deletes_exactly_the_listed_items_after_the_typed_confirmati
         &args,
     )?;
     assert!(
-        error.contains("interactive terminal") && error.contains("delete 6 legacy items"),
+        error.contains("interactive terminal") && error.contains("delete 5 legacy items"),
         "{error}"
     );
-    let error = run_error(&confirming(&context, "delete 5 legacy items\n"), &args)?;
+    let error = run_error(&confirming(&context, "delete 6 legacy items\n"), &args)?;
     assert!(error.contains("nothing was deleted"), "{error}");
     assert_eq!(legacy_ids(&keychain)?.len(), 6, "a refused confirmation deleted items");
 
-    let (code, text) = run(&confirming(&context, "delete 6 legacy items\n"), &args)?;
+    // The only key of the legacy-only vault is never deleted.
+    let (code, text) = run(&confirming(&context, "delete 5 legacy items\n"), &args)?;
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("deleted: 6\n") && text.contains("failed: 0\n"), "{text}");
-    assert_eq!(legacy_ids(&keychain)?, Vec::<String>::new());
+    assert!(text.contains("deleted: 5\n") && text.contains("failed: 0\n"), "{text}");
+    assert_eq!(legacy_ids(&keychain)?, vec![ids[3].clone()]);
     // The root item and every wrapped key stay; no item was read.
     assert!(keychain.root.items.lock().map_err(|_| "poisoned")?.contains_key("root:local-v1"));
     assert_eq!(keychain.legacy.loads(), 0);
@@ -249,8 +258,19 @@ fn include_unrelated_names_old_store_vaults_and_warns_when_it_still_needs_an_ite
     assert!(text.contains("matching_current_vault=4 kept_unrelated=1 orphans=1"), "{text}");
     assert!(
         text.contains(
-            "warning: the old store still references lk_proj_orphan_a without a wrapped key"
+            "plan: orphans 1, wrapped in old store 0, wrapped here 3, old store needs 1, kept 1\n"
         ),
+        "{text}"
+    );
+    assert!(text.contains("old store needs: master:lk_proj_orphan_a name=old-alpha\n"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "warning: the old store ({old_dir}) has no wrapped key migrated from the 1 item above; deleting them retires it, and it can no longer open those vaults except through their recovery codes or backups\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("step 2 confirmation: `retire old store: delete 1 keys it needs`\n"),
         "{text}"
     );
     // The old store is opened read-only and left as it was.
@@ -498,6 +518,246 @@ fn spawn_sandboxed(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     );
     assert!(output.status.success(), "{transcript}");
     assert!(transcript.contains("1 passed"), "{transcript}");
+    Ok(())
+}
+
+/// Set in the child test process that [`spawn_in_default_home`] starts.
+#[cfg(unix)]
+const DEFAULT_HOME_CHILD: &str = "LOCKET_CLI_DEFAULT_HOME_SANDBOX_CHILD";
+
+/// `Some(default data directory)` in the child [`spawn_in_default_home`]
+/// starts, after checking that it resolves inside the sandbox `HOME`.
+#[cfg(unix)]
+fn default_home_sandbox() -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error>> {
+    if std::env::var_os(DEFAULT_HOME_CHILD).is_none() {
+        return Ok(None);
+    }
+    assert!(std::env::var_os("LOCKET_HOME").is_none(), "LOCKET_HOME is set in the child");
+    let user = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME")?);
+    let default_home = locket_platform::default_data_dir().ok_or("no default data dir")?;
+    assert!(default_home.starts_with(&user), "{} is outside the sandbox", default_home.display());
+    std::fs::create_dir_all(&default_home)?;
+    Ok(Some(default_home))
+}
+
+/// Runs this module's test `name` in a child test process whose `HOME` and
+/// XDG directories are in a sandbox and `LOCKET_HOME` is unset, so the
+/// current store is a default home that is never real app data.
+#[cfg(unix)]
+fn spawn_in_default_home(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let sandbox = tempdir()?;
+    let user = sandbox.path().join("user");
+    std::fs::create_dir_all(&user)?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &format!("tests::legacy_keychain_home::{name}"), "--nocapture"])
+        .env(DEFAULT_HOME_CHILD, "1")
+        .env("HOME", &user)
+        .env("XDG_DATA_HOME", user.join(".local/share"))
+        .env("XDG_CONFIG_HOME", user.join(".config"))
+        .env("XDG_CACHE_HOME", user.join(".cache"))
+        .env("XDG_STATE_HOME", user.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", user.join("run"))
+        .env_remove("LOCKET_HOME")
+        .env_remove("LOCKET_AGENT_SOCKET")
+        .output()?;
+    let transcript = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{transcript}");
+    assert!(transcript.contains("1 passed"), "{transcript}");
+    Ok(())
+}
+
+/// The lines of the delete plan: everything printed above a prompt.
+#[cfg(unix)]
+fn plan_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            ["kept: ", "plan: ", "step 1: ", "old store needs: ", "warning: ", "step 2: "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .collect()
+}
+
+/// The retirement fixture of
+/// [`include_unrelated_keeps_only_keys_and_retires_the_old_store_in_a_second_step`].
+#[cfg(unix)]
+struct RetireFixture {
+    keychain: Keychain,
+    context: RuntimeContext,
+    _scratch: tempfile::TempDir,
+    old: std::path::PathBuf,
+    legacy_only: Vec<String>,
+    only_key: String,
+}
+
+/// Seeds the default home at `default_home`: one current vault whose only
+/// key is its legacy item (the old store wraps a copy of it, which does not
+/// matter), eight vaults rebuilt with fresh keys, two orphans, and an old
+/// store holding five keys migrated from their legacy items by a real store
+/// and three vaults that only their legacy items open.
+#[cfg(unix)]
+fn seed_retire_fixture(
+    default_home: &std::path::Path,
+) -> Result<RetireFixture, Box<dyn std::error::Error>> {
+    use locket_platform::LegacyKeychainMigration as _;
+
+    let migrated: Vec<String> = (0..5).map(|n| format!("lk_proj_migrated_{n}")).collect();
+    let legacy_only: Vec<String> = (0..3).map(|n| format!("lk_proj_legacy_only_{n}")).collect();
+    let only_key = "lk_proj_only_key".to_owned();
+    let rebuilt: Vec<String> = migrated.iter().chain(&legacy_only).cloned().collect();
+    let mut vaults = rebuilt.clone();
+    vaults.push(only_key.clone());
+
+    let scratch = tempdir()?;
+    let (keychain, context) = listed_context_at(&scratch, default_home, false);
+    for (index, id) in vaults.iter().chain(&["lk_proj_orphan_a".to_owned()]).enumerate() {
+        keychain.legacy.store_master_key(id, &[u8::try_from(index)?; locket_crypto::KEY_LEN])?;
+    }
+    keychain.legacy.store_master_key("lk_proj_orphan_b", &[0xb0; locket_crypto::KEY_LEN])?;
+
+    let old = scratch.path().join("old");
+    std::fs::create_dir_all(&old)?;
+    let named: Vec<(&str, String)> =
+        vaults.iter().map(|id| (id.as_str(), format!("old-{id}"))).collect();
+    let named: Vec<(&str, &str)> = named.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    drop(seed_store(&old, &named)?);
+    let old_keys = WrappedMasterKeyStore::new(
+        old.join(locket_platform::WRAPPED_MASTER_KEYS_FILE),
+        Arc::clone(&keychain.root),
+        Arc::clone(&keychain.legacy),
+    );
+    let mut migrating = migrated;
+    migrating.push(only_key.clone());
+    old_keys.migrate_legacy_keys(&migrating)?;
+
+    // The current store: the eight vaults rebuilt with fresh keys, and the
+    // only-key vault never wrapped here.
+    drop(seed_store(default_home, &named)?);
+    for id in &rebuilt {
+        context.key_store.store_master_key(id, &[0x77; locket_crypto::KEY_LEN])?;
+    }
+    keychain.reset();
+    Ok(RetireFixture { keychain, context, _scratch: scratch, old, legacy_only, only_key })
+}
+
+/// The plan lines the dry run and the live run print for [`RetireFixture`].
+#[cfg(unix)]
+fn expected_retire_plan(fixture: &RetireFixture, old_dir: &str) -> Vec<String> {
+    let only_key = &fixture.only_key;
+    let mut expected = vec![
+        format!(
+            "kept: only key of current vault old-{only_key} (master:{only_key}); wrap it with `locket keychain migrate` or rebuild the vault first"
+        ),
+        "plan: orphans 2, wrapped in old store 5, old store needs 3, kept 1".to_owned(),
+        "step 1: delete 7 legacy items that no store needs: orphans 2, wrapped in old store 5, wrapped here 0".to_owned(),
+    ];
+    expected.extend(
+        fixture.legacy_only.iter().map(|id| format!("old store needs: master:{id} name=old-{id}")),
+    );
+    expected.push(format!(
+        "warning: the old store ({old_dir}) has no wrapped key migrated from the 3 items above; deleting them retires it, and it can no longer open those vaults except through their recovery codes or backups"
+    ));
+    expected.push("step 2: retire old store: delete 3 keys it needs".to_owned());
+    expected
+}
+
+/// After the swap, in the default home ([`seed_retire_fixture`]): the only
+/// key is never deleted; orphans and items wrapped in the old store go
+/// after the first typed confirmation; the three the old store needs go
+/// only after the second, and declining it keeps them. The dry run shows
+/// the same plan, and no Keychain item is read.
+#[cfg(unix)]
+#[test]
+fn include_unrelated_keeps_only_keys_and_retires_the_old_store_in_a_second_step()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(default_home) = default_home_sandbox()? else {
+        return spawn_in_default_home(
+            "include_unrelated_keeps_only_keys_and_retires_the_old_store_in_a_second_step",
+        );
+    };
+    let fixture = seed_retire_fixture(&default_home)?;
+    let RetireFixture { keychain, context, old, legacy_only, only_key, .. } = &fixture;
+    let old_wrapped = std::fs::read(old.join(locket_platform::WRAPPED_MASTER_KEYS_FILE))?;
+    let old_dir = old.display().to_string();
+    let args = [
+        "doctor",
+        "--prune-legacy-keychain",
+        "--include-unrelated",
+        "--old-store",
+        old_dir.as_str(),
+    ];
+    let with_answers = |answers: &[&str]| {
+        let reader = super::fleet_batch::ScriptedReader::new(answers, true);
+        (RuntimeContext { confirmation_reader: reader.clone(), ..fresh(context) }, reader)
+    };
+
+    let mut dry = args.to_vec();
+    dry.push("--dry-run");
+    let (code, preview) = run(&fresh(context), &dry)?;
+    assert_eq!(code, 0, "{preview}");
+    let expected_plan = expected_retire_plan(&fixture, &old_dir);
+    assert_eq!(plan_lines(&preview), expected_plan, "{preview}");
+    assert!(preview.contains("step 1 confirmation: `delete 7 legacy items`\n"), "{preview}");
+    assert!(
+        preview.contains("step 2 confirmation: `retire old store: delete 3 keys it needs`\n"),
+        "{preview}"
+    );
+    // The counts sit directly above the step they confirm.
+    let summary_at = preview.find("plan: ").ok_or("plan")?;
+    let last_row_at = preview.rfind("\nmaster:").ok_or("rows")?;
+    assert!(last_row_at < summary_at, "{preview}");
+    assert!(preview.ends_with("dry_run: yes (nothing deleted)\n"), "{preview}");
+    assert_eq!(legacy_ids(keychain)?.len(), 11);
+
+    // A first answer that does not match deletes nothing.
+    let error = run_error(&with_answers(&["delete 8 legacy items"]).0, &args)?;
+    assert!(error.contains("nothing was deleted"), "{error}");
+    assert_eq!(legacy_ids(keychain)?.len(), 11);
+
+    // Confirm the first step, decline the second.
+    let (declining, reader) = with_answers(&["delete 7 legacy items", "keep them"]);
+    let (code, text) = run(&declining, &args)?;
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        reader.prompts(),
+        [
+            "type `delete 7 legacy items` to confirm",
+            "type `retire old store: delete 3 keys it needs` to confirm"
+        ]
+    );
+    assert_eq!(plan_lines(&text), expected_plan, "the live plan differs from the dry run: {text}");
+    let step_one_at = text.find("step 1: ").ok_or("step 1")?;
+    let deleted_at = text.find("\ndeleted: 7\n").ok_or("deleted")?;
+    let needs_at = text.find("old store needs: ").ok_or("needs")?;
+    let declined_at = text
+        .find("retire_old_store: declined; kept the 3 items the old store needs\n")
+        .ok_or("declined")?;
+    assert!(step_one_at < deleted_at && deleted_at < needs_at && needs_at < declined_at, "{text}");
+    assert!(!text.contains("nothing was deleted"), "{text}");
+    let mut remaining = legacy_only.clone();
+    remaining.push(only_key.clone());
+    remaining.sort();
+    assert_eq!(legacy_ids(keychain)?, remaining);
+
+    // Run again: nothing is left for the first step, so only the
+    // retirement prompt is shown, and confirming it deletes the three.
+    let (retiring, reader) = with_answers(&["retire old store: delete 3 keys it needs"]);
+    let (code, text) = run(&retiring, &args)?;
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(reader.prompts(), ["type `retire old store: delete 3 keys it needs` to confirm"]);
+    assert!(text.contains("plan: orphans 0, wrapped in old store 0, old store needs 3, kept 1\n"));
+    assert!(!text.contains("step 1: "), "{text}");
+    assert!(text.contains("retire_old_store: deleted: 3\nretire_old_store: already_absent: 0\nretire_old_store: failed: 0\n"), "{text}");
+    assert_eq!(legacy_ids(keychain)?, vec![only_key.clone()]);
+
+    // The only key stays; nothing was read; the old store is unchanged.
+    assert_eq!(keychain.legacy.loads(), 0, "a legacy item was read");
+    assert_eq!(keychain.root.loads(), 0, "root:local-v1 was read");
+    assert_eq!(std::fs::read(old.join(locket_platform::WRAPPED_MASTER_KEYS_FILE))?, old_wrapped);
     Ok(())
 }
 

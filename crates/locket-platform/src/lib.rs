@@ -69,7 +69,7 @@ pub use master_key::{
     WRAPPED_MASTER_KEYS_LOCK_FILE, WrappedKeysLocationStatus, WrappedKeysRelocation,
     WrappedMasterKeyStore, legacy_migration_keychain_reads_bound, relocate_wrapped_keys_file,
     side_by_side_missing_key_message, windows_wrapped_keys_locations, with_cached_root_kek,
-    wrapped_keys_location_status,
+    wrapped_entries_marked_from_legacy, wrapped_keys_location_status,
 };
 pub use memory_lock::{
     LockedBytes, MemoryLockHardening, lock_process_memory, memory_lock_hardening_state,

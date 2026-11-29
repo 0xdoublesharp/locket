@@ -186,8 +186,10 @@ recoverable from the default home, and the side-by-side home reports it as
 needing `locket init`. Neither model covers
 `doctor --prune-legacy-keychain --include-unrelated`. It deletes the legacy
 items the user confirmed, whether or not a wrapped copy exists, so
-`prune_deletes_only_verified` and prune safety do not apply to it. It can
-delete a vault's only key, which it flags before the typed confirmation.
+`prune_deletes_only_verified` and prune safety do not apply to it. It never
+deletes a current vault's only key, and it deletes the items an
+`--old-store` still needs only after a second typed confirmation that
+retires that store.
 
 The [run supervision configuration](tla/RunSupervision.cfg) explores a TTY and a
 non-TTY stdin, plain and `--verify-for` runs, three child signal behaviours,
