@@ -1365,7 +1365,7 @@ enum KeychainCommand {
     ///
     /// Without an Apple Team ID, macOS binds each Keychain item to the
     /// cdhash of the builds allowed to read it, so each new build asks once
-    /// for root:local-v1 and once per legacy master:<project_id> item it
+    /// for root:local-v1 and once per legacy `master:<project_id>` item it
     /// reads, even with the same certificate. The single root:local-v1 item
     /// helps only once a vault is wrapped; this command wraps them all in one
     /// pass. Silent rebuilds need Team ID signing (a teamid: partition).
@@ -1380,7 +1380,7 @@ enum KeychainCommand {
     /// wrapped under root:local-v1, reading no legacy item, when the store
     /// holds no keys for that project (for example a new store) and init runs
     /// before any other command on it. Then re-import the .env files. A
-    /// side-by-side LOCKET_HOME (not the default data directory) never reads
+    /// side-by-side `LOCKET_HOME` (not the default data directory) never reads
     /// legacy items, so this command refuses there.
     Migrate {
         /// Emit JSON output.
