@@ -221,6 +221,7 @@ mod unix {
     const SIGNAL_FIXTURE_VERIFY_FOR: &str = "LOCKET_RUN_SIGNAL_FIXTURE_VERIFY_FOR";
     const SIGNAL_FIXTURE_SCRIPT: &str = "LOCKET_RUN_SIGNAL_FIXTURE_SCRIPT";
     const SIGNAL_FIXTURE_FAIL_SESSION: &str = "LOCKET_RUN_SIGNAL_FIXTURE_FAIL_SESSION";
+    const SIGNAL_FIXTURE_REPORT_KEYCHAIN: &str = "LOCKET_RUN_SIGNAL_FIXTURE_REPORT_KEYCHAIN";
 
     /// Runs `locket run serve` in a child test process with supervision
     /// enabled, as the real binary does. The parent test signals it.
@@ -251,6 +252,9 @@ mod unix {
             }
             let verify_for = std::env::var(SIGNAL_FIXTURE_VERIFY_FOR).ok();
             let mut args = vec!["run", "serve"];
+            if std::env::var_os(SIGNAL_FIXTURE_REPORT_KEYCHAIN).is_some() {
+                args.push("--report-keychain");
+            }
             if let Some(verify_for) = verify_for.as_deref() {
                 args.extend(["--verify-for", verify_for]);
             }
@@ -262,7 +266,11 @@ mod unix {
             locket(&context, &["run", "serve", "--verify-for", verify_for])
         } else {
             init_with_policy(&context, ": > ready; exec /bin/sleep 30")?;
-            locket(&context, &["run", "serve"])
+            if std::env::var_os(SIGNAL_FIXTURE_REPORT_KEYCHAIN).is_some() {
+                locket(&context, &["run", "--report-keychain", "serve"])
+            } else {
+                locket(&context, &["run", "serve"])
+            }
         };
         let code = result.unwrap_or_else(|error| error.exit_code());
         fs::write(root.join("fixture-exit"), code.to_string())?;
@@ -279,6 +287,8 @@ mod unix {
         rows: i64,
         /// Lines the child appended to `interrupts`, one per SIGINT it saw.
         child_interrupts: usize,
+        /// The fixture's stderr.
+        stderr: String,
     }
 
     /// How the fixture runs and when the parent signals it.
@@ -300,6 +310,8 @@ mod unix {
         /// Create `stop` in the project root this long after the SIGINT, for
         /// children that keep running until told to stop.
         stop_after: Option<Duration>,
+        /// Send `SIGTERM` instead of `SIGINT`.
+        terminate: bool,
     }
 
     /// Starts the fixture, waits for its child, sends SIGINT to the fixture
@@ -326,6 +338,7 @@ mod unix {
             signal_when,
             from_sibling,
             stop_after,
+            terminate,
         } = *options;
         let project = tempdir()?;
         let root = project.path().canonicalize()?;
@@ -364,15 +377,16 @@ mod unix {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pid = Pid::from_child(&fixture);
+        let signal = if terminate { Signal::TERM } else { Signal::INT };
         if from_sibling {
             let target =
                 if whole_group { format!("-{}", fixture.id()) } else { fixture.id().to_string() };
             let sent = TestCommand::new("/bin/kill").args(["-INT", "--", &target]).status()?;
             assert!(sent.success(), "/bin/kill failed: {sent}");
         } else if whole_group {
-            kill_process_group(pid, Signal::INT)?;
+            kill_process_group(pid, signal)?;
         } else {
-            kill_process(pid, Signal::INT)?;
+            kill_process(pid, signal)?;
         }
         let interrupted_at = Instant::now();
         if let Some(stop_after) = stop_after {
@@ -412,6 +426,7 @@ mod unix {
             rows,
             child_interrupts: fs::read_to_string(root.join("interrupts"))
                 .map_or(0, |text| text.lines().count()),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
 
@@ -465,6 +480,30 @@ mod unix {
              Trace == RecordedTrace\n====\n"
         );
         fs::write(dir.join("RunSupervisionTraceData.tla"), data)
+    }
+
+    /// `--report-keychain` prints its line when a dev server is stopped by
+    /// Ctrl-C (the whole group) or `SIGTERM`, and the run's own exit status
+    /// is kept.
+    #[test]
+    fn report_keychain_prints_on_sigint_and_sigterm() -> Result<(), Box<dyn std::error::Error>> {
+        for (whole_group, terminate, expected_exit) in
+            [(true, false, "130"), (false, false, "130"), (false, true, "143"), (true, true, "143")]
+        {
+            let result = run_signal_fixture_with(&FixtureOptions {
+                whole_group,
+                terminate,
+                env: &[(SIGNAL_FIXTURE_REPORT_KEYCHAIN, "1")],
+                ..Default::default()
+            })?;
+            let label = format!("whole_group={whole_group} terminate={terminate}");
+            let lines: Vec<&str> =
+                result.stderr.lines().filter(|line| line.starts_with("keychain: reads=")).collect();
+            assert_eq!(lines.len(), 1, "{label}: {}", result.stderr);
+            assert_eq!(result.exit.trim(), expected_exit, "{label}");
+            assert_eq!(result.metadata["ended_by"], "interrupt", "{label}");
+        }
+        Ok(())
     }
 
     #[test]
