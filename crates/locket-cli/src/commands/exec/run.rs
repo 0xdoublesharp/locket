@@ -1541,6 +1541,7 @@ fn prepare_policy_sources(
             policy,
             &approved.source,
             selections,
+            agent_unlocked,
         )?)
     } else {
         None
@@ -1892,7 +1893,7 @@ pub(crate) fn prepare_agent_policy_access_for_tests(
 ) -> Result<AgentPolicyAccess, CliError> {
     let store = open_store(context)?;
     let source = require_approved_policy_source(&store, resolved, &policy.name)?;
-    prepare_agent_policy_access(context, &store, resolved, profile, policy, &source, &[])
+    prepare_agent_policy_access(context, &store, resolved, profile, policy, &source, &[], false)
 }
 
 const COMPOSE_ROUTING_ENV: &[&str] = &[
@@ -2188,6 +2189,7 @@ fn policy_locket_env_via_agent(
     Ok(locket_env)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_agent_policy_access(
     context: &RuntimeContext,
     store: &Store,
@@ -2196,8 +2198,13 @@ fn prepare_agent_policy_access(
     policy: &CommandPolicy,
     source: &ApprovedPolicySource,
     selections: &[PolicySecretSelection],
+    vault_unlocked: bool,
 ) -> Result<AgentPolicyAccess, CliError> {
-    unlock_agent_for_policy(context, resolved, policy)?;
+    // An agent known to hold the vault needs no unlock request, which would
+    // only announce a wait for Touch ID that never comes.
+    if !vault_unlocked {
+        unlock_agent_for_policy(context, resolved, policy)?;
+    }
     source.require_current(store, resolved, &policy.name)?;
     let binding = agent_grant_binding()?.with_execution(&policy.name, context.cwd.canonicalize()?);
     let resolve_grant_id = if needs_reference_grant(policy, selections) {

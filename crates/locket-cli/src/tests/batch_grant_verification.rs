@@ -431,3 +431,18 @@ fn an_agent_delivered_run_verifies_once_for_its_reference_grant() -> TestResult 
     assert_eq!(enforced.live_grants()?, 0);
     Ok(())
 }
+
+#[test]
+fn a_single_agent_approval_verifies_once() -> TestResult {
+    let enforced = Enforced::new()?;
+    let alpha = enforced.fleet.project("alpha")?;
+    enforced.unlock(&[&alpha])?;
+
+    let (code, out) = cli(&alpha, &["policy", "add", "check", "--", "true"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(enforced.verifier.calls(), 1, "the ApplyPolicy grant verifies once");
+    let approvals = audit_rows(&enforced.fleet.base, "POLICY_UPDATE")?;
+    assert!(approvals.iter().any(|(_, row)| row["operation"] == "add"), "{approvals:?}");
+    assert_eq!(enforced.live_grants()?, 0);
+    Ok(())
+}

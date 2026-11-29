@@ -373,15 +373,25 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
             source_digest: digest.to_owned(),
         }],
     };
-    let stale: Result<serde_json::Value, _> = crate::commands::exec::run::agent_invoke(
-        &fixture.agent,
-        locket_agent::AgentMethod::ApproveCommandPolicies,
-        &request(&"0".repeat(64)),
-        "stale approval",
-    );
+    let approve = |digest: &str| -> Result<serde_json::Value, crate::CliError> {
+        crate::commands::exec::run::agent_invoke(
+            &fixture.agent,
+            locket_agent::AgentMethod::ApproveCommandPolicies,
+            &request(digest),
+            "approval for test",
+        )
+    };
+    let stale = approve(&"0".repeat(64)).map_err(|error| error.to_string());
+    let stale_index = policy_index_names(&fixture.local);
+    // The same grant and scope with the reviewed digest approves.
+    let source: toml::Value = toml::from_str(&fs::read_to_string(dir.join("locket.toml"))?)?;
+    let current = approve(&locket_core::policy::policy_source_digest(&source, "check")?);
     let index = policy_index_names(&fixture.local);
     agent.stop()?;
-    assert!(stale.is_err(), "a digest other than the current source was approved");
-    assert_eq!(index?, Vec::<String>::new());
+    let stale = stale.err().ok_or("a digest other than the current source was approved")?;
+    assert!(stale.contains("changed during approval"), "{stale}");
+    assert_eq!(stale_index?, Vec::<String>::new());
+    assert_eq!(current?["approved"], json!(["check"]));
+    assert_eq!(index?, ["check"]);
     Ok(())
 }
