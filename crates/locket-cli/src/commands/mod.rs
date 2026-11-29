@@ -14,6 +14,7 @@ pub mod hook;
 pub mod mcp;
 pub mod parity;
 pub mod policy;
+pub mod policy_approval;
 pub mod project;
 pub mod scan;
 pub mod secrets;

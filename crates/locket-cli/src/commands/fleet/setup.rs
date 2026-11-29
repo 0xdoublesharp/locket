@@ -13,6 +13,7 @@ use crate::commands::policy::{
     NewArgvPolicy, collect_vault_key_metadata, read_locket_toml, save_and_approve_policies,
     stage_new_policies, write_refresh_review,
 };
+use crate::commands::policy_approval::request_approval_grants;
 use crate::commands::project::detect::{
     PolicyCommandTarget, PolicyDetection, detect_policy_commands, suggest_project_keys,
 };
@@ -338,6 +339,16 @@ pub fn policy_setup_fleet(
             )));
         }
     }
+    // One user verification covers every project the agent holds unlocked;
+    // a declined one writes nothing.
+    let _grants =
+        match request_approval_grants(context, staged.iter().map(|project| &project.resolved)) {
+            Ok(grants) => grants,
+            Err(error) => {
+                writeln!(output, "nothing was written")?;
+                return Err(error);
+            }
+        };
     // Each confirmed project is saved on its own: a failure is reported and
     // the rest of the batch still runs, like verify and archive.
     let (approved, failed) =

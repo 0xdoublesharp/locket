@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand};
+use locket_agent::PolicyApprovalOperation;
 use locket_core::{
-    CommandPolicy, CommandSpec, ExternalEnvSource, LkReferenceUri, LocketError, PolicyDocument,
-    SecretName,
+    CommandPolicy, CommandSpec, LkReferenceUri, LocketError, PolicyDocument, SecretName,
 };
 use locket_crypto::KeyPurpose;
 use locket_scan::EntropyRule;
@@ -17,6 +17,7 @@ use crate::commands::config::spec::{
     config_get_value, read_user_config, validate_config_key, validate_stored_config_value,
 };
 use crate::commands::exec::run::agent_invoke;
+use crate::commands::policy_approval::{PolicyIndexWriter, request_approval_grants};
 use crate::commands::project::detect::{
     PolicyCommandTarget, detect_policy_commands, suggest_project_keys,
 };
@@ -417,13 +418,25 @@ fn finish_policy_mutation(
             document,
             policy_document,
             name,
-            operation,
+            mutation_approval_operation(operation)?,
         )?;
         pump_policies_to_agent(context, project_id, policy_document);
         write_policy_update(output, name, operation, true)
     } else {
         write_policy_update(output, name, operation, false)
     }
+}
+
+/// The audit operation of an approving `policy` subcommand.
+fn mutation_approval_operation(operation: &str) -> Result<PolicyApprovalOperation, CliError> {
+    Ok(match operation {
+        "add" => PolicyApprovalOperation::Add,
+        "allow" => PolicyApprovalOperation::Allow,
+        "require" => PolicyApprovalOperation::Require,
+        "remove" => PolicyApprovalOperation::Remove,
+        "edit" => PolicyApprovalOperation::Edit,
+        _ => return Err(metadata_invalid_error(format!("unknown policy operation: {operation}"))),
+    })
 }
 
 fn add(
@@ -644,7 +657,14 @@ fn refresh(
             "command configuration changed during approval; retry policy refresh",
         ));
     }
-    write_policy_index_update_for_root(context, &resolved, &source, &parsed, name, "refresh")?;
+    write_policy_index_update_for_root(
+        context,
+        &resolved,
+        &source,
+        &parsed,
+        name,
+        PolicyApprovalOperation::Refresh,
+    )?;
     pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
     write_policy_update(output, name, "refresh", true)
 }
@@ -814,16 +834,19 @@ fn refresh_all(
         }
     }
 
+    // One user verification covers every project the agent holds unlocked.
+    let _grants =
+        request_approval_grants(context, pending_projects.iter().map(|project| &project.resolved))?;
     locket_platform::with_cached_root_kek(|| -> Result<(), CliError> {
         for project in &pending_projects {
-            for (name, _) in &project.pending {
-                write_policy_index_update_for_root(
-                    context,
+            let names = project.pending.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+            if let Some(mut index) = PolicyIndexWriter::open(context, &project.resolved)? {
+                index.approve(
                     &project.resolved,
                     &project.source,
                     &project.parsed,
-                    name,
-                    "refresh",
+                    &names,
+                    PolicyApprovalOperation::Refresh,
                 )?;
             }
             pump_policies_to_agent(
@@ -884,14 +907,13 @@ pub fn save_and_approve_policies(
     names: &[String],
 ) -> Result<(), CliError> {
     let path = resolved.root.join(LOCKET_TOML);
-    // Load the audit key before writing, so a project whose key cannot be
-    // read keeps its locket.toml unchanged instead of holding unapproved edits.
-    let mut index = PolicyIndexWriter::open(context, resolved.config.project_id.as_str())?;
+    // Get the agent grant or audit key before writing, so a project that
+    // cannot be approved keeps its locket.toml unchanged instead of holding
+    // unapproved edits.
+    let mut index = PolicyIndexWriter::open(context, resolved)?;
     let parsed = write_validated_locket_toml(&path, document)?;
     if let Some(index) = index.as_mut() {
-        for name in names {
-            index.upsert(resolved, document, &parsed, name, "add")?;
-        }
+        index.approve(resolved, document, &parsed, names, PolicyApprovalOperation::Add)?;
     }
     pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
     Ok(())
@@ -2075,7 +2097,7 @@ fn write_policy_index_update_if_available(
     raw_document: &toml::Value,
     policy_document: &PolicyDocument,
     policy_name: &str,
-    operation: &str,
+    operation: PolicyApprovalOperation,
 ) -> Result<(), CliError> {
     let source = require_project(context)?;
     if source.config.project_id.as_str() != project_id {
@@ -2097,74 +2119,11 @@ fn write_policy_index_update_for_root(
     raw_document: &toml::Value,
     policy_document: &PolicyDocument,
     policy_name: &str,
-    operation: &str,
+    operation: PolicyApprovalOperation,
 ) -> Result<(), CliError> {
-    PolicyIndexWriter::open(context, source.config.project_id.as_str())?
-        .map_or(Ok(()), |mut index| {
-            index.upsert(source, raw_document, policy_document, policy_name, operation)
-        })
-}
-
-/// Writes approved policy index rows for one project with its audit key
-/// already loaded.
-struct PolicyIndexWriter {
-    store: Store,
-    audit_key: zeroize::Zeroizing<locket_crypto::KeyBytes>,
-}
-
-impl PolicyIndexWriter {
-    /// Opens the store and loads the audit key, or returns `None` when the
-    /// project is not registered in this store.
-    fn open(context: &RuntimeContext, project_id: &str) -> Result<Option<Self>, CliError> {
-        let store = open_store(context)?;
-        if store.get_project(project_id)?.is_none() {
-            return Ok(None);
-        }
-        let audit_key = load_project_key(context, &store, project_id, KeyPurpose::Audit)?;
-        Ok(Some(Self { store, audit_key }))
-    }
-
-    fn upsert(
-        &mut self,
-        source: &ResolvedProject,
-        raw_document: &toml::Value,
-        policy_document: &PolicyDocument,
-        policy_name: &str,
-        operation: &str,
-    ) -> Result<(), CliError> {
-        let project_id = source.config.project_id.as_str();
-        let raw_policy_json = policy_json(raw_document, policy_name)?;
-        let policy = policy_document.commands.get(policy_name).ok_or_else(|| {
-            metadata_invalid_error(format!(
-                "command policy missing after validation: {policy_name}"
-            ))
-        })?;
-        let mut normalized_json = normalized_policy_json(policy);
-        normalized_json["source_path"] = json!(source.root.join(LOCKET_TOML));
-        normalized_json["source_digest"] =
-            json!(locket_core::policy::policy_source_digest(raw_document, policy_name)?);
-        let timestamp = now_unix_nanos()?;
-        let metadata = policy_update_metadata(operation, policy_name);
-        let audit = AuditWrite {
-            project_id,
-            profile_id: None,
-            action: "POLICY_UPDATE",
-            status: "SUCCESS",
-            secret_name: None,
-            command: Some("policy"),
-            metadata_json: &metadata,
-            timestamp,
-        };
-        self.store.upsert_command_policy_index(
-            project_id,
-            policy_name,
-            &raw_policy_json,
-            &normalized_json,
-            timestamp,
-            Some(AuditContext { key: self.audit_key.as_ref(), write: &audit }),
-        )?;
-        Ok(())
-    }
+    PolicyIndexWriter::open(context, source)?.map_or(Ok(()), |mut index| {
+        index.approve(source, raw_document, policy_document, &[policy_name.to_owned()], operation)
+    })
 }
 
 fn write_policy_index_delete_if_available(
@@ -2197,7 +2156,7 @@ fn write_policy_index_delete_if_available(
     Ok(())
 }
 
-fn policy_update_metadata(operation: &str, policy: &str) -> serde_json::Value {
+pub fn policy_update_metadata(operation: &str, policy: &str) -> serde_json::Value {
     json!({
         "schema_version": 1,
         "action": "POLICY_UPDATE",
@@ -2211,7 +2170,10 @@ fn policy_update_metadata(operation: &str, policy: &str) -> serde_json::Value {
     })
 }
 
-fn policy_json(document: &toml::Value, policy_name: &str) -> Result<serde_json::Value, CliError> {
+pub fn policy_json(
+    document: &toml::Value,
+    policy_name: &str,
+) -> Result<serde_json::Value, CliError> {
     let policy = document
         .get("commands")
         .and_then(toml::Value::as_table)
@@ -2220,52 +2182,8 @@ fn policy_json(document: &toml::Value, policy_name: &str) -> Result<serde_json::
     serde_json::to_value(policy).map_err(CliError::from)
 }
 
-fn normalized_policy_json(policy: &CommandPolicy) -> serde_json::Value {
-    json!({
-        "schema_version": 1,
-        "name": policy.name,
-        "command": command_json(&policy.command),
-        "allowed_secrets": secret_name_strings(&policy.allowed_secrets),
-        "required_secrets": secret_name_strings(&policy.required_secrets),
-        "optional_secrets": secret_name_strings(&policy.optional_secrets),
-        "shared_secrets": secret_name_strings(&policy.shared_secrets),
-        "inherit_env": policy.inherit_env,
-        "env_mode": policy.env_mode.as_str(),
-        "override": policy.override_behavior.as_str(),
-        "override_explicit": policy.override_explicit(),
-        "external_env_sources": policy
-            .external_env_sources
-            .iter()
-            .map(external_env_source_json)
-            .collect::<Vec<_>>(),
-        "allow_remote_docker": policy.allow_remote_docker,
-        "confirm": policy.confirm,
-        "require_user_verification": policy.require_user_verification,
-        "require_agent": policy.require_agent,
-        "ttl_seconds": policy.ttl.as_secs(),
-    })
-}
-
-fn command_json(command: &CommandSpec) -> serde_json::Value {
-    match command {
-        CommandSpec::Argv(argv) => json!({ "type": "argv", "argv": argv }),
-        CommandSpec::Shell(shell) => json!({ "type": "shell", "shell": shell }),
-    }
-}
-
 fn secret_name_strings(names: &[SecretName]) -> Vec<&str> {
     names.iter().map(SecretName::as_str).collect()
-}
-
-fn external_env_source_json(source: &ExternalEnvSource) -> serde_json::Value {
-    match source {
-        ExternalEnvSource::Parent => json!({ "type": "parent" }),
-        ExternalEnvSource::File(path) => {
-            json!({ "type": "file", "path": path.display().to_string() })
-        }
-        ExternalEnvSource::Compose => json!({ "type": "compose" }),
-        ExternalEnvSource::Ide => json!({ "type": "ide" }),
-    }
 }
 
 /// Best-effort: pump the post-write policy snapshot to the running agent so
@@ -2475,7 +2393,7 @@ pub fn persist_command_policy(
         &document,
         &parsed,
         &policy.name,
-        "approve",
+        PolicyApprovalOperation::Approve,
     )?;
     pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
     Ok(())

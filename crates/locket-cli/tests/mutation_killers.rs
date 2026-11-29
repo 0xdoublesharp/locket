@@ -1003,12 +1003,19 @@ env_mode = "strict"
             ),
         )?;
         let _fixture = start_fixture_agent(root)?;
+        // The agent holds the vault, so it writes the approval: no passphrase.
         let transcript = run_in_fixture_terminal(
             root,
             Path::new("apps"),
             &["run", "--", "/bin/echo", "child-started"],
-            &[("type 'approve dev'", "approve dev"), ("locket passphrase:", FIXTURE_PASSPHRASE)],
+            &[("type 'approve dev'", "approve dev")],
         )?;
+        let approval: Value =
+            serde_json::from_slice(&fs::read(root.join(".fixture-policy-approval"))?)?;
+        assert_eq!(approval["operation"], "approve", "{transcript}");
+        assert_eq!(approval["policies"][0]["name"], "dev");
+        assert!(!transcript.contains("locket passphrase:"), "{transcript}");
+        assert!(transcript.contains("child-started"), "{transcript}");
         let saved = locket_core::PolicyDocument::from_toml_str(&fs::read_to_string(
             root.join("locket.toml"),
         )?)?;
@@ -1350,6 +1357,9 @@ env_mode = "strict"
                 Ok(json!({"value": "stored-fixture-value", "version": 1, "profile_id": PROFILE}))
             }
             AgentMethod::RequestGrant => fixture_grant_response(&request.payload),
+            AgentMethod::ApproveCommandPolicies => fixture_policy_approval(&request.payload),
+            // The CLI publishes approved policies after every approval.
+            AgentMethod::RegisterCommandPolicies => Ok(Value::Null),
             // The fixture has no OS keychain entry for a local audit key, and
             // `locket run` refuses to spawn a child whose RUN_POLICY row it
             // could not write, so the fixture reserves and records the row.
@@ -1371,6 +1381,47 @@ env_mode = "strict"
             other => return Err(format!("unexpected fixture request {other:?}").into()),
         }?;
         Ok(ResponseEnvelope::Success(SuccessEnvelope::new(request.id.clone(), payload)))
+    }
+
+    /// Writes the approved index rows and `POLICY_UPDATE` rows the agent
+    /// would, with the fixture's audit key, and records the request.
+    fn fixture_policy_approval(payload: &Value) -> Result<Value, Box<dyn std::error::Error>> {
+        fs::write(".fixture-policy-approval", serde_json::to_vec(payload)?)?;
+        let root = Path::new(payload["project_root"].as_str().ok_or("approval needs a root")?);
+        let source_path = root.join("locket.toml");
+        let document: toml::Value = toml::from_str(&fs::read_to_string(&source_path)?)?;
+        // The CLI's store path is relative to its own working directory.
+        let mut store = Store::open(vault_dir(root)?.join("store.db"))?;
+        let operation = payload["operation"].as_str().ok_or("approval needs an operation")?;
+        let mut approved = Vec::new();
+        for policy in payload["policies"].as_array().ok_or("approval needs policies")? {
+            let name = policy["name"].as_str().ok_or("approval needs a name")?;
+            let digest = locket_core::policy::policy_source_digest(&document, name)?;
+            if policy["source_digest"] != digest.as_str() {
+                return Err("fixture approval of a changed source".into());
+            }
+            let metadata = json!({"schema_version":1,"action":"POLICY_UPDATE","status":"SUCCESS","command":"policy","operation":operation,"policy":name,"policy_name":name,"change_kind":operation,"metadata_only":true});
+            let audit = locket_store::AuditWrite {
+                project_id: PROJECT,
+                profile_id: None,
+                action: "POLICY_UPDATE",
+                status: "SUCCESS",
+                secret_name: None,
+                command: Some("policy"),
+                metadata_json: &metadata,
+                timestamp: 2,
+            };
+            store.upsert_command_policy_index(
+                PROJECT,
+                name,
+                &serde_json::to_value(&document["commands"][name])?,
+                &json!({"source_path": source_path, "source_digest": digest}),
+                2,
+                Some(locket_store::AuditContext { key: &[11; 32], write: &audit }),
+            )?;
+            approved.push(name.to_owned());
+        }
+        Ok(json!({ "approved": approved }))
     }
 
     fn fixture_status(payload: &Value) -> Value {

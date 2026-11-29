@@ -482,6 +482,7 @@ pub(super) fn setup_recovery_envelope(
 }
 
 mod agent_first_import;
+mod agent_first_values;
 mod agent_fixture;
 mod agent_lifecycle;
 mod ai_safe;

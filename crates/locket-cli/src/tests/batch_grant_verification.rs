@@ -378,7 +378,56 @@ fn migrate_fleet_asks_once_per_approving_step() -> TestResult {
     assert!(out.contains("migrate_fleet: completed"), "{out}");
     assert_eq!(fleet.state("alpha")?, "archived", "{out}");
     assert_eq!(fleet.state("beta")?, "archived", "{out}");
-    // `unlock --all`, the `fleet verify` batch, and the `archive --fleet` batch.
-    assert_eq!(enforced.verifier.calls(), 3, "{out}");
+    // `unlock --all`, the `policy setup --fleet` approval batch, the
+    // `fleet verify` batch, and the `archive --fleet` batch.
+    assert_eq!(enforced.verifier.calls(), 4, "{out}");
+    Ok(())
+}
+
+#[test]
+fn policy_setup_fleet_over_two_agent_unlocked_projects_verifies_once() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    let alpha = fleet.project("alpha")?;
+    let beta = fleet.project("beta")?;
+    enforced.unlock(&[&alpha, &beta])?;
+
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (code, out) = cli(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(fleet.state("alpha")?, "staged");
+    assert_eq!(fleet.state("beta")?, "staged");
+    assert_eq!(enforced.verifier.calls(), 1, "one approval batch for both projects");
+    assert_eq!(enforced.live_grants()?, 0);
+
+    // A declined verification approves nothing and writes no locket.toml.
+    let gamma = fleet.project("gamma")?;
+    enforced.unlock(&[&gamma])?;
+    let before = fs::read(gamma.cwd.join("locket.toml"))?;
+    enforced.verifier.decline.store(true, Ordering::SeqCst);
+    let reader = ScriptedReader::new(&["", "approve 2 policies"], true);
+    let (result, out) = cli_result(&fleet.with_reader(&reader), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("nothing was written"), "{out}");
+    assert_eq!(fs::read(gamma.cwd.join("locket.toml"))?, before);
+    assert_eq!(fleet.state("gamma")?, "needs_policy");
+    assert_eq!(enforced.verifier.calls(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_agent_delivered_run_verifies_once_for_its_reference_grant() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    let alpha = ready_project(fleet, "alpha")?;
+    enforced.unlock(&[&alpha])?;
+
+    let (code, out) = cli(&alpha, &["run", "test"])?;
+    assert_eq!(code, 0, "{out}");
+    // The `ResolveReference` grant that delivers `API_KEY` verifies once;
+    // the `RunPolicy` launch grant never does.
+    assert_eq!(enforced.verifier.calls(), 1);
+    assert_eq!(audit_rows(&fleet.base, "RESOLVE_REFERENCE")?.len(), 1);
+    assert_eq!(enforced.live_grants()?, 0);
     Ok(())
 }
