@@ -129,8 +129,20 @@ pub fn summarize_advisories(warnings: &[ConsumerWarning]) -> Vec<AdvisorySummary
         .collect()
 }
 
-/// The group of a `<path> loads <source>` advisory: scripts in one folder.
+/// The group of a `<path> loads <source>` advisory: one tool's config files
+/// across packages, or scripts in one folder.
 fn loader_group(path: &str, source_name: &str) -> AdvisoryGroup {
+    let file = path.rsplit_once('/').map_or(path, |(_, file)| file);
+    if TOOL_CONFIG_FILES.contains(&file)
+        && let Some((tool, _)) = file.split_once(".config.")
+    {
+        return AdvisoryGroup {
+            kind: "loader",
+            template: format!("{{count}} {tool} configs load {source_name} (e.g. {{example}})"),
+            example: manifest_folder(path),
+            count: 1,
+        };
+    }
     let (template, example) = match path.rsplit_once('/') {
         Some((dir, file)) if !dir.is_empty() => {
             (format!("{{count}} scripts under {dir} load {source_name} (e.g. {{example}})"), file)
@@ -355,7 +367,8 @@ fn group_folder_script_warnings(warnings: Vec<ConsumerWarning>) -> Vec<ConsumerW
     const GROUP_THRESHOLD: usize = 3;
     const MAX_SHOWN: usize = 3;
 
-    type Grouped = BTreeMap<(ConsumerWarningKind, String, String), Vec<(String, ConsumerWarning)>>;
+    type Key = (ConsumerWarningKind, String, String, Option<String>);
+    type Grouped = BTreeMap<Key, Vec<(String, ConsumerWarning)>>;
     let mut grouped: Grouped = BTreeMap::new();
     let mut ungrouped = Vec::new();
 
@@ -373,7 +386,10 @@ fn group_folder_script_warnings(warnings: Vec<ConsumerWarning>) -> Vec<ConsumerW
                 && !file.is_empty()
                 && !path_part.contains(' ')
             {
-                let key = (warning.kind, dir.to_owned(), suffix.to_owned());
+                // Lines of different summary kinds, such as a tool config
+                // and a script, are never folded into one folder line.
+                let template = warning.group.as_ref().map(|group| group.template.clone());
+                let key = (warning.kind, dir.to_owned(), suffix.to_owned(), template);
                 let file = file.to_owned();
                 grouped.entry(key).or_default().push((file, warning));
                 continue;
@@ -382,7 +398,7 @@ fn group_folder_script_warnings(warnings: Vec<ConsumerWarning>) -> Vec<ConsumerW
         ungrouped.push(warning);
     }
 
-    for ((kind, dir, suffix), mut files) in grouped {
+    for ((kind, dir, suffix, _), mut files) in grouped {
         files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         files.dedup_by(|later, first| later.0 == first.0);
         if files.len() < GROUP_THRESHOLD {
@@ -3101,6 +3117,32 @@ mod tests {
         assert_eq!(
             summary[0].message,
             "3 scripts run vite with --mode staging (e.g. `build:staging` in apps/admin), which read .env.staging; after archiving, run them through `locket run <policy>` or they build without those values"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tool_config_loaders_fold_across_packages() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join(".env"), "TOKEN=fixture\n")?;
+        for app in ["api", "bot", "cms", "jobs", "web"] {
+            let dir = root.join("apps").join(app);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("package.json"), r#"{"dependencies":{"dotenv":"^16.4.0"}}"#)?;
+            fs::write(
+                dir.join("prisma.config.ts"),
+                r#"import { config } from "dotenv"; config({ path: "../../.env" });"#,
+            )?;
+        }
+        let warnings =
+            super::detect_archive_consumers(&root.join(".env"), Some(root), &BTreeSet::new());
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        let summary = summarize_advisories(&warnings);
+        assert_eq!(
+            summary.iter().map(|s| s.message.as_str()).collect::<Vec<_>>(),
+            ["5 prisma configs load .env (e.g. apps/api)"]
         );
         Ok(())
     }

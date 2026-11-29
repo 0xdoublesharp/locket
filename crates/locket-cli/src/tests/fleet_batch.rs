@@ -599,7 +599,10 @@ fn advisories_print_one_line_per_kind_with_a_count_and_one_example() -> TestResu
     for package in ["p1", "p2", "p3", "p4"] {
         let dir = alpha.cwd.join("packages").join(package);
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("package.json"), r#"{"dependencies":{"dotenv":"^16.4.0"}}"#)?;
+        fs::write(
+            dir.join("package.json"),
+            r#"{"dependencies":{"dotenv":"^16.4.0"},"devDependencies":{"vite":"^6.0.0","vitest":"^3.0.0"}}"#,
+        )?;
     }
     let scripts = alpha.cwd.join("packages/contracts/scripts");
     fs::create_dir_all(&scripts)?;
@@ -617,7 +620,7 @@ fn advisories_print_one_line_per_kind_with_a_count_and_one_example() -> TestResu
     let target = &plan["targets"][0];
     // The full list keeps every note; the summary folds them per kind.
     let notes = target["advisory_warnings"].as_array().ok_or("advisory notes")?;
-    assert_eq!(notes.len(), 5, "{plan}");
+    assert_eq!(notes.len(), 9, "{plan}");
     assert_eq!(
         target["advisory_summary"],
         serde_json::json!([
@@ -633,6 +636,12 @@ fn advisories_print_one_line_per_kind_with_a_count_and_one_example() -> TestResu
                 "example": "packages/p1",
                 "message": "4 packages depend on dotenv (e.g. packages/p1)",
             },
+            {
+                "kind": "vite_auto_load",
+                "count": 4,
+                "example": "packages/p1",
+                "message": "4 packages use vite/vitest (e.g. packages/p1), which auto-load .env/.env.local",
+            },
         ]),
         "{plan}"
     );
@@ -646,6 +655,7 @@ fn advisories_print_one_line_per_kind_with_a_count_and_one_example() -> TestResu
         [
             "    advisory: 6 scripts under packages/contracts/scripts load .env (e.g. a.mjs)",
             "    advisory: 4 packages depend on dotenv (e.g. packages/p1)",
+            "    advisory: 4 packages use vite/vitest (e.g. packages/p1), which auto-load .env/.env.local",
         ],
         "{out}"
     );
