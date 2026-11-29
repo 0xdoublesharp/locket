@@ -323,8 +323,27 @@ pub fn archive_fleet(
             return Err(error);
         }
     };
-    // Every file of a project in this run shares one timestamp directory,
-    // claimed when its first file is archived.
+    let results = archive_targets(context, output, &plan.targets, grants.as_ref())?;
+    let count = |status| results.iter().filter(|result| result.status == status).count();
+    writeln!(
+        output,
+        "archived: {}, skipped: {}, failed: {}",
+        count("archived"),
+        count("skipped"),
+        count("failed")
+    )?;
+    Ok(Some(ArchiveOutcome { results, skipped: plan.skipped }))
+}
+
+/// Archives each target in turn, printing one line per file. Every file of
+/// a project in this run shares one timestamp directory, claimed when its
+/// first file is archived.
+fn archive_targets(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    targets: &[ArchiveTarget],
+    grants: Option<&GrantBatch>,
+) -> Result<Vec<ArchiveResult>, CliError> {
     let stamp = match archive_stamp() {
         Ok(stamp) => stamp,
         Err(error) => {
@@ -334,11 +353,11 @@ pub fn archive_fleet(
     };
     let mut runs = BTreeMap::new();
     let results = locket_platform::with_cached_root_kek(|| {
-        plan.targets
+        targets
             .iter()
             .map(|target| {
                 let result = archive_one(context, target, &stamp, &mut runs);
-                if let Some(grants) = &grants {
+                if let Some(grants) = grants {
                     grants.revoke_used();
                 }
                 let line = match (&result.archived_to, &result.reason) {
@@ -361,16 +380,7 @@ pub fn archive_fleet(
     for run in runs.values().flatten() {
         let _ignored = std::fs::remove_dir(run);
     }
-    let results = results?;
-    let count = |status| results.iter().filter(|result| result.status == status).count();
-    writeln!(
-        output,
-        "archived: {}, skipped: {}, failed: {}",
-        count("archived"),
-        count("skipped"),
-        count("failed")
-    )?;
-    Ok(Some(ArchiveOutcome { results, skipped: plan.skipped }))
+    results
 }
 
 /// Requests every grant the archive imports will take, in one batch. A file
@@ -418,16 +428,7 @@ fn archive_one(
     // pass a path whose prefix is resolved (temporary and home directories may
     // sit behind one) and whose archive root, project and timestamp
     // directories are not links.
-    let claimed = match runs.get(&target.destination) {
-        Some(claimed) => claimed.clone().ok_or_else(|| "an earlier file failed".to_owned()),
-        None => {
-            let claimed = prepare_archive_directory(Path::new(&target.destination), stamp)
-                .map_err(|error| error.to_string());
-            runs.insert(target.destination.clone(), claimed.clone().ok());
-            claimed
-        }
-    };
-    let destination = match claimed {
+    let destination = match project_run_directory(runs, &target.destination, stamp) {
         Ok(path) => path,
         Err(error) => {
             return result(
@@ -475,6 +476,22 @@ fn archive_one(
         }
         Err(error) => result("failed", None, Some(error.to_string()), Vec::new()),
     }
+}
+
+/// The timestamp directory of `destination` for this run, claimed by its
+/// first file and reused by the rest.
+fn project_run_directory(
+    runs: &mut BTreeMap<String, Option<PathBuf>>,
+    destination: &str,
+    stamp: &str,
+) -> Result<PathBuf, String> {
+    if let Some(claimed) = runs.get(destination) {
+        return claimed.clone().ok_or_else(|| "an earlier file failed".to_owned());
+    }
+    let claimed =
+        prepare_archive_directory(Path::new(destination), stamp).map_err(|error| error.to_string());
+    runs.insert(destination.to_owned(), claimed.clone().ok());
+    claimed
 }
 
 /// Creates `<archive root>/<project>` as 0700 directories, claims a new

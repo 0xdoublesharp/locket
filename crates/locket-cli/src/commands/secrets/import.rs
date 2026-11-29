@@ -1077,12 +1077,9 @@ fn finalize_archive_action(
         input_parent(path)?;
         let relative = archive_relative_path(path, root);
         if report.dry_run || verify_policy.is_some() {
-            let run = if in_run_directory {
-                directory.clone()
-            } else {
-                directory.join("00000000-000000")
-            };
-            require_archive_run_git_ignore(&run, &relative)?;
+            let sample = directory.join("00000000-000000");
+            let run = if in_run_directory { &directory } else { &sample };
+            require_archive_run_git_ignore(run, &relative)?;
         }
         Ok::<_, CliError>((directory, relative))
     };
@@ -2851,7 +2848,7 @@ fn archive_relative_path(path: &Path, root: Option<&Path>) -> PathBuf {
 }
 
 /// The UTC `YYYYMMDD-HHMMSS` name of a run's timestamp directory.
-pub(crate) fn archive_stamp() -> Result<String, CliError> {
+pub fn archive_stamp() -> Result<String, CliError> {
     #[cfg(test)]
     if let Some(stamp) = archive_test_seam::stamp() {
         return Ok(stamp);
@@ -2871,7 +2868,7 @@ fn format_archive_stamp(seconds: i64) -> Option<String> {
 /// Creates a new timestamp directory `<base>/<stamp>`, 0700, for one run's
 /// archives. A name another run already holds gets `-2`, `-3`, … instead;
 /// a symbolic link there is refused.
-pub(crate) fn claim_run_directory(base: &Path, stamp: &str) -> io::Result<PathBuf> {
+pub fn claim_run_directory(base: &Path, stamp: &str) -> io::Result<PathBuf> {
     const MAX_ATTEMPTS: usize = 1000;
     for attempt in 1..=MAX_ATTEMPTS {
         let name = if attempt == 1 { stamp.to_owned() } else { format!("{stamp}-{attempt}") };
@@ -2891,7 +2888,7 @@ pub(crate) fn claim_run_directory(base: &Path, stamp: &str) -> io::Result<PathBu
 /// An existing symbolic link or non-directory is refused. With `restrict`
 /// an existing directory is set to 0700 through a no-follow handle.
 #[cfg(unix)]
-pub(crate) fn create_private_directory(path: &Path, restrict: bool) -> io::Result<bool> {
+pub fn create_private_directory(path: &Path, restrict: bool) -> io::Result<bool> {
     use std::os::unix::fs::DirBuilderExt;
     let created = match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => true,
@@ -2922,7 +2919,7 @@ pub(crate) fn create_private_directory(path: &Path, restrict: bool) -> io::Resul
 }
 
 #[cfg(not(unix))]
-pub(crate) fn create_private_directory(path: &Path, _restrict: bool) -> io::Result<bool> {
+pub fn create_private_directory(path: &Path, _restrict: bool) -> io::Result<bool> {
     let created = match fs::create_dir(path) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,

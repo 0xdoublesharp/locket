@@ -161,9 +161,9 @@ fn archived_copies(directory: &Path) -> TestResult<Vec<PathBuf>> {
         for entry in fs::read_dir(&directory)? {
             let path = entry?.path();
             if fs::symlink_metadata(&path)?.is_dir() {
-                pending.push(path)
+                pending.push(path);
             } else {
-                copies.push(path)
+                copies.push(path);
             }
         }
     }

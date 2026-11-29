@@ -957,16 +957,8 @@ impl ConsumerScan<'_> {
                         .file_name()
                         .and_then(OsStr::to_str)
                         .is_none_or(|fname| !directory.is_regular(fname))));
-        let is_mode_env = self.source.file_name().is_some_and(is_dotenv_mode_file);
         if may_load_root_dotenv {
-            let has_dep = |dep: &str| {
-                ["dependencies", "devDependencies", "optionalDependencies"].iter().any(|section| {
-                    manifest
-                        .get(*section)
-                        .and_then(Value::as_object)
-                        .is_some_and(|table| table.contains_key(dep))
-                })
-            };
+            let has_dep = |dep: &str| manifest_has_dependency(&manifest, dep);
             if !has_concrete_dotenv_loader {
                 for dep in ["dotenv", "dotenvx", "@dotenvx/dotenvx"] {
                     if has_dep(dep) {
@@ -986,75 +978,7 @@ impl ConsumerScan<'_> {
                     }
                 }
             }
-            if is_mode_env {
-                for framework in ["next", "nuxt", "astro", "@sveltejs/kit", "react-scripts"] {
-                    // These frameworks load a mode file only when it exists.
-                    if has_dep(framework) {
-                        self.advise(
-                            format!(
-                                "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
-                            ),
-                            AdvisoryGroup {
-                                kind: "framework_auto_load",
-                                template: format!(
-                                    "{{count}} packages use {framework} (e.g. {{example}}), which auto-loads {source_name}"
-                                ),
-                                example: manifest_folder(&path),
-                                count: 1,
-                            },
-                        );
-                    }
-                }
-            }
-            let file_name = self.source.file_name().and_then(OsStr::to_str).unwrap_or_default();
-            match vite_env_file(file_name) {
-                // Vite and Vitest load `.env` and `.env.local` in every mode.
-                Some(ViteEnvFile::AutoLoad) => {
-                    let tool = ["vite", "vitest"].into_iter().find(|tool| has_dep(tool));
-                    if let Some(tool) = tool {
-                        self.advise(
-                            format!(
-                                "{path} uses {tool}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
-                            ),
-                            AdvisoryGroup {
-                                kind: "vite_auto_load",
-                                template: "{count} packages use vite/vitest (e.g. {example}), which auto-load .env/.env.local".to_owned(),
-                                example: manifest_folder(&path),
-                                count: 1,
-                            },
-                        );
-                    }
-                }
-                // A mode file is read only by a run that passes its mode.
-                Some(ViteEnvFile::Mode(mode)) => {
-                    let location = if self.source.parent() == Some(dir) {
-                        String::new()
-                    } else {
-                        format!(" in {}", manifest_folder(&path))
-                    };
-                    let scripts = manifest.get("scripts").and_then(Value::as_object);
-                    for (name, script) in scripts.into_iter().flatten() {
-                        let Some(script) = script.as_str() else { continue };
-                        let Some(tool) = script_runs_vite_with_mode(script, mode) else { continue };
-                        let script = format!("`{}`{location}", name.escape_debug());
-                        let mode = mode.escape_debug();
-                        self.advise(
-                            format!(
-                                "{script} runs {tool} with --mode {mode}, which read {source_name}; after archiving, run it through `locket run <policy>` or it builds without those values"
-                            ),
-                            AdvisoryGroup {
-                                kind: "vite_mode_script",
-                                template: format!(
-                                    "{{count}} scripts run {tool} with --mode {mode} (e.g. {{example}}), which read {source_name}; after archiving, run them through `locket run <policy>` or they build without those values"
-                                ),
-                                example: script,
-                                count: 1,
-                            },
-                        );
-                    }
-                }
-                None => {}
-            }
+            self.framework_auto_loads(&manifest, dir, &path, source_name);
         }
         let Some(scripts) = manifest.get("scripts").and_then(Value::as_object) else { return };
         let mut recreating_scripts: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1110,6 +1034,91 @@ impl ConsumerScan<'_> {
                     ));
                 }
             }
+        }
+    }
+
+    /// Framework auto-load notes for a `package.json` that may load the
+    /// source: frameworks that read any mode file that exists, and Vite and
+    /// Vitest, which read `.env` and `.env.local` always and a mode file only
+    /// under its `--mode`.
+    fn framework_auto_loads(
+        &mut self,
+        manifest: &Value,
+        dir: &Path,
+        path: &str,
+        source_name: &str,
+    ) {
+        let has_dep = |dep: &str| manifest_has_dependency(manifest, dep);
+        let path = path.to_owned();
+        let is_mode_env = self.source.file_name().is_some_and(is_dotenv_mode_file);
+        if is_mode_env {
+            for framework in ["next", "nuxt", "astro", "@sveltejs/kit", "react-scripts"] {
+                // These frameworks load a mode file only when it exists.
+                if has_dep(framework) {
+                    self.advise(
+                        format!(
+                            "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                        ),
+                        AdvisoryGroup {
+                            kind: "framework_auto_load",
+                            template: format!(
+                                "{{count}} packages use {framework} (e.g. {{example}}), which auto-loads {source_name}"
+                            ),
+                            example: manifest_folder(&path),
+                            count: 1,
+                        },
+                    );
+                }
+            }
+        }
+        let file_name = self.source.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        match vite_env_file(file_name) {
+            // Vite and Vitest load `.env` and `.env.local` in every mode.
+            Some(ViteEnvFile::AutoLoad) => {
+                let tool = ["vite", "vitest"].into_iter().find(|tool| has_dep(tool));
+                if let Some(tool) = tool {
+                    self.advise(
+                        format!(
+                            "{path} uses {tool}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                        ),
+                        AdvisoryGroup {
+                            kind: "vite_auto_load",
+                            template: "{count} packages use vite/vitest (e.g. {example}), which auto-load .env/.env.local".to_owned(),
+                            example: manifest_folder(&path),
+                            count: 1,
+                        },
+                    );
+                }
+            }
+            // A mode file is read only by a run that passes its mode.
+            Some(ViteEnvFile::Mode(mode)) => {
+                let location = if self.source.parent() == Some(dir) {
+                    String::new()
+                } else {
+                    format!(" in {}", manifest_folder(&path))
+                };
+                let scripts = manifest.get("scripts").and_then(Value::as_object);
+                for (name, script) in scripts.into_iter().flatten() {
+                    let Some(script) = script.as_str() else { continue };
+                    let Some(tool) = script_runs_vite_with_mode(script, mode) else { continue };
+                    let script = format!("`{}`{location}", name.escape_debug());
+                    let mode = mode.escape_debug();
+                    self.advise(
+                        format!(
+                            "{script} runs {tool} with --mode {mode}, which read {source_name}; after archiving, run it through `locket run <policy>` or it builds without those values"
+                        ),
+                        AdvisoryGroup {
+                            kind: "vite_mode_script",
+                            template: format!(
+                                "{{count}} scripts run {tool} with --mode {mode} (e.g. {{example}}), which read {source_name}; after archiving, run them through `locket run <policy>` or they build without those values"
+                            ),
+                            example: script,
+                            count: 1,
+                        },
+                    );
+                }
+            }
+            None => {}
         }
     }
 
@@ -1206,6 +1215,15 @@ fn script_runs_vite_with_mode(script: &str, mode: &str) -> Option<&'static str> 
         passes_mode
     });
     found
+}
+
+fn manifest_has_dependency(manifest: &Value, dep: &str) -> bool {
+    ["dependencies", "devDependencies", "optionalDependencies"].iter().any(|section| {
+        manifest
+            .get(*section)
+            .and_then(Value::as_object)
+            .is_some_and(|table| table.contains_key(dep))
+    })
 }
 
 fn is_dotenv_mode_file(name: &OsStr) -> bool {
