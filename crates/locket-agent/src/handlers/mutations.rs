@@ -137,6 +137,10 @@ pub struct RecordEnvArchiveRequest {
     /// Whether the user archived without running a verification policy.
     #[serde(default)]
     pub archive_without_verify: bool,
+    /// Whether the user archived knowingly despite unignored consumer
+    /// warnings (`--archive-despite-consumers`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_despite_consumers: bool,
     /// Which step of the archive this row records.
     #[serde(default)]
     pub outcome: EnvArchiveOutcome,
@@ -222,6 +226,8 @@ pub struct EnvArchiveFields<'a> {
     pub verified_policy: Option<&'a str>,
     /// Whether the archive ran without a verification policy.
     pub archive_without_verify: bool,
+    /// Whether the archive went ahead despite unignored consumer warnings.
+    pub archive_despite_consumers: bool,
     /// Which step of the archive the row records.
     pub outcome: EnvArchiveOutcome,
     /// Archive operation id shared by the operation's rows.
@@ -248,6 +254,9 @@ impl EnvArchiveFields<'_> {
         });
         if let Some(path) = self.archive_path {
             metadata["archive_path"] = json!(path);
+        }
+        if self.archive_despite_consumers {
+            metadata["archive_despite_consumers"] = json!(true);
         }
         if let Some(reason) = self.outcome.failure_reason() {
             metadata["rolled_back"] = json!(true);
@@ -684,6 +693,7 @@ pub async fn handle_record_env_archive(
             typed.source_file = row.source_file;
             typed.verified_policy = row.verified_policy;
             typed.archive_without_verify = row.archive_without_verify;
+            typed.archive_despite_consumers = row.archive_despite_consumers;
             typed.operation_id = row.operation_id;
             typed.archive_path = row.archive_path;
             (cache_guard, master)
@@ -713,6 +723,7 @@ pub async fn handle_record_env_archive(
                         source_file: typed.source_file.clone(),
                         verified_policy: typed.verified_policy.clone(),
                         archive_without_verify: typed.archive_without_verify,
+                        archive_despite_consumers: typed.archive_despite_consumers,
                         operation_id: typed.operation_id.clone(),
                         archive_path: typed.archive_path.clone(),
                     },
@@ -850,6 +861,7 @@ fn record_env_archive_in_store(
         source_file,
         verified_policy,
         archive_without_verify: request.archive_without_verify,
+        archive_despite_consumers: request.archive_despite_consumers,
         outcome: request.outcome,
         operation_id: &request.operation_id,
         archive_path,
@@ -1046,7 +1058,14 @@ fn import_dotenv_in_store(
         let planned = (|| {
             for entry in &document.entries {
                 match plan_import_entry(&store, request, source_name, &entry.key, timestamp)? {
-                    ImportEntryAction::Link { .. } => result.linked += 1,
+                    ImportEntryAction::Link { target_secret } => {
+                        if verify_written
+                            && !verify.link_served(&store, &target_secret, &entry.value)?
+                        {
+                            result.unserved_names.push(entry.key.clone());
+                        }
+                        result.linked += 1;
+                    }
                     ImportEntryAction::Promote(_) => result.promoted += 1,
                     action @ (ImportEntryAction::Skip | ImportEntryAction::SkipLinked) => {
                         record_skip(&mut result, &entry.key, &action);
@@ -1107,6 +1126,10 @@ fn import_dotenv_in_store(
             let value = Zeroizing::new(entry.value.clone());
 
             if let ImportEntryAction::Link { target_secret } = action {
+                // Judge the link against the pre-write rows, as the dry run does.
+                if verify_written && !verify.link_served(store, &target_secret, &value)? {
+                    result.unserved_names.push(entry.key.clone());
+                }
                 let link_id = format!(
                     "lk_link_{}",
                     SecretId::generate().map_err(|_| storage())?.into_string()
@@ -1450,6 +1473,20 @@ impl SkipVerification<'_> {
         Ok(true)
     }
 
+    /// Whether runtime will serve `candidate` through a new link to `target`:
+    /// every local row that outranks the link is tombstoned with it, so the
+    /// target must hold exactly `candidate`, unexpired. A promotion writes the
+    /// file's value itself, so it needs no check.
+    fn link_served(
+        &self,
+        store: &Store,
+        target: &locket_store::SecretRecord,
+        candidate: &str,
+    ) -> Result<bool, MutationError> {
+        let effective = locket_store::EffectiveSecret { secret: target.clone(), linked: true };
+        self.matches(store, &effective, candidate)
+    }
+
     /// Whether `effective` holds exactly `candidate`. An expired secret never
     /// matches: runtime refuses it.
     fn matches(
@@ -1549,10 +1586,16 @@ fn plan_import_entry<'a>(
                 "user-local",
             )?;
             let link = store.get_secret_link(project_id, profile_id, name)?;
+            // Any active local value stands in the way: machine-local and
+            // user-local rows would shadow the link, and the link would
+            // override a team-managed row. The CLI's local import skips the same.
             if !request.overwrite
                 && (link.as_ref().is_some_and(|link| {
                     target.as_ref().is_none_or(|target| link.target_secret_id != target.id)
-                }) || !import_shadows(store, request, name)?.is_empty())
+                }) || store
+                    .list_secrets_by_name(project_id, profile_id, name)?
+                    .iter()
+                    .any(|secret| secret.state == "active"))
             {
                 return Ok(ImportEntryAction::Skip);
             }

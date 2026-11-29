@@ -580,6 +580,7 @@ fn import_cli(
                     .as_deref()
                     .map(|name| (name, verification_limit(selection))),
                 selection.archive_without_verify,
+                selection.archive_despite_consumers,
                 pre_move,
             )
             .err()
@@ -954,6 +955,7 @@ fn try_import_via_unlocked_agent(
         verify_policy_blocked_reason: None,
         verify_policy_exit_code: None,
         archive_without_verify: false,
+        archive_despite_consumers: false,
         archived_to: None,
         metadata_only: true,
         profile_name_count: profile_names.len(),
@@ -1008,6 +1010,7 @@ fn finalize_archive_action(
     root: Option<&Path>,
     verify_policy: Option<(&str, ChildLimit)>,
     archive_without_verify: bool,
+    archive_despite_consumers: bool,
     pre_move: Option<PreMoveGate<'_>>,
 ) -> Result<(), CliError> {
     report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
@@ -1015,7 +1018,11 @@ fn finalize_archive_action(
         detect_archive_consumers(path, root, &report.env_names),
     );
     report.archive_directory = Some(destination.display().to_string());
-    report.archive_blocked_reason = report.archive_blocker(policy);
+    report.archive_blocked_reason = report.archive_blocker(policy, archive_despite_consumers);
+    // Reported and recorded only when the flag is what let the archive go ahead.
+    report.archive_despite_consumers = archive_despite_consumers
+        && !report.archive_consumer_warnings.is_empty()
+        && report.archive_blocked_reason.is_none();
     if !report.dry_run && report.archive_blocked_reason.is_some() {
         return Ok(());
     }
@@ -1133,6 +1140,7 @@ fn finalize_archive_action(
         source_file: path.file_name().and_then(OsStr::to_str).unwrap_or(".env"),
         verified_policy: verified_policy_name.as_deref(),
         archive_without_verify,
+        archive_despite_consumers: report.archive_despite_consumers,
         operation_id: &operation_id,
         archive_path: &staged_path,
     };
@@ -1337,6 +1345,8 @@ struct EnvArchiveRecord<'a> {
     source_file: &'a str,
     verified_policy: Option<&'a str>,
     archive_without_verify: bool,
+    /// Archived knowingly despite unignored consumer warnings.
+    archive_despite_consumers: bool,
     operation_id: &'a str,
     /// Where the source is copied, recorded before it moves.
     archive_path: &'a str,
@@ -1407,6 +1417,7 @@ impl EnvArchiveAudit {
                     source_file: archive.source_file.to_owned(),
                     verified_policy: archive.verified_policy.map(str::to_owned),
                     archive_without_verify: archive.archive_without_verify,
+                    archive_despite_consumers: archive.archive_despite_consumers,
                     outcome,
                     operation_id: archive.operation_id.to_owned(),
                     archive_path: Some(archive.archive_path.to_owned()),
@@ -1426,6 +1437,7 @@ impl EnvArchiveAudit {
                     source_file: archive.source_file,
                     verified_policy: archive.verified_policy,
                     archive_without_verify: archive.archive_without_verify,
+                    archive_despite_consumers: archive.archive_despite_consumers,
                     outcome,
                     operation_id: archive.operation_id,
                     archive_path: Some(archive.archive_path),
@@ -1668,6 +1680,9 @@ fn write_import_report(
         if report.archive_without_verify {
             writeln!(output, "archive_without_verify: yes")?;
         }
+        if report.archive_despite_consumers {
+            writeln!(output, "archive_despite_consumers: yes")?;
+        }
         if let Some(archived_to) = &report.archived_to {
             writeln!(output, "archived_to: {archived_to}")?;
         }
@@ -1677,6 +1692,7 @@ fn write_import_report(
 }
 
 #[derive(Serialize)]
+#[allow(clippy::struct_excessive_bools, reason = "Flat, metadata-only JSON report")]
 struct ImportReport {
     project_id: String,
     project_name: String,
@@ -1704,9 +1720,10 @@ struct ImportReport {
     verified_matching_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     mismatched_names: BTreeSet<String>,
-    /// Imported or overwritten names whose value runtime would not serve: a
-    /// higher-precedence source shadows it, or the row has expired. They are
-    /// also in `mismatched_names`.
+    /// Imported, overwritten, or linked names whose value runtime would not
+    /// serve: a higher-precedence source shadows it, the link target holds
+    /// another value, or the row has expired. They are also in
+    /// `mismatched_names`.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     unserved_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -1738,6 +1755,9 @@ struct ImportReport {
     verify_policy_exit_code: Option<u8>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     archive_without_verify: bool,
+    /// The archive went ahead past unignored consumer warnings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archive_despite_consumers: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     archived_to: Option<String>,
     metadata_only: bool,
@@ -1760,7 +1780,20 @@ impl ImportReport {
             && self.imported + self.overwritten + self.linked + self.promoted > 0
     }
 
-    fn archive_blocker(&self, policy: ArchivePolicy) -> Option<String> {
+    /// Why the archive must keep the file: a value check, then any other file
+    /// that may still read it, unless the user archives despite consumers.
+    fn archive_blocker(&self, policy: ArchivePolicy, despite_consumers: bool) -> Option<String> {
+        self.value_blocker(policy).or_else(|| {
+            (!despite_consumers && !self.archive_consumer_warnings.is_empty()).then(|| {
+                format!(
+                    "archive warnings: {}; fix them, list each reviewed file under `[import] ignore_warnings` in locket.toml, or pass --archive-despite-consumers to archive anyway",
+                    self.archive_consumer_warnings.join("; ")
+                )
+            })
+        })
+    }
+
+    fn value_blocker(&self, policy: ArchivePolicy) -> Option<String> {
         if self.filtered_out > 0 {
             return Some(
                 "filtered keys exist; archive requires importing all keys in the file".to_owned(),
@@ -1772,7 +1805,7 @@ impl ImportReport {
         // Every name must resolve at runtime to the file's value, written or not.
         if !self.unserved_names.is_empty() {
             return Some(format!(
-                "imported keys would not resolve to the file's values at runtime (a higher-precedence source shadows them, or they have expired): {}",
+                "imported or linked keys would not resolve to the file's values at runtime (a higher-precedence source shadows them, the linked value differs, or they have expired): {}",
                 self.unserved_names.iter().map(String::as_str).collect::<Vec<_>>().join(", "),
             ));
         }
@@ -1911,6 +1944,7 @@ fn run_import(
         verify_policy_blocked_reason: None,
         verify_policy_exit_code: None,
         archive_without_verify: false,
+        archive_despite_consumers: false,
         archived_to: None,
         metadata_only: true,
         profile_name_count: profile_names.len(),
@@ -2119,19 +2153,22 @@ impl<'a> ImportPlanner<'a> {
         if target.is_none() && !promote {
             return Ok(None);
         }
-        let shadowing = store
+        let (shadowing, overridden): (Vec<_>, Vec<_>) = store
             .list_secrets_by_name(project_id, profile_id, name)?
             .into_iter()
-            .filter(|secret| {
-                secret.state == "active"
-                    && matches!(secret.source.as_str(), "machine-local" | "user-local")
-            })
-            .collect::<Vec<_>>();
+            .filter(|secret| secret.state == "active")
+            .partition(|secret| matches!(secret.source.as_str(), "machine-local" | "user-local"));
         let retargets_link = link.as_ref().is_some_and(|link| {
             target.as_ref().is_none_or(|target| link.target_secret_id != target.id)
         });
         let keeps_link = link.is_some() && !retargets_link && self.options.archive.is_some();
-        if !self.options.overwrite && (!shadowing.is_empty() || retargets_link || keeps_link) {
+        // Any local value stands in the way: a machine-local or user-local row
+        // would shadow the link (and is tombstoned under `--overwrite`), and
+        // the link would override a team-managed row. Like a normal import,
+        // replacing or hiding a value takes `--overwrite`.
+        if !self.options.overwrite
+            && (!shadowing.is_empty() || !overridden.is_empty() || retargets_link || keeps_link)
+        {
             return Ok(Some(ImportAction::Skip));
         }
         Ok(Some(match target {
@@ -2142,10 +2179,11 @@ impl<'a> ImportPlanner<'a> {
 
     /// Names each action and, for an archive, checks what runtime will serve:
     /// with `verify_skipped`, each skipped name's effective value; with
-    /// `verify_written`, each written name's value after the write, which a
-    /// higher-precedence source may shadow and an expiry kept by a rotation
-    /// may refuse. It reads the pre-write snapshot, so a dry run and the real
-    /// import reach the same verdict.
+    /// `verify_written`, each written or linked name's value after the write,
+    /// which a higher-precedence source may shadow, an expiry kept by a
+    /// rotation or on a link target may refuse, and a link target may hold
+    /// another value. It reads the pre-write snapshot, so a dry run and the
+    /// real import reach the same verdict.
     #[allow(clippy::too_many_arguments)]
     fn summarize(
         &self,
@@ -2194,7 +2232,17 @@ impl<'a> ImportPlanner<'a> {
                     }
                     &mut names.skipped
                 }
-                ImportAction::Link { .. } => &mut names.linked,
+                ImportAction::Link { target, .. } => {
+                    // Every local row that outranks the link is tombstoned with
+                    // it, so runtime serves the target as it stands.
+                    if verify_written && !check.matches(store, target, value)? {
+                        names.mismatched.insert(name.clone());
+                        names.unserved.insert(name.clone());
+                    }
+                    &mut names.linked
+                }
+                // The promoted row is written from the file's value and linked
+                // with the same tombstones, so runtime serves exactly that value.
                 ImportAction::Promote { .. } => &mut names.promoted,
             }
             .insert(name.clone());

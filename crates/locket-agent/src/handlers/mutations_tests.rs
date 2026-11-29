@@ -1814,6 +1814,51 @@ async fn dotenv_explicit_link_preview_matches_application() -> Result<(), Box<dy
 }
 
 #[tokio::test]
+async fn dotenv_link_skips_a_team_managed_value_without_overwrite()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::SetSecret).await;
+    let shared = seed_shared_vault(&fixture, &state).await?;
+    set_link_fixture_value(&state, &shared, "GLOBAL_TOKEN", "user-local", CANARY).await;
+    set_link_fixture_value(&state, &fixture.scope, "TOKEN", "team-managed", "team-fixture").await;
+    let mut request = fixture.import(&format!("TOKEN={CANARY}\n"), false);
+    request.link_to_shared.insert("TOKEN".into(), "GLOBAL_TOKEN".into());
+    for dry_run in [true, false] {
+        request.dry_run = dry_run;
+        let skipped = success(import_with_fresh_grant(&fixture, &state, &request).await);
+        assert_eq!(skipped["skipped_names"], json!(["TOKEN"]), "{skipped}");
+        assert!(skipped.get("linked").is_none_or(|linked| linked == 0), "{skipped}");
+        assert!(fixture.store().get_secret_link(PROJECT, PROFILE, "TOKEN")?.is_none());
+    }
+    request.overwrite = true;
+    let linked = success(import_with_fresh_grant(&fixture, &state, &request).await);
+    assert_eq!(linked["linked"], 1, "{linked}");
+    assert!(fixture.store().get_secret_link(PROJECT, PROFILE, "TOKEN")?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dotenv_link_under_verify_written_reports_a_differing_target_as_unserved()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::SetSecret).await;
+    let shared = seed_shared_vault(&fixture, &state).await?;
+    set_link_fixture_value(&state, &shared, "GLOBAL_TOKEN", "user-local", "global-fixture").await;
+    set_link_fixture_value(&state, &shared, "GLOBAL_SAME", "user-local", CANARY).await;
+    let mut request = fixture.import(&format!("TOKEN={CANARY}\nSAME={CANARY}\n"), false);
+    request.link_to_shared.insert("TOKEN".into(), "GLOBAL_TOKEN".into());
+    request.link_to_shared.insert("SAME".into(), "GLOBAL_SAME".into());
+    request.verify_written = true;
+    for dry_run in [true, false] {
+        request.dry_run = dry_run;
+        let outcome = success(import_with_fresh_grant(&fixture, &state, &request).await);
+        assert_eq!(outcome["linked"], 2, "{outcome}");
+        assert_eq!(outcome["unserved_names"], json!(["TOKEN"]), "{outcome}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn dotenv_link_overwrite_is_atomic_with_all_shadow_tombstones()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
@@ -2252,6 +2297,7 @@ async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_te
         source_file: ".env.production".into(),
         verified_policy: Some("check".into()),
         archive_without_verify: false,
+        archive_despite_consumers: false,
         outcome: EnvArchiveOutcome::Pending,
         operation_id: "lk_archive_fixture".into(),
         archive_path: None,
@@ -2363,6 +2409,7 @@ async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_te
         source_file: ".env.production",
         verified_policy: Some("check"),
         archive_without_verify: false,
+        archive_despite_consumers: false,
         outcome: EnvArchiveOutcome::RolledBackUnlinkFailed,
         operation_id: "lk_archive_fixture",
         archive_path: None,
@@ -2409,6 +2456,46 @@ async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_te
 }
 
 #[tokio::test]
+async fn an_archive_despite_consumers_is_recorded_on_both_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let mut request = RecordEnvArchiveRequest {
+        scope: fixture.scope.clone(),
+        source_file: ".env".into(),
+        verified_policy: None,
+        archive_without_verify: true,
+        archive_despite_consumers: true,
+        outcome: EnvArchiveOutcome::Pending,
+        operation_id: "lk_archive_despite".into(),
+        archive_path: None,
+    };
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    for outcome in [EnvArchiveOutcome::Pending, EnvArchiveOutcome::Archived] {
+        request.outcome = outcome;
+        let envelope = envelope(AgentMethod::RecordEnvArchive, &request);
+        let ResponseEnvelope::Success(_) = handle_record_env_archive(&envelope, &state, NOW).await
+        else {
+            panic!("{outcome:?} record failed")
+        };
+        // The terminal row repeats the PENDING row's fields, not the resent ones.
+        request.archive_despite_consumers = false;
+    }
+    let store = fixture.store();
+    let mut statement = store.connection().prepare(
+        "SELECT metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE' ORDER BY sequence",
+    )?;
+    let rows =
+        statement.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let metadata: Value = serde_json::from_str(&row)?;
+        assert_eq!(metadata["archive_despite_consumers"], true, "{metadata}");
+    }
+    assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_repeated_terminal_archive_row_returns_the_recorded_outcome_without_a_second_row()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
@@ -2418,6 +2505,7 @@ async fn a_repeated_terminal_archive_row_returns_the_recorded_outcome_without_a_
         source_file: ".env".into(),
         verified_policy: None,
         archive_without_verify: true,
+        archive_despite_consumers: false,
         outcome: EnvArchiveOutcome::Pending,
         operation_id: "lk_archive_repeat".into(),
         archive_path: Some("relative/path".into()),

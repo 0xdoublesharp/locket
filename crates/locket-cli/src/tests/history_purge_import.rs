@@ -1018,6 +1018,10 @@ fn import_archive_dry_run_leaves_source_and_destination_untouched()
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "One consumer fixture covers preview, refusal and override"
+)]
 fn import_archive_warns_about_file_consumers_in_preview_and_execution()
 -> Result<(), Box<dyn std::error::Error>> {
     let workspace = tempdir()?;
@@ -1107,17 +1111,132 @@ fn import_archive_warns_about_file_consumers_in_preview_and_execution()
     preview.push("--json");
     let (code, report) = run_env_json(&context, &preview, &canaries)?;
     assert_eq!(code, 0);
-    assert_eq!(report["delete_env"], "would-archive");
+    assert_eq!(report["delete_env"], "kept");
     assert_eq!(report["archive_consumer_warnings"], serde_json::json!(text_warnings));
+    assert_eq!(
+        report["archive_blocked_reason"]
+            .as_str()
+            .map(|reason| reason.starts_with("archive warnings: ")),
+        Some(true)
+    );
     assert!(source.is_file());
     assert!(!archive.exists());
 
+    // The warnings block the move until the user archives despite them.
     let (code, report) =
         run_env_json(&context, &[args.as_slice(), &["--json"]].concat(), &canaries)?;
     assert_eq!(code, 0);
+    assert_eq!(report["delete_env"], "kept");
+    assert!(source.is_file());
+    let despite = ["--archive-if-matching", "--archive-despite-consumers", "--json"];
+    let (code, report) = run_env_json(&context, &[args.as_slice(), &despite].concat(), &canaries)?;
+    assert_eq!(code, 0);
     assert_eq!(report["delete_env"], "archived");
+    assert_eq!(report["archive_despite_consumers"], true);
     assert_eq!(report["archive_consumer_warnings"], serde_json::json!(text_warnings));
     assert!(!source.exists());
+    Ok(())
+}
+
+fn env_archive_metadata(
+    context: &RuntimeContext,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let store = locket_store::Store::open(&context.store_path)?;
+    let mut statement = store.connection().prepare(
+        "SELECT metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE' ORDER BY sequence",
+    )?;
+    let rows =
+        statement.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.iter().map(|row| serde_json::from_str(row)).collect::<Result<_, _>>()?)
+}
+
+#[test]
+fn plain_import_archive_refuses_unignored_consumers_before_the_move()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = tempdir()?;
+    let context = test_context(&project);
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &[])?;
+    let canary = "consumer-block-fixture";
+    let contents = format!("TOKEN={canary}\n");
+    let source = project.path().join(".env");
+    let backups = project.path().join("backups");
+    fs::write(project.path().join("Makefile"), "include .env\nstart:\n\t@true\n")?;
+    let warning = "Makefile includes .env in Makefile";
+
+    // A plain `--archive` is refused in both modes, with the warning and both ways out.
+    fs::write(&source, &contents)?;
+    for options in [&["--dry-run"][..], &[][..], &["--archive-if-matching", "--dry-run"][..]] {
+        let mut args = vec!["import", ".env", "--archive", "backups", "--json"];
+        args.extend_from_slice(options);
+        let (code, report) = run_env_json(&context, &args, &[canary])?;
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["delete_env"], "kept", "{report}");
+        assert_eq!(report["archive_consumer_warnings"], serde_json::json!([warning]));
+        let reason = report["archive_blocked_reason"].as_str().ok_or("missing blocked reason")?;
+        assert!(reason.contains(warning), "{reason}");
+        assert!(reason.contains("`[import] ignore_warnings`"), "{reason}");
+        assert!(reason.contains("--archive-despite-consumers"), "{reason}");
+        assert!(report.get("archived_to").is_none());
+        assert!(fs::read(&source)?.as_slice().eq(contents.as_bytes()), "source changed");
+        assert!(!backups.exists());
+    }
+    let (code, output) = run_env_command(
+        &context,
+        &["import", ".env", "--archive", "backups", "--archive-if-matching"],
+        &[canary],
+    )?;
+    assert_eq!(code, 0);
+    assert!(output.contains("delete_env: kept\n"), "{output}");
+    assert!(output.contains(&format!("archive_warning: {warning}\n")), "{output}");
+    assert!(output.contains("archive_blocked: archive warnings: "), "{output}");
+    assert!(source.is_file());
+    assert!(env_archive_metadata(&context)?.is_empty(), "a refused archive writes no row");
+
+    // The explicit flag archives knowingly, and both rows record it.
+    let args = [
+        "import",
+        ".env",
+        "--archive",
+        "backups",
+        "--archive-if-matching",
+        "--archive-despite-consumers",
+        "--json",
+    ];
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    let (code, report) = run_env_json(&context, &preview, &[canary])?;
+    assert_eq!(code, 0);
+    assert_eq!(report["delete_env"], "would-archive", "{report}");
+    assert_eq!(report["archive_despite_consumers"], true);
+    let (code, report) = run_env_json(&context, &args, &[canary])?;
+    assert_eq!(code, 0);
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert_eq!(report["archive_despite_consumers"], true);
+    assert!(!source.exists());
+    let rows = env_archive_metadata(&context)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["archive_despite_consumers"], true, "{row}");
+    }
+
+    // A reviewed warning listed under `[import] ignore_warnings` no longer blocks.
+    fs::write(&source, &contents)?;
+    let config = project.path().join(crate::LOCKET_TOML);
+    let existing = fs::read_to_string(&config)?;
+    fs::write(&config, format!("{existing}\n[import]\nignore_warnings = [\"Makefile\"]\n"))?;
+    let (code, report) = run_env_json(
+        &context,
+        &["import", ".env", "--archive", "backups", "--archive-if-matching", "--json"],
+        &[canary],
+    )?;
+    assert_eq!(code, 0);
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert!(report.get("archive_consumer_warnings").is_none());
+    assert!(report.get("archive_despite_consumers").is_none());
+    assert!(!source.exists());
+    let rows = env_archive_metadata(&context)?;
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(rows[2..].iter().all(|row| row.get("archive_despite_consumers").is_none()));
     Ok(())
 }
 
@@ -1281,7 +1400,8 @@ fn import_archive_warns_on_subfolder_compose_manifest_loaders_and_bash_dev_scrip
     ];
     let (code, report) = run_env_json(&context, &args, &[canary])?;
     assert_eq!(code, 0);
-    assert_eq!(report["delete_env"], "would-archive");
+    assert_eq!(report["delete_env"], "kept");
+    assert!(report["archive_blocked_reason"].is_string(), "{report}");
     let warnings = report["archive_consumer_warnings"]
         .as_array()
         .ok_or("missing consumer warnings")?
@@ -1336,7 +1456,7 @@ fn import_archive_only_checks_the_source_directory_outside_the_project()
     ];
     let (code, report) = run_env_json(&context, &args, &["outside-value-fixture"])?;
     assert_eq!(code, 0);
-    assert_eq!(report["delete_env"], "would-archive");
+    assert_eq!(report["delete_env"], "kept");
     assert_eq!(
         report["archive_consumer_warnings"],
         serde_json::json!([
@@ -1501,10 +1621,17 @@ fn import_archive_if_matching_previews_and_archives_an_already_imported_file()
     )?;
     let (code, output) = run_env_command(&context, &args, &canaries)?;
     assert_eq!(code, 0);
+    assert!(output.contains("delete_env: kept\n"), "{output}");
+    assert!(output.contains("archive_blocked: archive warnings: "), "{output}");
+    assert!(source.is_file());
+    let despite = [args.as_slice(), &["--archive-despite-consumers"]].concat();
+    let (code, output) = run_env_command(&context, &despite, &canaries)?;
+    assert_eq!(code, 0);
     assert!(output.contains("imported: 0\n"));
     assert!(output.contains("skipped: 2\n"));
     assert!(output.contains("verified_matching: 2\n"));
     assert!(output.contains("delete_env: archived\n"));
+    assert!(output.contains("archive_despite_consumers: yes\n"), "{output}");
     assert!(
         output.contains("archive_warning: package.json script \"start\" may still read .env\n")
     );
