@@ -126,16 +126,18 @@ pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 mod tests;
 
 pub use mutations::{
-    ApplyPolicyRequest, ApplyPolicyResponse, CompareDotenvRequest, CompareDotenvResponse,
+    ApplyPolicyRequest, ApplyPolicyResponse, ApproveCommandPoliciesRequest,
+    ApproveCommandPoliciesResponse, CompareDotenvRequest, CompareDotenvResponse,
     CopySecretToSharedResponse, CreateProfileResponse, DeleteSecretResponse, EnvArchiveFields,
     EnvArchiveOutcome, ImportDiagnostic, ImportDotenvRequest, ImportDotenvResponse,
-    ImportDuplicateMatch, LinkSecretResponse, MutationError, MutationScope, ObserveRunChildRequest,
-    ObserveRunChildResponse, RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest,
-    RecordEnvArchiveResponse, RecordRunPolicyRequest, RecordRunPolicyResponse,
-    ReserveRunAuditRequest, ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy,
-    RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit,
-    RunUserVerificationAudit, SHARED_LINK_UNLOCK_REQUIRED_MESSAGE, UnlinkSecretResponse,
-    apply_policy_with_master, import_dotenv_with_master,
+    ImportDuplicateMatch, LinkSecretResponse, MAX_POLICY_APPROVALS, MutationError, MutationScope,
+    ObserveRunChildRequest, ObserveRunChildResponse, PolicyApproval, PolicyApprovalOperation,
+    RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest, RecordEnvArchiveResponse,
+    RecordRunPolicyRequest, RecordRunPolicyResponse, ReserveRunAuditRequest,
+    ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy, RunGrantAudit,
+    RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit, RunUserVerificationAudit,
+    SHARED_LINK_UNLOCK_REQUIRED_MESSAGE, UnlinkSecretResponse, apply_policy_with_master,
+    import_dotenv_with_master, normalized_policy_json,
 };
 
 pub mod team_sync;

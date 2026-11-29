@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::agent_fixture::FixtureAgent;
+use super::agent_fixture::{FixtureAgent, RefusingKeyStore};
 use super::fleet_batch::{Fleet, ScriptedReader, audit_rows, cli, cli_result, ready_project};
 use super::policy_profile_project::MultiProjectTestKeyStore;
 #[allow(unused_imports)]
@@ -56,12 +56,15 @@ struct Enforced {
 }
 
 impl Enforced {
+    /// Keys read silently, like a `root:local-v1` item whose ACL trusts the CLI.
     fn new() -> TestResult<Self> {
+        Self::with_keys(Arc::new(MultiProjectTestKeyStore::default()))
+    }
+
+    fn with_keys(keys: Arc<dyn MasterKeyStore + Send + Sync>) -> TestResult<Self> {
         use std::os::unix::fs::PermissionsExt;
 
         let workspace = tempdir()?;
-        let keys: Arc<dyn MasterKeyStore + Send + Sync> =
-            Arc::new(MultiProjectTestKeyStore::default());
         let agent_dir = tempfile::Builder::new().prefix("g").rand_bytes(4).tempdir()?;
         fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
         let base = RuntimeContext {
@@ -378,7 +381,102 @@ fn migrate_fleet_asks_once_per_approving_step() -> TestResult {
     assert!(out.contains("migrate_fleet: completed"), "{out}");
     assert_eq!(fleet.state("alpha")?, "archived", "{out}");
     assert_eq!(fleet.state("beta")?, "archived", "{out}");
-    // `unlock --all`, the `fleet verify` batch, and the `archive --fleet` batch.
+    // `unlock --all`, the `fleet verify` batch, and the `archive --fleet`
+    // batch. `policy setup --fleet` reads its audit keys silently.
     assert_eq!(enforced.verifier.calls(), 3, "{out}");
+    Ok(())
+}
+
+/// `context` as a new process: no master key cached by earlier commands.
+fn fresh(context: &RuntimeContext) -> RuntimeContext {
+    RuntimeContext {
+        master_key_cache: crate::runtime::context::MasterKeyCache::new(),
+        ..context.clone()
+    }
+}
+
+/// `AGENT_GRANT` rows for `action`.
+fn grant_rows(enforced: &Enforced, action: &str) -> TestResult<usize> {
+    Ok(enforced.grant_rows()?.iter().filter(|row| row["grant_actions"] == json!([action])).count())
+}
+
+/// An enforcing agent over keys that refuse silent reads, as a vault whose
+/// Keychain item would show a dialog. Call `start_requiring_interaction`
+/// after unlocking.
+fn enforced_requiring_interaction() -> TestResult<(Enforced, Arc<RefusingKeyStore>)> {
+    let keys = Arc::new(RefusingKeyStore::default());
+    Ok((Enforced::with_keys(keys.clone())?, keys))
+}
+
+#[test]
+fn silently_readable_keys_run_and_approve_locally_without_verifying() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    let alpha = fleet.project("alpha")?;
+    let beta = fleet.project("beta")?;
+    enforced.unlock(&[&alpha, &beta])?;
+
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (code, out) = cli(&fresh(&fleet.with_reader(&reader)), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(fleet.state("alpha")?, "staged");
+    let (code, out) = cli(&fresh(&alpha), &["policy", "add", "check", "--", "make", "test"])?;
+    assert_eq!(code, 0, "{out}");
+    cli(&fresh(&alpha), &["policy", "allow", "check", "API_KEY"])?;
+    let (code, out) = cli(&fresh(&alpha), &["run", "check"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(enforced.verifier.calls(), 0, "silent keys need no verification");
+    assert_eq!(grant_rows(&enforced, "ApplyPolicy")?, 0);
+    assert_eq!(grant_rows(&enforced, "ResolveReference")?, 0);
+    assert_eq!(audit_rows(&fleet.base, "RESOLVE_REFERENCE")?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn keys_requiring_interaction_cost_one_verification_and_no_dialog() -> TestResult {
+    let (enforced, keys) = enforced_requiring_interaction()?;
+    let fleet = &enforced.fleet;
+    let alpha = fleet.project("alpha")?;
+    let beta = fleet.project("beta")?;
+    enforced.unlock(&[&alpha, &beta])?;
+    keys.start_requiring_interaction();
+
+    // One approval batch for both projects.
+    let reader = ScriptedReader::new(&["", "approve 4 policies"], true);
+    let (code, out) = cli(&fresh(&fleet.with_reader(&reader)), &["policy", "setup", "--fleet"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(fleet.state("alpha")?, "staged");
+    assert_eq!(fleet.state("beta")?, "staged");
+    assert_eq!(enforced.verifier.calls(), 1, "{out}");
+
+    // A single approval, then a run that delivers `API_KEY`: one each.
+    enforced.verifier.reset();
+    cli(&fresh(&alpha), &["policy", "add", "check", "--", "make", "test"])?;
+    assert_eq!(enforced.verifier.calls(), 1, "the ApplyPolicy grant verifies once");
+    enforced.verifier.reset();
+    cli(&fresh(&alpha), &["policy", "allow", "check", "API_KEY"])?;
+    enforced.verifier.reset();
+    let (code, out) = cli(&fresh(&alpha), &["run", "check"])?;
+    assert_eq!(code, 0, "{out}");
+    // The `ResolveReference` grant verifies once; `RunPolicy` never does.
+    assert_eq!(enforced.verifier.calls(), 1, "{out}");
+    assert_eq!(audit_rows(&fleet.base, "RESOLVE_REFERENCE")?.len(), 1);
+    assert_eq!(keys.prompted_loads(), 0, "no Keychain dialog");
+    assert_eq!(enforced.live_grants()?, 0);
+
+    // A declined verification approves nothing and writes no locket.toml.
+    let gamma = fleet.project("gamma")?;
+    enforced.unlock(&[&gamma])?;
+    keys.start_requiring_interaction();
+    let before = fs::read(gamma.cwd.join("locket.toml"))?;
+    enforced.verifier.decline.store(true, Ordering::SeqCst);
+    let reader = ScriptedReader::new(&["", "approve 2 policies"], true);
+    let (result, out) =
+        cli_result(&fresh(&fleet.with_reader(&reader)), &["policy", "setup", "--fleet"])?;
+    assert!(result.is_err(), "{out}");
+    assert!(out.contains("nothing was written"), "{out}");
+    assert_eq!(fs::read(gamma.cwd.join("locket.toml"))?, before);
+    assert_eq!(fleet.state("gamma")?, "needs_policy");
+    assert_eq!(keys.prompted_loads(), 0, "no Keychain dialog");
     Ok(())
 }

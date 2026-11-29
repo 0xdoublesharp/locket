@@ -541,6 +541,20 @@ pub(crate) struct AgentPolicyAccess {
     binding: locket_agent::GrantBinding,
 }
 
+/// Revokes a run's `ResolveReference` grant once its values are prepared.
+struct ReferenceGrant<'a> {
+    context: &'a RuntimeContext,
+    grant_id: Option<String>,
+}
+
+impl Drop for ReferenceGrant<'_> {
+    fn drop(&mut self) {
+        if let Some(grant_id) = &self.grant_id {
+            revoke_agent_grant(self.context, grant_id);
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct AgentGrantResponse {
     grant_id: String,
@@ -756,7 +770,7 @@ fn run_policy_status(
                 PrepareOptions {
                     protect_output: redaction.is_some(),
                     agent_probe,
-                    agent_values: mode.verification,
+                    agent_values_first: mode.verification,
                 },
             )
         })
@@ -1390,9 +1404,11 @@ struct PrepareOptions {
     protect_output: bool,
     /// How the agent's hold on the vault is learned.
     agent_probe: AgentProbe,
-    /// Verification runs (`fleet verify`, `import --verify-policy`) also take
-    /// values from an unlocked agent, so they read no OS keychain item.
-    agent_values: bool,
+    /// Verification runs (`fleet verify`, `import --verify-policy`) take
+    /// values from an agent that holds the vault, under their batched grants.
+    /// Other runs decrypt locally when every key loads without a keychain
+    /// dialog, and use the agent only when one would be needed.
+    agent_values_first: bool,
 }
 
 fn prepare_policy_execution(
@@ -1412,11 +1428,8 @@ fn prepare_policy_execution(
     check_policy_secret_availability(store, &selections)?;
     ensure_agent_running_for_execution(context)?;
     let agent_unlocked = options.agent_probe.unlocked(context, resolved, profile);
-    // `@shared` links keep local value delivery, which checks the Global
-    // Vault first. The audit row is still reserved through the agent.
-    let agent_delivers_values = agent_unlocked
-        && options.agent_values
-        && !selections.iter().any(|selection| selection.shared);
+    let agent_values =
+        agent_delivers_values(context, profile, &selections, agent_unlocked, options)?;
     let parent_env = std::env::vars()
         .map(|(name, value)| (name, locket_exec::env_value(value)))
         .collect::<locket_exec::EnvMap>();
@@ -1428,8 +1441,14 @@ fn prepare_policy_execution(
         approved,
         &selections,
         &parent_env,
-        agent_delivers_values,
+        agent_values,
+        agent_unlocked,
     )?;
+    // Every value is read while preparing; the reference grant ends with it.
+    let _reference_grant = ReferenceGrant {
+        context,
+        grant_id: agent_access.as_ref().and_then(|access| access.resolve_grant_id.clone()),
+    };
     write_configuration_warnings(document, policy, output)?;
 
     let mut locket_env =
@@ -1513,17 +1532,16 @@ fn prepare_policy_sources(
     approved: &ApprovedRunPolicy,
     selections: &[PolicySecretSelection],
     parent_env: &locket_exec::EnvMap,
+    agent_values: bool,
     agent_unlocked: bool,
 ) -> Result<(Option<AgentPolicyAccess>, locket_exec::EnvMap), CliError> {
     let policy = &approved.effective.policy;
     // The IDE source needs a grant for its session map and reference lookups.
     let has_ide_source = policy_has_ide_source(policy);
-    // Verification runs take values from an agent that already holds this
-    // vault unlocked, so they never read the OS keychain.
     let agent_access = if policy.require_agent
         || policy_command_has_lk_references(policy)
         || has_ide_source
-        || agent_unlocked
+        || agent_values
     {
         Some(prepare_agent_policy_access(
             context,
@@ -1533,6 +1551,7 @@ fn prepare_policy_sources(
             policy,
             &approved.source,
             selections,
+            agent_unlocked,
         )?)
     } else {
         None
@@ -1548,6 +1567,44 @@ fn prepare_policy_sources(
         ide_ctx.as_ref(),
     )?;
     Ok((agent_access, external_env))
+}
+
+/// Names a locked Global Vault before any grant request or value read, then
+/// says whether the agent, which holds the vault when `agent_unlocked`,
+/// delivers the values.
+fn agent_delivers_values(
+    context: &RuntimeContext,
+    profile: &ProfileRecord,
+    selections: &[PolicySecretSelection],
+    agent_unlocked: bool,
+    options: PrepareOptions,
+) -> Result<bool, CliError> {
+    for project in shared_projects(selections) {
+        require_shared_vault_unlocked(context, project)?;
+    }
+    Ok(agent_unlocked
+        && (options.agent_values_first || !local_keys_load_silently(context, profile, selections)))
+}
+
+/// Whether every vault key the local value path needs loads without a
+/// keychain dialog. A run with no stored value needs none.
+fn local_keys_load_silently(
+    context: &RuntimeContext,
+    profile: &ProfileRecord,
+    selections: &[PolicySecretSelection],
+) -> bool {
+    let mut projects = selections
+        .iter()
+        .filter_map(|selection| selection.selected.as_ref())
+        .map(|secret| secret.project_id.as_str())
+        .collect::<BTreeSet<_>>();
+    // `@shared` delivery also proves access to the consuming vault.
+    if !shared_projects(selections).is_empty() {
+        projects.insert(profile.project_id.as_str());
+    }
+    projects.into_iter().all(|project| {
+        crate::runtime::key_access::load_master_key_silently(context, project).is_some()
+    })
 }
 
 fn check_policy_secret_availability(
@@ -1884,7 +1941,7 @@ pub(crate) fn prepare_agent_policy_access_for_tests(
 ) -> Result<AgentPolicyAccess, CliError> {
     let store = open_store(context)?;
     let source = require_approved_policy_source(&store, resolved, &policy.name)?;
-    prepare_agent_policy_access(context, &store, resolved, profile, policy, &source, &[])
+    prepare_agent_policy_access(context, &store, resolved, profile, policy, &source, &[], false)
 }
 
 const COMPOSE_ROUTING_ENV: &[&str] = &[
@@ -2120,9 +2177,23 @@ fn policy_locket_env(
     selections: &[PolicySecretSelection],
     via_agent: bool,
 ) -> Result<locket_exec::EnvMap, CliError> {
-    require_shared_policy_vaults_unlocked(context, store, profile, selections)?;
     let mut locket_env = locket_exec::EnvMap::new();
-    for selection in selections.iter().filter(|selection| selection.shared || !via_agent) {
+    // The caller checked every Global Vault unlock. Through the agent, its
+    // hold on the consuming vault proves access to it.
+    if via_agent {
+        return Ok(locket_env);
+    }
+    if !shared_projects(selections).is_empty() {
+        require_consumer_vault_access(
+            context,
+            store,
+            profile,
+            "the policy's project vault",
+            "executing with shared secrets",
+            false,
+        )?;
+    }
+    for selection in selections {
         if let Some(secret) = &selection.selected {
             let value = decrypt_secret_version(
                 context,
@@ -2148,7 +2219,9 @@ fn policy_locket_env_via_agent(
 ) -> Result<locket_exec::EnvMap, CliError> {
     let mut locket_env = locket_exec::EnvMap::new();
     for selection in selections {
-        if !selection.shared && selection.selected.is_some() {
+        // `@shared` values resolve through the agent as well: a link from
+        // this profile, or one of the policy's `shared_secrets`.
+        if selection.selected.is_some() {
             let reference = format!("lk://{}/{}", profile.name, selection.name);
             let response = resolve_reference_via_agent(
                 context,
@@ -2164,6 +2237,7 @@ fn policy_locket_env_via_agent(
     Ok(locket_env)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_agent_policy_access(
     context: &RuntimeContext,
     store: &Store,
@@ -2172,8 +2246,13 @@ fn prepare_agent_policy_access(
     policy: &CommandPolicy,
     source: &ApprovedPolicySource,
     selections: &[PolicySecretSelection],
+    vault_unlocked: bool,
 ) -> Result<AgentPolicyAccess, CliError> {
-    unlock_agent_for_policy(context, resolved, policy)?;
+    // An agent known to hold the vault needs no unlock request, which would
+    // only announce a wait for Touch ID that never comes.
+    if !vault_unlocked {
+        unlock_agent_for_policy(context, resolved, policy)?;
+    }
     source.require_current(store, resolved, &policy.name)?;
     let binding = agent_grant_binding()?.with_execution(&policy.name, context.cwd.canonicalize()?);
     let resolve_grant_id = if needs_reference_grant(policy, selections) {
@@ -2198,7 +2277,7 @@ fn prepare_agent_policy_access(
 /// `ResolveReference` grant.
 fn needs_reference_grant(policy: &CommandPolicy, selections: &[PolicySecretSelection]) -> bool {
     policy_command_has_lk_references(policy)
-        || selections.iter().any(|s| !s.shared && s.selected.is_some())
+        || selections.iter().any(|s| s.selected.is_some())
         || policy_has_ide_source(policy)
 }
 
@@ -2231,8 +2310,7 @@ pub(in crate::commands) fn verification_grant_request(
     let may_need_grant = policy_command_has_lk_references(policy)
         || !selections.is_empty()
         || policy_has_ide_source(policy);
-    if selections.iter().any(|selection| selection.shared)
-        || !may_need_grant
+    if !may_need_grant
         || crate::commands::agent::probe_agent_vault(context, &profile.project_id)
             != crate::commands::agent::AgentVaultState::Unlocked
     {

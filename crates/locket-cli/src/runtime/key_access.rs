@@ -110,6 +110,37 @@ pub fn load_master_key(
     Ok(result)
 }
 
+/// Loads `project_id`'s master key only when the OS key store gives it
+/// without any dialog, as `LOCKET_NO_PROMPT=1` would; never asks for the
+/// passphrase fallback. A key it returns is cached, so the local path that
+/// follows reads no keychain item again. The read still counts as one in a
+/// keychain access report.
+pub fn load_master_key_silently(
+    context: &RuntimeContext,
+    project_id: &str,
+) -> Option<zeroize::Zeroizing<locket_crypto::KeyBytes>> {
+    if let Some((key, _)) = context.master_key_cache.get(project_id) {
+        return Some(key);
+    }
+    let key =
+        locket_platform::without_keyring_prompts(|| context.key_store.load_master_key(project_id))
+            .ok()?;
+    context.master_key_cache.insert(project_id, key.clone(), MasterKeySource::OsKeyStore);
+    Some(key)
+}
+
+/// [`load_project_key`] for `purpose`, only when the master key loads
+/// without any dialog (see [`load_master_key_silently`]).
+pub fn load_project_key_silently(
+    context: &RuntimeContext,
+    store: &Store,
+    project_id: &str,
+    purpose: KeyPurpose,
+) -> Option<zeroize::Zeroizing<locket_crypto::KeyBytes>> {
+    let master_key = load_master_key_silently(context, project_id)?;
+    load_project_key_with_master(store, project_id, purpose, &master_key).ok()
+}
+
 pub fn load_fallback_master_key(
     context: &RuntimeContext,
     project_id: &str,

@@ -401,7 +401,42 @@ async fn an_audit_failure_revokes_every_grant_in_the_batch() {
 }
 
 #[tokio::test]
-async fn only_per_profile_import_and_reference_grants_share_a_batch_approval() {
+async fn policy_approval_grants_across_projects_share_one_verification() {
+    let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    let mut dangerous = item("one", "ApplyPolicy");
+    dangerous["profile_id"] = json!("one-prod");
+    dangerous["confirm_dangerous"] = json!(true);
+    let response = fixture
+        .batch(vec![dangerous, item("two", "ApplyPolicy"), item("three", "ApplyPolicy")])
+        .await;
+    let ResponseEnvelope::Success(success) = response else {
+        panic!("batch refused: {response:?}");
+    };
+    // The prompt names the policy approvals and the dangerous profile.
+    assert_eq!(
+        fixture.verifications(),
+        [LocalUserVerificationRequest::new(
+            "request_grant_batch",
+            "Approve 3 Locket grants (3 ApplyPolicy) for 3 projects (Alpha, Beta, Gamma), including dangerous profile Alpha/prod",
+        )],
+    );
+    let binding = test_process_binding();
+    let grants = fixture.state.grants.lock().await;
+    let now = current_unix_nanos();
+    let scopes = [("one", "one-prod"), ("two", "two-profile"), ("three", "three-profile")];
+    for (grant, (project, profile)) in
+        success.payload["grants"].as_array().unwrap().iter().zip(scopes)
+    {
+        let id = grant["grant_id"].as_str().unwrap();
+        assert_eq!(
+            grants.validate(id, project, profile, GrantAction::ApplyPolicy, now, Some(&binding)),
+            GrantValidation::Valid
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_per_profile_import_reference_and_approval_grants_share_a_batch_approval() {
     let fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
     let mut bundle = item("two", "ImportDotenv");
     bundle["profile_id"] = json!(crate::backup::BUNDLE_PROJECT_GRANT_SCOPE);

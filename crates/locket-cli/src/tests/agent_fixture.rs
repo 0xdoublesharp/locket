@@ -5,38 +5,51 @@ use super::*;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Keyring double that counts reads and can refuse them like a locked macOS
-/// keychain under `LOCKET_NO_PROMPT=1`.
+/// Keyring double that counts reads. It serves every read, like a root item
+/// whose ACL trusts the CLI, until told to refuse them like a locked macOS
+/// keychain under `LOCKET_NO_PROMPT=1`, or to require interaction.
 #[derive(Default)]
 pub(super) struct RefusingKeyStore {
     keys: super::policy_profile_project::MultiProjectTestKeyStore,
     refuse: AtomicBool,
+    interaction_required: AtomicBool,
     loads: AtomicUsize,
-    loaded_projects: std::sync::Mutex<Vec<String>>,
+    prompted: AtomicUsize,
 }
 
 impl RefusingKeyStore {
+    /// Refuses every read from now on and starts counting from zero.
     pub(super) fn start_refusing(&self) {
         self.refuse.store(true, Ordering::SeqCst);
-        self.loads.store(0, Ordering::SeqCst);
+        self.reset_counts();
     }
 
     pub(super) fn stop_refusing(&self) {
         self.refuse.store(false, Ordering::SeqCst);
     }
 
+    /// From now on a read with keychain prompts disabled fails with
+    /// `KeyringInteractionRequired`, and any other read succeeds as if the
+    /// user answered a Keychain dialog. Starts counting from zero.
+    pub(super) fn start_requiring_interaction(&self) {
+        self.interaction_required.store(true, Ordering::SeqCst);
+        self.reset_counts();
+    }
+
+    /// Starts counting from zero, without changing how reads are served.
+    pub(super) fn reset_counts(&self) {
+        self.loads.store(0, Ordering::SeqCst);
+        self.prompted.store(0, Ordering::SeqCst);
+    }
+
+    /// Every read attempt, silent or not.
     pub(super) fn loads(&self) -> usize {
         self.loads.load(Ordering::SeqCst)
     }
 
-    /// Master-key reads for one project since the store was created.
-    pub(super) fn loads_for(&self, project_id: &str) -> usize {
-        self.loaded_projects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|loaded| *loaded == project_id)
-            .count()
+    /// Reads made with keychain prompts allowed: each could show a dialog.
+    pub(super) fn prompted_loads(&self) -> usize {
+        self.prompted.load(Ordering::SeqCst)
     }
 }
 
@@ -54,11 +67,13 @@ impl MasterKeyStore for RefusingKeyStore {
         project_id: &str,
     ) -> Result<zeroize::Zeroizing<locket_crypto::KeyBytes>, PlatformError> {
         self.loads.fetch_add(1, Ordering::SeqCst);
-        self.loaded_projects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(project_id.to_owned());
-        if self.refuse.load(Ordering::SeqCst) {
+        let silent = locket_platform::keyring_prompts_disabled();
+        if !silent {
+            self.prompted.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.refuse.load(Ordering::SeqCst)
+            || (silent && self.interaction_required.load(Ordering::SeqCst))
+        {
             return Err(PlatformError::KeyringInteractionRequired);
         }
         self.keys.load_master_key(project_id)

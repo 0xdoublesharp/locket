@@ -90,6 +90,7 @@ fn agent_methods_round_trip_through_wire_names() -> Result<(), UnknownMethod> {
         AgentMethod::ReserveRunAudit,
         AgentMethod::RecordRunPolicy,
         AgentMethod::ObserveRunChild,
+        AgentMethod::ApproveCommandPolicies,
     ];
 
     for method in methods {
@@ -5404,7 +5405,7 @@ async fn revoke_client_returns_policy_not_found_for_unknown_client()
 
 #[tokio::test(flavor = "current_thread")]
 async fn desktop_mutations_require_grants_before_reading_any_input() {
-    for kind in ["ImportDotenv", "ApplyPolicy"] {
+    for kind in ["ImportDotenv", "ApplyPolicy", "ApproveCommandPolicies"] {
         let state = crate::AgentSocketState::locked("test");
         let request = crate::RequestEnvelope {
             v: crate::PROTOCOL_VERSION,
@@ -5414,6 +5415,7 @@ async fn desktop_mutations_require_grants_before_reading_any_input() {
                 "store_path": "/unreadable/store.db", "project_root": "/unreadable/root",
                 "project_id": "project", "profile_id": "profile", "env_path": "/unreadable/env",
                 "overwrite": false, "literal": false, "mode": "delete", "original_name": "dev",
+                "operation": "refresh", "policies": [{"name": "dev", "source_digest": "0"}],
                 "policy": {"project_id":"project","name":"dev","command_kind":"argv","command_preview":"node","required_secrets":[],"optional_secrets":[],"allowed_secrets":[],"confirm":false,"require_user_verification":false,"require_agent":false,"allow_remote_docker":false,"ttl_seconds":30,"env_mode":"minimal","override_mode":"locket","updated_at_unix_nanos":0}
             }),
             client_version: None,

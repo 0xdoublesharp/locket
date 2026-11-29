@@ -393,6 +393,76 @@ pub struct ApplyPolicyResponse {
     pub operation: String,
 }
 
+/// Most policies one [`ApproveCommandPoliciesRequest`] may approve.
+pub const MAX_POLICY_APPROVALS: usize = 256;
+
+/// Approves command policies of a trusted project's current `locket.toml`
+/// after the user reviewed them in the CLI. Writes nothing to the file.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ApproveCommandPoliciesRequest {
+    /// Authorized scope: the project's default profile and a live
+    /// `ApplyPolicy` grant the CLI requested after the typed confirmation.
+    #[serde(flatten)]
+    pub scope: MutationScope,
+    /// The CLI command the approval came from, recorded in the audit row.
+    pub operation: PolicyApprovalOperation,
+    /// Each reviewed policy and the source revision the user confirmed.
+    pub policies: Vec<PolicyApproval>,
+}
+
+/// The CLI command that approved a policy.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyApprovalOperation {
+    /// `policy add` or `policy setup --fleet`.
+    Add,
+    /// `policy allow`.
+    Allow,
+    /// `policy require`.
+    Require,
+    /// `policy remove`.
+    Remove,
+    /// `policy edit`.
+    Edit,
+    /// `policy refresh`, including `--all`.
+    Refresh,
+    /// A detected command approved by `locket run`.
+    Approve,
+}
+
+impl PolicyApprovalOperation {
+    /// The `operation` value of the `POLICY_UPDATE` audit row.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Allow => "allow",
+            Self::Require => "require",
+            Self::Remove => "remove",
+            Self::Edit => "edit",
+            Self::Refresh => "refresh",
+            Self::Approve => "approve",
+        }
+    }
+}
+
+/// One reviewed policy.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PolicyApproval {
+    /// Command policy name.
+    pub name: String,
+    /// `source_digest` of the policy the user reviewed. The agent approves
+    /// only while the file still has this revision.
+    pub source_digest: String,
+}
+
+/// Metadata-only result of [`ApproveCommandPoliciesRequest`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApproveCommandPoliciesResponse {
+    /// Policies approved, in request order.
+    pub approved: Vec<String>,
+}
+
 /// Typed mutation failure with a metadata-only message.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -958,6 +1028,126 @@ pub async fn handle_apply_policy(
     }
     .await;
     response(request, result)
+}
+
+/// Approve reviewed policies with the agent-held audit key and publish the
+/// project's committed policy metadata.
+pub async fn handle_approve_command_policies(
+    request: &RequestEnvelope,
+    state: &crate::AgentSocketState,
+    now: i128,
+) -> ResponseEnvelope {
+    let result = async {
+        let typed: ApproveCommandPoliciesRequest =
+            serde_json::from_value(request.payload.clone()).map_err(|_| metadata())?;
+        // The `ApplyPolicy` grant already authorizes writing and approving any
+        // policy; approving the file's current revision needs no more.
+        let (cache_guard, master) =
+            authorize(&typed.scope, GrantAction::ApplyPolicy, state, now).await?;
+        let pin = cache_guard
+            .lookup(&typed.scope.project_id, now)
+            .and_then(|entry| entry.store_identity.as_ref());
+        let (store, _) = state
+            .open_store(&typed.scope.store_path, pin, false)
+            .map_err(|_| failure("AccessDenied", "could not verify mutation store"))?;
+        let mut snapshots = state.command_policies.lock().await;
+        let (result, fresh) = approve_policies_in_store(
+            store,
+            &typed,
+            &master,
+            i64::try_from(now).map_err(|_| storage())?,
+        )?;
+        snapshots.retain(|policy| policy.project_id != typed.scope.project_id);
+        snapshots.extend(fresh);
+        drop(snapshots);
+        Ok(result)
+    }
+    .await;
+    response(request, result)
+}
+
+fn approve_policies_in_store(
+    mut store: Store,
+    request: &ApproveCommandPoliciesRequest,
+    master: &KeyBytes,
+    timestamp: i64,
+) -> Result<(ApproveCommandPoliciesResponse, Vec<CommandPolicySnapshot>), MutationError> {
+    let _guard = MUTATION_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if request.policies.is_empty() || request.policies.len() > MAX_POLICY_APPROVALS {
+        return Err(failure("MetadataInvalid", "approve between 1 and 256 policies at a time"));
+    }
+    let verified = context(&store, &request.scope)?;
+    let root = verified.root.as_deref().ok_or_else(|| {
+        failure("MetadataInvalid", "approving commands requires a project folder with locket.toml")
+    })?;
+    let path = root.join("locket.toml");
+    let document = PolicyFileDocument::read(&path).map_err(|_| metadata())?;
+    let parsed = PolicyDocument::from_toml_value(&document).map_err(|_| metadata())?;
+    let changed = || {
+        failure(
+            "MetadataInvalid",
+            "command configuration changed during approval; review it again and retry",
+        )
+    };
+    let mut rows = Vec::with_capacity(request.policies.len());
+    for approval in &request.policies {
+        let policy = parsed
+            .commands
+            .get(&approval.name)
+            .ok_or_else(|| failure("PolicyNotFound", "command policy not found"))?;
+        let digest = locket_core::policy::policy_source_digest(&document, &approval.name)
+            .map_err(|_| metadata())?;
+        if digest != approval.source_digest {
+            return Err(changed());
+        }
+        let mut normalized = normalized_policy_json(policy);
+        normalized["source_path"] = json!(path);
+        normalized["source_digest"] = json!(digest);
+        let raw =
+            serde_json::to_value(&document["commands"][&approval.name]).map_err(|_| metadata())?;
+        rows.push((approval.name.as_str(), raw, normalized));
+    }
+    let audit_key = unwrap_audit_key_with_master(&store, &request.scope.project_id, master)
+        .map_err(|_| storage())?;
+    let operation = request.operation.as_str();
+    store.with_atomic_write(|store| {
+        if context(store, &request.scope)? != verified {
+            return Err(metadata());
+        }
+        for (name, raw, normalized) in &rows {
+            let metadata_json = json!({"schema_version":1,"action":"POLICY_UPDATE","status":"SUCCESS","command":"policy","operation":operation,"policy":name,"policy_name":name,"change_kind":operation,"metadata_only":true});
+            let audit = AuditWrite {
+                project_id: &request.scope.project_id,
+                profile_id: None,
+                action: "POLICY_UPDATE",
+                status: "SUCCESS",
+                secret_name: None,
+                command: Some("policy"),
+                metadata_json: &metadata_json,
+                timestamp,
+            };
+            store.upsert_command_policy_index(
+                &request.scope.project_id,
+                name,
+                raw,
+                normalized,
+                timestamp,
+                Some(AuditContext { key: audit_key.as_ref(), write: &audit }),
+            )?;
+        }
+        Ok::<(), MutationError>(())
+    })?;
+    // A file edited after the check above is caught by every later use,
+    // which re-reads the source and compares its digest to the index.
+    let snapshots = parsed
+        .commands
+        .values()
+        .map(|policy| {
+            CommandPolicySnapshot::from_policy(&request.scope.project_id, policy, timestamp)
+        })
+        .collect();
+    let approved = rows.into_iter().map(|(name, _, _)| name.to_owned()).collect();
+    Ok((ApproveCommandPoliciesResponse { approved }, snapshots))
 }
 
 /// Import a parsed batch with an already-authorized master key. The caller owns consent and key access.
@@ -1979,7 +2169,7 @@ fn apply_policy_in_store(
         }
         if request.mode != "delete" {
             let policy = parsed.commands.get(&request.policy.name).ok_or_else(metadata)?;
-            let mut normalized = normalized_policy(policy);
+            let mut normalized = normalized_policy_json(policy);
             normalized["source_path"] = json!(path);
             normalized["source_digest"] = json!(
                 locket_core::policy::policy_source_digest(&document, &request.policy.name)
@@ -2028,7 +2218,10 @@ fn apply_policy_in_store(
     ))
 }
 
-fn normalized_policy(policy: &locket_core::CommandPolicy) -> Value {
+/// The `normalized_json` of an approved policy index row, before its
+/// `source_path` and `source_digest`.
+#[must_use]
+pub fn normalized_policy_json(policy: &locket_core::CommandPolicy) -> Value {
     let command = match &policy.command {
         CommandSpec::Argv(argv) => json!({"type":"argv","argv":argv}),
         CommandSpec::Shell(shell) => json!({"type":"shell","shell":shell}),
@@ -2043,7 +2236,7 @@ fn normalized_policy(policy: &locket_core::CommandPolicy) -> Value {
             locket_core::ExternalEnvSource::Ide => json!({"type":"ide"}),
         })
         .collect::<Vec<_>>();
-    json!({"schema_version":1,"name":policy.name,"command":command,"allowed_secrets":policy.allowed_secrets.iter().map(SecretName::as_str).collect::<Vec<_>>(),"required_secrets":policy.required_secrets.iter().map(SecretName::as_str).collect::<Vec<_>>(),"optional_secrets":policy.optional_secrets.iter().map(SecretName::as_str).collect::<Vec<_>>(),"inherit_env":policy.inherit_env,"env_mode":policy.env_mode.as_str(),"override":policy.override_behavior.as_str(),"override_explicit":policy.override_explicit(),"external_env_sources":external,"allow_remote_docker":policy.allow_remote_docker,"confirm":policy.confirm,"require_user_verification":policy.require_user_verification,"require_agent":policy.require_agent,"ttl_seconds":policy.ttl.as_secs()})
+    json!({"schema_version":1,"name":policy.name,"command":command,"allowed_secrets":policy.allowed_secrets.iter().map(SecretName::as_str).collect::<Vec<_>>(),"required_secrets":policy.required_secrets.iter().map(SecretName::as_str).collect::<Vec<_>>(),"optional_secrets":policy.optional_secrets.iter().map(SecretName::as_str).collect::<Vec<_>>(),"shared_secrets":policy.shared_secrets.iter().map(SecretName::as_str).collect::<Vec<_>>(),"inherit_env":policy.inherit_env,"env_mode":policy.env_mode.as_str(),"override":policy.override_behavior.as_str(),"override_explicit":policy.override_explicit(),"external_env_sources":external,"allow_remote_docker":policy.allow_remote_docker,"confirm":policy.confirm,"require_user_verification":policy.require_user_verification,"require_agent":policy.require_agent,"ttl_seconds":policy.ttl.as_secs()})
 }
 
 #[cfg(test)]

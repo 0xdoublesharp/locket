@@ -482,7 +482,6 @@ fn a_shared_secret_policy_still_reserves_its_audit_row_in_the_agent() -> TestRes
         &toml_path,
         format!("{source}\n[commands.check]\nargv={argv}\nshared_secrets=['GLOBAL_TOKEN']\n"),
     )?;
-    let project_id = crate::require_project(&fixture.context)?.config.project_id.to_string();
     let shared_id = {
         let store = crate::open_store(&fixture.context)?;
         crate::commands::secrets::links::shared_vault_target(&store)?.0.id
@@ -498,7 +497,7 @@ fn a_shared_secret_policy_still_reserves_its_audit_row_in_the_agent() -> TestRes
         master_key_cache: crate::runtime::context::MasterKeyCache::new(),
         ..fixture.context.clone()
     };
-    let before = fixture.keys.loads_for(&project_id);
+    fixture.keys.start_refusing();
     let child = std::thread::spawn(move || run(&context, &["run", "check"]));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !started.exists() && std::time::Instant::now() < deadline && !child.is_finished() {
@@ -507,7 +506,7 @@ fn a_shared_secret_policy_still_reserves_its_audit_row_in_the_agent() -> TestRes
     let reserved = agent.live_run_audits();
     fs::write(&release, "")?;
     let result = child.join().map_err(|_| "run thread panicked")?;
-    let project_loads = fixture.keys.loads_for(&project_id) - before;
+    let prompted = fixture.keys.prompted_loads();
     agent.stop()?;
     let (code, output) = result?;
     assert_eq!(code, 0, "{output}");
@@ -515,9 +514,9 @@ fn a_shared_secret_policy_still_reserves_its_audit_row_in_the_agent() -> TestRes
     // A local writer never reserves, so a live reservation mid-run shows the
     // audit key stayed in the agent.
     assert_eq!(reserved?, 1, "the run's audit row must be reserved in the agent");
-    // The one read left is `@shared` value delivery proving access to the
-    // consuming vault (`require_consumer_vault_access`), not the audit key.
-    assert!(project_loads <= 1, "{project_loads} keychain reads for the project");
+    // The keys refuse silent reads, so the agent also delivers the `@shared`
+    // value: no keychain dialog at all.
+    assert_eq!(prompted, 0, "{prompted} prompted keychain reads");
     let rows = run_policy_rows(&fixture.context)?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "SUCCESS");

@@ -109,6 +109,8 @@ pub enum AgentMethod {
     ObserveRunChild,
     /// Persist a selected project policy edit.
     ApplyPolicy,
+    /// Approve reviewed command policies of a trusted project's `locket.toml`.
+    ApproveCommandPolicies,
     /// Switch the active project profile.
     SetActiveProfile,
     /// Register a names-only IDE env-session map for an integrated terminal.
@@ -185,6 +187,7 @@ impl AgentMethod {
             Self::RecordRunPolicy => "RecordRunPolicy",
             Self::ObserveRunChild => "ObserveRunChild",
             Self::ApplyPolicy => "ApplyPolicy",
+            Self::ApproveCommandPolicies => "ApproveCommandPolicies",
             Self::SetActiveProfile => "SetActiveProfile",
             Self::RegisterIdeEnvSession => "RegisterIdeEnvSession",
             Self::IdeEnvSession => "IdeEnvSession",
@@ -254,6 +257,7 @@ impl FromStr for AgentMethod {
             "RecordRunPolicy" => Ok(Self::RecordRunPolicy),
             "ObserveRunChild" => Ok(Self::ObserveRunChild),
             "ApplyPolicy" => Ok(Self::ApplyPolicy),
+            "ApproveCommandPolicies" => Ok(Self::ApproveCommandPolicies),
             "SetActiveProfile" => Ok(Self::SetActiveProfile),
             "RegisterIdeEnvSession" => Ok(Self::RegisterIdeEnvSession),
             "IdeEnvSession" => Ok(Self::IdeEnvSession),

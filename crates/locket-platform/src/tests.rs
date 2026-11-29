@@ -1163,6 +1163,17 @@ fn device_key_load_rejects_a_symlink_even_to_a_valid_envelope() -> Result<(), Pl
 }
 
 #[test]
+fn without_keyring_prompts_disables_prompts_only_inside_the_scope() {
+    let before = crate::keyring_prompts_disabled();
+    let inside = crate::without_keyring_prompts(|| {
+        crate::without_keyring_prompts(crate::keyring_prompts_disabled)
+            && crate::keyring_prompts_disabled()
+    });
+    assert!(inside);
+    assert_eq!(crate::keyring_prompts_disabled(), before);
+}
+
+#[test]
 fn without_keyring_user_interaction_is_reentrant() {
     let nested = crate::without_keyring_user_interaction(|| {
         crate::without_keyring_user_interaction(|| 42_u8)

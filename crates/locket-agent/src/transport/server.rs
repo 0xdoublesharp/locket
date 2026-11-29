@@ -1609,6 +1609,10 @@ pub async fn dispatch_with_peer(
         Ok(AgentMethod::ApplyPolicy) => {
             crate::mutations::handle_apply_policy(envelope, state, current_unix_nanos()).await
         }
+        Ok(AgentMethod::ApproveCommandPolicies) => {
+            crate::mutations::handle_approve_command_policies(envelope, state, current_unix_nanos())
+                .await
+        }
         Ok(
             method @ (AgentMethod::CreateProfile
             | AgentMethod::DeleteSecret
