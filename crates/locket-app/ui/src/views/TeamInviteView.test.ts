@@ -173,3 +173,10 @@ it.each([{ projectId: 'next-vault' }, { privacyMode: true }])(
     expect(byProp(root, 'type', 'search').value).toBe('');
   },
 );
+
+it('shows the CLI join hint in the team view', () => {
+  const { root } = teamInvites();
+  expect(nodeText(root)).toContain(
+    'To join a team, run locket team join <code> in the project folder.',
+  );
+});

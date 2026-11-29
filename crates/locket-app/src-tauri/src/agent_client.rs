@@ -421,14 +421,21 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
             | AgentMethod::ImportBundle
             | AgentMethod::ExportBundle
             | AgentMethod::RecoveryRotate
+            | AgentMethod::CreateJoinInvite
+            | AgentMethod::ApproveJoin
+            | AgentMethod::CancelJoinInvite
             | AgentMethod::TeamSyncConfigure
             | AgentMethod::TeamSyncClear
             | AgentMethod::TeamSyncNow
             | AgentMethod::TeamSyncReconcile
     );
     let timeout = match method {
-        AgentMethod::RequestGrant | AgentMethod::RequestGrantBatch => GRANT_APPROVAL_TIMEOUT,
-        AgentMethod::TeamSyncConfigure
+        AgentMethod::RequestGrant
+        | AgentMethod::RequestGrantBatch
+        | AgentMethod::CreateJoinInvite
+        | AgentMethod::ApproveJoin => GRANT_APPROVAL_TIMEOUT,
+        AgentMethod::ListJoinInvites
+        | AgentMethod::TeamSyncConfigure
         | AgentMethod::TeamSyncNow
         | AgentMethod::TeamSyncTestRemote => REMOTE_SYNC_TIMEOUT,
         _ if mutation => WRITE_TIMEOUT,

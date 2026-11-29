@@ -19,6 +19,12 @@ pub enum AgentMethod {
     TeamSyncTestRemote,
     /// Resolve a verified incoming profile collision using explicit local consent.
     TeamSyncReconcile,
+    /// Create an owner invitation after fresh local verification.
+    CreateJoinInvite,
+    /// List owner invitations and pending phrases.
+    ListJoinInvites,
+    /// Sign a rejection or revocation of an owner invitation.
+    CancelJoinInvite,
     /// Approve a single pairing transcript after fresh local verification.
     ApproveJoin,
     /// Return metadata-only agent status.
@@ -138,6 +144,9 @@ impl AgentMethod {
             Self::TeamSyncNow => "TeamSyncNow",
             Self::TeamSyncTestRemote => "team_sync.test_remote",
             Self::TeamSyncReconcile => "TeamSyncReconcile",
+            Self::CreateJoinInvite => "CreateJoinInvite",
+            Self::ListJoinInvites => "ListJoinInvites",
+            Self::CancelJoinInvite => "CancelJoinInvite",
             Self::ApproveJoin => "ApproveJoin",
             Self::Status => "Status",
             Self::Unlock => "Unlock",
@@ -206,6 +215,9 @@ impl FromStr for AgentMethod {
             "TeamSyncNow" => Ok(Self::TeamSyncNow),
             "team_sync.test_remote" => Ok(Self::TeamSyncTestRemote),
             "TeamSyncReconcile" => Ok(Self::TeamSyncReconcile),
+            "CreateJoinInvite" => Ok(Self::CreateJoinInvite),
+            "ListJoinInvites" => Ok(Self::ListJoinInvites),
+            "CancelJoinInvite" => Ok(Self::CancelJoinInvite),
             "ApproveJoin" => Ok(Self::ApproveJoin),
             "Status" => Ok(Self::Status),
             "Unlock" => Ok(Self::Unlock),

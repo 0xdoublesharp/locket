@@ -33,6 +33,7 @@ use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessE
 use crate::error::ProtocolError;
 use crate::framing::decode_request_frame;
 use crate::framing::encode_frame;
+use crate::handlers::team_sync;
 use crate::keys::{
     KeyError, StoreFileIdentity, StoreIdentityError, cached_master_key, master_key_array,
     open_verified_store, open_verified_store_for_state, open_verified_store_with,
@@ -1746,15 +1747,31 @@ async fn dispatch_prepared(
         Ok(AgentMethod::TeamSyncTestRemote) => {
             crate::handlers::team_sync::handle_team_sync_test_remote(envelope, state).await
         }
-        Ok(AgentMethod::ApproveJoin) => {
+        Ok(
+            method @ (AgentMethod::CreateJoinInvite
+            | AgentMethod::ListJoinInvites
+            | AgentMethod::CancelJoinInvite
+            | AgentMethod::ApproveJoin),
+        ) => {
             if peer.is_none() {
                 return error_response(
                     envelope,
                     "AccessDenied",
-                    "pairing approval requires a local peer",
+                    "team pairing requires a local peer",
                 );
             }
-            crate::handlers::team_sync::handle_approve_join(envelope, state).await
+            match method {
+                AgentMethod::CreateJoinInvite => {
+                    team_sync::handle_create_join_invite(envelope, state).await
+                }
+                AgentMethod::ListJoinInvites => {
+                    team_sync::handle_list_join_invites(envelope, state).await
+                }
+                AgentMethod::CancelJoinInvite => {
+                    team_sync::handle_cancel_join_invite(envelope, state).await
+                }
+                _ => team_sync::handle_approve_join(envelope, state).await,
+            }
         }
         Ok(AgentMethod::TeamSyncReconcile) => {
             crate::handlers::team_sync::handle_team_sync_reconcile(envelope, state).await
@@ -3757,6 +3774,9 @@ mod delivery_authorization_tests {
             "TeamSyncNow",
             "team_sync.test_remote",
             "TeamSyncReconcile",
+            "CreateJoinInvite",
+            "ListJoinInvites",
+            "CancelJoinInvite",
             "ApproveJoin",
             "Status",
             "Unlock",

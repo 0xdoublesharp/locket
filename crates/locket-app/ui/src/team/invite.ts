@@ -94,7 +94,7 @@ interface TeamInviteIssueCommandOptions {
 }
 
 export const TEAM_INVITE_DESKTOP_NOTICE =
-  'Desktop invite history is reconstructed from metadata-only audit rows. ' +
+  'Legacy invite history is reconstructed from metadata-only audit rows. ' +
   'Use the Locket CLI to issue, accept, or revoke team invites.';
 
 export function defaultIssueForm(): TeamInviteIssueFormState {
