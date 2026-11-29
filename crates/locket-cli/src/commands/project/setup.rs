@@ -122,19 +122,11 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
 
 fn setup_agent(output: &mut impl Write) -> Result<(), CliError> {
     writeln!(output, "setup: agent_invite")?;
-    writeln!(
-        output,
-        "limitation: fresh-machine invite acceptance is not yet supported; use explicit sealed export/import and verify the sender separately"
-    )?;
     writeln!(output, "metadata_only: yes")?;
     writeln!(output, "steps:")?;
-    writeln!(output, "- receiver: locket agent invite request")?;
-    writeln!(
-        output,
-        "- maintainer: locket agent invite create <label> --device <descriptor> --profile dev --role developer --expires-in 7d"
-    )?;
-    writeln!(output, "- receiver_accept: locket agent invite accept -")?;
-    writeln!(output, "paste_flow: request_text_then_invite_text")?;
+    writeln!(output, "- owner: locket team invite <name>")?;
+    writeln!(output, "- teammate: locket team join <code>")?;
+    writeln!(output, "- both: compare the phrase and grant on a trusted call")?;
     Ok(())
 }
 
@@ -142,10 +134,7 @@ fn setup_share(output: &mut impl Write) -> Result<(), CliError> {
     writeln!(output, "setup: share_access")?;
     writeln!(output, "metadata_only: yes")?;
     writeln!(output, "agent_path: locket setup agent")?;
-    writeln!(
-        output,
-        "team_path: locket team invite <name> --device <descriptor> --profile dev --role developer"
-    )?;
+    writeln!(output, "team_path: locket team invite <name> --profile dev")?;
     writeln!(output, "bundle_path: locket export --sealed --recipient <descriptor> --profile dev")?;
     Ok(())
 }

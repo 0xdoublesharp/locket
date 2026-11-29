@@ -917,14 +917,9 @@ fn setup_agent_prints_paste_friendly_handoff_steps() -> Result<(), Box<dyn std::
     let output = String::from_utf8(output)?;
     assert!(output.contains("setup: agent_invite"));
     assert!(output.contains("metadata_only: yes"));
-    assert!(output.contains("receiver: locket agent invite request"));
-    assert!(
-        output.contains(
-            "maintainer: locket agent invite create <label> --device <descriptor> --profile dev --role developer --expires-in 7d"
-        ),
-        "{output}"
-    );
-    assert!(output.contains("receiver_accept: locket agent invite accept -"));
+    assert!(output.contains("owner: locket team invite <name>"));
+    assert!(output.contains("teammate: locket team join <code>"));
+    assert!(output.contains("compare the phrase"));
     Ok(())
 }
 
@@ -940,12 +935,7 @@ fn setup_share_points_to_agent_and_team_paths() -> Result<(), Box<dyn std::error
     assert!(output.contains("setup: share_access"));
     assert!(output.contains("metadata_only: yes"));
     assert!(output.contains("agent_path: locket setup agent"));
-    assert!(
-        output.contains(
-            "team_path: locket team invite <name> --device <descriptor> --profile dev --role developer"
-        ),
-        "{output}"
-    );
+    assert!(output.contains("team_path: locket team invite <name> --profile dev"), "{output}");
     Ok(())
 }
 

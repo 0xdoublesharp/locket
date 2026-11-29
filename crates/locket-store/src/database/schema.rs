@@ -41,19 +41,26 @@ pub fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> 
     }
     transaction.execute_batch(SCHEMA_SQL)?;
     // Existing vaults on this schema version retain their shared-folder rows.
-    for (column, sql) in [
+    for (table, column, sql) in [
         (
+            "team_sync_folders",
             "transport_kind",
             "ALTER TABLE team_sync_folders ADD COLUMN transport_kind TEXT NOT NULL DEFAULT 'folder'",
         ),
         (
+            "team_sync_folders",
             "transport_config_json",
             "ALTER TABLE team_sync_folders ADD COLUMN transport_config_json TEXT",
         ),
+        (
+            "team_sync_outbound",
+            "statement_version",
+            "ALTER TABLE team_sync_outbound ADD COLUMN statement_version INTEGER NOT NULL DEFAULT 1",
+        ),
     ] {
         let exists = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('team_sync_folders') WHERE name = ?1)",
-            [column],
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
             |row| row.get::<_, bool>(0),
         )?;
         if !exists {
@@ -684,6 +691,7 @@ CREATE TABLE IF NOT EXISTS team_sync_credentials (
 CREATE TABLE IF NOT EXISTS team_sync_outbound (
  project_id TEXT NOT NULL, recipient TEXT NOT NULL, epoch INTEGER NOT NULL,
  digest TEXT NOT NULL, content_digest TEXT NOT NULL, expires_at INTEGER NOT NULL,
+ statement_version INTEGER NOT NULL DEFAULT 1 CHECK(statement_version IN (1, 2)),
  PRIMARY KEY(project_id,recipient)
 );
 CREATE TABLE IF NOT EXISTS team_sync_outbox (
@@ -693,6 +701,35 @@ CREATE TABLE IF NOT EXISTS team_sync_outbox (
 );
 CREATE TABLE IF NOT EXISTS team_sync_publications (
  project_id TEXT PRIMARY KEY, members_json TEXT NOT NULL, keys_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS team_join_invites (
+ project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ invite_id BLOB NOT NULL CHECK(length(invite_id) = 16),
+ code TEXT NOT NULL, label TEXT NOT NULL, device_key_root TEXT NOT NULL,
+ manual INTEGER NOT NULL CHECK(manual IN (0,1)), expires INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('open','bound','used','rejected','expired','revoked')),
+ owner_nonce BLOB, request BLOB, sealed_names BLOB, approval BLOB, confirmation BLOB,
+ cancellation BLOB,
+ CHECK((status IN ('open','bound')) = (owner_nonce IS NOT NULL)),
+ CHECK((status = 'bound') = (request IS NOT NULL AND sealed_names IS NOT NULL)),
+ PRIMARY KEY(project_id,invite_id)
+);
+CREATE TABLE IF NOT EXISTS team_join_attempts (
+ project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ invite_id BLOB NOT NULL CHECK(length(invite_id) = 16),
+ status TEXT NOT NULL CHECK(status IN ('requested','approved','used','rejected','expired','revoked')),
+ code TEXT, nonce BLOB, device_json TEXT, folder TEXT, peer BLOB, decision BLOB,
+ CHECK((status IN ('requested','approved')) = (code IS NOT NULL AND nonce IS NOT NULL AND device_json IS NOT NULL)),
+ CHECK((status = 'approved') = (peer IS NOT NULL AND decision IS NOT NULL)),
+ PRIMARY KEY(project_id,invite_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS team_join_one_attempt ON team_join_attempts(project_id)
+ WHERE status IN ('requested','approved');
+CREATE TABLE IF NOT EXISTS team_join_provenance (
+ project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ recipient TEXT NOT NULL, provenance_json TEXT NOT NULL,
+ PRIMARY KEY(project_id,recipient)
 );
 
 CREATE TABLE IF NOT EXISTS schema_migrations (

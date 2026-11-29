@@ -7,6 +7,7 @@ fn fixture() -> TeamStatement {
     let signer = SigningKey::from_bytes(&[7; 32]);
     let device = DeviceIdentity::new("owner".into(), signer.verifying_key().to_bytes(), [8; 32]);
     TeamStatement {
+        join_provenance: None,
         v: 1,
         team_id: "team".into(),
         project_id: "project".into(),
@@ -254,5 +255,90 @@ fn ed25519_rfc8032_vector_and_invalid_signatures() -> Result<(), Box<dyn std::er
     let mut noncanonical = signature.to_bytes();
     noncanonical[32..].fill(0xff);
     assert!(key.verifying_key().verify_strict(b"", &Signature::from_bytes(&noncanonical)).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_packages_rejected_and_joiner_cutoff_respected_for_paired_first_join()
+-> Result<(), Box<dyn std::error::Error>> {
+    use locket_core::team_join::{Context, DeliveryHint, GrantedProfile};
+    use locket_core::team_package::JoinProvenance;
+
+    let mut statement = fixture();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let ctx = Context {
+        v: 1,
+        project_id: statement.project_id.clone(),
+        team_id: statement.team_id.clone(),
+        invite_id: [9; 16],
+        owner_fingerprint: statement.publisher.fingerprint.clone(),
+        expires: 250,
+        delivery_hint: DeliveryHint::Manual,
+        role: "developer".into(),
+        profiles: vec![GrantedProfile { id: "p".into(), name: "dev".into(), dangerous: false }],
+    };
+    let transcript = [12; 32];
+    let owner = statement.publisher.clone();
+    let recipient = DeviceIdentity::new(
+        "recipient".into(),
+        SigningKey::from_bytes(&[10; 32]).verifying_key().to_bytes(),
+        [11; 32],
+    );
+    statement.members.push(TeamMember {
+        id: "recipient-member".into(),
+        name: "recipient".into(),
+        role: "developer".into(),
+        profiles: Vec::new(),
+        device: recipient.clone(),
+        removed: false,
+    });
+    statement.recipient = recipient.clone();
+    let checks = |value: &TeamStatement, now| {
+        SignedStatement::sign(value, &key)?.verify_paired_join(
+            &ctx,
+            &owner,
+            &recipient,
+            &transcript,
+            now,
+        )
+    };
+    let v1 = SignedStatement::sign(&statement, &key)?;
+    assert!(!String::from_utf8(v1.statement.clone())?.contains("join_provenance"));
+    assert!(checks(&statement, 100).is_err());
+
+    statement.v = 2;
+    assert!(checks(&statement, 100).is_err());
+    let provenance =
+        JoinProvenance { invite_id: ctx.invite_id, transcript_hash: transcript, finalized_at: 100 };
+    statement.join_provenance = Some(provenance);
+    assert!(checks(&statement, ctx.cutoff() - 1).is_ok());
+    assert!(checks(&statement, ctx.cutoff()).is_err());
+    assert!(checks(&statement, -200).is_ok());
+    assert!(checks(&statement, -201).is_err());
+
+    statement.v = 1;
+    assert!(
+        SignedStatement::sign(&statement, &key)?
+            .verify(&owner.fingerprint, "project", &recipient, 100)
+            .is_err()
+    );
+    statement.v = 2;
+    for invalid in [
+        JoinProvenance { invite_id: [2; 16], ..provenance },
+        JoinProvenance { transcript_hash: [3; 32], ..provenance },
+        JoinProvenance { finalized_at: ctx.expires + 1, ..provenance },
+        JoinProvenance { finalized_at: statement.issued_at + 1, ..provenance },
+    ] {
+        statement.join_provenance = Some(invalid);
+        assert!(checks(&statement, 100).is_err());
+    }
+    statement.join_provenance = Some(provenance);
+    assert!(
+        SignedStatement::sign(&statement, &key)?
+            .verify(&owner.fingerprint, "project", &recipient, ctx.expires + 301)
+            .is_err()
+    );
+    statement.members[1].removed = true;
+    assert!(checks(&statement, 100).is_err());
     Ok(())
 }

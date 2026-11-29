@@ -510,6 +510,46 @@ pub fn join_request(context: &RuntimeContext, output: &mut impl Write) -> Result
             Some(&encode_device_descriptor(&device)?),
         );
     }
+    let (GeneratedLocalDevice { record, signing_private_key, sealing_private_key }, master, now) =
+        bootstrap_pairing_device(context, &mut store, &resolved)?;
+    let material = create_bootstrap_recovery_material(now)?;
+    let material = BootstrapRecoveryMaterial { master_key: master, ..material };
+    save_bootstrap_recovery_envelope_with_device(
+        &resolved.root,
+        &resolved.config,
+        &material,
+        &record,
+        &signing_private_key,
+        &sealing_private_key,
+        now,
+    )?;
+    display_bootstrap_recovery_code(context, output, &resolved.config, &material.code_bytes)?;
+    write_device_init_summary(
+        output,
+        "ready for team join",
+        &record,
+        Some(&encode_device_descriptor(&record)?),
+    )
+}
+
+/// Prepare only local device and vault keys. Pairing never writes recovery envelopes.
+pub(super) fn ensure_pairing_device(
+    context: &RuntimeContext,
+    store: &mut locket_store::Store,
+    resolved: &crate::ResolvedProject,
+) -> Result<DeviceRecord, CliError> {
+    if let Some(device) = store.get_active_local_device(resolved.config.project_id.as_str())? {
+        return Ok(device);
+    }
+    Ok(bootstrap_pairing_device(context, store, resolved)?.0.record)
+}
+
+fn bootstrap_pairing_device(
+    context: &RuntimeContext,
+    store: &mut locket_store::Store,
+    resolved: &crate::ResolvedProject,
+) -> Result<(GeneratedLocalDevice, zeroize::Zeroizing<locket_crypto::KeyBytes>, i64), CliError> {
+    let project = resolved.config.project_id.as_str();
     let now = now_unix_nanos()?;
     let existing = store.get_project(project)?.is_some();
     let has_fallback = context.passphrase_store.contains_project(project)?;
@@ -539,31 +579,16 @@ pub fn join_request(context: &RuntimeContext, output: &mut impl Write) -> Result
         }
         Ok(())
     })?;
-    let GeneratedLocalDevice { record, signing_private_key, sealing_private_key } =
-        generate_local_device_record(project, now)?;
+    let generated = generate_local_device_record(project, now)?;
+    let GeneratedLocalDevice { record, signing_private_key, sealing_private_key } = &generated;
     let storage = build_device_private_key_storage(context, project)?;
-    storage.store(&record.id, &sealing_private_key)?;
-    storage.for_signing().store(&record.fingerprint, &signing_private_key)?;
-    store.insert_device(&record)?;
-    trust_root(&store, &resolved.config, &resolved.root, now)?;
-    let material = create_bootstrap_recovery_material(now)?;
-    let material = BootstrapRecoveryMaterial { master_key: master, ..material };
-    save_bootstrap_recovery_envelope_with_device(
-        &resolved.root,
-        &resolved.config,
-        &material,
-        &record,
-        &signing_private_key,
-        &sealing_private_key,
-        now,
-    )?;
-    display_bootstrap_recovery_code(context, output, &resolved.config, &material.code_bytes)?;
-    write_device_init_summary(
-        output,
-        "ready for team join",
-        &record,
-        Some(&encode_device_descriptor(&record)?),
-    )
+    storage.store(&record.id, sealing_private_key)?;
+    storage.for_signing().store(&record.fingerprint, signing_private_key)?;
+    store.with_atomic_write::<_, CliError>(|store| {
+        store.insert_device(record)?;
+        trust_root(store, &resolved.config, &resolved.root, now)
+    })?;
+    Ok((generated, master, now))
 }
 
 pub fn encode_device_descriptor(device: &DeviceRecord) -> Result<String, CliError> {

@@ -900,3 +900,126 @@ fn locked_vault_keeps_legacy_membership_and_device_revocations_retryable()
     );
     Ok(())
 }
+
+fn pairing_code(
+    project: &str,
+    hint: locket_core::team_join::DeliveryHint,
+) -> Result<locket_core::team_join::Code, Box<dyn std::error::Error>> {
+    use locket_core::team_join::{Code, Context, GrantedProfile};
+    Ok(Code::new(
+        Context {
+            v: 1,
+            project_id: project.into(),
+            team_id: "team".into(),
+            invite_id: [5; 16],
+            owner_fingerprint: "0".repeat(64),
+            expires: crate::now_unix_nanos()? / 1_000_000_000 + 120,
+            delivery_hint: hint,
+            role: "developer".into(),
+            profiles: vec![GrantedProfile {
+                id: "team-dev".into(),
+                name: "dev".into(),
+                dangerous: false,
+            }],
+        },
+        &[11; 32],
+    )?)
+}
+
+#[test]
+fn pairing_preflight_rejects_wrong_project_and_non_tty_before_creating_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    use locket_core::team_join::DeliveryHint;
+
+    struct NoTty;
+    impl crate::ConfirmationReader for NoTty {
+        fn read_confirmation(&self, _prompt: &str) -> Result<String, crate::CliError> {
+            Err(crate::metadata_invalid_error("fixture does not prompt"))
+        }
+        fn is_interactive(&self) -> bool {
+            false
+        }
+    }
+
+    let owner = tempdir()?;
+    let owner_context = test_context(&owner);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "app", "--no-device", "--no-passkey"])?,
+        &owner_context,
+        &mut Vec::new(),
+    )?;
+    let project = crate::require_project(&owner_context)?;
+    let receiver = tempdir()?;
+    fs::copy(owner.path().join("locket.toml"), receiver.path().join("locket.toml"))?;
+    let mut context = test_context(&receiver);
+    context.confirmation_reader = std::sync::Arc::new(NoTty);
+    let wrong = pairing_code("other-project", DeliveryHint::Manual)?.encode()?;
+    let matching =
+        pairing_code(project.config.project_id.as_str(), DeliveryHint::Manual)?.encode()?;
+    for (code, error) in [(&wrong, "different project"), (&matching, "interactive terminal")] {
+        let result = run_with_context(
+            Cli::try_parse_from(["locket", "team", "join", code])?,
+            &context,
+            &mut Vec::new(),
+        );
+        assert!(result.is_err_and(|err| err.to_string().contains(error)));
+        assert!(!context.store_path.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn pairing_remote_hints_create_only_a_manual_attempt_without_credentials_or_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    use locket_agent::team_sync::pairing;
+    use locket_core::team_join::DeliveryHint;
+
+    let owner = tempdir()?;
+    let owner_context = test_context(&owner);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "app", "--no-device", "--no-passkey"])?,
+        &owner_context,
+        &mut Vec::new(),
+    )?;
+    let project = crate::require_project(&owner_context)?.config.project_id;
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    server.set_nonblocking(true)?;
+    let endpoint = format!("http://{}", server.local_addr()?);
+    for hint in [
+        DeliveryHint::S3 {
+            bucket: "bucket".into(),
+            region: "us-east-1".into(),
+            prefix: "team".into(),
+            endpoint: Some(endpoint.clone()),
+            path_style: true,
+        },
+        DeliveryHint::WebDav { url: format!("{endpoint}/team/") },
+    ] {
+        let receiver = tempdir()?;
+        fs::copy(owner.path().join("locket.toml"), receiver.path().join("locket.toml"))?;
+        let context = test_context_with_failing_secret_reader(&receiver);
+        let code = pairing_code(project.as_str(), hint)?.encode()?;
+        let mut output = Vec::new();
+        let result = run_with_context(
+            Cli::try_parse_from(["locket", "team", "join", &code])?,
+            &context,
+            &mut output,
+        );
+        assert!(
+            result
+                .is_err_and(|err| err.to_string().contains("invalid team pairing code or message"))
+        );
+        assert!(String::from_utf8(output)?.contains("BEGIN LOCKET PAIRING"));
+        let store = crate::open_store(&context)?;
+        assert!(
+            pairing::load_attempt(&store, project.as_str())?
+                .is_some_and(|attempt| attempt.folder.is_none())
+        );
+        assert!(!receiver.path().join(".locket").join("recovery").exists());
+        assert_eq!(
+            server.accept().err().ok_or("unexpected pre-pin network connection")?.kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    Ok(())
+}

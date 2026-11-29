@@ -656,6 +656,26 @@ struct AgentUnlock {
     unlocked_until_unix: Option<i64>,
 }
 
+/// Make the local agent ready for an interactive owner pairing ceremony.
+pub fn ensure_pairing_unlocked(
+    context: &RuntimeContext,
+    store: &Store,
+    project: &str,
+) -> Result<(), CliError> {
+    crate::commands::agent::ensure_agent_running_for_execution(context)?;
+    if crate::commands::agent::request_project_status_snapshot(
+        &crate::agent_socket_path(context),
+        project,
+    )
+    .is_ok_and(|status| status["project_id"] == project && status["lock_state"] == "unlocked")
+    {
+        return Ok(());
+    }
+    let profile = project_profile(store, project)?;
+    unlock_agent(context, &profile, unlock_ttl(context, None)?, false)?;
+    Ok(())
+}
+
 fn unlock_agent(
     context: &RuntimeContext,
     profile: &ProfileRecord,
