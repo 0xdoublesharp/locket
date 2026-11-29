@@ -927,6 +927,28 @@ fn doctor_reports_legacy_automation_client_records_once_from_any_directory()
         "2 automation client records remain from before 0.4; they no longer grant access"
     );
     assert_eq!(store.count_legacy_automation_clients()?, 2);
+    output.clear();
+    run_with_context(
+        Cli::try_parse_from(["locket", "doctor", "--fix", "--json"])?,
+        &context,
+        &mut output,
+    )?;
+    let report: serde_json::Value = serde_json::from_slice(&output)?;
+    assert!(report["checks"].as_array().ok_or("missing checks")?.iter().any(|check| {
+        check["name"] == "legacy_automation_clients"
+            && check["detail"] == "removed 2 legacy automation client record(s) and 0 stored key(s)"
+    }));
+    assert_eq!(store.count_legacy_automation_clients()?, 0);
+    output.clear();
+    run_with_context(Cli::try_parse_from(["locket", "doctor", "--json"])?, &context, &mut output)?;
+    let report: serde_json::Value = serde_json::from_slice(&output)?;
+    assert!(
+        !report["checks"]
+            .as_array()
+            .ok_or("missing checks")?
+            .iter()
+            .any(|check| { check["name"] == "legacy_automation_clients" })
+    );
     Ok(())
 }
 

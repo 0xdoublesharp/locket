@@ -268,6 +268,30 @@ fn running_agent_version_is_checked_by_status_and_doctor()
 }
 
 #[cfg(unix)]
+fn legacy_automation_client_fixture(
+    agent_dir: &Path,
+) -> Result<(locket_store::Store, PathBuf), Box<dyn std::error::Error>> {
+    let mut store = locket_store::Store::open(agent_dir.join("store.db"))?;
+    store.initialize_schema()?;
+    store.insert_project_if_absent("legacy", "legacy", 1)?;
+    store.connection().execute_batch(
+        "INSERT INTO automation_clients(
+            id, project_id, name, public_key, fingerprint, storage, allowed_actions_json,
+            allowed_policies_json, created_at
+         ) VALUES ('lk_client_agent', 'legacy', 'agent', zeroblob(32), 'agent',
+                   'wrapped-local-file', '[]', '[]', 1);
+         INSERT INTO automation_client_private_key_refs(
+            client_id, storage, local_path_hash, created_at, updated_at
+         ) VALUES ('lk_client_agent', 'wrapped-local-file', 'fixture', 1, 1);",
+    )?;
+    let keys_dir = agent_dir.join("automation-clients");
+    fs::create_dir(&keys_dir)?;
+    let key_path = keys_dir.join("lk_client_agent.key");
+    fs::write(&key_path, "wrapped key fixture")?;
+    Ok((store, key_path))
+}
+
+#[cfg(unix)]
 #[test]
 fn run_internal_agent_serve_listens_and_cleans_up_on_sigterm()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -289,6 +313,8 @@ fn run_internal_agent_serve_listens_and_cleans_up_on_sigterm()
     fs::set_permissions(&agent_dir, fs::Permissions::from_mode(0o700))?;
     let socket_path = agent_dir.join("agent.sock");
     let pid_path = agent_dir.join("agent.pid");
+
+    let (store, key_path) = legacy_automation_client_fixture(&agent_dir)?;
 
     let serve_socket = socket_path.clone();
     let serve_pid = pid_path.clone();
@@ -379,6 +405,18 @@ fn run_internal_agent_serve_listens_and_cleans_up_on_sigterm()
 
     assert!(!socket_path.exists(), "socket should be removed on shutdown");
     assert!(!pid_path.exists(), "pid file should be removed on shutdown");
+    assert_eq!(store.count_legacy_automation_clients()?, 0);
+    assert!(!key_path.exists());
+    let log = fs::read_to_string(agent_dir.join("agent.log"))?;
+    let audit = log
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|row| row["action"] == "LEGACY_AUTOMATION_CLIENTS_PURGED")
+        .ok_or("missing legacy automation cleanup audit")?;
+    assert_eq!(audit["records_removed"], 1);
+    assert_eq!(audit["stored_keys_removed"], 1);
     Ok(())
 }
 

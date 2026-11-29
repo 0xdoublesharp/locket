@@ -38,6 +38,7 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
     ));
     keyring_core::set_default_store(mock::Store::new()?);
     exercise_master_adapter(data_dir.path())?;
+    exercise_legacy_automation_key_deletion()?;
     #[cfg(target_os = "macos")]
     {
         // Constructing the native store only configures the login domain.
@@ -51,6 +52,23 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
             .ok_or_else(|| io::Error::other("native backend disappeared"))?;
         assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
+    Ok(())
+}
+
+fn exercise_legacy_automation_key_deletion() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::delete_legacy_automation_client_key;
+
+    let service = LocketInstance::current().keyring_service();
+    let client = "lk_client_mock_provider";
+    let account = "automation-client:lk_client_mock_provider";
+    let entry = Entry::new(service, account)?;
+    entry.set_password("synthetic-key")?;
+    assert!(
+        delete_legacy_automation_client_key(client, Some(service), Some("root:local-v1")).is_err()
+    );
+    assert_eq!(entry.get_password()?, "synthetic-key");
+    assert!(delete_legacy_automation_client_key(client, Some(service), Some(account))?);
+    assert!(!delete_legacy_automation_client_key(client, Some(service), Some(account))?);
     Ok(())
 }
 
