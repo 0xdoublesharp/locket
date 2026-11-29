@@ -2352,3 +2352,6 @@ env_mode = "strict"
             .emit_with_rejection("McpAndDesktopBoundary", Some(observed(".link", true)));
     }
 }
+
+#[path = "tla_trace_conformance/pairing.rs"]
+mod pairing;

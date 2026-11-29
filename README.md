@@ -80,7 +80,7 @@ Start with a personal Global Vault (`@shared`) in one click, or connect any repo
 
 The desktop app opens a personal Global Vault (`@shared`) or connects project folders, unlocks the vault, imports env files, edits durable commands, and opens approved commands in a terminal. Imports and policy edits use the unlocked agent cache, including passphrase-only vaults. Native packages bundle a matching CLI, and the editor extension version matches the app and CLI.
 
-One pinned owner publishes shared values as signed `.lkpkg` files encrypted for each approved device. New devices verify the owner's full fingerprint over a separate trusted channel before joining. Unlocked agents publish changed shared values or apply verified updates. Delivery storage can withhold encrypted packages, so status reports the last verified update. Owner handover is unavailable, and live cloud-provider acceptance remains open. [Team updates](docs/team-updates.md)
+One pinned owner publishes shared values as signed `.lkpkg` files encrypted for each approved device. New teammates join with a one-time code and compare a four-word phrase with the owner on a trusted call. Unlocked agents publish changed shared values or apply verified updates. Delivery storage can withhold encrypted packages, so status reports the last verified update. Owner handover is unavailable, and live cloud-provider acceptance remains open. [Team updates](docs/team-updates.md)
 
 Manual sealed export/import is also available. Sealed bundles encrypt for recipients but do **not** authenticate the issuer. Imported command proposals never grant local execution permission. Exports default to current shared values; personal overrides and history require explicit opt-in. Read [package validation](docs/distribution-validation.md) before preparing installers, because unsigned local artifacts do not establish signing or notarization.
 
@@ -302,22 +302,10 @@ access rules. It does not verify a live credential. See the
 ```bash
 locket agent start
 locket agent status
-locket setup agent
-locket agent invite request
-locket agent invite create <label> --device <descriptor> --profile dev --role developer [--expires-in 7d]
-locket agent invite accept -
 locket install-hooks
 ```
 
-The local agent backs unlock caching, live grants, editor status, `lk://` reference resolution, and desktop/tray workflows. `locket setup agent` prints the copy/paste handoff in the order both sides need to run it.
-
-For paste-friendly agent onboarding, the receiving machine runs `locket agent invite request` and sends the printed request block to a maintainer. The block includes the device descriptor plus the exact maintainer command to run. The maintainer creates a profile- and role-scoped invite with `locket agent invite create <label> --device <descriptor> --profile dev --role developer [--expires-in 7d]`, then sends the sealed invite text back. The receiver accepts it without saving an intermediate file:
-
-```bash
-cat <<'LOCKET_INVITE' | locket agent invite accept -
-<sealed invite block>
-LOCKET_INVITE
-```
+The local agent backs unlock caching, live grants, editor status, `lk://` reference resolution, and desktop and tray workflows. For onboarding, the owner and teammate use the [team pairing workflow](docs/team-updates.md#join-a-project).
 
 ### Checks And AI Tools
 
@@ -368,32 +356,21 @@ Keep your recovery code available independently of any passkey.
 
 `locket agent status` reports whether session monitoring is active. When monitoring is unavailable, lock the vault explicitly before leaving the device; TTL expiry still applies.
 
-### Team And Sync
-
-Receiving device:
+### Team and Sync
 
 ```bash
-locket team join --request
-# Give the descriptor to the owner and compare fingerprints separately.
-locket team join --folder /path/to/shared-folder --owner '<verified full owner fingerprint>'
-locket team sync status
-```
+# Owner, from the project directory
+locket team invite Alex --profile dev
 
-Owner:
-
-```bash
-locket device init
-locket team init 'Our team'
-locket team add Alex --device '<descriptor>' --confirm-device-fingerprint '<verified full device fingerprint>' --profile dev
-locket team folder /path/to/shared-folder
-locket team publish
+# Teammate, from the cloned project directory
+locket team join '<code>'
 ```
 
 Use a shared folder, an S3-compatible bucket, or a WebDAV collection. When joining from storage, Locket lists package names and downloads packages addressed to your device, along with legacy packages. The owner can run `locket team remote prune --dry-run` to preview deletions. Pruning keeps the five newest delivered epochs per active recipient by default and removes all recorded remote packages for removed or revoked recipients. [Team onboarding and recovery guide](docs/team-updates.md)
 
 In **Team Sync**, owners can choose **Publish updates now**, and teammates can resolve held values. **Disconnect backend** stops delivery on this device and removes stored backend credentials. The owner pin and verified history stay on the device. Use `locket team sync pending` to inspect held values from the CLI.
 
-Manual `backup --sealed` / `restore` and the `team invite` / `team accept` commands are also available. Sealed bundles do not authenticate the issuer; use the signed team workflow for ongoing delivery.
+Compare the four-word phrase on a trusted call and check the grant on both machines. Use `--manual` to exchange signed pairing messages without a writable shared folder. Manual `backup --sealed` and `restore` are available for transferring a snapshot.
 
 ### CI/CD
 

@@ -3,8 +3,8 @@ use super::{
 };
 use ed25519_dalek::SigningKey;
 use locket_core::team_package::{
-    DeviceIdentity, SignedStatement, TeamBlob, TeamMember, TeamProfile, TeamSecret, TeamStatement,
-    digest,
+    DeviceIdentity, JoinProvenance, SignedStatement, TeamBlob, TeamMember, TeamProfile, TeamSecret,
+    TeamStatement, digest,
 };
 use locket_crypto::{
     EncryptedSecretValue, KeyBytes, KeyPurpose, KeyWrapAad, KeyWrapPurpose, SecretBlobAad,
@@ -102,6 +102,19 @@ pub fn add_recipient(
     {
         return Err(reject("recipient revoked or duplicate scope"));
     }
+    insert_recipient(store, project, &team, recipient, name, role, &names, now)
+}
+
+pub(super) fn insert_recipient(
+    store: &mut Store,
+    project: &str,
+    team: &str,
+    recipient: &DeviceIdentity,
+    name: &str,
+    role: &str,
+    profiles: &[String],
+    now: i64,
+) -> Result<()> {
     store.with_atomic_write(|store| {
         let existing = store.find_device(project, &recipient.id)?;
         if existing.is_some_and(|d| identity(&d).ok().as_ref() != Some(recipient)) {
@@ -110,21 +123,14 @@ pub fn add_recipient(
         if store.find_device(project, &recipient.id)?.is_none() {
             store.insert_device(&device_row(project, recipient, name, false, now)?)?;
         }
-        if store.get_team_member_by_device(&team, &recipient.id)?.is_some() {
+        if store.get_team_member_by_device(team, &recipient.id)?.is_some() {
             return Err(reject("recipient already has membership"));
         }
         let member_id = locket_core::MemberId::generate()
             .map_err(|_| reject("clock unavailable"))?
             .into_string();
-        store.insert_team_member(
-            &member_id,
-            &team,
-            Some(&recipient.id),
-            name,
-            role,
-            nanos(now)?,
-        )?;
-        store.set_team_member_profiles(&member_id, &names)?;
+        store.insert_team_member(&member_id, team, Some(&recipient.id), name, role, nanos(now)?)?;
+        store.set_team_member_profiles(&member_id, profiles)?;
         Ok(())
     })
 }
@@ -186,7 +192,8 @@ fn roster(store: &Store, project: &str, team: &str) -> Result<Vec<TeamMember>> {
                 .map(|name| {
                     profiles
                         .iter()
-                        .find(|p| p.name == *name || p.id == *name)
+                        .find(|p| p.id == *name)
+                        .or_else(|| profiles.iter().find(|p| p.name == *name))
                         .map(|p| p.id.clone())
                         .ok_or_else(|| reject("member profile missing"))
                 })
@@ -410,9 +417,23 @@ pub fn publish_with_warnings(
     }
     let mut packages = Vec::new();
     for member in members.iter().filter(|m| !m.removed && m.device != owner) {
-        let old:Option<(i64,String,String,i64)>=store.connection().query_row("SELECT epoch,digest,content_digest,expires_at FROM team_sync_outbound WHERE project_id=?1 AND recipient=?2",(project,&member.device.fingerprint),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let old: Option<(i64, String, String, i64, u8)> = store.connection().query_row(
+            "SELECT epoch,digest,content_digest,expires_at,statement_version FROM team_sync_outbound WHERE project_id=?1 AND recipient=?2",
+            (project, &member.device.fingerprint),
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        ).optional()?;
+        let provenance_json: Option<String> = store.connection().query_row(
+            "SELECT provenance_json FROM team_join_provenance WHERE project_id=?1 AND recipient=?2",
+            (project, &member.device.fingerprint),
+            |row| row.get(0),
+        ).optional()?;
+        let join_provenance: Option<JoinProvenance> =
+            provenance_json.map(|json| serde_json::from_str(&json)).transpose()?;
+        let statement_version =
+            if join_provenance.is_some() { 2 } else { old.as_ref().map_or(1, |row| row.4) };
         let mut statement = TeamStatement {
-            v: 1,
+            join_provenance,
+            v: statement_version,
             team_id: team.clone(),
             project_id: project.into(),
             epoch: 0,
@@ -439,7 +460,7 @@ pub fn publish_with_warnings(
                 .map_or(Ok(1), |o| o.0.checked_add(1).ok_or_else(|| reject("epoch overflow")))?,
         )
         .map_err(|_| reject("invalid epoch"))?;
-        let expected_head = old.as_ref().map(|row| (row.0, row.1.clone()));
+        let expected_head = old.as_ref().map(|row| (row.0, row.1.clone(), row.4));
         statement.previous_digest = old.map_or_else(String::new, |o| o.1);
         statement.issued_at = now;
         statement.expires_at =
@@ -460,6 +481,7 @@ pub fn publish_with_warnings(
             filename,
             bytes,
             expected_head,
+            statement_version,
         ));
     }
     let _authorization = authorization.map(|authorize| authorize()).transpose()?;
@@ -476,14 +498,14 @@ pub fn publish_with_warnings(
                 return Err(reject("profile content changed while preparing publication; retry"));
             }
         }
-        for (recipient,_,_,_,_,_,_,expected_head) in &packages {
-            let current_head: Option<(i64,String)> = store.connection().query_row("SELECT epoch,digest FROM team_sync_outbound WHERE project_id=?1 AND recipient=?2", (project,recipient), |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+        for (recipient,_,_,_,_,_,_,expected_head,_) in &packages {
+            let current_head: Option<(i64,String,u8)> = store.connection().query_row("SELECT epoch,digest,statement_version FROM team_sync_outbound WHERE project_id=?1 AND recipient=?2", (project,recipient), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
             if &current_head != expected_head {
                 return Err(reject("publisher predecessor changed; retry publication"));
             }
         }
-        for (recipient,epoch,expiry,hash,content,filename,bytes,_) in &packages {
-            store.connection().execute("INSERT INTO team_sync_outbound VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(project_id,recipient) DO UPDATE SET epoch=excluded.epoch,digest=excluded.digest,content_digest=excluded.content_digest,expires_at=excluded.expires_at",params![project,recipient,i64::try_from(*epoch).map_err(|_|reject("epoch overflow"))?,hash,content,expiry])?;
+        for (recipient,epoch,expiry,hash,content,filename,bytes,_,version) in &packages {
+            store.connection().execute("INSERT INTO team_sync_outbound(project_id,recipient,epoch,digest,content_digest,expires_at,statement_version) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project_id,recipient) DO UPDATE SET epoch=excluded.epoch,digest=excluded.digest,content_digest=excluded.content_digest,expires_at=excluded.expires_at,statement_version=excluded.statement_version",params![project,recipient,i64::try_from(*epoch).map_err(|_|reject("epoch overflow"))?,hash,content,expiry,version])?;
             store.connection().execute("INSERT INTO team_sync_outbox(project_id,filename,recipient,ciphertext) VALUES (?1,?2,?3,?4)",params![project,filename,recipient,bytes])?;
         }
         store.connection().execute("INSERT INTO team_sync_publications VALUES (?1,?2,?3) ON CONFLICT(project_id) DO UPDATE SET members_json=excluded.members_json,keys_json=excluded.keys_json",params![project,serde_json::to_string(&members)?,serde_json::to_string(&keys)?])?;
@@ -568,6 +590,39 @@ pub fn apply_package_with_consent_guarded(
     allow_dangerous: bool,
     authorization: Option<&CommitAuthorization>,
 ) -> Result<ApplyResult> {
+    apply_snapshot(
+        store,
+        bytes,
+        master,
+        sealing,
+        local,
+        project,
+        owner_pin,
+        now,
+        allow_dangerous,
+        authorization,
+        None,
+    )
+}
+
+pub(super) fn apply_snapshot(
+    store: &mut Store,
+    bytes: &[u8],
+    master: &KeyBytes,
+    sealing: &KeyBytes,
+    local: &DeviceIdentity,
+    project: &str,
+    owner_pin: Option<&str>,
+    now: i64,
+    allow_dangerous: bool,
+    authorization: Option<&CommitAuthorization>,
+    pairing: Option<(
+        &locket_core::team_join::Context,
+        &DeviceIdentity,
+        &locket_core::team_join::Hash,
+        bool,
+    )>,
+) -> Result<ApplyResult> {
     let local_record = store
         .get_active_local_device(project)?
         .ok_or_else(|| reject("prepare a local device before joining"))?;
@@ -592,7 +647,12 @@ pub fn apply_package_with_consent_guarded(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let verified = if head.is_some() {
+    let verified = if let Some((ctx, owner, transcript, _)) = pairing {
+        if head.is_some() || existing.is_some() {
+            return Err(reject("project already has a pinned team"));
+        }
+        signed.verify_paired_join(ctx, owner, local, transcript, now)?
+    } else if head.is_some() {
         signed.verify_update(pin, project, local, now)?
     } else {
         signed.verify(pin, project, local, now)?
@@ -688,7 +748,10 @@ pub fn apply_package_with_consent_guarded(
         store.connection().execute("DELETE FROM team_sync_pending_packages WHERE project_id=?1",[project])?;
         store.connection().execute("INSERT INTO team_sync_pending_packages VALUES (?1,?2,?3,?4)",params![project,incoming_epoch,verified.digest,bytes])?;
         for profile in &statement.profiles {
-            apply_profile_or_hold(store,statement,profile,master,bytes,&mut result,head.is_some(),now,allow_dangerous)?;
+            let pairing_consent = pairing.is_some_and(|(ctx, _, _, consent)| {
+                consent && ctx.profiles.iter().any(|grant| grant.id == profile.id && grant.dangerous)
+            });
+            apply_profile_or_hold(store,statement,profile,master,bytes,&mut result,head.is_some(),now,allow_dangerous || pairing_consent)?;
         }
         if result.pending_profiles==0 {store.connection().execute("DELETE FROM team_sync_pending_packages WHERE project_id=?1",[project])?;}
         store.connection().execute("INSERT INTO team_sync_heads VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(project_id) DO UPDATE SET epoch=excluded.epoch,digest=excluded.digest,members_json=excluded.members_json,state=excluded.state,verified_at=excluded.verified_at",params![project,incoming_epoch,verified.digest,serde_json::to_string(&statement.members)?,if result.removed {"removed"}else if result.pending_profiles>0 {"pending-values"}else{"verified"},nanos(now)?])?;
@@ -1463,6 +1526,7 @@ mod tests {
         let observer = DeviceIdentity::new("observer".into(), [6; 32], [7; 32]);
         let omitted = member("historical-member", observer.clone(), "developer");
         let mut statement = TeamStatement {
+            join_provenance: None,
             v: 1,
             team_id: "team".into(),
             project_id: "project".into(),

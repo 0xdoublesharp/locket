@@ -19,6 +19,7 @@ mod secret;
 pub(crate) use access::runtime_session;
 pub(crate) use auditing::audit;
 pub(crate) use database::{row, schema};
+pub use records::team_join::{JoinAttemptRecord, JoinInviteRecord};
 pub(crate) use records::{command_policy, device, keys, passkey, profile, project, roots, team};
 
 pub use audit::{

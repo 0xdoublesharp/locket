@@ -2,6 +2,7 @@
 #![allow(missing_docs, clippy::too_many_arguments, clippy::too_many_lines)]
 mod folder;
 mod keys;
+pub mod pairing;
 mod pending;
 mod prune;
 mod snapshot;
@@ -42,6 +43,8 @@ pub enum SyncError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Package(#[from] locket_core::team_package::PackageError),
+    #[error("{0}")]
+    Pairing(#[from] locket_core::team_join::JoinError),
     #[error("team folder operation failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("protected device key unavailable: {0}")]

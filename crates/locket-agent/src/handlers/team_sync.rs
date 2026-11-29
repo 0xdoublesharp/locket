@@ -329,6 +329,77 @@ async fn test_cached_remote(
     .map_err(|_| team_sync::SyncError::Rejected("team sync worker failed".into()))?
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveJoin {
+    project_id: String,
+    invite_id: locket_core::team_join::InviteId,
+    transcript_hash: locket_core::team_join::Hash,
+}
+
+pub async fn handle_approve_join(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+) -> ResponseEnvelope {
+    let Ok(request) = serde_json::from_value::<ApproveJoin>(envelope.payload.clone()) else {
+        return error(envelope, "ProtocolError", "invalid pairing approval request");
+    };
+    let project = request.project_id;
+    let (key, context, generation, pin) = match cached_sync_context(state, &project).await {
+        Ok(context) => context,
+        Err(err) => return error(envelope, "UnlockRequired", &err.to_string()),
+    };
+    let store_path = context.store_path;
+    let authorization = commit_authorization(state, &project, &store_path, generation, &key);
+    let (invite, transcript) = (request.invite_id, request.transcript_hash);
+    let reason = {
+        let state = state.clone();
+        let project = project.clone();
+        let store_path = store_path.clone();
+        let pin = pin.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || -> team_sync::Result<String> {
+            let (mut store, _) = state
+                .open_store(&store_path, pin.as_ref(), false)
+                .map_err(locket_store::StoreError::from)?;
+            store.initialize_schema()?;
+            let info =
+                team_sync::pairing::inspect_invite(&store, &project, &invite, &key, sync_now()?)?;
+            if info.transcript_hash != Some(transcript) || info.approved {
+                return Err(team_sync::SyncError::Rejected(
+                    "no pending approval for this transcript".into(),
+                ));
+            }
+            info.reason.ok_or_else(|| team_sync::SyncError::Rejected("no bound request".into()))
+        })
+        .await
+    };
+    let reason = match reason {
+        Ok(Ok(reason)) => reason,
+        Ok(Err(err)) => return error(envelope, "AccessDenied", &err.to_string()),
+        Err(_) => return error(envelope, "AccessDenied", "pairing approval worker stopped"),
+    };
+    if let Err(response) = state.verify_local_user(envelope, "approve_join", reason).await {
+        return response;
+    }
+    match run_sync_worker(state, project.clone(), store_path, pin, move |store| {
+        team_sync::pairing::approve(
+            store,
+            &project,
+            &invite,
+            &key,
+            &transcript,
+            sync_now,
+            Some(&authorization),
+        )
+    })
+    .await
+    {
+        Ok(()) => response(envelope, serde_json::json!({"approved": true})),
+        Err(err) => error(envelope, "AccessDenied", &err.to_string()),
+    }
+}
+
 async fn run_cached_sync(
     state: &AgentSocketState,
     project: String,
@@ -343,6 +414,17 @@ async fn run_cached_sync(
     run_sync_worker(state, project.clone(), context.store_path.clone(), pin, move |store| {
         let selected_store = request.as_ref().and_then(|request| request.store_path.as_deref());
         check_selected_store(selected_store, &context.store_path)?;
+        if request.is_none() {
+            // Pairing records failures on individual invites. The transport still
+            // needs to deliver queued packages if the pairing poll itself fails.
+            let _ = team_sync::pairing::poll_owner(
+                store,
+                &project,
+                &key,
+                sync_now,
+                Some(&authorization),
+            );
+        }
         let configured = store.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM team_sync_folders WHERE project_id=?1 AND enabled=1)",
             [&project],
@@ -369,13 +451,13 @@ async fn run_cached_sync(
 
 /// Serialize team sync changes per project. After the operation, check for
 /// persisted removal or forks even on error. Clear authorization if that check fails.
-async fn run_sync_worker(
+async fn run_sync_worker<T: Send + 'static>(
     state: &AgentSocketState,
     project: String,
     store_path: PathBuf,
     pin: Option<crate::keys::StoreFileIdentity>,
-    operation: impl FnOnce(&mut locket_store::Store) -> team_sync::Result<SyncStatus> + Send + 'static,
-) -> team_sync::Result<SyncStatus> {
+    operation: impl FnOnce(&mut locket_store::Store) -> team_sync::Result<T> + Send + 'static,
+) -> team_sync::Result<T> {
     let project_lock = {
         let mut locks = state.team_sync_locks.lock().await;
         std::sync::Arc::clone(
@@ -1103,6 +1185,7 @@ mod tests {
         })?;
         let now = sync_now()?;
         let mut statement = TeamStatement {
+            join_provenance: None,
             v: 1,
             team_id: "team".into(),
             project_id: "project".into(),

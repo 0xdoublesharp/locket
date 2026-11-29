@@ -30,6 +30,12 @@ locket ai context
 4. Do not run `locket setup --recovery-code` inside an agent transcript; recovery codes belong directly in the user's terminal or desktop app.
 5. If `locket setup` warns that the existing recovery envelope belongs to a previous vault key, or `locket doctor --json` reports `recovery_envelope_freshness` as `warn` (stale), the envelope cannot recover this vault. Plain `locket recovery rotate` refuses such an envelope. Hand the user `locket recovery rotate --reseal` to run in their own terminal: it needs a typed confirmation and shows a new recovery code, and it keeps the old envelope as `envelope.bin.replaced-<time>`. After a side-by-side rebuild, reseal only once the new home is live. A `recovery_envelope_freshness` of `info` only means no envelope exists yet.
 
+## Joining a team
+
+- Ask the human owner to run `locket team invite <name>` and send the code to the teammate. Ask the human teammate to run `locket team join <code>` from the cloned project. Both compare the phrase and verify the project, team, role, and profiles on a trusted call before approving.
+- After an interruption, the owner uses `locket team pending` and the teammate uses `locket team join`. For a manual exchange, the teammate imports the owner's encrypted first package with `locket team join --package <file>`.
+- Pairing decisions require the people involved. Keep invite codes, paste blocks, and phrases out of agent transcripts and logs.
+
 ## Importing `.env` files and linking `@shared` secrets
 
 - Use a local import by default. `--link-shared` links exact matches already stored in `@shared`, and `--promote-duplicates` promotes repeated values across projects into `@shared` and links them back. Run `locket shared list` first to confirm `@shared` is set up. Both flags return `SharedVaultNotInitialized` when `@shared` needs initialization. If a shared import returns `UnlockRequired`, ask the user to unlock the vault. Never silently retry a failed shared import as a local import.

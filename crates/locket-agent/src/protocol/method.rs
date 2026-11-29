@@ -19,6 +19,8 @@ pub enum AgentMethod {
     TeamSyncTestRemote,
     /// Resolve a verified incoming profile collision using explicit local consent.
     TeamSyncReconcile,
+    /// Approve a single pairing transcript after fresh local verification.
+    ApproveJoin,
     /// Return metadata-only agent status.
     Status,
     /// Unlock local key material.
@@ -136,6 +138,7 @@ impl AgentMethod {
             Self::TeamSyncNow => "TeamSyncNow",
             Self::TeamSyncTestRemote => "team_sync.test_remote",
             Self::TeamSyncReconcile => "TeamSyncReconcile",
+            Self::ApproveJoin => "ApproveJoin",
             Self::Status => "Status",
             Self::Unlock => "Unlock",
             Self::UnlockBatch => "unlock_batch",
@@ -203,6 +206,7 @@ impl FromStr for AgentMethod {
             "TeamSyncNow" => Ok(Self::TeamSyncNow),
             "team_sync.test_remote" => Ok(Self::TeamSyncTestRemote),
             "TeamSyncReconcile" => Ok(Self::TeamSyncReconcile),
+            "ApproveJoin" => Ok(Self::ApproveJoin),
             "Status" => Ok(Self::Status),
             "Unlock" => Ok(Self::Unlock),
             "unlock_batch" => Ok(Self::UnlockBatch),

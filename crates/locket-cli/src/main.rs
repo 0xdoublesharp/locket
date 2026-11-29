@@ -1385,10 +1385,10 @@ enum AgentCommand {
     /// Print redacted agent logs.
     Logs(AgentLogsArgs),
     /// Exchange paste-friendly setup invites between local agents.
+    #[command(hide = true)]
     Invite {
-        /// Agent invite command.
-        #[command(subcommand)]
-        command: AgentInviteCommand,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -1410,56 +1410,6 @@ struct AgentLogsArgs {
     /// Stream new log entries until interrupted.
     #[arg(long)]
     follow: bool,
-}
-
-#[derive(Clone, Debug, Subcommand)]
-enum AgentInviteCommand {
-    /// Print this device descriptor and a pasteable invite command for an issuer.
-    Request(AgentInviteRequestArgs),
-    /// Create a sealed invite and print a pasteable accept command for the recipient.
-    Create(AgentInviteCreateArgs),
-    /// Accept a sealed invite file or stdin payload.
-    Accept(TeamAcceptArgs),
-}
-
-#[derive(Clone, Debug, Args)]
-struct AgentInviteRequestArgs {
-    /// Device descriptor to package into a request. Defaults to the active local device.
-    #[arg(long)]
-    device: Option<String>,
-    /// Recipient label to suggest in the issuer's create command.
-    #[arg(long)]
-    label: Option<String>,
-    /// Profile name to request. May be repeated; defaults to the active project profile.
-    #[arg(long = "profile")]
-    profiles: Vec<String>,
-    /// Role to request from the issuer.
-    #[arg(long, value_enum, default_value = "developer")]
-    role: TeamRoleArg,
-    /// Suggested invite validity duration, for example 5m, 2h, or 30d.
-    #[arg(long)]
-    expires_in: Option<String>,
-}
-
-#[derive(Clone, Debug, Args)]
-struct AgentInviteCreateArgs {
-    /// Human-readable recipient agent or device label.
-    name: String,
-    /// Recipient device descriptor emitted by `locket agent invite request`.
-    #[arg(long)]
-    device: String,
-    /// Profile name to include in the invite. May be repeated.
-    #[arg(long = "profile", required = true)]
-    profiles: Vec<String>,
-    /// Role to grant when the invite is accepted.
-    #[arg(long, value_enum)]
-    role: TeamRoleArg,
-    /// Invite validity duration, for example 5m, 2h, or 30d.
-    #[arg(long)]
-    expires_in: Option<String>,
-    /// Write the invite file to this path.
-    #[arg(long)]
-    output: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1631,9 +1581,10 @@ enum DeviceCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TeamCommand {
-    /// Prepare a fresh device or join an authenticated encrypted team package.
+    /// Join a team with an invite code or resume a saved pairing.
     Join(TeamJoinArgs),
     /// Add a verified device to owner-published team updates.
+    #[command(hide = true)]
     Add(TeamAddArgs),
     /// Publish an encrypted signed snapshot to the configured delivery backend.
     Publish,
@@ -1651,12 +1602,15 @@ pub(crate) enum TeamCommand {
     },
     /// Initialize a team for this project.
     Init(TeamInitArgs),
-    /// Create a signed team invite for a recipient device.
+    /// Invite a teammate and compare a four-word phrase.
     Invite(TeamInviteArgs),
+    /// List pending pairing requests or review a specific invite.
+    Pending(TeamPendingArgs),
     /// Revoke a pending team invite.
-    #[command(name = "revoke-invite")]
+    #[command(name = "revoke-invite", hide = true)]
     RevokeInvite(TeamRevokeInviteArgs),
     /// Accept a signed team invite.
+    #[command(hide = true)]
     Accept(TeamAcceptArgs),
     /// List team members and pending invites.
     Members,
@@ -1680,46 +1634,54 @@ pub(crate) enum TeamCommand {
 )]
 pub(crate) struct TeamJoinArgs {
     /// Generate a receiving device descriptor without creating shared profile keys.
-    #[arg(long, conflicts_with_all = ["package", "owner", "folder", "remote", "remote_backend"])]
+    #[arg(long, hide = true, conflicts_with_all = ["target", "package", "owner", "folder", "remote", "remote_backend", "manual", "abandon"])]
     pub request: bool,
+    /// One-time invite code. Omit it to resume.
+    pub target: Option<PathBuf>,
     /// Encrypted .lkpkg provided by the owner.
-    #[arg(required_unless_present_any = ["request", "folder", "remote", "s3_bucket", "webdav_url"])]
+    #[arg(long)]
     pub package: Option<PathBuf>,
+    /// Exchange signed pairing messages by pasting them in a trusted chat.
+    #[arg(long)]
+    pub manual: bool,
+    /// Close the saved attempt so a different invite can be used.
+    #[arg(long, conflicts_with_all = ["target", "package", "owner", "folder", "remote", "remote_backend", "manual"])]
+    pub abandon: bool,
     /// Full owner fingerprint verified through a separate trusted channel.
-    #[arg(long, required_unless_present = "request")]
+    #[arg(long, hide = true)]
     pub owner: Option<String>,
     /// Opt into automatic updates from this shared folder after joining.
     #[arg(long)]
     pub folder: Option<PathBuf>,
     /// Find a join package on this machine's configured delivery backend.
-    #[arg(long, conflicts_with_all = ["package", "folder", "remote_backend"])]
+    #[arg(long, hide = true, requires = "owner", conflicts_with_all = ["target", "package", "folder", "remote_backend"])]
     pub remote: bool,
     /// Download join packages from this S3-compatible bucket.
-    #[arg(long, conflicts_with_all = ["package", "folder"])]
+    #[arg(long, hide = true, requires = "owner", conflicts_with_all = ["target", "package", "folder"])]
     pub s3_bucket: Option<String>,
     /// S3 signing region (defaults to us-east-1).
-    #[arg(long, requires = "s3_bucket")]
+    #[arg(long, hide = true, requires = "s3_bucket")]
     pub s3_region: Option<String>,
     /// S3 object prefix containing the join packages.
-    #[arg(long, requires = "s3_bucket")]
+    #[arg(long, hide = true, requires = "s3_bucket")]
     pub s3_prefix: Option<String>,
     /// Custom S3 endpoint, which implies path-style addressing.
-    #[arg(long, requires = "s3_bucket")]
+    #[arg(long, hide = true, requires = "s3_bucket")]
     pub s3_endpoint: Option<String>,
     /// Put the bucket name in the S3 URL path.
-    #[arg(long, requires = "s3_bucket")]
+    #[arg(long, hide = true, requires = "s3_bucket")]
     pub s3_path_style: bool,
     /// Download join packages from this `WebDAV` collection URL.
-    #[arg(long, conflicts_with_all = ["package", "folder"])]
+    #[arg(long, hide = true, requires = "owner", conflicts_with_all = ["target", "package", "folder"])]
     pub webdav_url: Option<String>,
     /// `WebDAV` HTTP authentication method (defaults to none).
-    #[arg(long, value_enum, requires = "webdav_url")]
+    #[arg(long, value_enum, hide = true, requires = "webdav_url")]
     pub webdav_auth: Option<commands::team::remote::WebDavAuthArg>,
     /// `WebDAV` Basic username.
-    #[arg(long, requires = "webdav_url")]
+    #[arg(long, hide = true, requires = "webdav_url")]
     pub webdav_username: Option<String>,
     /// Store credentials in the vault, use the environment, or use unauthenticated `WebDAV`.
-    #[arg(long, value_enum, requires = "remote_backend", conflicts_with_all = ["package", "folder", "remote"])]
+    #[arg(long, value_enum, hide = true, requires = "remote_backend", conflicts_with_all = ["package", "folder", "remote"])]
     pub credentials: Option<commands::team::remote::RemoteCredentialsArg>,
     /// Explicitly permit dangerous profile values on this machine.
     #[arg(long)]
@@ -1731,7 +1693,10 @@ impl std::fmt::Debug for TeamJoinArgs {
         formatter
             .debug_struct("TeamJoinArgs")
             .field("request", &self.request)
+            .field("target", &self.target.as_ref().map(|_| "[redacted]"))
             .field("package", &self.package)
+            .field("manual", &self.manual)
+            .field("abandon", &self.abandon)
             .field("owner", &self.owner)
             .field("folder", &self.folder)
             .field("remote", &self.remote)
@@ -1821,23 +1786,44 @@ pub(crate) struct TeamInitArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct TeamInviteArgs {
-    /// Human-readable recipient name.
+    /// Teammate's name, or an invite ID with --revoke.
     pub name: String,
-    /// Recipient device descriptor emitted by `locket device pubkey`.
-    #[arg(long)]
-    pub device: String,
-    /// Profile name to include in the invite. May be repeated.
-    #[arg(long = "profile", required = true)]
+    /// Legacy recipient device descriptor.
+    #[arg(long, hide = true, requires = "profiles")]
+    pub device: Option<String>,
+    /// Profile name to grant. Repeat for multiple profiles.
+    #[arg(long = "profile")]
     pub profiles: Vec<String>,
-    /// Role to grant when the invite is accepted.
-    #[arg(long, value_enum)]
+    /// Role to grant.
+    #[arg(long, value_enum, default_value = "developer")]
     pub role: TeamRoleArg,
-    /// Invite validity duration, for example 5m, 2h, or 30d.
-    #[arg(long)]
+    /// Invite validity, for example 5m, 24h, or 30d.
+    #[arg(long = "expires", alias = "expires-in")]
     pub expires_in: Option<String>,
-    /// Write the invite file to this path.
-    #[arg(long)]
+    /// Exchange pairing messages using paste blocks.
+    #[arg(long, conflicts_with = "device")]
+    pub manual: bool,
+    /// Cancel the invite identified by the positional ID.
+    #[arg(long, conflicts_with = "device")]
+    pub revoke: bool,
+    /// Legacy invite file output path.
+    #[arg(long, hide = true, requires = "device")]
     pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TeamPendingArgs {
+    /// Invite ID to review or resume.
+    pub invite_id: Option<String>,
+    /// Reject this invite and send the joiner a signed cancellation.
+    #[arg(long, requires = "invite_id")]
+    pub reject: bool,
+    /// Exchange messages by pasting them.
+    #[arg(long, requires = "invite_id")]
+    pub manual: bool,
+    /// Save the encrypted first package to this path.
+    #[arg(long, requires = "invite_id")]
+    pub package: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

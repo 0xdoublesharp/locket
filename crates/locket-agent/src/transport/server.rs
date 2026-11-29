@@ -1746,6 +1746,16 @@ async fn dispatch_prepared(
         Ok(AgentMethod::TeamSyncTestRemote) => {
             crate::handlers::team_sync::handle_team_sync_test_remote(envelope, state).await
         }
+        Ok(AgentMethod::ApproveJoin) => {
+            if peer.is_none() {
+                return error_response(
+                    envelope,
+                    "AccessDenied",
+                    "pairing approval requires a local peer",
+                );
+            }
+            crate::handlers::team_sync::handle_approve_join(envelope, state).await
+        }
         Ok(AgentMethod::TeamSyncReconcile) => {
             crate::handlers::team_sync::handle_team_sync_reconcile(envelope, state).await
         }
@@ -3747,6 +3757,7 @@ mod delivery_authorization_tests {
             "TeamSyncNow",
             "team_sync.test_remote",
             "TeamSyncReconcile",
+            "ApproveJoin",
             "Status",
             "Unlock",
             "unlock_batch",

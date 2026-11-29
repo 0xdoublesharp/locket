@@ -53,7 +53,7 @@ fn delete_project_removes_team_sync_state() -> Result<(), Box<dyn Error>> {
              INSERT INTO team_sync_values VALUES ('{id}', 'secret', 'digest');
              INSERT INTO team_sync_profile_epochs VALUES ('{id}', 'profile', 1);
              INSERT INTO team_sync_conflicts VALUES ('{id}', 'secret', 1, x'00');
-             INSERT INTO team_sync_outbound VALUES ('{id}', 'recipient', 1, 'digest', 'digest', 1);
+             INSERT INTO team_sync_outbound(project_id,recipient,epoch,digest,content_digest,expires_at) VALUES ('{id}', 'recipient', 1, 'digest', 'digest', 1);
              INSERT INTO team_sync_publications VALUES ('{id}', '[]', '[]');
              INSERT INTO team_sync_outbox(project_id, filename, recipient, ciphertext)
                  VALUES ('{id}', 'name', 'recipient', x'00');"

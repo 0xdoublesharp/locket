@@ -19,7 +19,7 @@ fn verify_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn canonicalize(path: &Path, key_root: &Path) -> Result<PathBuf> {
+pub(in crate::team_sync) fn canonicalize(path: &Path, key_root: &Path) -> Result<PathBuf> {
     verify_directory(path)?;
     let path = path.canonicalize()?;
     if key_root.starts_with(&path) || path.starts_with(key_root) {
@@ -54,17 +54,16 @@ impl Folder {
         verify_directory(&path)?;
         Ok(Self { path, summary })
     }
-
-    fn existing(&self, target: &Path, bytes: &[u8]) -> Result<Option<PutOutcome>> {
-        match fs::symlink_metadata(target) {
-            Ok(_) if read_package_file(target).is_ok_and(|existing| existing == bytes) => {
-                sync_dir(&self.path)?;
-                Ok(Some(PutOutcome::AlreadyPresent))
-            }
-            Ok(_) => Ok(Some(PutOutcome::Conflict)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
+}
+fn existing(path: &Path, target: &Path, bytes: &[u8], limit: usize) -> Result<Option<PutOutcome>> {
+    match fs::symlink_metadata(target) {
+        Ok(_) if read_bounded_file(target, limit).is_ok_and(|existing| existing == bytes) => {
+            sync_dir(path)?;
+            Ok(Some(PutOutcome::AlreadyPresent))
         }
+        Ok(_) => Ok(Some(PutOutcome::Conflict)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -96,41 +95,7 @@ impl TeamTransport for Folder {
 
     fn put_package(&self, filename: &str, bytes: &[u8]) -> Result<PutOutcome> {
         validate_local_filename(filename)?;
-        if bytes.len() > PACKAGE_LIMIT {
-            return Err(reject("oversized package"));
-        }
-        let target = self.path.join(filename);
-        if let Some(outcome) = self.existing(&target, bytes)? {
-            return Ok(outcome);
-        }
-        let temporary =
-            self.path.join(format!(".{}.tmp", digest(&locket_crypto::random_bytes::<32>()?)));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        // A hard link publishes a fully written file atomically and fails if a
-        // concurrent writer already claimed the destination.
-        let linked = written.and_then(|()| fs::hard_link(&temporary, &target));
-        let cleaned = fs::remove_file(&temporary);
-        match linked {
-            Ok(()) => {
-                cleaned?;
-                sync_dir(&self.path)?;
-                Ok(PutOutcome::Written)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                cleaned?;
-                Ok(self.existing(&target, bytes)?.unwrap_or(PutOutcome::Conflict))
-            }
-            Err(error) => Err(error.into()),
-        }
+        put_bounded_file(&self.path, filename, bytes, PACKAGE_LIMIT, false)
     }
 
     fn delete_package(&self, filename: &str) -> Result<bool> {
@@ -166,12 +131,70 @@ impl TeamTransport for Folder {
     }
 }
 
+pub(in crate::team_sync) fn put_bounded_file(
+    path: &Path,
+    filename: &str,
+    bytes: &[u8],
+    limit: usize,
+    replace_existing: bool,
+) -> Result<PutOutcome> {
+    verify_directory(path)?;
+    if bytes.len() > limit {
+        return Err(reject("oversized exchange file"));
+    }
+    let target = path.join(filename);
+    if let Some(outcome) = existing(path, &target, bytes, limit)?
+        && (outcome != PutOutcome::Conflict || !replace_existing)
+    {
+        return Ok(outcome);
+    }
+    let temporary = path.join(format!(".{}.tmp", digest(&locket_crypto::random_bytes::<32>()?)));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if replace_existing {
+        if let Err(error) = written.and_then(|()| fs::rename(&temporary, &target)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        sync_dir(path)?;
+        return Ok(PutOutcome::Written);
+    }
+    // A hard link publishes a fully written file atomically and fails if a
+    // concurrent writer already claimed the destination.
+    let linked = written.and_then(|()| fs::hard_link(&temporary, &target));
+    let cleaned = fs::remove_file(&temporary);
+    match linked {
+        Ok(()) => {
+            cleaned?;
+            sync_dir(path)?;
+            Ok(PutOutcome::Written)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            cleaned?;
+            Ok(existing(path, &target, bytes, limit)?.unwrap_or(PutOutcome::Conflict))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Read a bounded, regular encrypted package file without following symlinks.
 /// # Errors
 /// Returns an error if the file is unreadable, oversized, or not regular.
 pub fn read_package_file(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_file(path, PACKAGE_LIMIT)
+}
+
+pub(in crate::team_sync) fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > PACKAGE_LIMIT as u64 {
+    if !metadata.is_file() || metadata.len() > limit as u64 {
         return Err(reject("ignore nonregular or oversized package"));
     }
     let mut options = OpenOptions::new();
@@ -191,8 +214,8 @@ pub fn read_package_file(path: &Path) -> Result<Vec<u8>> {
         return Err(reject("package is not a regular file"));
     }
     let mut bytes = Vec::new();
-    file.take((PACKAGE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > PACKAGE_LIMIT {
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(reject("oversized package"));
     }
     Ok(bytes)

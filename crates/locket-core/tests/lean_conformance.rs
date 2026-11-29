@@ -208,6 +208,7 @@ fn audit_rows_and_team_signatures_use_their_lean_domains() -> Result<(), Box<dyn
     let device = DeviceIdentity::new("device".into(), key.verifying_key().to_bytes(), [17; 32]);
     let signed = SignedStatement::sign(
         &TeamStatement {
+            join_provenance: None,
             v: 1,
             team_id: "team".into(),
             project_id: "project".into(),

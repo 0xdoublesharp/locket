@@ -40,6 +40,7 @@ fn fixture() -> Result<(TeamStatement, SigningKey, [u8; 32]), Box<dyn std::error
     ))?;
     let blob = encrypt_secret_value_v1(&[11; 32], "current-value", &value_aad, &wrap_aad)?;
     let statement = TeamStatement {
+        join_provenance: None,
         v: 1,
         team_id: "team".into(),
         project_id: "project".into(),

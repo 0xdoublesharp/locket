@@ -89,6 +89,13 @@ impl Drop for TeamProfile {
         self.fingerprint_key.zeroize();
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinProvenance {
+    pub invite_id: super::team_join::InviteId,
+    pub transcript_hash: super::team_join::Hash,
+    pub finalized_at: i64,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TeamStatement {
@@ -104,6 +111,8 @@ pub struct TeamStatement {
     pub recipient: DeviceIdentity,
     pub members: Vec<TeamMember>,
     pub profiles: Vec<TeamProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_provenance: Option<JoinProvenance>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,6 +166,39 @@ impl SignedStatement {
     ) -> PackageResult<VerifiedStatement> {
         self.verify_inner(pin, project, recipient, now, false)
     }
+    /// Verifies a paired first join, including the ceremony's signed time bounds.
+    ///
+    /// # Errors
+    /// Rejects missing or mismatched provenance, identity, activity, or timing.
+    pub fn verify_paired_join(
+        &self,
+        ctx: &super::team_join::Context,
+        owner: &DeviceIdentity,
+        recipient: &DeviceIdentity,
+        transcript: &super::team_join::Hash,
+        now: i64,
+    ) -> PackageResult<VerifiedStatement> {
+        let verified =
+            self.verify_inner(&ctx.owner_fingerprint, &ctx.project_id, recipient, now, false)?;
+        let statement = &verified.statement;
+        if statement.v != 2
+            || statement.team_id != ctx.team_id
+            || &statement.publisher != owner
+            || now >= ctx.cutoff()
+            || !statement.members.iter().any(|m| &m.device == recipient && !m.removed)
+            || !statement.join_provenance.is_some_and(|p| {
+                p.invite_id == ctx.invite_id
+                    && &p.transcript_hash == transcript
+                    && p.finalized_at <= ctx.expires
+                    && statement.issued_at >= p.finalized_at
+            })
+        {
+            return Err(PackageError(
+                "pairing provenance, identity, activity or timing mismatch".into(),
+            ));
+        }
+        Ok(verified)
+    }
     fn verify_inner(
         &self,
         pin: &str,
@@ -180,7 +222,7 @@ impl SignedStatement {
         key.verify_strict(&message, &signature)
             .map_err(|_| PackageError("invalid signature".into()))?;
         let statement: TeamStatement = serde_json::from_slice(&self.statement)?;
-        if statement.v != 1
+        if !matches!((statement.v, statement.join_provenance), (1, None) | (2, _))
             || statement.epoch == 0
             || statement.epoch > i64::MAX as u64
             || statement.project_id != project

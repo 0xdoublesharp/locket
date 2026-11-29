@@ -1,7 +1,7 @@
 //! Delivery of opaque, authenticated team packages over local and remote storage.
 
 mod credentials;
-mod folder;
+pub(super) mod folder;
 mod http;
 mod s3;
 mod webdav;
@@ -339,10 +339,25 @@ pub fn configure_transport_guarded(
     drop(secret);
     let tx = Transaction::new_unchecked(store.connection(), TransactionBehavior::Immediate)?;
     let _authorization = authorization.map(|authorize| authorize()).transpose()?;
+    write_config(store, project, &config, legacy_path, &key_root, allow_dangerous, &json)?;
+    credentials::save(&tx, project, sealed)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_config(
+    store: &Store,
+    project: &str,
+    config: &TransportConfig,
+    legacy_path: &str,
+    key_root: &Path,
+    allow_dangerous: bool,
+    json: &str,
+) -> Result<()> {
     if super::snapshot::anchor(store, project)?.is_none() {
         return Err(reject("join with independent owner pin before enabling automatic sync"));
     }
-    tx.execute(
+    store.connection().execute(
         "INSERT INTO team_sync_folders
          (project_id,path,device_key_root,allow_dangerous,enabled,transport_kind,transport_config_json)
          VALUES (?1,?2,?3,?4,1,?5,?6)
@@ -354,8 +369,32 @@ pub fn configure_transport_guarded(
            last_error=NULL",
         params![project,legacy_path,key_root.to_string_lossy(),allow_dangerous,config.kind(),json],
     )?;
-    credentials::save(&tx, project, sealed)?;
-    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn configure_join_folder(
+    store: &Store,
+    project: &str,
+    path: &Path,
+    root: &Path,
+    allow_dangerous: bool,
+) -> Result<()> {
+    let root = root.canonicalize()?;
+    let path = folder::canonicalize(path, &root)?;
+    let path = path.to_str().ok_or_else(|| reject("shared folder must be UTF-8"))?;
+    let config = TransportConfig::Folder { path: path.into() };
+    write_config(
+        store,
+        project,
+        &config,
+        path,
+        &root,
+        allow_dangerous,
+        &serde_json::to_string(&config)?,
+    )?;
+    store
+        .connection()
+        .execute("DELETE FROM team_sync_credentials WHERE project_id=?1", [project])?;
     Ok(())
 }
 
