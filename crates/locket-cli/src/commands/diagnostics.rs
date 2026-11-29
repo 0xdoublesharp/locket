@@ -18,7 +18,7 @@ use crate::runtime::error::corrupt_db_error;
 use crate::{
     CliError, GITIGNORE_FILE, HOOK_BEGIN, LOCKET_TOML, RuntimeContext, absolutize, agent_log_path,
     agent_pid_path, agent_socket_path, format_hex, git_dir_for_worktree, invalid_reference_error,
-    load_project_key, metadata_invalid_error, now_unix_nanos, open_store, privacy_alias,
+    metadata_invalid_error, now_unix_nanos, open_store, privacy_alias,
     privacy_redact_names_enabled, read_project_config, resolve_project, root_hash,
 };
 
@@ -1489,7 +1489,7 @@ fn check_device_private_key_storage(
     store: &locket_store::Store,
     project_id: &str,
 ) -> DiagnosticCheck {
-    use crate::commands::team::device::build_device_private_key_storage;
+    use crate::commands::team::device::device_private_key_storage_with_key;
     use locket_platform::LocalDevicePrivateKeyStorage;
 
     const NAME: &str = "device_private_key_storage";
@@ -1504,7 +1504,13 @@ fn check_device_private_key_storage(
         }
     };
 
-    let storage = match build_device_private_key_storage(context, project_id) {
+    // Never a Keychain dialog, passphrase prompt, or legacy read from doctor.
+    let key = match doctor_master_key(context, project_id) {
+        ProbeKey::Key(key) => key,
+        ProbeKey::Skip(detail) => return DiagnosticCheck::skip(NAME, detail),
+        ProbeKey::Fail(error) => return DiagnosticCheck::fail(NAME, false, error),
+    };
+    let storage = match device_private_key_storage_with_key(context, project_id, key) {
         Ok(storage) => storage,
         Err(error) => {
             return DiagnosticCheck::fail(NAME, false, error.to_string());
@@ -1560,6 +1566,65 @@ fn check_device_private_key_storage(
             format!("envelope_integrity_failure device_id={} error={error}", device.id),
         ),
     }
+}
+
+/// The master key `doctor` may use for its device key probe and audit rows.
+enum ProbeKey {
+    Key(zeroize::Zeroizing<locket_crypto::KeyBytes>),
+    Skip(&'static str),
+    Fail(String),
+}
+
+/// Skip detail when the vault key would need a Keychain dialog or passphrase.
+const DEVICE_PROBE_NEEDS_APPROVAL: &str =
+    "locked-safe metadata-only invocation (the vault key needs approval; run `locket unlock`)";
+/// Skip detail when only a legacy Keychain item holds the vault key.
+const DEVICE_PROBE_LEGACY_ONLY: &str = "locked-safe metadata-only invocation (the vault key is not wrapped under root:local-v1 yet; run `locket keychain migrate`)";
+
+/// Loads `project_id`'s master key only from this process's cache or a silent
+/// read of its wrapped entry. A key that would need a Keychain dialog or the
+/// passphrase fallback, or that only a legacy item holds (whose read could
+/// show a dialog and would migrate it), skips the probe instead.
+fn doctor_master_key(context: &RuntimeContext, project_id: &str) -> ProbeKey {
+    if let Some((key, _)) = context.master_key_cache.get(project_id) {
+        return ProbeKey::Key(key);
+    }
+    if context.key_store.side_by_side_home().is_none()
+        && let Some(migration) = context.key_store.legacy_migration()
+    {
+        match migration.wrapped_project_ids() {
+            Ok(wrapped) if wrapped.contains(project_id) => {}
+            Ok(_) => return ProbeKey::Skip(DEVICE_PROBE_LEGACY_ONLY),
+            Err(error) => return ProbeKey::Fail(error.to_string()),
+        }
+    }
+    match locket_platform::without_keyring_prompts(|| context.key_store.load_master_key(project_id))
+    {
+        Ok(key) => ProbeKey::Key(key),
+        Err(locket_platform::PlatformError::KeyringInteractionRequired) => {
+            ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL)
+        }
+        Err(_) if context.passphrase_store.contains_project(project_id).unwrap_or(false) => {
+            ProbeKey::Skip(DEVICE_PROBE_NEEDS_APPROVAL)
+        }
+        Err(error) => ProbeKey::Fail(error.to_string()),
+    }
+}
+
+/// The project audit key, from [`doctor_master_key`] only.
+fn doctor_audit_key(
+    context: &RuntimeContext,
+    store: &locket_store::Store,
+    project_id: &str,
+) -> Option<zeroize::Zeroizing<locket_crypto::KeyBytes>> {
+    let ProbeKey::Key(master_key) = doctor_master_key(context, project_id) else { return None };
+    crate::runtime::key_access::load_project_key_with_master(
+        store,
+        project_id,
+        KeyPurpose::Audit,
+        &master_key,
+    )
+    .ok()
 }
 
 fn check_degraded_audit_log_perms(context: &RuntimeContext) -> DiagnosticCheck {
@@ -1638,11 +1703,7 @@ fn flush_pending_run_audits_if_available(context: &RuntimeContext) {
     if !matches!(store.get_project(project_id), Ok(Some(_))) {
         return;
     }
-    let Ok(audit_key) = locket_platform::without_keyring_user_interaction(|| {
-        load_project_key(context, &store, project_id, KeyPurpose::Audit)
-    }) else {
-        return;
-    };
+    let Some(audit_key) = doctor_audit_key(context, &store, project_id) else { return };
     crate::commands::exec::run_audit::flush_pending_run_audits(
         context,
         &mut store,
@@ -1662,20 +1723,12 @@ fn write_doctor_audit_if_available(
     if store.get_project(project.config.project_id.as_str())?.is_none() {
         return Ok(());
     }
-    // `locket doctor` is a metadata-only diagnostic: never block on OS keychain
-    // UI dialogs or fail when local keychain access requires user interaction.
-    let audit_key = match locket_platform::without_keyring_user_interaction(|| {
-        load_project_key(context, &store, project.config.project_id.as_str(), KeyPurpose::Audit)
-    }) {
-        Ok(key) => key,
-        // The DOCTOR row is best effort: a key that needs a Keychain dialog
-        // skips it instead of failing doctor with an unrelated vault's unlock hint.
-        Err(
-            CliError::Platform(_)
-            | CliError::UnlockRequired { .. }
-            | CliError::Typed { kind: locket_core::LocketError::UnlockRequired, .. },
-        ) => return Ok(()),
-        Err(error) => return Err(error),
+    // `locket doctor` is a metadata-only diagnostic: the DOCTOR row is best
+    // effort, and a key that needs a Keychain dialog, the passphrase, or a
+    // legacy item skips it instead of failing doctor or prompting.
+    let Some(audit_key) = doctor_audit_key(context, &store, project.config.project_id.as_str())
+    else {
+        return Ok(());
     };
     let metadata = report.audit_metadata();
     let status = if report.counts.fail == 0 { "SUCCESS" } else { "FAILED" };

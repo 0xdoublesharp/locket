@@ -197,3 +197,73 @@ fn json_error_reports_carry_the_keychain_object() -> Result<(), Box<dyn std::err
     }
     Ok(())
 }
+
+/// `doctor` inside a project whose vault key would need a Keychain dialog
+/// shows none: the device key probe is skipped, not prompted.
+#[test]
+fn doctor_skips_the_device_key_probe_instead_of_prompting() -> Result<(), Box<dyn std::error::Error>>
+{
+    use super::agent_fixture::RefusingKeyStore;
+
+    let directory = tempdir()?;
+    let keys = Arc::new(RefusingKeyStore::default());
+    let context = test_context_with_key_store(&directory, keys.clone());
+    run(&context, &["init", "--name", "app", "--profile", "dev", "--no-passkey"])?;
+    let check = |text: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let report: Value = serde_json::from_str(text)?;
+        report["checks"]
+            .as_array()
+            .ok_or("checks")?
+            .iter()
+            .find(|check| check["name"] == "device_private_key_storage")
+            .cloned()
+            .ok_or_else(|| format!("no device check: {report}").into())
+    };
+    // With keys that read silently, the probe runs.
+    let (_, text) = run(&fresh(&context), &["doctor", "--json"])?;
+    let probe = check(&text)?;
+    assert_eq!(probe["status"], "pass", "{probe}");
+
+    keys.start_requiring_interaction();
+    let (_, text) = run(&fresh(&context), &["doctor", "--json"])?;
+    assert_eq!(keys.prompted_loads(), 0, "doctor must not show a Keychain dialog: {text}");
+    let probe = check(&text)?;
+    assert_eq!(probe["status"], "skip", "{probe}");
+    assert_eq!(
+        probe["detail"],
+        "locked-safe metadata-only invocation (the vault key needs approval; run `locket unlock`)",
+        "{probe}"
+    );
+    Ok(())
+}
+
+/// A vault with only a legacy Keychain item is never read by `doctor`.
+#[test]
+fn doctor_never_reads_a_legacy_item_for_the_device_key_probe()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = Keychain::context(&directory);
+    run(&context, &["init", "--name", "app", "--profile", "dev", "--no-passkey"])?;
+    let project_id = crate::require_project(&context)?.config.project_id.to_string();
+    // Move the wrapped key back to a legacy item, as on a pre-0.3.18 store.
+    let key = context.key_store.load_master_key(&project_id)?;
+    fs::remove_file(directory.path().join(locket_platform::WRAPPED_MASTER_KEYS_FILE))?;
+    keychain.legacy.store_master_key(&project_id, &key)?;
+    keychain.reset();
+
+    let (_, text) = run(&fresh(&context), &["doctor", "--json"])?;
+    assert_eq!(keychain.legacy.loads(), 0, "doctor read the legacy item: {text}");
+    assert!(
+        !directory.path().join(locket_platform::WRAPPED_MASTER_KEYS_FILE).exists(),
+        "doctor migrated the legacy item: {text}"
+    );
+    let report: Value = serde_json::from_str(&text)?;
+    let probe = report["checks"]
+        .as_array()
+        .ok_or("checks")?
+        .iter()
+        .find(|check| check["name"] == "device_private_key_storage")
+        .ok_or("no device check")?;
+    assert_eq!(probe["status"], "skip", "{probe}");
+    Ok(())
+}
