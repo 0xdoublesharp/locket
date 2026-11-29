@@ -607,41 +607,30 @@ fn select_secret(
     profile_id: &str,
     secret_name: &str,
 ) -> Result<(SecretRecord, bool), ValueAccessFailure> {
-    let secrets = store
-        .list_secrets_by_name(project_id, profile_id, secret_name)
-        .map_err(|_| corrupt_db())?;
-    let active_local = secrets
-        .iter()
-        .filter(|secret| secret.state == "active")
-        .max_by_key(|secret| source_precedence(&secret.source));
-    let active_link = store
-        .resolve_active_secret_link(project_id, profile_id, secret_name)
-        .map_err(|_| corrupt_db())?;
-    match (active_local, active_link) {
-        (Some(local), Some(link)) => {
-            if source_precedence("shared-link") > source_precedence(&local.source) {
-                Ok((link.target_secret, true))
-            } else {
-                Ok((local.clone(), false))
-            }
-        }
-        (Some(local), None) => Ok((local.clone(), false)),
-        (None, Some(link)) => Ok((link.target_secret, true)),
-        (None, None) => {
-            if secrets.iter().any(|secret| secret.state == "deleted") {
-                return Err(ValueAccessFailure::new(
-                    ERROR_SECRET_DELETED,
-                    "secret source is deleted",
-                    LocketError::SecretDeleted,
-                ));
-            }
-            Err(ValueAccessFailure::new(
-                ERROR_SECRET_NOT_FOUND,
-                "secret not found",
-                LocketError::SecretNotFound,
-            ))
-        }
+    // One precedence rule for reveal, resolve, run and import.
+    if let Some(effective) = store
+        .resolve_effective_secret(project_id, profile_id, secret_name)
+        .map_err(|_| corrupt_db())?
+    {
+        return Ok((effective.secret, effective.linked));
     }
+    let deleted = store
+        .list_secrets_by_name(project_id, profile_id, secret_name)
+        .map_err(|_| corrupt_db())?
+        .iter()
+        .any(|secret| secret.state == "deleted");
+    if deleted {
+        return Err(ValueAccessFailure::new(
+            ERROR_SECRET_DELETED,
+            "secret source is deleted",
+            LocketError::SecretDeleted,
+        ));
+    }
+    Err(ValueAccessFailure::new(
+        ERROR_SECRET_NOT_FOUND,
+        "secret not found",
+        LocketError::SecretNotFound,
+    ))
 }
 
 fn validate_version(
@@ -706,10 +695,6 @@ pub(super) fn decrypt_secret(
         aad_schema_version: blob.aad_schema_version,
     };
     decrypt_secret_value_v1(&profile_secret_key, &encrypted, &value_aad, &wrap_aad)
-}
-
-const fn source_precedence(source: &str) -> u8 {
-    locket_core::source_precedence(source)
 }
 
 const fn corrupt_db() -> ValueAccessFailure {

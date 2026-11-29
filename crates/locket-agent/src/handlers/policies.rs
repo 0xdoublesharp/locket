@@ -8,7 +8,7 @@ use locket_store::{AuditWrite, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::resolve::{preferred_active_secret, version_is_resolvable};
+use super::resolve::version_is_resolvable;
 use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
 use crate::grant::GrantBinding;
 use crate::keys::{master_key_array, unwrap_audit_key_with_master};
@@ -552,8 +552,13 @@ fn reference_points_to_active_secret(
             Err(_) => return false,
         }
     } else {
-        match store.list_secrets_by_name(&request.project_id, &profile.id, parsed.key().as_str()) {
-            Ok(secrets) => preferred_active_secret(secrets),
+        // The same winner reference resolution would serve, `@shared` links included.
+        match store.resolve_effective_secret(
+            &request.project_id,
+            &profile.id,
+            parsed.key().as_str(),
+        ) {
+            Ok(effective) => effective.map(|effective| effective.secret),
             Err(_) => return false,
         }
     };

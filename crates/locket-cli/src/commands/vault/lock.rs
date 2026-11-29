@@ -689,8 +689,7 @@ fn unlock_agent_batch(
             "the running agent is older than this CLI and does not support unlock --all; restart the agent first: locket agent restart",
         ));
     }
-    let kind = LocketError::from_code_name(&error.error).unwrap_or(LocketError::AgentUnavailable);
-    Err(typed_cli_error(kind, format!("{}: {}", error.error, error.message)))
+    Err(crate::commands::agent::agent_error_envelope_to_cli(&error))
 }
 
 fn unlock_direct(

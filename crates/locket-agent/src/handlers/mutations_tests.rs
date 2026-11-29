@@ -1569,6 +1569,108 @@ async fn resolve_reference_obeys_shared_link_precedence_and_global_vault_lock()
     Ok(())
 }
 
+/// Reads `TOKEN` through `ResolveReference` and `Reveal`, each with a fresh
+/// grant, as a value or an error code.
+async fn read_token_both_ways(
+    state: &crate::AgentSocketState,
+    fixture: &Fixture,
+) -> [Result<String, String>; 2] {
+    let outcome = |response: ResponseEnvelope| match response {
+        ResponseEnvelope::Success(success) => Ok(success.payload["value"].as_str().unwrap().into()),
+        ResponseEnvelope::Error(error) => Err(error.error),
+    };
+    fixture.grant(state, GrantAction::ResolveReference).await;
+    let resolve = crud_request(
+        AgentMethod::ResolveReference,
+        &fixture.scope,
+        json!({"reference":"lk://dev/TOKEN", "policy_name":"dev"}),
+    );
+    let resolved = outcome(crate::resolve::handle_resolve(&resolve, state, NOW).await);
+    fixture.grant(state, GrantAction::Reveal).await;
+    let reveal = crud_request(AgentMethod::Reveal, &fixture.scope, json!({"secret_name":"TOKEN"}));
+    let revealed = outcome(crate::reveal::handle_reveal(&reveal, state, NOW).await);
+    [resolved, revealed]
+}
+
+#[tokio::test]
+async fn reveal_resolve_and_the_store_resolver_pick_the_same_winner_across_sources()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    apply_policy_with_master(&fixture.policy(), &MASTER, 1)?;
+    let state = fixture.state(GrantAction::SetSecret).await;
+    let shared = seed_shared_vault(&fixture, &state).await?;
+    set_link_fixture_value(&state, &shared, "GLOBAL_TOKEN", "user-local", "shared-fixture").await;
+    link_fixture_token(&state, &fixture).await;
+    let values = [
+        ("team-managed", "team-fixture"),
+        ("user-local", "personal-fixture"),
+        ("machine-local", "machine-fixture"),
+    ];
+    for (source, value) in values {
+        set_link_fixture_value(&state, &fixture.scope, "TOKEN", source, value).await;
+    }
+    let store = fixture.store();
+    let link_target = store.get_active_secret(
+        SHARED_PROJECT,
+        &shared.profile_id,
+        "GLOBAL_TOKEN",
+        "user-local",
+    )?;
+    let link_target = link_target.unwrap();
+    // The store resolver is what the CLI's value access and both import
+    // paths use, and `locket run`'s batch selection is held to it by a CLI
+    // test; its winner names the value every path serves.
+    let store_winner = |store: &Store| -> Result<(String, String), Box<dyn std::error::Error>> {
+        let winner = store.resolve_effective_secret(PROJECT, PROFILE, "TOKEN")?.unwrap();
+        let value = if winner.linked {
+            "shared-fixture"
+        } else {
+            values.iter().find(|(source, _)| *source == winner.secret.source).unwrap().1
+        };
+        Ok((winner.secret.id, value.to_owned()))
+    };
+    let set_expiry = |id: &str, expires_at: Option<i64>| {
+        store.set_secret_expiry_policy(
+            id,
+            locket_store::SecretExpiryPolicy { expires_at, rotate_after_days: None },
+            2_000,
+        )
+    };
+
+    for (expected, next) in [
+        ("machine-fixture", Some("machine-local")),
+        ("personal-fixture", Some("user-local")),
+        ("shared-fixture", None),
+    ] {
+        let (winner_id, winner_value) = store_winner(&store)?;
+        assert_eq!(winner_value, expected);
+        let both = read_token_both_ways(&state, &fixture).await;
+        assert_eq!(both, [Ok(expected.to_owned()), Ok(expected.to_owned())], "{expected}");
+
+        // An expired winner is refused, as `locket run` refuses it; no path
+        // falls back to a live lower source.
+        set_expiry(&winner_id, Some(5))?;
+        let both = read_token_both_ways(&state, &fixture).await;
+        assert_eq!(both, [Err("MetadataInvalid".into()), Err("MetadataInvalid".into())]);
+        set_expiry(&winner_id, None)?;
+
+        if let Some(source) = next {
+            let secret = store.get_active_secret(PROJECT, PROFILE, "TOKEN", source)?.unwrap();
+            store.tombstone_secret(&secret.id, 2_000)?;
+        }
+    }
+    assert_eq!(store_winner(&store)?.0, link_target.id);
+
+    fixture.grant(&state, GrantAction::UnlinkSecret).await;
+    let unlink =
+        crud_request(AgentMethod::UnlinkSecret, &fixture.scope, json!({"local_name":"TOKEN"}));
+    assert_eq!(success(call_crud(&state, &unlink).await)["unlinked"], true);
+    assert_eq!(store_winner(&store)?.1, "team-fixture");
+    let both = read_token_both_ways(&state, &fixture).await;
+    assert_eq!(both, [Ok("team-fixture".to_owned()), Ok("team-fixture".to_owned())]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn dotenv_promotion_requires_both_grants_pinned_unlocks_and_target_confirmation()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -2492,6 +2594,55 @@ async fn an_archive_despite_consumers_is_recorded_on_both_rows()
         assert_eq!(metadata["archive_despite_consumers"], true, "{metadata}");
     }
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_concurrent_archive_request_on_the_same_grant_cannot_slip_in_before_the_hold()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    let request = |operation_id: &str| RecordEnvArchiveRequest {
+        scope: fixture.scope.clone(),
+        source_file: ".env".into(),
+        verified_policy: None,
+        archive_without_verify: true,
+        archive_despite_consumers: false,
+        outcome: EnvArchiveOutcome::Pending,
+        operation_id: operation_id.into(),
+        archive_path: None,
+    };
+    let spawn = |request: RecordEnvArchiveRequest| {
+        let envelope = envelope(AgentMethod::RecordEnvArchive, &request);
+        let state = state.clone();
+        tokio::spawn(async move { handle_record_env_archive(&envelope, &state, NOW).await })
+    };
+    // Distinct operation ids, so the store's one-PENDING-row-per-operation
+    // rule cannot be what refuses the second request.
+    let pause = super::archive_seam::pause("lk_archive_concurrent_first");
+    let first = spawn(request("lk_archive_concurrent_first"));
+    pause.reached.notified().await;
+    let second = spawn(request("lk_archive_concurrent_second"));
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second.is_finished(), "the second request ran while the first held the unlock cache");
+    pause.release.notify_one();
+
+    let ResponseEnvelope::Success(recorded) = first.await? else {
+        panic!("the first PENDING row failed")
+    };
+    assert_eq!(recorded.payload["recorded"], true);
+    assert_eq!(code(second.await?), "GrantRequired");
+    let pending: Vec<String> = fixture
+        .store()
+        .connection()
+        .prepare("SELECT metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert!(pending[0].contains("lk_archive_concurrent_first"));
     Ok(())
 }
 

@@ -710,6 +710,8 @@ pub async fn handle_record_env_archive(
             &master,
             i64::try_from(now).map_err(|_| storage())?,
         )?;
+        #[cfg(test)]
+        archive_seam::pause_after_row(&typed.operation_id).await;
         // Keep the unlock cache locked through the grant update, in the
         // cache -> grants order every other handler takes, so a lock or a
         // second archive request cannot interleave between the row and the
@@ -737,6 +739,44 @@ pub async fn handle_record_env_archive(
     }
     .await;
     response(request, result)
+}
+
+/// Test seam: parks an archive request between its row and its grant update.
+#[cfg(test)]
+pub(super) mod archive_seam {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Notify;
+
+    /// `reached` fires when the request has written its row; the request
+    /// waits for `release` before it holds or revokes its grant.
+    #[derive(Default)]
+    pub struct Pause {
+        pub reached: Notify,
+        pub release: Notify,
+    }
+
+    static PAUSES: Mutex<BTreeMap<String, Arc<Pause>>> = Mutex::new(BTreeMap::new());
+
+    /// Parks the next request for `operation_id` after its row is written.
+    pub fn pause(operation_id: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(operation_id.to_owned(), Arc::clone(&pause));
+        pause
+    }
+
+    pub(in crate::handlers) async fn pause_after_row(operation_id: &str) {
+        let pause =
+            PAUSES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(operation_id);
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+    }
 }
 
 /// The reply to a terminal row request whose operation already ended with
