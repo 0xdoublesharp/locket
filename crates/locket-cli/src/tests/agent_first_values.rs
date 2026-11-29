@@ -375,6 +375,7 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
         policies: vec![locket_agent::PolicyApproval {
             name: "check".to_owned(),
             source_digest: digest.to_owned(),
+            script_sha256: None,
         }],
     };
     let approve = |digest: &str| -> Result<serde_json::Value, crate::CliError> {
@@ -389,7 +390,28 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
     let stale_index = policy_index_names(&fixture.local);
     // The same grant and scope with the reviewed digest approves.
     let source: toml::Value = toml::from_str(&fs::read_to_string(dir.join("locket.toml"))?)?;
-    let current = approve(&locket_core::policy::policy_source_digest(&source, "check")?);
+    let digest = locket_core::policy::policy_source_digest(&source, "check")?;
+    let current = approve(&digest);
+    let mut setup = request(&digest);
+    setup.operation = locket_agent::PolicyApprovalOperation::SetupSimple;
+    let script_hash = "a".repeat(64);
+    setup.policies[0].script_sha256 = Some(script_hash.clone());
+    let mut without_grant = setup.clone();
+    without_grant.scope.grant_id = None;
+    let invoke_setup = |request: &locket_agent::ApproveCommandPoliciesRequest| {
+        crate::commands::exec::run::agent_invoke::<_, serde_json::Value>(
+            &fixture.agent,
+            locket_agent::AgentMethod::ApproveCommandPolicies,
+            request,
+            "approval for test",
+        )
+    };
+    assert!(invoke_setup(&without_grant).is_err());
+    assert_eq!(invoke_setup(&setup)?["approved"], json!(["check"]));
+    let rows = policy_update_rows(&fixture.local)?;
+    let setup_audit = rows.last().ok_or("setup approval was not audited")?;
+    assert_eq!(setup_audit["approval"], "setup_simple");
+    assert_eq!(setup_audit["script_sha256"], script_hash);
     let index = policy_index_names(&fixture.local);
     agent.stop()?;
     let stale = stale.err().ok_or("a digest other than the current source was approved")?;

@@ -32,7 +32,7 @@ pub enum PolicyFileError {
 #[derive(Debug)]
 pub struct PolicyFileDocument {
     path: PathBuf,
-    source: String,
+    source: Option<String>,
     document: toml::Value,
 }
 
@@ -50,7 +50,34 @@ impl PolicyFileDocument {
         }
         let source = fs::read_to_string(path)?;
         let document = toml::from_str(&source).map_err(|_| PolicyEditError::InvalidDocument)?;
-        Ok(Self { path: path.to_path_buf(), source, document })
+        Ok(Self { path: path.to_path_buf(), source: Some(source), document })
+    }
+
+    /// Stages a new project file that must remain absent until publication.
+    #[must_use]
+    pub const fn stage_new(path: PathBuf, document: toml::Value) -> Self {
+        Self { path, source: None, document }
+    }
+
+    /// Rechecks the exact original source, including absence for a new file.
+    ///
+    /// # Errors
+    /// Refuses concurrent edits and symbolic links.
+    pub fn require_current_source(&self) -> Result<(), PolicyFileError> {
+        match (&self.source, fs::symlink_metadata(&self.path)) {
+            (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            (Some(expected), Ok(metadata)) if metadata.file_type().is_file() => {
+                let mut current = String::new();
+                super::fs_helpers::open_regular_file(&self.path)?.read_to_string(&mut current)?;
+                if current == *expected {
+                    Ok(())
+                } else {
+                    Err(PolicyFileError::ConcurrentModification)
+                }
+            }
+            (_, Err(error)) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Err(PolicyFileError::ConcurrentModification),
+        }
     }
 
     /// Validates and atomically saves this snapshot, preserving file permissions.
@@ -60,7 +87,7 @@ impl PolicyFileDocument {
     /// Refuses invalid policy or concurrent edits. Failed replacement leaves the
     /// original intact. A new snapshot is required for another save.
     pub fn save(&self) -> Result<PolicyDocument, PolicyFileError> {
-        let rendered = render_policy_document(&self.source, &self.document)?;
+        let rendered = self.rendered_source()?;
         let parsed = PolicyDocument::from_toml_str(&rendered).map_err(PolicyEditError::from)?;
         self.replace_source(&rendered)?;
         Ok(parsed)
@@ -71,7 +98,7 @@ impl PolicyFileDocument {
     /// # Errors
     /// Rejects an invalid candidate policy document.
     pub fn rendered_source(&self) -> Result<String, PolicyFileError> {
-        Ok(render_policy_document(&self.source, &self.document)?)
+        Ok(render_policy_document(self.source.as_deref().unwrap_or(""), &self.document)?)
     }
 
     /// Restore this original snapshot only while the file still equals our candidate.
@@ -82,24 +109,39 @@ impl PolicyFileDocument {
     /// Rejects concurrent changes, invalid files and failed atomic replacement.
     pub fn restore_if_current(&self, expected: &str) -> Result<(), PolicyFileError> {
         let current = Self::read(&self.path)?;
-        if current.source != expected {
+        if current.source.as_deref() != Some(expected) {
             return Err(PolicyFileError::ConcurrentModification);
         }
-        current.replace_source(&self.source)
+        if let Some(source) = &self.source {
+            return current.replace_source(source);
+        }
+        let mut original = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        original.lock()?;
+        current.check_locked_source(&mut original)?;
+        fs::remove_file(&self.path)?;
+        Ok(())
     }
 
     fn replace_source(&self, rendered: &str) -> Result<(), PolicyFileError> {
-        let mut original = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        original.lock()?;
-        self.check_locked_source(&mut original)?;
-        if rendered == self.source {
-            return Ok(());
-        }
         let parent = self
             .path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        if self.source.is_none() {
+            let mut temporary =
+                tempfile::Builder::new().prefix(".locket-policy-").tempfile_in(parent)?;
+            temporary.write_all(rendered.as_bytes())?;
+            temporary.as_file().sync_all()?;
+            temporary.persist_noclobber(&self.path).map_err(|error| error.error)?;
+            return Ok(());
+        }
+        let mut original = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        original.lock()?;
+        self.check_locked_source(&mut original)?;
+        if self.source.as_deref() == Some(rendered) {
+            return Ok(());
+        }
         let mut temporary =
             tempfile::Builder::new().prefix(".locket-policy-").tempfile_in(parent)?;
         temporary.as_file().set_permissions(original.metadata()?.permissions())?;
@@ -128,7 +170,7 @@ impl PolicyFileDocument {
         original.rewind()?;
         let mut source = String::new();
         original.read_to_string(&mut source)?;
-        if source != self.source {
+        if self.source.as_deref() != Some(&source) {
             return Err(PolicyFileError::ConcurrentModification);
         }
         Ok(())

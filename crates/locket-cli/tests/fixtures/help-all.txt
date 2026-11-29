@@ -1,7 +1,7 @@
 Usage: locket [COMMAND]
 
 Everyday
-  setup           Show guided local-development setup steps
+  setup           Set up a local development vault or show the next step
   run             Execute a named command policy, extended by any matching path scope
   compose         Execute Docker Compose with scoped policy and path injection
   import          Import secrets from an env file

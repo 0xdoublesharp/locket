@@ -109,7 +109,7 @@ pub fn init(
             let completion = match result {
                 Ok(completion) => completion,
                 Err(error) => {
-                    rollback.rollback(context, &store);
+                    rollback.rollback(context, &store, true);
                     return Err(error);
                 }
             };
@@ -157,7 +157,7 @@ pub fn init(
     let completion = match result {
         Ok(completion) => completion,
         Err(error) => {
-            rollback.rollback(context, &store);
+            rollback.rollback(context, &store, true);
             return Err(error);
         }
     };
@@ -166,6 +166,87 @@ pub fn init(
         super::setup::offer_interactive_setup(context, output)?;
     }
     Ok(())
+}
+
+/// Checks local registration without creating a store for a fresh setup preview.
+pub(super) fn setup_is_initialized(
+    context: &RuntimeContext,
+    resolved: &crate::ResolvedProject,
+) -> Result<bool, CliError> {
+    if !context.store_path.try_exists()? {
+        return Ok(false);
+    }
+    let store = crate::commands::discovery::require_metadata_store(context)?;
+    let project_id = resolved.config.project_id.as_str();
+    Ok(store.get_project(project_id)?.is_some()
+        && store
+            .get_profile_by_name(project_id, resolved.config.default_profile.as_str())?
+            .is_some())
+}
+
+/// Provisions a reviewed project before its policy file is published. The
+/// publisher owns compensation for the policy file, including concurrent edits.
+pub(super) fn commit_setup(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    resolved: &crate::ResolvedProject,
+    args: &InitArgs,
+    template: Option<&super::onboarding::ProjectTemplate>,
+    publish: impl FnOnce(&mut Store) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let mut store = open_store(context)?;
+    let config = &resolved.config;
+    let root = &resolved.root;
+    let timestamp = now_unix_nanos()?;
+    let state = inspect_init_state(&store, config, root)?;
+    let rollback = InitRollback::capture(
+        &store,
+        root,
+        config.project_id.as_str(),
+        !state.project_present,
+        !state.project_key_exists,
+    )?;
+    let result = (|| {
+        let keys = prepare_init(context, output, &store, config, root, timestamp)?;
+        if let Some(template) = template {
+            crate::ensure_template_profiles(context, &store, config, template, timestamp)?;
+        }
+        publish(&mut store)?;
+        Ok::<_, CliError>(keys)
+    })();
+    let keys = match result {
+        Ok(keys) => keys,
+        Err(error) => {
+            rollback.rollback(context, &store, false);
+            return Err(error);
+        }
+    };
+    // Device and passkey commands resolve the published project by walking from cwd.
+    let completion = finish_init(
+        context,
+        output,
+        &mut store,
+        config,
+        root,
+        timestamp,
+        &keys,
+        args.recovery_code,
+        args.no_device,
+        args.register_passkey,
+        !args.register_passkey,
+    )?;
+    if let Some(template) = template {
+        let mut names = crate::active_profile_secret_names(
+            &store,
+            config.project_id.as_str(),
+            &default_profile(&store, config)?.id,
+        )?;
+        names.extend(template.expected_secrets.iter().cloned());
+        crate::write_example_block(root, &names)?;
+    } else {
+        crate::support::project_files::refresh_example_for_project_if_enabled(context);
+    }
+    write_init_summary(output, config, completion, state.project_present)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -288,6 +369,7 @@ struct InitRollback {
     remove_store_project: bool,
     master_key_rollback: MasterKeyRollback,
     store_snapshot: StoreSnapshot,
+    config_snapshot: FileSnapshot,
     snapshots: Vec<FileSnapshot>,
     recovery_dir: PathBuf,
     recovery_dir_existed: bool,
@@ -305,8 +387,8 @@ impl InitRollback {
     ) -> Result<Self, CliError> {
         let recovery_dir = root.join(".locket").join("recovery");
         let locket_dir = root.join(".locket");
+        let config_snapshot = FileSnapshot::capture(root.join(LOCKET_TOML))?;
         let snapshots = vec![
-            FileSnapshot::capture(root.join(LOCKET_TOML))?,
             FileSnapshot::capture(root.join(GITIGNORE_FILE))?,
             FileSnapshot::capture(example_path(root)?)?,
             FileSnapshot::capture(recovery_dir.join("envelope.bin"))?,
@@ -316,6 +398,7 @@ impl InitRollback {
             remove_store_project,
             master_key_rollback: MasterKeyRollback::from_delete(delete_master_key),
             store_snapshot: StoreSnapshot::capture(store, project_id)?,
+            config_snapshot,
             snapshots,
             recovery_dir_existed: recovery_dir.exists(),
             recovery_dir,
@@ -324,7 +407,7 @@ impl InitRollback {
         })
     }
 
-    fn rollback(&self, context: &RuntimeContext, store: &Store) {
+    fn rollback(&self, context: &RuntimeContext, store: &Store, restore_policy: bool) {
         if self.remove_store_project {
             let _ignored = store.delete_project(&self.project_id);
         } else {
@@ -336,6 +419,9 @@ impl InitRollback {
         }
         for snapshot in self.snapshots.iter().rev() {
             snapshot.restore();
+        }
+        if restore_policy {
+            self.config_snapshot.restore();
         }
         if !self.recovery_dir_existed {
             let _ignored = fs::remove_dir(&self.recovery_dir);
@@ -433,6 +519,30 @@ fn complete_init(
     register_passkey: bool,
     no_passkey: bool,
 ) -> Result<InitCompletion, CliError> {
+    let keys = prepare_init(context, output, store, config, root, timestamp)?;
+    finish_init(
+        context,
+        output,
+        store,
+        config,
+        root,
+        timestamp,
+        &keys,
+        recovery_code,
+        no_device,
+        register_passkey,
+        no_passkey,
+    )
+}
+
+fn prepare_init(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    store: &Store,
+    config: &ProjectConfig,
+    root: &Path,
+    timestamp: i64,
+) -> Result<InitKeyMaterial, CliError> {
     ensure_project_metadata(store, config, timestamp)?;
     let key_material = ensure_project_key_material(context, store, config, timestamp)?;
     if key_material.generated && root.join(".locket").join("recovery").join("envelope.bin").exists()
@@ -440,6 +550,23 @@ fn complete_init(
         write_stale_envelope_warning(output)?;
     }
     trust_root(store, config, root, timestamp)?;
+    Ok(key_material)
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn finish_init(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    store: &mut Store,
+    config: &ProjectConfig,
+    root: &Path,
+    timestamp: i64,
+    key_material: &InitKeyMaterial,
+    recovery_code: bool,
+    no_device: bool,
+    register_passkey: bool,
+    no_passkey: bool,
+) -> Result<InitCompletion, CliError> {
     maybe_init_device(context, output, no_device);
     let recovery_code_bytes = if recovery_code {
         ensure_initial_recovery_envelope(

@@ -14,7 +14,10 @@ pub use variable_contract::{
     VariableType, variable_exposure_warning,
 };
 
-pub use command::{CommandPolicy, CommandSpec, MAX_COMMAND_POLICY_TTL_SECONDS, PolicyFieldSource};
+pub use command::{
+    CommandPolicy, CommandSpec, DEFAULT_COMMAND_POLICY_TTL_SECONDS, MAX_COMMAND_POLICY_TTL_SECONDS,
+    PolicyFieldSource,
+};
 pub use document::{OutputRedaction, PolicyDocument};
 pub use edit::{
     POLICY_DIGEST_VERSION, PolicyEditError, command_policy_value, policy_source_digest,

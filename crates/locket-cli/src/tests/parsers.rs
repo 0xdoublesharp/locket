@@ -251,6 +251,8 @@ fn parses_core_secret_commands() {
         &["locket", "new", "--from-template", "basic"],
         &["locket", "bootstrap"],
         &["locket", "setup"],
+        &["locket", "setup", "--name", "app", "--profile", "local", "--no-device", "--no-passkey"],
+        &["locket", "setup", "--from-template", "basic"],
         &["locket", "setup", "status"],
         &["locket", "setup", "agent"],
         &["locket", "setup", "share"],

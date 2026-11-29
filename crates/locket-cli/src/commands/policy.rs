@@ -7,7 +7,7 @@ use locket_crypto::KeyPurpose;
 use locket_scan::EntropyRule;
 use locket_store::{AuditContext, AuditWrite, Store};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -227,7 +227,7 @@ fn collect_policy_command_targets(
         }
         targets.push(PolicyCommandTarget {
             name: row.name.clone(),
-            argv: row.argv.iter().map(|&s| s.to_owned()).collect(),
+            argv: row.argv.clone(),
             shell: None,
         });
     }
@@ -626,6 +626,14 @@ fn refresh(
         .name
         .as_deref()
         .ok_or_else(|| invalid_reference_error("policy name is required unless --all is set"))?;
+    refresh_one(context, output, name)
+}
+
+pub fn refresh_one(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    name: &str,
+) -> Result<(), CliError> {
     validate_policy_name(name)?;
     let resolved = require_project(context)?;
     let store = open_store(context)?;
@@ -656,12 +664,7 @@ fn refresh(
     writeln!(output, "review_source: {:?}", path.display().to_string())?;
     write_refresh_review(output, policy, &parsed, &source)?;
     writeln!(output, "review the command, path scopes, and secret ACLs in this file")?;
-    writeln!(output, "type '{name}' to confirm policy refresh")?;
-    output.flush()?;
-    let confirmation = context.confirmation_reader.read_confirmation("policy refresh")?;
-    if confirmation.trim_end_matches(['\r', '\n']) != name {
-        return Err(confirmation_failed_error("confirmation did not match policy name"));
-    }
+    confirm_refresh_name(context, output, name)?;
     let current = read_locket_toml(&path)?;
     if *current != *source {
         return Err(metadata_invalid_error(
@@ -678,6 +681,20 @@ fn refresh(
     )?;
     pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
     write_policy_update(output, name, "refresh", true)
+}
+
+pub fn confirm_refresh_name(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    name: &str,
+) -> Result<(), CliError> {
+    writeln!(output, "type '{}' to confirm policy refresh", name.escape_debug())?;
+    output.flush()?;
+    let confirmation = context.confirmation_reader.read_confirmation("policy refresh")?;
+    if confirmation.trim_end_matches(['\r', '\n']) != name {
+        return Err(confirmation_failed_error("confirmation did not match policy name"));
+    }
+    Ok(())
 }
 
 struct PendingRefreshProject {
@@ -995,13 +1012,43 @@ pub fn save_and_approve_policies(
     names: &[String],
 ) -> Result<(), CliError> {
     let path = resolved.root.join(LOCKET_TOML);
-    // Get the agent grant or audit key before writing, so a project that
-    // cannot be approved keeps its locket.toml unchanged instead of holding
-    // unapproved edits.
+    // Get approval access before writing the proposed policies.
     let mut index = PolicyIndexWriter::open(context, resolved)?;
     let parsed = write_validated_locket_toml(&path, document)?;
     if let Some(index) = index.as_mut() {
         index.approve(resolved, document, &parsed, names, PolicyApprovalOperation::Add)?;
+    }
+    pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
+    Ok(())
+}
+
+/// Publishes the reviewed setup source and commits all approval rows together.
+pub fn save_and_approve_setup(
+    context: &RuntimeContext,
+    resolved: &ResolvedProject,
+    document: &locket_platform::PolicyFileDocument,
+    names: &[String],
+    operation: PolicyApprovalOperation,
+    script_hashes: &BTreeMap<String, String>,
+    recheck: impl FnOnce() -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let path = resolved.root.join(LOCKET_TOML);
+    // Key access may show a dialog. Recheck the reviewed inputs after it.
+    let mut index =
+        if names.is_empty() { None } else { PolicyIndexWriter::open(context, resolved)? };
+    recheck()?;
+    document.require_current_source().map_err(|error| metadata_invalid_error(error.to_string()))?;
+    let rendered =
+        document.rendered_source().map_err(|error| metadata_invalid_error(error.to_string()))?;
+    let parsed = write_validated_locket_toml(&path, document)?;
+    if let Some(index) = index.as_mut()
+        && let Err(error) =
+            index.approve_reviewed(resolved, document, &parsed, names, operation, script_hashes)
+    {
+        document.restore_if_current(&rendered).map_err(|restore_error| {
+            metadata_invalid_error(format!("{error}; restoring locket.toml: {restore_error}"))
+        })?;
+        return Err(error);
     }
     pump_policies_to_agent(context, resolved.config.project_id.as_str(), &parsed);
     Ok(())
@@ -1550,7 +1597,7 @@ fn write_doctor_scanner_warnings(output: &mut impl Write, path: &Path) -> Result
     Ok(())
 }
 
-fn policy_indexes_needing_refresh(
+pub fn policy_indexes_needing_refresh(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
     source: &toml::Value,
