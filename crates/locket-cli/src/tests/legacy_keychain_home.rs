@@ -157,7 +157,7 @@ fn doctor_explains_items_kept_for_rebuilt_vaults_and_points_past_plain_prune()
     );
     assert!(
         text.contains(
-            "master_key_wrapping: 3 wrapped project key(s) under root:local-v1; `locket doctor --prune-legacy-keychain` (preview with --dry-run) removes the legacy items of the 2 migrated from them, not of the 1 created fresh; for legacy items left from before a rebuild, follow the legacy_keychain_items line (`locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`)\n"
+            "master_key_wrapping: 3 wrapped project key(s) under root:local-v1; `locket doctor --prune-legacy-keychain` (preview with --dry-run) removes the legacy items of the 2 marked as migrated from them, not of the other 1; for legacy items left from before a rebuild, follow the legacy_keychain_items line (`locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`)\n"
         ),
         "{text}"
     );
@@ -181,7 +181,7 @@ fn doctor_explains_items_kept_for_rebuilt_vaults_and_points_past_plain_prune()
     );
     assert!(
         text.contains(
-            "master_key_wrapping: 3 wrapped project key(s) under root:local-v1, none migrated from a legacy item, so `locket doctor --prune-legacy-keychain` removes no legacy item; for legacy items left from before a rebuild, follow the legacy_keychain_items line (`locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`)\n"
+            "master_key_wrapping: 3 wrapped project key(s) under root:local-v1, none marked as migrated from a legacy item, so `locket doctor --prune-legacy-keychain` removes no legacy item; for legacy items left from before a rebuild, follow the legacy_keychain_items line (`locket doctor --prune-legacy-keychain --include-unrelated --old-store <old dir>`)\n"
         ),
         "{text}"
     );
@@ -238,6 +238,10 @@ fn include_unrelated_lists_every_item_and_its_dry_run_deletes_nothing()
         text.contains(
             "plan: orphans 2, wrapped in old store 0, wrapped here 3, old store needs 0, kept 1\n"
         ),
+        "{text}"
+    );
+    assert!(
+        text.contains("note: no old store was checked, so items an old Locket home still needs count as wrapped here; rerun with --old-store <old dir> to keep those for a separate retirement step\nstep 1: delete 5 legacy items: orphans 2, wrapped in old store 0, wrapped here 3\n"),
         "{text}"
     );
     assert!(text.contains("step 1 confirmation: `delete 5 legacy items`\n"), "{text}");
@@ -706,7 +710,8 @@ fn expected_retire_plan(fixture: &RetireFixture, old_dir: &str) -> Vec<String> {
             "kept: only key of current vault old-{only_key} (master:{only_key}); wrap it with `locket keychain migrate` or rebuild the vault first"
         ),
         "plan: orphans 2, wrapped in old store 5, old store needs 3, kept 1".to_owned(),
-        "step 1: delete 7 legacy items that no store needs: orphans 2, wrapped in old store 5, wrapped here 0".to_owned(),
+        "step 1: delete 7 legacy items: orphans 2, wrapped in old store 5, wrapped here 0"
+            .to_owned(),
     ];
     expected.extend(
         fixture.legacy_only.iter().map(|id| format!("old store needs: master:{id} name=old-{id}")),

@@ -663,8 +663,9 @@ fn check_master_key_wrapping(
         )
     } else {
         // Plain prune deletes only the legacy items of keys marked as migrated
-        // from them. Keys a rebuild created fresh are never marked, so for
-        // those the cleanup is `--include-unrelated --old-store`.
+        // from them. Keys a rebuild created fresh are never marked (nor are
+        // keys migrated before provenance marks existed), so for those the
+        // cleanup is `--include-unrelated --old-store`.
         let marked = migration
             .wrapped_legacy_marks()
             .map_or(wrapped.len(), |marks| marks.values().filter(|marked| **marked).count());
@@ -677,12 +678,12 @@ fn check_master_key_wrapping(
             )
         } else if marked == 0 {
             format!(
-                "{} wrapped project key(s) under root:local-v1, none migrated from a legacy item, so `locket doctor --prune-legacy-keychain` removes no legacy item; {rebuilt_hint}",
+                "{} wrapped project key(s) under root:local-v1, none marked as migrated from a legacy item, so `locket doctor --prune-legacy-keychain` removes no legacy item; {rebuilt_hint}",
                 wrapped.len()
             )
         } else {
             format!(
-                "{} wrapped project key(s) under root:local-v1; `locket doctor --prune-legacy-keychain` (preview with --dry-run) removes the legacy items of the {marked} migrated from them, not of the {unmarked} created fresh; {rebuilt_hint}",
+                "{} wrapped project key(s) under root:local-v1; `locket doctor --prune-legacy-keychain` (preview with --dry-run) removes the legacy items of the {marked} marked as migrated from them, not of the other {unmarked}; {rebuilt_hint}",
                 wrapped.len()
             )
         };

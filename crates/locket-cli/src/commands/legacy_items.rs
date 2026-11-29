@@ -446,6 +446,7 @@ fn write_first_step(
     output: &mut impl Write,
     plan: &PrunePlan<'_>,
     remedy: &str,
+    old_store_checked: bool,
 ) -> Result<(), CliError> {
     writeln!(output)?;
     for row in &plan.kept {
@@ -458,10 +459,16 @@ fn write_first_step(
     }
     writeln!(output, "plan: {}", plan.summary())?;
     let first = plan.first_step().len();
+    if first > 0 && !old_store_checked {
+        writeln!(
+            output,
+            "note: no old store was checked, so items an old Locket home still needs count as wrapped here; rerun with --old-store <old dir> to keep those for a separate retirement step"
+        )?;
+    }
     if first > 0 {
         writeln!(
             output,
-            "step 1: delete {first} legacy item{} that no store needs: orphans {}, wrapped in old store {}, wrapped here {}",
+            "step 1: delete {first} legacy item{}: orphans {}, wrapped in old store {}, wrapped here {}",
             plural(first),
             plan.orphans.len(),
             plan.wrapped_in_old_store.len(),
@@ -571,7 +578,7 @@ pub fn prune_including_unrelated(
     let first = plan.first_step();
     let retire = plan.old_store_needs.len();
     let remedy = "wrap it with `locket keychain migrate` or rebuild the vault first";
-    write_first_step(output, &plan, remedy)?;
+    write_first_step(output, &plan, remedy, old_store.is_some())?;
     if dry_run {
         if !first.is_empty() {
             writeln!(output, "step 1 confirmation: `{}`", first_confirmation(first.len()))?;
