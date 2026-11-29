@@ -167,9 +167,11 @@ impl RecoveryEnvelopeSnapshot {
     pub(crate) fn read(
         recovery_dir: PathBuf,
     ) -> Result<(Self, RecoveryKdfToml, RecoveryEnvelope), CliError> {
-        let bytes = fs::read(recovery_dir.join("envelope.bin"))?;
-        let (kdf, envelope) = decode_recovery_state(&bytes)
-            .map_err(|error| metadata_invalid_error(format!("recovery/envelope.bin: {error}")))?;
+        let invalid = |error: &dyn std::fmt::Display| {
+            metadata_invalid_error(format!("recovery/envelope.bin: {error}"))
+        };
+        let bytes = fs::read(recovery_dir.join("envelope.bin")).map_err(|error| invalid(&error))?;
+        let (kdf, envelope) = decode_recovery_state(&bytes).map_err(|error| invalid(&error))?;
         Ok((Self { recovery_dir, bytes }, kdf, envelope))
     }
 
@@ -180,7 +182,13 @@ impl RecoveryEnvelopeSnapshot {
         context: &RuntimeContext,
     ) -> Result<ExclusiveFileLock, CliError> {
         let lock = lock_recovery(context)?;
-        if fs::read(self.recovery_dir.join("envelope.bin"))? != self.bytes {
+        // A deleted envelope counts as changed.
+        let unchanged = match fs::read(self.recovery_dir.join("envelope.bin")) {
+            Ok(current) => current == self.bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !unchanged {
             return Err(metadata_invalid_error(
                 "recovery envelope changed while reading the recovery code; retry",
             ));
@@ -228,8 +236,10 @@ fn restore_keys(
     validate_recovery_metadata(project_id, kdf, envelope)?;
     let previous_master = match context.key_store.load_master_key(project_id) {
         Ok(key) => Some(key),
-        // A wrapped entry whose root is gone cannot be read back either.
-        Err(PlatformError::MasterKeyNotFound | PlatformError::RootWrappingKeyMissing) => None,
+        Err(PlatformError::MasterKeyNotFound) => None,
+        // RootWrappingKeyMissing stops here, before any write: the key could
+        // not be stored without the root, and the rollback would delete the
+        // wrapped entry that restoring the original root would still open.
         Err(error) => return Err(error.into()),
     };
     if !force && previous_master.is_some() {

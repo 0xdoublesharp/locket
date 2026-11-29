@@ -571,6 +571,29 @@ fn unix_seconds_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Returns the old location to move from when `file_path` is the current
+/// wrapped key file of `locations` (`(old, current)`). Directories that
+/// resolve to the same place match even when spelled differently; any other
+/// directory never moves anything.
+fn relocation_source_for(
+    file_path: &Path,
+    locations: Option<(PathBuf, PathBuf)>,
+) -> Option<PathBuf> {
+    let (old, current) = locations?;
+    if old == current {
+        return None;
+    }
+    let same_directory = || match (file_path.parent(), current.parent()) {
+        (Some(left), Some(right)) => {
+            matches!((fs::canonicalize(left), fs::canonicalize(right)), (Ok(a), Ok(b)) if a == b)
+        }
+        _ => false,
+    };
+    let same =
+        file_path == current || (file_path.file_name() == current.file_name() && same_directory());
+    same.then_some(old)
+}
+
 /// What `doctor` reports about a wrapped key file's earlier location.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WrappedKeysLocationStatus {
@@ -1021,9 +1044,7 @@ impl KeyringMasterKeyStore {
             RawKeyringStore { root_mode: true },
             RawKeyringStore { root_mode: false },
         );
-        if let Some((old, current)) = windows_wrapped_keys_locations()
-            && current == file_path
-        {
+        if let Some(old) = relocation_source_for(&file_path, windows_wrapped_keys_locations()) {
             wrapped = wrapped.with_relocation_from(old);
         }
         Self { wrapped }

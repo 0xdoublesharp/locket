@@ -712,3 +712,42 @@ mod older_agent {
         Ok(())
     }
 }
+
+#[test]
+fn recover_without_the_root_wrapping_key_stops_before_touching_wrapped_entries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let (keychain, context) = Keychain::context(&directory);
+    let mut output = Vec::new();
+    run_with_context(
+        Cli::try_parse_from([
+            "locket",
+            "init",
+            "--recovery-code",
+            "--no-device",
+            "--no-passkey",
+            "--name",
+            "app",
+        ])?,
+        &context,
+        &mut output,
+    )?;
+    let code = recovery_code_from_output(&String::from_utf8(output)?)?.to_owned();
+    context.key_store.store_master_key("lk_proj_other", &[4; locket_crypto::KEY_LEN])?;
+    keychain.root.delete_master_key(locket_platform::ROOT_KEK_ITEM)?;
+    let wrapped_path = directory.path().join(locket_platform::WRAPPED_MASTER_KEYS_FILE);
+    let before = fs::read(&wrapped_path)?;
+
+    let recovering = context_with_recovery_code(&fresh(&context), &format!("{code}\n"));
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "recover", "--force"])?,
+        &recovering,
+        &mut Vec::new(),
+    );
+    assert!(
+        matches!(result, Err(crate::CliError::Platform(PlatformError::RootWrappingKeyMissing))),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&wrapped_path)?, before, "recover changed the wrapped key file");
+    Ok(())
+}

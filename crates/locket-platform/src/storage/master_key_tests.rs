@@ -1006,6 +1006,26 @@ mod relocation {
     }
 
     #[test]
+    fn only_the_current_location_moves_however_it_is_spelled() -> TestResult {
+        use super::super::relocation_source_for;
+
+        let dir = tempfile::tempdir()?;
+        let (old, new) = paths(dir.path());
+        fs::create_dir_all(new.parent().ok_or("parent")?)?;
+        let locations = || Some((old.clone(), new.clone()));
+        assert_eq!(relocation_source_for(&new, locations()), Some(old.clone()));
+        let respelled =
+            new.parent().ok_or("parent")?.join("..").join("data").join(WRAPPED_MASTER_KEYS_FILE);
+        assert_eq!(relocation_source_for(&respelled, locations()), Some(old.clone()));
+        let elsewhere = dir.path().join("home").join(WRAPPED_MASTER_KEYS_FILE);
+        fs::create_dir_all(dir.path().join("home"))?;
+        assert_eq!(relocation_source_for(&elsewhere, locations()), None);
+        assert_eq!(relocation_source_for(&new, None), None);
+        assert_eq!(relocation_source_for(&new, Some((new.clone(), new.clone()))), None);
+        Ok(())
+    }
+
+    #[test]
     fn a_store_moves_the_old_file_before_its_first_lockless_read() -> TestResult {
         let dir = tempfile::tempdir()?;
         let (old, new) = paths(dir.path());

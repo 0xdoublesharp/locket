@@ -1391,6 +1391,77 @@ async fn unlock_falls_back_to_passphrase_when_the_keychain_is_unavailable()
     Ok(())
 }
 
+/// Keychain whose wrapped key file still holds entries but whose
+/// `root:local-v1` item is gone.
+struct RootMissingStore;
+
+impl locket_platform::MasterKeyStore for RootMissingStore {
+    fn store_master_key(
+        &self,
+        _project_id: &str,
+        _master_key: &locket_crypto::KeyBytes,
+    ) -> Result<(), locket_platform::PlatformError> {
+        Err(locket_platform::PlatformError::RootWrappingKeyMissing)
+    }
+
+    fn load_master_key(
+        &self,
+        _project_id: &str,
+    ) -> Result<zeroize::Zeroizing<locket_crypto::KeyBytes>, locket_platform::PlatformError> {
+        Err(locket_platform::PlatformError::RootWrappingKeyMissing)
+    }
+
+    fn delete_master_key(&self, _project_id: &str) -> Result<(), locket_platform::PlatformError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unlock_without_the_root_wrapping_key_keeps_the_recovery_hint()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::envelope::{RequestEnvelope, ResponseEnvelope};
+    use crate::method::AgentMethod;
+    use crate::server::AgentSocketState;
+    use locket_platform::PassphraseFallbackMasterKeyStore;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let tempdir = tempfile::tempdir()?;
+    let passphrase_store =
+        Arc::new(PassphraseFallbackMasterKeyStore::new(tempdir.path().join("passphrase-fallback")));
+    let state = AgentSocketState::with_stores(
+        "test-version",
+        crate::peer_cred::current_process_uid(),
+        Arc::new(RootMissingStore),
+        Arc::clone(&passphrase_store),
+    );
+    let request = |project: &str, passphrase: Option<&str>| {
+        RequestEnvelope::new(
+            "req-root-missing",
+            AgentMethod::Unlock,
+            json!({"project_id": project, "passphrase": passphrase, "ttl_seconds": 30,
+                "method": "OsKeychain"}),
+        )
+    };
+    // Without a passphrase envelope, the error names the missing root and
+    // how to recover.
+    let ResponseEnvelope::Error(error) =
+        crate::server::dispatch(&request("p-root", None), &state).await
+    else {
+        panic!("an unlock without the root must fail");
+    };
+    assert_eq!(error.error, "KeychainUnavailable");
+    assert!(error.message.contains("root:local-v1"), "{}", error.message);
+    assert!(error.message.contains("locket recover"), "{}", error.message);
+
+    // With one, the passphrase still unlocks the vault.
+    let master_key = *locket_crypto::generate_key()?;
+    passphrase_store.store_master_key("p-root-pass", &master_key, b"words", 100)?;
+    let response = crate::server::dispatch(&request("p-root-pass", Some("words")), &state).await;
+    assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn unlock_returns_unlock_required_when_passphrase_is_wrong()
 -> Result<(), Box<dyn std::error::Error>> {
