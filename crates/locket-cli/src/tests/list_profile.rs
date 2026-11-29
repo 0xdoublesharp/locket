@@ -45,3 +45,40 @@ fn list_selects_a_project_and_profile_and_prints_names_only()
     assert!(missing.is_err());
     Ok(())
 }
+
+#[test]
+fn list_json_prints_names_and_metadata_for_the_selected_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = tempdir()?;
+    let context = test_context(&project);
+    run(&context, &["init", "--name", "app", "--profile", "dev", "--no-device", "--no-passkey"])?;
+    run(&context, &["profile", "create", "prod"])?;
+    fs::write(project.path().join(".env.production"), format!("PROD_ONLY={VALUE}\n"))?;
+    fs::write(project.path().join(".env"), format!("DEV_ONLY={VALUE}\n"))?;
+    run(&context, &["import", ".env.production", "--profile", "prod", "--keep"])?;
+    run(&context, &["import", ".env", "--keep"])?;
+
+    let (code, output) = run(&context, &["list", "--profile", "prod", "--json"])?;
+    assert_eq!(code, 0, "{output}");
+    assert!(!output.contains(VALUE), "{output}");
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["profile"], "prod", "{report}");
+    assert_eq!(report["metadata_only"], true, "{report}");
+    let secrets = report["secrets"].as_array().ok_or("secrets")?;
+    assert_eq!(secrets.len(), 1, "{report}");
+    assert_eq!(secrets[0]["name"], "PROD_ONLY", "{report}");
+    assert_eq!(secrets[0]["source"], "user-local", "{report}");
+    assert_eq!(secrets[0]["version"], 1, "{report}");
+
+    // An empty profile is still valid JSON, and an unknown one is a JSON error.
+    run(&context, &["profile", "create", "staging"])?;
+    let (code, output) = run(&context, &["list", "--profile", "staging", "--json"])?;
+    assert_eq!(code, 0, "{output}");
+    let report: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(report["secrets"], serde_json::json!([]), "{report}");
+    let (code, output) = run(&context, &["list", "--profile", "missing", "--json"])?;
+    assert_ne!(code, 0, "{output}");
+    let error: serde_json::Value = serde_json::from_str(&output)?;
+    assert!(error.get("error").is_some() || error.get("code").is_some(), "{error}");
+    Ok(())
+}

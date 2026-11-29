@@ -739,6 +739,9 @@ struct ListArgs {
     /// Include deleted sources and deprecated version counts.
     #[arg(long)]
     all: bool,
+    /// Print names and metadata as JSON (never values).
+    #[arg(long)]
+    json: bool,
 }
 
 /// Child output overrides shared by run and exec.
@@ -2145,6 +2148,12 @@ fn run_with_context(
         )?,
         Command::Rm(args) => secrets::lifecycle::rm_command(context, output, &args)?,
         Command::Purge(args) => secrets::lifecycle::purge_command(context, output, &args)?,
+        Command::List(args) if args.json => {
+            return commands::discovery::write_json_result(
+                output,
+                secrets::lifecycle::list_json(context, &args),
+            );
+        }
         Command::List(args) => secrets::lifecycle::list_command(context, output, &args)?,
         Command::Exec(args) => exec::exec::exec_command(context, output, &args)?,
         Command::Run(args) => exec::run::run_command(context, output, &args)?,

@@ -493,6 +493,48 @@ pub fn history_command(
     Ok(())
 }
 
+/// `locket list --json`: the profile's names and metadata, never values.
+pub fn list_json(context: &RuntimeContext, args: &ListArgs) -> Result<serde_json::Value, CliError> {
+    let (store, profile) = list_target(context, args.project.as_deref(), args.profile.as_deref())?;
+    let secrets = if args.all {
+        store.list_secrets_by_profile(&profile.project_id, &profile.id)?
+    } else {
+        store.list_active_secrets_by_profile(&profile.project_id, &profile.id)?
+    };
+    let links = store.list_active_secret_links_by_profile(&profile.project_id, &profile.id)?;
+    let is_shared =
+        profile.project_id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX);
+    let mut entries = Vec::new();
+    for secret in secrets {
+        let mut entry = json!({
+            "name": secret.name,
+            "source": secret.source.to_string(),
+            "version": secret.current_version,
+            "state": secret.state.to_string(),
+        });
+        if is_shared {
+            entry["linked_by"] = json!(store.list_shared_secret_usages(&secret.id)?.len());
+        }
+        entries.push(entry);
+    }
+    for resolved in links {
+        entries.push(json!({
+            "name": resolved.link.local_name,
+            "source": "shared-link",
+            "target": format!("@shared/{}", resolved.target_secret.name),
+            "version": resolved.target_secret.current_version,
+            "state": resolved.target_secret.state.to_string(),
+        }));
+    }
+    Ok(json!({
+        "project_id": profile.project_id,
+        "profile": profile.name,
+        "dangerous": profile.dangerous,
+        "secrets": entries,
+        "metadata_only": true,
+    }))
+}
+
 pub fn list_command(
     context: &RuntimeContext,
     output: &mut impl Write,
