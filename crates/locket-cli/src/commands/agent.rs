@@ -1869,8 +1869,8 @@ mod tests {
     use std::sync::Arc;
 
     use locket_platform::{
-        KeyringAutomationClientKeyStore, KeyringMasterKeyStore, PassphraseFallbackMasterKeyStore,
-        UnavailableLocalUserVerifier, UnavailablePlatformPasskeyRegistrar,
+        KeyringMasterKeyStore, PassphraseFallbackMasterKeyStore, UnavailableLocalUserVerifier,
+        UnavailablePlatformPasskeyRegistrar,
     };
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
@@ -2013,7 +2013,6 @@ mod tests {
             key_store: Arc::new(KeyringMasterKeyStore::beside_store(
                 &directory.path().join("store.db"),
             )),
-            automation_client_key_store: Arc::new(KeyringAutomationClientKeyStore),
             passphrase_store: PassphraseFallbackMasterKeyStore::new(
                 directory.path().join("passphrase-fallback"),
             ),

@@ -248,7 +248,7 @@ type McpClient = (typeof mcpClients)[number];
 
 const activeMcpClient = shallowRef<McpClient>(mcpClients[0]);
 const mcpConfigPending = ref(desktop);
-const mcpSnippets = ref(mcpClientSnippets('locket', ['mcp']));
+const mcpSnippets = ref(mcpClientSnippets('locket', ['ai', 'mcp']));
 const mcpTokens = computed(() => {
   const parts = mcpSnippets.value.json.split(/("(?:[^"\\]|\\.)*"|[[\]{},:])/u);
   return parts.map((text, index) => {

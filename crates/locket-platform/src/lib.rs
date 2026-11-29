@@ -17,8 +17,8 @@ mod verification;
 pub(crate) use hardening::{core_dumps, memory_lock};
 pub(crate) use ipc::{agent_pipe, process};
 pub(crate) use storage::{
-    automation_client_key, device_private_key, fs_helpers, keychain_access, legacy_keychain_items,
-    locked_vault_audit, master_key, passphrase, recovery,
+    device_private_key, fs_helpers, keychain_access, legacy_keychain_items, locked_vault_audit,
+    master_key, passphrase, recovery,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use verification::{linux_local_authentication, linux_user_verifier};
@@ -31,10 +31,6 @@ pub(crate) use verification::{windows_local_authentication, windows_user_verifie
 pub use agent_pipe::{
     AGENT_PIPE_PREFIX, agent_pipe_dacl_sddl_for_sid, agent_pipe_name_for_instance,
     agent_pipe_name_for_sid,
-};
-pub use automation_client_key::{
-    AutomationClientKeyStore, AutomationClientKeychainRef, KeyringAutomationClientKeyStore,
-    MemoryAutomationClientKeyStore,
 };
 #[cfg(target_os = "macos")]
 pub use core_dumps::disable_debugger_attach;

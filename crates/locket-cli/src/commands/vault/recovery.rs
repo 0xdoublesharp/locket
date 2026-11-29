@@ -1,6 +1,5 @@
-use data_encoding::BASE64URL_NOPAD;
 use locket_core::LocketError;
-use locket_crypto::{KeyPurpose, derive_recovery_key_v1, open_recovery_entry_v1, wrap_dek_v1};
+use locket_crypto::{KeyPurpose, derive_recovery_key_v1, open_recovery_entry_v1};
 use locket_platform::{
     ExclusiveFileLock, LocalDevicePrivateKeyStorage, PlatformError, RecoveryEnvelope,
     RecoveryEnvelopeEntry, RecoveryKdfToml, WrappedLocalFileDevicePrivateKeyStorage,
@@ -26,8 +25,6 @@ use crate::{
     require_project, seal_recovery_envelope_entry,
 };
 
-const AUTOMATION_CLIENT_PRIVATE_KEY_ENTRY_KIND: &str = "automation_client_private_key";
-const AUTOMATION_CLIENT_PRIVATE_KEY_PREFIX: &str = "automation_client_private_key:";
 const DEVICE_SIGNING_PRIVATE_KEY_ENTRY_KIND: &str = "device_signing_private_key";
 const DEVICE_SEALING_PRIVATE_KEY_ENTRY_KIND: &str = "device_sealing_private_key";
 
@@ -193,7 +190,6 @@ pub fn recovery_reseal_command(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let dropped_client_keys = previous.as_deref().map_or(0, count_client_key_entries);
 
     let timestamp = now_unix_nanos()?;
     let code_bytes = generate_recovery_code_bytes()?;
@@ -245,12 +241,6 @@ pub fn recovery_reseal_command(
     if let Some(replaced) = replaced.as_deref().and_then(Path::file_name) {
         writeln!(output, "previous_envelope: .locket/recovery/{}", replaced.to_string_lossy())?;
     }
-    if dropped_client_keys > 0 {
-        writeln!(
-            output,
-            "note: {dropped_client_keys} automation client key entries were sealed under the previous code and stay only in the replaced copy"
-        )?;
-    }
     writeln!(output, "recovery_code_rotate: success (resealed)")?;
     Ok(())
 }
@@ -285,18 +275,6 @@ fn confirm_reseal(
         )));
     }
     Ok(())
-}
-
-/// Automation client key entries in a raw envelope. Entry kinds are readable
-/// without the code; entries sealed under an old code cannot be carried over.
-fn count_client_key_entries(bytes: &[u8]) -> usize {
-    decode_recovery_state(bytes).map_or(0, |(_, envelope)| {
-        envelope
-            .entries
-            .iter()
-            .filter(|entry| automation_client_id_from_recovery_entry(entry).is_some())
-            .count()
-    })
 }
 
 /// Checks that `master_key` opens this vault's audit key. `mismatch` builds
@@ -506,15 +484,6 @@ fn restore_keys(
             restored.device_signing_private = 1;
             restored.device_sealing_private = 1;
         }
-        restore_automation_client_private_keys(
-            context,
-            store,
-            project_id,
-            envelope,
-            &unwrap_root,
-            &master_key,
-            &mut restored,
-        )?;
         audit.append(store, "RECOVER", "SUCCESS", Some(&restored))?;
         Ok(restored)
     });
@@ -544,7 +513,12 @@ fn restore_keys(
         }
     };
     context.master_key_cache.insert(project_id, master_key, MasterKeySource::OsKeyStore);
-    write_recovery_result(output, &restored)
+    writeln!(output, "recovered: master_key")?;
+    if restored.device_sealing_private > 0 {
+        writeln!(output, "recovered: device_private_keys=1")?;
+    }
+    writeln!(output, "metadata_only: yes")?;
+    Ok(())
 }
 
 fn read_master_recovery_key(
@@ -584,32 +558,11 @@ fn read_master_recovery_key(
     Ok((master_key, count))
 }
 
-fn write_recovery_result(
-    output: &mut impl Write,
-    restored: &RecoveryRestoreSummary,
-) -> Result<(), CliError> {
-    writeln!(output, "recovered: master_key")?;
-    if restored.automation_client_private > 0 || restored.skipped_automation_client_private > 0 {
-        writeln!(
-            output,
-            "recovered: automation_client_private_keys={} skipped={}",
-            restored.automation_client_private, restored.skipped_automation_client_private
-        )?;
-    }
-    if restored.device_sealing_private > 0 {
-        writeln!(output, "recovered: device_private_keys=1")?;
-    }
-    writeln!(output, "metadata_only: yes")?;
-    Ok(())
-}
-
 #[derive(Default)]
 struct RecoveryRestoreSummary {
     master: usize,
     device_signing_private: usize,
     device_sealing_private: usize,
-    automation_client_private: usize,
-    skipped_automation_client_private: usize,
 }
 
 struct DeviceRecoveryKeys {
@@ -775,146 +728,6 @@ fn open_required_device_recovery_entry(
     .map_err(CliError::Crypto)
 }
 
-fn restore_automation_client_private_keys(
-    context: &RuntimeContext,
-    store: &Store,
-    project_id: &str,
-    envelope: &RecoveryEnvelope,
-    unwrap_root: &locket_crypto::KeyBytes,
-    master_key: &locket_crypto::KeyBytes,
-    restored: &mut RecoveryRestoreSummary,
-) -> Result<(), CliError> {
-    for entry in &envelope.entries {
-        let Some(client_id) = automation_client_id_from_recovery_entry(entry) else {
-            continue;
-        };
-        let Some(client) = store.get_automation_client(project_id, client_id)? else {
-            restored.skipped_automation_client_private += 1;
-            continue;
-        };
-        if client.revoked_at.is_some() {
-            restored.skipped_automation_client_private += 1;
-            continue;
-        }
-        let Some(reference) = store.get_automation_client_private_key_ref(&client.id)? else {
-            restored.skipped_automation_client_private += 1;
-            continue;
-        };
-        let Ok(plaintext) = open_recovery_entry_v1(
-            unwrap_root,
-            &envelope.kdf_profile_id,
-            &entry.entry_kind,
-            &entry.entry_id,
-            &entry.nonce,
-            &entry.ciphertext,
-        ) else {
-            restored.skipped_automation_client_private += 1;
-            continue;
-        };
-        if plaintext.len() != locket_crypto::KEY_LEN {
-            restored.skipped_automation_client_private += 1;
-            continue;
-        }
-        let mut private_key = zeroize::Zeroizing::new([0_u8; locket_crypto::KEY_LEN]);
-        private_key.copy_from_slice(&plaintext);
-        if restore_automation_client_private_key(
-            context,
-            store,
-            project_id,
-            &reference,
-            &private_key,
-            master_key,
-        )
-        .is_ok()
-        {
-            restored.automation_client_private += 1;
-        } else {
-            restored.skipped_automation_client_private += 1;
-        }
-    }
-    Ok(())
-}
-
-fn automation_client_id_from_recovery_entry(entry: &RecoveryEnvelopeEntry) -> Option<&str> {
-    if entry.entry_kind == AUTOMATION_CLIENT_PRIVATE_KEY_ENTRY_KIND {
-        return Some(entry.entry_id.as_str());
-    }
-    entry.entry_kind.strip_prefix(AUTOMATION_CLIENT_PRIVATE_KEY_PREFIX)
-}
-
-fn restore_automation_client_private_key(
-    context: &RuntimeContext,
-    store: &Store,
-    project_id: &str,
-    reference: &locket_store::AutomationClientPrivateKeyRefRecord,
-    private_key: &locket_crypto::KeyBytes,
-    master_key: &locket_crypto::KeyBytes,
-) -> Result<(), CliError> {
-    match reference.storage.as_str() {
-        "os-keychain" => {
-            context
-                .automation_client_key_store
-                .store_client_key(&reference.client_id, private_key)?;
-            Ok(())
-        }
-        "wrapped-local-file" => restore_wrapped_local_client_key(
-            context,
-            store,
-            project_id,
-            &reference.client_id,
-            private_key,
-            master_key,
-        ),
-        _ => Err(metadata_invalid_error("unsupported automation client private-key storage")),
-    }
-}
-
-fn restore_wrapped_local_client_key(
-    context: &RuntimeContext,
-    store: &Store,
-    project_id: &str,
-    client_id: &str,
-    private_key: &locket_crypto::KeyBytes,
-    master_key: &locket_crypto::KeyBytes,
-) -> Result<(), CliError> {
-    let path = automation_client_key_path(context, client_id)?;
-    let parent = path.parent().ok_or_else(|| crate::corrupt_db_error("invalid client key path"))?;
-    secure_directory(parent)?;
-    let project_key =
-        load_project_key_with_master(store, project_id, KeyPurpose::ProjectMetadata, master_key)?;
-    let aad = automation_client_private_key_aad(project_id, client_id);
-    let wrapped_key = wrap_dek_v1(&project_key, private_key, &aad)?;
-    let file = json!({
-        "schema_version": 1,
-        "algorithm": "xchacha20poly1305-key-wrap-v1",
-        "project_id": project_id,
-        "client_id": client_id,
-        "wrapped_private_key": BASE64URL_NOPAD.encode(&wrapped_key),
-    });
-    let contents = serde_json::to_vec_pretty(&file)?;
-    write_user_only_file(&path, &contents)?;
-    Ok(())
-}
-
-fn automation_client_key_path(
-    context: &RuntimeContext,
-    client_id: &str,
-) -> Result<PathBuf, CliError> {
-    let parent = context.store_path.parent().ok_or_else(|| {
-        crate::corrupt_db_error("could not resolve automation client key directory")
-    })?;
-    Ok(parent.join("automation-clients").join(format!("{client_id}.key")))
-}
-
-fn automation_client_private_key_aad(project_id: &str, client_id: &str) -> Vec<u8> {
-    let mut aad = Vec::new();
-    aad.extend_from_slice(b"locket-automation-client-private-key-v1");
-    aad.extend_from_slice(project_id.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(client_id.as_bytes());
-    aad
-}
-
 fn validate_recovery_metadata(
     project_id: &str,
     kdf: &RecoveryKdfToml,
@@ -945,6 +758,12 @@ fn rewrap_recovery_entries(
 ) -> Result<Vec<RecoveryEnvelopeEntry>, CliError> {
     let mut entries = Vec::with_capacity(old_envelope.entries.len());
     for entry in &old_envelope.entries {
+        // Retired automation keys cannot grant access and need not be opened.
+        if entry.entry_kind == "automation_client_private_key"
+            || entry.entry_kind.starts_with("automation_client_private_key:")
+        {
+            continue;
+        }
         let plaintext = open_recovery_entry_v1(
             old_root,
             old_kdf_profile_id,
@@ -1115,16 +934,11 @@ impl RestoreAudit<'_> {
                     DEVICE_SEALING_PRIVATE_KEY_ENTRY_KIND,
                 ]);
             }
-            if restored.automation_client_private > 0 {
-                kinds.push(AUTOMATION_CLIENT_PRIVATE_KEY_ENTRY_KIND);
-            }
             metadata["restored_entry_kinds"] = json!(kinds);
             metadata["restored_entry_counts"] = json!({
                 "master_key": restored.master,
                 "device_signing_private_key": restored.device_signing_private,
                 "device_sealing_private_key": restored.device_sealing_private,
-                "automation_client_private_key": restored.automation_client_private,
-                "automation_client_private_key_skipped": restored.skipped_automation_client_private,
             });
         }
         store.append_audit(

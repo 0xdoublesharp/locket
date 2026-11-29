@@ -1,6 +1,5 @@
 //! Scan command implementation.
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -430,105 +429,6 @@ fn known_if_unlocked(
         context.master_key_cache.insert(id, key, crate::MasterKeySource::OsKeyStore);
     }
     Ok(collect_known_secret_values(context, project, now_unix_nanos()?).unwrap_or_default())
-}
-
-pub fn scan_push(
-    context: &RuntimeContext,
-    output: &mut impl io::Write,
-    root: &Path,
-    input: &mut impl io::BufRead,
-) -> Result<(), CliError> {
-    let project = resolve_project(root)?;
-    let policy = project
-        .as_ref()
-        .map(|project| read_scan_policy(&project.root.join(crate::LOCKET_TOML)))
-        .transpose()?
-        .unwrap_or_default();
-    let known_values = known_if_unlocked(context, project.as_ref())?;
-    let ignore = locket_ignore(root)?;
-    let mut findings = Vec::new();
-    let mut suppressed = Vec::new();
-    let mut commits = BTreeSet::new();
-    for line in io::BufRead::lines(input) {
-        let line = line?;
-        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-        let [_, local, _, remote] = fields.as_slice() else {
-            return Err(metadata_invalid_error("invalid Git pre-push input"));
-        };
-        if !valid_oid(local) || !valid_oid(remote) {
-            return Err(metadata_invalid_error("invalid Git pre-push object id"));
-        }
-        if zero_oid(local) {
-            continue;
-        }
-        let mut revisions = vec!["rev-list", *local];
-        if !zero_oid(remote) && git_output(root, ["cat-file", "-e", remote]).is_ok() {
-            revisions.extend(["--not", remote]);
-        }
-        for commit in String::from_utf8_lossy(&git_output(root, revisions)?).lines() {
-            commits.insert(commit.to_owned());
-        }
-    }
-    for commit in commits {
-        let paths = git_output(
-            root,
-            [
-                "diff-tree",
-                "--root",
-                "-m",
-                "-r",
-                "--no-commit-id",
-                "--name-only",
-                "-z",
-                "--diff-filter=ACMRT",
-                &commit,
-            ],
-        )?;
-        for path in paths.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
-            let path = String::from_utf8_lossy(path);
-            if ignore.matched_path_or_any_parents(path.as_ref(), false).is_ignore()
-                || should_skip_scan_path(Path::new(path.as_ref()))
-            {
-                continue;
-            }
-            scan_git_blob(
-                root,
-                &format!("{commit}:{path}"),
-                &path,
-                &known_values,
-                policy.entropy_rule,
-                &mut findings,
-                &mut suppressed,
-            )?;
-        }
-    }
-    for finding in &findings {
-        writeln!(output, "{}", format_finding_with_policy(finding, policy))?;
-    }
-    let blocking = severity_count(&findings, policy, Severity::Blocking);
-    if let Some(project) = project.as_ref().filter(|_| !known_values.is_empty()) {
-        write_known_hook_scan_audit(
-            context,
-            project,
-            "pre-push",
-            blocking,
-            severity_count(&findings, policy, Severity::Warning),
-            suppressed.len(),
-        )?;
-    }
-    if blocking > 0 {
-        return Err(scan_finding_blocked_error(format!("push blocked by {blocking} finding(s)")));
-    }
-    writeln!(output, "push scan: {} finding(s)", findings.len())?;
-    Ok(())
-}
-
-fn valid_oid(oid: &str) -> bool {
-    matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn zero_oid(oid: &str) -> bool {
-    oid.bytes().all(|byte| byte == b'0')
 }
 
 pub fn read_scan_entropy_rule(path: &Path) -> Result<EntropyRule, CliError> {

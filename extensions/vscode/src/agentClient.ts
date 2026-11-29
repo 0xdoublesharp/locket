@@ -11,8 +11,6 @@ export type AgentMethod =
   | 'Status'
   | 'Unlock'
   | 'Lock'
-  | 'RegisterClient'
-  | 'RevokeClient'
   | 'RequestGrant'
   | 'RevokeGrant'
   | 'ExpireGrant'
@@ -26,7 +24,6 @@ export type AgentMethod =
   | 'Copy'
   | 'SubscribeStatus'
   | 'CancelSubscription'
-  | 'ClientHello'
   | 'RegisterIdeEnvSession'
   | 'IdeEnvSession';
 
@@ -214,7 +211,7 @@ const ERROR_DISPLAY_COPY: Record<string, ErrorDisplayCopy> = {
   },
   GrantRequired: {
     reason: 'No live grant covers this action.',
-    nextAction: 'Run locket allow or refresh the shell or editor grant.',
+    nextAction: 'Run the approved Locket policy or refresh the editor grant.',
   },
   UserVerificationFailed: {
     reason: 'Local user verification failed.',
@@ -243,14 +240,6 @@ const ERROR_DISPLAY_COPY: Record<string, ErrorDisplayCopy> = {
   AgentSocketInUse: {
     reason: 'The agent socket is already in use.',
     nextAction: 'Stop the stale agent or retry in direct CLI mode.',
-  },
-  AutomationClientNotTrusted: {
-    reason: 'The automation client is not trusted.',
-    nextAction: 'Register the client or fix its policy scope.',
-  },
-  AutomationClientReplayDetected: {
-    reason: 'An automation client replay was detected.',
-    nextAction: 'Retry with a fresh nonce and rotate the client key if replay is suspected.',
   },
   ExternalSourceUnavailable: {
     reason: 'An external environment source is unavailable.',

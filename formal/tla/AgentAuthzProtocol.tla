@@ -12,10 +12,9 @@ LockEvents == {"Lock", "IdleExpiry", "SessionLock"}
 (* All peers have the daemon UID. The local peer can reconnect after taking
    over the human's PID, but its kernel start-time token is different. *)
 Human == [principal |-> "human", pid |-> 1, started |-> 0]
-Automation == [principal |-> "automation", pid |-> 2, started |-> 0]
 Local == [principal |-> "local", pid |-> 3, started |-> 0]
 Recycled == [principal |-> "local", pid |-> 1, started |-> 1]
-Peers == {Human, Automation, Local, Recycled}
+Peers == {Human, Local, Recycled}
 Process(peer) == [pid |-> peer.pid, started |-> peer.started]
 
 Requests == [method : Methods, peer : Peers, action : GrantActions \cup {NoValue},
@@ -48,14 +47,13 @@ Init ==
     /\ grants = {}
     /\ result = NoResult
 
-LivePeers == IF recycled THEN {Automation, Local, Recycled} ELSE {Human, Automation, Local}
+LivePeers == IF recycled THEN {Local, Recycled} ELSE {Human, Local}
 
 CanStart == /\ pending = NoValue
             /\ ~blocked
 
 StartUnlock(peer) ==
     /\ CanStart
-    /\ peer # Automation  \* Signed automation cannot invoke Unlock.
     /\ pending' = UnlockRequest(peer)
     /\ invalidated' = FALSE
     /\ result' = NoResult
@@ -78,27 +76,25 @@ StartGrant(method, peer, action, profile, policy, confirm) ==
     /\ UNCHANGED <<unlocked, blocked, recycled, grants>>
 
 ConfirmProfile(request) == request.profile # "dangerous" \/ request.confirmed
-SignedScope(request) == request.action \in ResolveActions /\ request.policy = "build"
 
 (* Verification and audit outcomes are separate. A failed AGENT_GRANT append
    rolls back the insertion under the grant-table lock before publication. *)
-Finish(verified, signatureOK, auditOK) ==
+Finish(verified, auditOK) ==
     /\ pending # NoValue
     /\ LET request == pending
            humanOK == request.peer = Human /\ verified
-           automationOK == request.peer = Automation /\ signatureOK /\ SignedScope(request)
            outcome ==
                CASE invalidated \/ blocked -> "StaleVerification"
                  [] request.peer \notin LivePeers -> "Denied"
                  [] request.method = "Unlock" -> IF humanOK THEN "Unlocked" ELSE "Denied"
-                 [] ~unlocked \/ ~ConfirmProfile(request) \/ ~(humanOK \/ automationOK) -> "Denied"
+                 [] ~unlocked \/ ~ConfirmProfile(request) \/ ~humanOK -> "Denied"
                  [] humanOK /\ ~auditOK -> "AuditIntegrityFailed"
                  [] OTHER -> "Granted"
        IN /\ unlocked' = (unlocked \/ outcome = "Unlocked")
           /\ grants' = IF outcome = "Granted" THEN grants \cup {request} ELSE grants
           /\ result' = Observation(outcome, request, NoValue, NoValue, NoValue,
                                    IF outcome \in {"Unlocked", "Granted"}
-                                   THEN IF request.peer = Automation THEN signatureOK ELSE verified
+                                   THEN verified
                                    ELSE FALSE)
     /\ pending' = NoValue
     /\ UNCHANGED <<blocked, recycled, invalidated>>
@@ -144,7 +140,7 @@ Next ==
     \/ \E peer \in LivePeers, method \in Methods \ {"Unlock"}, action \in GrantActions,
           profile \in Profiles, policy \in Policies \cup {NoValue}, confirm \in BOOLEAN :
            StartGrant(method, peer, action, profile, policy, confirm)
-    \/ \E verified, signatureOK, auditOK \in BOOLEAN : Finish(verified, signatureOK, auditOK)
+    \/ \E verified, auditOK \in BOOLEAN : Finish(verified, auditOK)
     \/ \E event \in LockEvents : ClearAuthorization(event)
     \/ Resume
     \/ ReconnectWithRecycledPid
@@ -163,7 +159,7 @@ TypeInvariant ==
                    policy : Policies \cup {NoValue}, authenticated : BOOLEAN]
 
 VerifiedPrincipalOnly ==
-    /\ \A g \in grants : g.peer = Human \/ (g.peer = Automation /\ SignedScope(g))
+    /\ \A g \in grants : g.peer = Human
     /\ result.outcome = "Plaintext" => result.peer.principal # "local"
     /\ result.outcome \in {"Unlocked", "Granted"} => result.authenticated
     /\ result.outcome = "Unlocked" => result.request.peer = Human

@@ -234,13 +234,6 @@ fn parses_core_secret_commands() {
         &["locket", "device", "add", "work-laptop", "--device", "lkdev2_abc"],
         &["locket", "device", "list", "--all"],
         &["locket", "device", "remove", "work-laptop", "--force"],
-        &["locket", "client", "create", "ci", "--action", "run-policy", "--policy", "dev"],
-        &[
-            "locket", "client", "add", "ci", "--pubkey", "00", "--action", "redact", "--policy",
-            "dev",
-        ],
-        &["locket", "client", "list", "--all"],
-        &["locket", "client", "revoke", "ci"],
         &[
             "locket",
             "export",
@@ -268,32 +261,17 @@ fn parses_core_secret_commands() {
 }
 
 #[test]
-fn help_mentions_path_scoped_env_sets() {
+fn policy_help_mentions_path_scoped_env_sets() -> Result<(), Box<dyn std::error::Error>> {
     let mut command = Cli::command();
-    let help = command.render_long_help().to_string();
+    let help = command
+        .find_subcommand_mut("policy")
+        .ok_or("missing policy command")?
+        .render_long_help()
+        .to_string();
 
     assert!(help.contains("[paths.\"relative/path\"]"));
-    assert!(help.contains("[commands.<policy>]"));
-}
-
-#[test]
-fn help_groups_workflows_and_shows_quick_start() {
-    let help = Cli::command().render_long_help().to_string();
-    for heading in [
-        "Start & Vaults",
-        "Secrets",
-        "Commands & Execution",
-        "AI Agents & Safety",
-        "Environments, Team & Recovery",
-    ] {
-        assert!(help.lines().any(|line| line.trim() == heading), "missing {heading}");
-    }
-    let mut lines = help.lines().skip_while(|line| line.trim() != "Quick Start").skip(1);
-    for command in
-        ["locket shared init", "locket init", "locket status --json", "locket policy detect"]
-    {
-        assert!(lines.next().is_some_and(|line| line.trim().starts_with(command)), "{help}");
-    }
+    assert!(help.contains("profile override"));
+    Ok(())
 }
 
 #[test]
@@ -543,18 +521,11 @@ fn parses_profile_project_and_agent_commands() {
         &["locket", "project", "trust-root"],
         &["locket", "project", "list-roots"],
         &["locket", "project", "untrust-root", "abc123"],
-        &["locket", "shellenv"],
-        &["locket", "shellenv", "--shell", "zsh"],
-        &["locket", "hook"],
-        &["locket", "hook", "--install"],
         &["locket", "completion", "bash"],
         &["locket", "completion", "zsh"],
         &["locket", "completion", "fish"],
         &["locket", "completion", "elvish"],
         &["locket", "completion", "powershell"],
-        &["locket", "allow"],
-        &["locket", "deny"],
-        &["locket", "deny", "--all"],
         &["locket", "agent", "start"],
         &["locket", "agent", "status"],
         &["locket", "agent", "stop"],
@@ -622,4 +593,109 @@ fn parses_scan_and_redaction_commands() {
     ] {
         assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
     }
+}
+
+#[test]
+fn legacy_command_names_still_parse_to_their_original_variants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cases: &[(&[&str], &str)] = &[
+        (&["scan", "--staged"], "Scan"),
+        (&["duplicates", "--reindex", "--json"], "Duplicates"),
+        (&["parity", "--against", ".env", "--json"], "Parity"),
+        (&["diff", "dev", "test"], "Diff"),
+        (&["discover", "TOKEN", "--limit", "3"], "Discover"),
+        (&["mcp", "config", "--client", "codex"], "Mcp"),
+        (&["context", "--redact-names"], "Context"),
+        (&["ai-safe", "--pattern-only", "--", "tool", "--flag"], "AiSafe"),
+        (&["redact", "--stdin"], "Redact"),
+        (&["export", "--sealed", "--recipient", "device", "--all-profiles"], "Export"),
+        (&["import-bundle", "vault.bundle", "--accept-local"], "ImportBundle"),
+        (&["bundle", "verify", "vault.bundle"], "Bundle"),
+        (&["promote", "TOKEN", "--as", "SHARED_TOKEN"], "Promote"),
+        (&["link", "TOKEN", "@shared/SHARED_TOKEN"], "Link"),
+        (&["unlink", "TOKEN", "--json"], "Unlink"),
+        (&["reveal", "TOKEN", "--force"], "Reveal"),
+        (&["cp", "TOKEN", "--verify-user"], "Cp"),
+        (&["clip", "TOKEN", "--verify-user"], "Cp"),
+        (&["exec", "--secret", "TOKEN", "--", "tool", "--flag"], "Exec"),
+        (&["new", "--from-template", "node"], "New"),
+        (&["init", "--name", "app", "--no-passkey"], "Init"),
+        (&["bootstrap"], "Bootstrap"),
+        (&["use", "dev"], "Use"),
+        (&["profile", "create", "dev"], "Profile"),
+        (&["generate", "TOKEN"], "Generate"),
+        (&["secret", "meta", "TOKEN", "--description", "fixture"], "Secret"),
+        (&["rm", "TOKEN"], "Rm"),
+        (&["purge", "TOKEN", "--version", "1"], "Purge"),
+        (&["rotate", "TOKEN"], "Rotate"),
+        (&["meta", "TOKEN", "--description", "fixture"], "Meta"),
+        (&["history", "TOKEN"], "History"),
+        (&["copy", "TOKEN", "--from", "dev", "--to", "test"], "Copy"),
+        (&["audit", "verify"], "Audit"),
+        (&["agent", "logs", "--lines", "10"], "Agent"),
+        (&["config", "get", "agent.autostart"], "Config"),
+        (&["passkey", "list", "--all"], "Passkey"),
+        (&["device", "list"], "Device"),
+        (&["keychain", "migrate", "--json"], "Keychain"),
+        (&["debug", "bundle", "--redacted"], "Debug"),
+        (&["emit-example", "--replace"], "EmitExample"),
+        (&["install-hooks"], "InstallHooks"),
+        (&["policy", "allow", "dev", "TOKEN"], "Policy"),
+        (&["project", "list"], "Project"),
+        (&["env", "keys", ".env"], "Env"),
+        (&["completion", "zsh"], "Completion"),
+        (&["ci", "init-device", "--output-key-file", "key"], "Ci"),
+        (&["fleet", "verify", "--env-only"], "Fleet"),
+        (&["archive", "--fleet", "--json"], "Archive"),
+        (&["recover", "--force"], "Recover"),
+        (&["recovery", "rotate", "--reseal"], "Recovery"),
+    ];
+    for (args, expected_variant) in cases {
+        let parsed = Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?
+            .command
+            .ok_or("missing command")?;
+        let debug = format!("{:?}", parsed.into_dispatch());
+        let variant = debug.split([' ', '(']).next().ok_or("empty command")?;
+        assert_eq!(&variant, expected_variant, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_commands_keep_the_same_handler_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    type RouteCase = (&'static [&'static str], &'static [&'static str], &'static [&'static str]);
+    let cases: &[RouteCase] = &[
+        (&["scan"], &["check", "scan"], &["--staged", "--require-known"]),
+        (&["duplicates"], &["check", "duplicates"], &["--reindex", "--json"]),
+        (&["parity"], &["check", "parity"], &["--against", ".env", "--json"]),
+        (&["diff"], &["check", "diff"], &["dev", "test"]),
+        (&["discover"], &["check", "discover"], &["TOKEN", "--limit", "3"]),
+        (&["mcp"], &["ai", "mcp"], &["config", "--client", "codex"]),
+        (&["context"], &["ai", "context"], &["--redact-names"]),
+        (&["ai-safe"], &["ai", "run"], &["--pattern-only", "--", "tool", "--flag"]),
+        (&["redact"], &["ai", "redact"], &["--stdin", "--redact-names"]),
+        (&["export"], &["backup"], &["--sealed", "--recipient", "device", "--include-history"]),
+        (&["import-bundle"], &["restore"], &["fixture.bundle", "--accept-local"]),
+        (&["bundle", "verify"], &["restore", "--check"], &["fixture.bundle"]),
+        (&["promote"], &["shared", "promote"], &["TOKEN", "--as", "SHARED_TOKEN", "--json"]),
+        (&["link"], &["shared", "link"], &["TOKEN", "@shared/SHARED_TOKEN"]),
+        (&["unlink"], &["shared", "unlink"], &["TOKEN", "--json"]),
+        (&["cp"], &["clip"], &["TOKEN", "--verify-user"]),
+    ];
+    for (old, new, args) in cases {
+        let parse = |route: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+            let command = Cli::try_parse_from(
+                std::iter::once("locket").chain(route.iter().chain(*args).copied()),
+            )?
+            .command
+            .ok_or("missing command")?;
+            Ok(format!("{:?}", command.into_dispatch()))
+        };
+        assert_eq!(parse(old)?, parse(new)?, "{new:?}");
+    }
+    assert!(
+        Cli::try_parse_from(["locket", "restore", "fixture.bundle", "--check", "--include-audit"])
+            .is_err()
+    );
+    Ok(())
 }

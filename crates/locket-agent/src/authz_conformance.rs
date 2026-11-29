@@ -1,5 +1,5 @@
 //! Live dispatcher projection of AgentUnlockGrantLifecycle.tla: locked
-//! projects fail closed, grants stay scoped, and automation redemption is unique.
+//! projects fail closed, and grants stay scoped.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use proptest::sample::Index;
 use proptest::test_runner::TestCaseResult;
 use serde_json::{Value, json};
 
-use super::{auth_now_i64, insert_wrapped_audit_key, sign_auth_payload};
+use super::insert_wrapped_audit_key;
 use crate::{
     AgentMethod, AgentSocketState, CommandPolicySnapshot, GrantAction, GrantBinding, PeerIdentity,
     RequestEnvelope, ResponseEnvelope, dispatch_with_peer,
@@ -58,26 +58,16 @@ enum WhichGrant {
     Issued(Index),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Credential {
-    Local(bool),
-    Fresh,
-    ReplayChallenge,
-    ReplayNonce,
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Unlock(bool),
-    Register(bool),
     Grant(GrantAction, Scope, bool, Binding, bool),
-    Prepare(Scope, bool, Credential),
+    Prepare(Scope, bool, bool),
     Resolve(WhichGrant, Scope, Binding),
     Revoke(WhichGrant),
     Age(WhichGrant),
     Expire(WhichGrant),
     Lock,
-    RevokeClient,
 }
 
 fn steps() -> impl Strategy<Value = Step> {
@@ -100,25 +90,17 @@ fn steps() -> impl Strategy<Value = Step> {
         GrantAction::ScanKnownValues,
         GrantAction::TeamSync,
     ]);
-    let credential = prop_oneof![
-        any::<bool>().prop_map(Credential::Local),
-        Just(Credential::Fresh),
-        Just(Credential::ReplayChallenge),
-        Just(Credential::ReplayNonce),
-    ];
     prop_oneof![
         3 => any::<bool>().prop_map(Step::Unlock),
-        2 => any::<bool>().prop_map(Step::Register),
         6 => (action, scope(), any::<bool>(), binding(), any::<bool>())
             .prop_map(|(action, scope, confirmed, binding, allow)| Step::Grant(action, scope, confirmed, binding, allow)),
-        6 => (scope(), any::<bool>(), credential)
+        6 => (scope(), any::<bool>(), any::<bool>())
             .prop_map(|(scope, confirmed, credential)| Step::Prepare(scope, confirmed, credential)),
         6 => (which(), scope(), binding()).prop_map(|(which, scope, binding)| Step::Resolve(which, scope, binding)),
         2 => which().prop_map(Step::Revoke),
         2 => which().prop_map(Step::Age),
         2 => which().prop_map(Step::Expire),
         2 => Just(Step::Lock),
-        2 => Just(Step::RevokeClient),
     ]
 }
 
@@ -214,45 +196,6 @@ impl Fixture {
     ) -> Result<Value, TestCaseError> {
         let request = self.request("fixture", method, payload);
         check(self.dispatch(&request, Binding::Owner, true).await, true)
-    }
-
-    async fn sign(
-        &self,
-        request: &mut RequestEnvelope,
-        client: Option<&Client>,
-        previous_nonce: Option<&str>,
-    ) -> Result<(), TestCaseError> {
-        let client_id = client.map_or("missing-client", |client| client.id.as_str());
-        let hello =
-            self.require_ok(AgentMethod::ClientHello, json!({"client_id": client_id})).await?;
-        let challenge_id = field(&hello, "challenge_id")?;
-        let nonce = if let Some(previous) = previous_nonce {
-            // Keep a fresh challenge ID while simulating a repeated RNG
-            // value, so the persistent nonce guard is tested independently.
-            let decoded =
-                data_encoding::BASE64URL_NOPAD.decode(previous.as_bytes()).map_err(failure)?;
-            let mut challenges = self.allow.automation_challenges.lock().await;
-            let challenge = challenges
-                .get_mut(challenge_id)
-                .ok_or_else(|| TestCaseError::fail("minted challenge missing"))?;
-            challenge.nonce = decoded
-                .try_into()
-                .map_err(|_| TestCaseError::fail("invalid challenge nonce length"))?;
-            drop(challenges);
-            previous
-        } else {
-            field(&hello, "nonce")?
-        };
-        request.payload["auth"] = sign_auth_payload(
-            &signing_key(client.map_or(0, |client| client.key_byte)),
-            request,
-            client_id,
-            challenge_id,
-            nonce,
-            auth_now_i64(),
-        )
-        .map_err(failure)?;
-        Ok(())
     }
 }
 
@@ -371,24 +314,10 @@ struct IssuedGrant {
     state: GrantState,
 }
 
-struct Client {
-    id: String,
-    key_byte: u8,
-    revoked: bool,
-}
-
-fn signing_key(key_byte: u8) -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[key_byte; 32])
-}
-
 #[derive(Default)]
 struct Model {
     unlocked: bool,
     grants: Vec<IssuedGrant>,
-    client: Option<Client>,
-    registrations: i64,
-    last_redemption: Option<RequestEnvelope>,
-    redemptions: i64,
 }
 
 impl Model {
@@ -425,9 +354,9 @@ impl Model {
         id: &str,
         scope: Scope,
         confirmed: bool,
-        credential: Credential,
+        allow: bool,
     ) -> TestCaseResult {
-        let mut request = fixture.request(
+        let request = fixture.request(
             id,
             AgentMethod::PrepareExec,
             json!({
@@ -436,38 +365,8 @@ impl Model {
                 "requested_action": "run-policy",
             }),
         );
-        let (allow, redeemed) = match credential {
-            Credential::Local(allow) => (allow, false),
-            Credential::Fresh | Credential::ReplayNonce => {
-                let client =
-                    self.client.as_ref().map_or("missing-client", |client| client.id.as_str());
-                let previous = self.last_redemption.as_ref().filter(|previous| {
-                    credential == Credential::ReplayNonce
-                        && previous.payload["auth"]["client_id"] == client
-                });
-                let nonce = previous.map(|req| field(&req.payload["auth"], "nonce")).transpose()?;
-                if credential == Credential::ReplayNonce && nonce.is_none() {
-                    return Ok(());
-                }
-                fixture.sign(&mut request, self.client.as_ref(), nonce).await?;
-                let redeemed = self.unlocked
-                    && !scope.other_policy
-                    && nonce.is_none()
-                    && self.client.as_ref().is_some_and(|client| !client.revoked);
-                (false, redeemed)
-            }
-            Credential::ReplayChallenge => {
-                let Some(previous) = &self.last_redemption else { return Ok(()) };
-                request = previous.clone();
-                (false, false)
-            }
-        };
-        let expected = self.unlocked && (!scope.dangerous || confirmed) && (allow || redeemed);
+        let expected = self.unlocked && (!scope.dangerous || confirmed) && allow;
         let response = check(fixture.dispatch(&request, Binding::Owner, allow).await, expected)?;
-        if redeemed {
-            self.redemptions += 1;
-            self.last_redemption = Some(request);
-        }
         if expected {
             self.record_grant(&response, scope, GrantAction::PrepareExec, confirmed)?;
         }
@@ -555,32 +454,11 @@ impl Model {
 
     async fn step(&mut self, fixture: &Fixture, index: usize, step: Step) -> TestCaseResult {
         let id = format!("step-{index}");
-        let key_byte = u8::try_from(index).map_err(failure)?;
         let (method, payload, binding, allow, expected) = match step {
             Step::Unlock(allow) => {
                 (AgentMethod::Unlock, json!({"ttl_seconds": 120}), Binding::Owner, allow, allow)
             }
             Step::Lock => (AgentMethod::Lock, json!({}), Binding::Owner, true, true),
-            Step::Register(allow) => (
-                AgentMethod::RegisterClient,
-                json!({
-                    "name": format!("fixture-{index}"), "storage": "external",
-                    "public_key": signing_key(key_byte).verifying_key().to_bytes(),
-                    "allowed_actions": ["run-policy"], "allowed_policies": ["policy-a"],
-                }),
-                Binding::Owner,
-                allow,
-                self.unlocked && allow,
-            ),
-            Step::RevokeClient => (
-                AgentMethod::RevokeClient,
-                json!({
-                    "client": self.client.as_ref().map_or("missing-client", |client| client.id.as_str()),
-                }),
-                Binding::Owner,
-                true,
-                self.unlocked && self.client.is_some(),
-            ),
             Step::Grant(action, scope, confirmed, binding, allow) => (
                 AgentMethod::RequestGrant,
                 json!({
@@ -612,19 +490,6 @@ impl Model {
                     self.unlocked = false;
                     for grant in &mut self.grants {
                         grant.state = GrantState::Removed;
-                    }
-                }
-                Step::Register(_) => {
-                    self.client = Some(Client {
-                        id: field(&response, "client_id")?.to_owned(),
-                        key_byte,
-                        revoked: false,
-                    });
-                    self.registrations += 1;
-                }
-                Step::RevokeClient => {
-                    if let Some(client) = &mut self.client {
-                        client.revoked = true;
                     }
                 }
                 Step::Grant(action, scope, confirmed, ..) => {
@@ -663,35 +528,12 @@ impl Model {
         drop(table);
         Ok(())
     }
-
-    fn check_store(&self, store: &Store) -> TestCaseResult {
-        if let Some(client) = &self.client {
-            let stored = store
-                .get_automation_client(PROJECT, &client.id)
-                .map_err(failure)?
-                .ok_or_else(|| TestCaseError::fail("registered client missing"))?;
-            prop_assert_eq!(stored.revoked_at.is_some(), client.revoked);
-        }
-        let (successes, nonces, registered): (i64, i64, i64) = store.connection().query_row(
-            "SELECT (SELECT count(*) FROM audit_log WHERE action = 'CLIENT_AUTH' AND status = 'SUCCESS'),
-                    (SELECT count(*) FROM automation_client_nonces),
-                    (SELECT count(*) FROM automation_clients)",
-            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).map_err(failure)?;
-        prop_assert_eq!(successes, self.redemptions, "unexpected authentication audit");
-        prop_assert_eq!(nonces, self.redemptions, "unexpected persisted nonce redemption");
-        prop_assert_eq!(registered, self.registrations, "unexpected client registration");
-        Ok(())
-    }
 }
 
 #[tokio::test]
 async fn authorization_trace_exercises_success_and_each_denial() -> TestCaseResult {
     use Binding::{ChangedStart, OtherPeer, Owner};
-    use Credential::{Fresh, Local, ReplayChallenge, ReplayNonce};
-    use Step::{
-        Age, Expire, Grant, Lock, Prepare, Register, Resolve, Revoke, RevokeClient, Unlock,
-    };
+    use Step::{Age, Expire, Grant, Lock, Prepare, Resolve, Revoke, Unlock};
     use WhichGrant::Latest;
 
     let dev = Scope::DEV;
@@ -703,43 +545,33 @@ async fn authorization_trace_exercises_success_and_each_denial() -> TestCaseResu
         Unlock(false),
         Grant(GrantAction::Reveal, dev, true, Owner, true),
         Unlock(true),
-        Register(false),
-        Register(true),
         Grant(GrantAction::ResolveReference, dev, true, ChangedStart, true),
         Grant(GrantAction::ResolveReference, dev, true, OtherPeer, true),
         Grant(GrantAction::ResolveReference, prod, false, Owner, true),
-        Prepare(prod, false, Local(true)),
-        Prepare(dev, true, Local(false)),
-        Prepare(other, true, Fresh),
-        Prepare(prod, false, Fresh),
-        Prepare(dev, true, Fresh),
+        Prepare(prod, false, true),
+        Prepare(dev, true, false),
+        Prepare(dev, true, true),
         Resolve(Latest, dev, Owner),
         Resolve(Latest, other, Owner),
         Resolve(Latest, dev, OtherPeer),
         Resolve(Latest, dev, ChangedStart),
         Resolve(Latest, prod, Owner),
-        Prepare(dev, true, ReplayChallenge),
-        Prepare(dev, true, ReplayNonce),
         Expire(Latest),
         Age(Latest),
         Resolve(Latest, dev, Owner),
         Expire(Latest),
         Resolve(Latest, dev, Owner),
-        Prepare(prod, true, Local(true)),
+        Prepare(prod, true, true),
         Resolve(Latest, prod, Owner),
         Revoke(Latest),
         Resolve(Latest, prod, Owner),
-        Prepare(other, true, Local(true)),
+        Prepare(other, true, true),
         Resolve(Latest, other, Owner),
         Resolve(Latest, dev, Owner),
         Lock,
         Resolve(Latest, other, Owner),
         Unlock(true),
         Resolve(Latest, other, Owner),
-        Prepare(dev, true, Fresh),
-        RevokeClient,
-        Prepare(dev, true, Fresh),
-        Prepare(dev, true, ReplayChallenge),
     ];
     run_trace(trace.into_iter()).await
 }
@@ -755,7 +587,6 @@ async fn run_trace(trace: impl Iterator<Item = Step> + Send) -> TestCaseResult {
         model
             .check_state(&fixture)
             .await
-            .and_then(|()| model.check_store(&store))
             .map_err(|error| failure(format!("after transition {index} {step:?}: {error}")))?;
     }
     let audit = store.verify_audit_chain_read_only(PROJECT, &AUDIT).map_err(failure)?;
@@ -773,8 +604,7 @@ proptest! {
     fn live_authorization_and_grant_lifecycle_conform(trace in prop::collection::vec(steps(), 15..31)) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let start = [
-            Step::Unlock(true), Step::Register(true),
-            Step::Prepare(Scope::DEV, true, Credential::Fresh),
+            Step::Unlock(true), Step::Prepare(Scope::DEV, true, true),
         ];
         runtime.block_on(run_trace(start.into_iter().chain(trace)))?;
     }

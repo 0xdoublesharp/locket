@@ -13,8 +13,8 @@ mod transport;
 
 pub(crate) use auditing::{audit, audit_deny, audit_verify, degraded_audit};
 pub(crate) use handlers::{
-    auth, backup, clients, config, device_members, discovery, grant_batch, mutations, policies,
-    prepare_exec, profile, resolve, reveal, scan, secrets, set_secret, shared_links, versions,
+    backup, config, device_members, discovery, grant_batch, mutations, policies, prepare_exec,
+    profile, resolve, reveal, scan, secrets, set_secret, shared_links, versions,
 };
 pub(crate) use protocol::{envelope, error, framing, method};
 pub(crate) use state::{
@@ -29,14 +29,10 @@ pub(crate) use transport::windows_pipe;
 
 pub use audit::{AuditChainStatus, ListAuditRequest, ListAuditResponse, ListAuditRow};
 pub use audit_verify::{VerifyAuditRequest, VerifyAuditResponse};
-pub use auth::{ClientHelloRequest, ClientHelloResponse};
 pub use backup::{
     BUNDLE_PROJECT_GRANT_SCOPE, BackupActionResponse, BundleConflictMode, BundleExportScope,
     ExportBundleRequest, ImportBundleRequest, RecoveryRotateRequest, RecoveryVerification,
     VerifyBundleRequest, VerifyBundleResponse,
-};
-pub use clients::{
-    RegisterClientRequest, RegisterClientResponse, RevokeClientRequest, RevokeClientResponse,
 };
 pub use config::{
     AgentConfigSettings, DangerousProfileSetting, EffectiveUserVerificationSettings,

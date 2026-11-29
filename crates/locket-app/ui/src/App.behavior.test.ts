@@ -184,7 +184,7 @@ async function nativeInvoke(command: string, args?: InvokeArgs): Promise<unknown
     case 'agent_reveal':
       return revealed();
     case 'desktop_scan_project':
-      return { launched: true, command: 'locket scan --require-known' };
+      return { launched: true, command: 'locket check scan --require-known' };
     case 'agent_scan':
       return { findings: [], locked: true };
     case 'desktop_detect_commands':
@@ -1435,7 +1435,7 @@ describe('startup native project selection', () => {
 });
 
 describe('desktop scan terminal handoff in the mounted app', () => {
-  const launch = { launched: true, command: 'locket scan --require-known' };
+  const launch = { launched: true, command: 'locket check scan --require-known' };
 
   async function scanButton(app: ReturnType<typeof mountApp>) {
     app.state.selectView('scan');
@@ -1465,7 +1465,7 @@ describe('desktop scan terminal handoff in the mounted app', () => {
     });
     expect(calls).not.toContain('agent_scan');
     expect(button.text).toBe('Scan in terminal');
-    expect(hasText(app, 'locket scan --require-known')).toBe(true);
+    expect(hasText(app, 'locket check scan --require-known')).toBe(true);
     expect(app.state.scanNotice).toContain('Opened in your terminal');
     expect(hasText(app, 'No scan findings')).toBe(false);
     expect(hasText(app, 'Last scan')).toBe(false);
@@ -1682,7 +1682,7 @@ describe('desktop scan terminal handoff in the mounted app', () => {
   });
 
   it('copies migration instructions and the native MCP JSON from Quick actions', async () => {
-    const locket = { command: '/Applications/Locket Dev.app/locket', args: ['mcp'] };
+    const locket = { command: '/Applications/Locket Dev.app/locket', args: ['ai', 'mcp'] };
     const json = JSON.stringify({ mcpServers: { locket } }, null, 2);
     overrides.set('desktop_copy_text_plain', () => undefined);
     overrides.set('desktop_mcp_config_snippet', () => ({ ...locket, json }));

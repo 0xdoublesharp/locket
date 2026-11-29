@@ -22,8 +22,8 @@ ReplayNext ==
                   ELSE StartGrant("RequestGrant", Human, "Reveal", "dangerous", NoValue, arg[1])
               /\ TRUE = Next
               /\ UNCHANGED traceIdx
-         ELSE /\ CASE row.action = "unlock" -> Finish(arg[1], FALSE, TRUE)
-                      [] row.action = "grant" -> Finish(TRUE, FALSE, arg[2])
+         ELSE /\ CASE row.action = "unlock" -> Finish(arg[1], TRUE)
+                      [] row.action = "grant" -> Finish(TRUE, arg[2])
                       [] row.action = "lock" -> ClearAuthorization("Lock")
                       [] OTHER -> FALSE
               /\ TRUE = Next

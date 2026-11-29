@@ -22,7 +22,7 @@ use crate::commands::discovery::{
 };
 use crate::{CliError, RuntimeContext, now_unix_nanos, profile_not_found_error, require_project};
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 #[allow(clippy::struct_excessive_bools)]
 #[command(group(clap::ArgGroup::new("value_source").args(["against", "project_files"])))]
 pub struct ParityArgs {
@@ -90,7 +90,10 @@ pub fn parity_command(
     Ok(0)
 }
 
-fn parity_report(context: &RuntimeContext, args: &ParityArgs) -> Result<Value, CliError> {
+pub(super) fn parity_report(
+    context: &RuntimeContext,
+    args: &ParityArgs,
+) -> Result<Value, CliError> {
     let store = require_metadata_store(context)?;
     let (project_id, root) = if let Some(selector) = &args.project {
         let project = select_project(&store, &context.cwd, selector)?;

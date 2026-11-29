@@ -79,7 +79,7 @@ async function makeFixture(): Promise<{ directory:string;workspace:string;nested
   const bin=path.join(directory,'bin');
   await mkdir(nested,{recursive:true}); await mkdir(bin);
   const metadata={root:nested,project_id:'lk_proj_actual',project_name:'actual project',profile_id:'lk_prof_actual',profile_name:'staging',store_path:path.join(directory,'store.db')};
-  await writeFile(path.join(bin,'locket'),`#!${process.execPath}\nif(JSON.stringify(process.argv.slice(2))!==JSON.stringify(['context','--json']))process.exit(2);if(process.cwd()!==${JSON.stringify(nested)})process.exit(3);process.stdout.write(${JSON.stringify(JSON.stringify(metadata))});\n`);
+  await writeFile(path.join(bin,'locket'),`#!${process.execPath}\nif(JSON.stringify(process.argv.slice(2))!==JSON.stringify(['ai','context','--json']))process.exit(2);if(process.cwd()!==${JSON.stringify(nested)})process.exit(3);process.stdout.write(${JSON.stringify(JSON.stringify(metadata))});\n`);
   await chmod(path.join(bin,'locket'),0o755);
   return {directory,workspace,nested,bin,cleanup:()=>rm(directory,{recursive:true,force:true})};
 }

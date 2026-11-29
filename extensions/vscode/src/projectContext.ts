@@ -46,7 +46,7 @@ export async function resolveProjectContext(options: ResolveProjectOptions): Pro
   }
   const cliPath = await discoverCli(options.pathEnvironment ?? process.env.PATH ?? '', excludedRoots);
   const stdout = await new Promise<string>((resolve, reject) => {
-    execFile(cliPath, ['context', '--json'], {
+    execFile(cliPath, ['ai', 'context', '--json'], {
       cwd, timeout: CONTEXT_TIMEOUT_MS, maxBuffer: CONTEXT_MAX_BUFFER, encoding: 'utf8', windowsHide: true,
     }, (error, output) => {
       if (error !== null) { reject(new Error('Locket could not resolve this project. Run locket init in its folder and check the local store.')); }

@@ -113,7 +113,6 @@ check_violation() {
 
 check_model AgentUnlockGrantLifecycle
 check_model AgentAuthzProtocol
-check_model AutomationClientAuth
 check_model SecretLifecycleAuditChain
 check_model EgressProxyAndRedaction
 check_model TeamSyncAndAuditWitness

@@ -399,8 +399,6 @@ pub struct AgentSocketState {
     status_metrics: Arc<Mutex<StatusMetrics>>,
     /// Native session observer availability, metadata only.
     session_monitoring: Arc<Mutex<Option<String>>>,
-    /// In-memory automation-client challenges issued by `ClientHello`.
-    pub automation_challenges: Arc<Mutex<BTreeMap<String, crate::auth::IssuedChallenge>>>,
     /// TTL-bound, names-only IDE env-session registry populated by
     /// `RegisterIdeEnvSession` and consumed by `IdeEnvSession` lookups.
     /// Values never enter this map: only the env-name allow-list and
@@ -520,7 +518,6 @@ impl AgentSocketState {
             command_policies: Arc::new(Mutex::new(Vec::new())),
             status_metrics: Arc::new(Mutex::new(StatusMetrics::default())),
             session_monitoring: Arc::new(Mutex::new(None)),
-            automation_challenges: Arc::new(Mutex::new(BTreeMap::new())),
             ide_env_sessions: crate::ide_env_session::new_registry(),
             master_key_store,
             passphrase_store,
@@ -569,7 +566,6 @@ impl AgentSocketState {
             command_policies: Arc::new(Mutex::new(Vec::new())),
             status_metrics: Arc::new(Mutex::new(StatusMetrics::default())),
             session_monitoring: Arc::new(Mutex::new(None)),
-            automation_challenges: Arc::new(Mutex::new(BTreeMap::new())),
             ide_env_sessions: crate::ide_env_session::new_registry(),
             master_key_store: memory_master_key_store(),
             passphrase_store: scratch_passphrase_store(),
@@ -1248,7 +1244,9 @@ pub async fn handle_connection(
         match read_one_frame(&mut stream, &mut buffer).await {
             Ok(None) => return ConnectionOutcome::PeerClosed,
             Ok(Some(envelope)) => {
-                if matches!(envelope.method(), Ok(AgentMethod::SubscribeStatus)) {
+                if matches!(envelope.method(), Ok(AgentMethod::SubscribeStatus))
+                    && envelope.payload.get("auth").is_none()
+                {
                     return stream_status(stream, state, envelope.id.clone(), buffer).await;
                 }
                 let response = dispatch_with_peer(&envelope, &state, Some(peer)).await;
@@ -1328,7 +1326,9 @@ async fn stream_status(
                 match read {
                     Ok(None) => return ConnectionOutcome::PeerClosed,
                     Ok(Some(envelope)) => {
-                        if matches!(envelope.method(), Ok(AgentMethod::CancelSubscription)) {
+                        if matches!(envelope.method(), Ok(AgentMethod::CancelSubscription))
+                            && envelope.payload.get("auth").is_none()
+                        {
                             return ConnectionOutcome::PeerClosed;
                         }
                         let response = error_response(
@@ -1528,6 +1528,10 @@ pub async fn dispatch_with_peer(
             ),
         );
     }
+    // A legacy signed request must never fall through to local authorization.
+    if envelope.payload.get("auth").is_some() {
+        return error_response(envelope, "AccessDenied", "automation clients were removed in 0.4");
+    }
     let method = envelope.method();
     // Keep store validation and key insertion ordered with session locks.
     let unlock_session = if matches!(method, Ok(AgentMethod::Unlock | AgentMethod::UnlockBatch)) {
@@ -1548,11 +1552,6 @@ pub async fn dispatch_with_peer(
                 "grant belongs to a different process",
             );
         }
-    }
-    if let Some(response) =
-        crate::auth::authenticate_request_if_present(envelope, state, current_unix_nanos()).await
-    {
-        return response;
     }
     if let Some(session) = unlock_session {
         return if matches!(method, Ok(AgentMethod::UnlockBatch)) {
@@ -1637,11 +1636,7 @@ pub async fn dispatch_with_peer(
                 serde_json::Value::Null,
             ))
         }
-        Ok(AgentMethod::ClientHello) => crate::auth::handle_client_hello(envelope, state).await,
-        Ok(AgentMethod::RequestGrant) => {
-            handle_request_grant(envelope, state, peer, envelope.payload.get("auth").is_some())
-                .await
-        }
+        Ok(AgentMethod::RequestGrant) => handle_request_grant(envelope, state, peer).await,
         Ok(AgentMethod::RequestGrantBatch) => {
             crate::grant_batch::handle_request_grant_batch(envelope, state, peer).await
         }
@@ -1674,10 +1669,7 @@ pub async fn dispatch_with_peer(
         Ok(AgentMethod::ResolveReference) => {
             crate::resolve::handle_resolve(envelope, state, current_unix_nanos()).await
         }
-        Ok(AgentMethod::PrepareExec) => {
-            prepare_exec_dispatch(envelope, state, peer, envelope.payload.get("auth").is_some())
-                .await
-        }
+        Ok(AgentMethod::PrepareExec) => prepare_exec_dispatch(envelope, state, peer).await,
         Ok(AgentMethod::ListSecrets) => handle_list_secrets(envelope, state).await,
         Ok(AgentMethod::ListSharedUsages) => {
             crate::shared_links::handle_list_shared_usages(envelope, state)
@@ -1741,12 +1733,6 @@ pub async fn dispatch_with_peer(
         Ok(method @ (AgentMethod::RegisterIdeEnvSession | AgentMethod::IdeEnvSession)) => {
             ide_env_session_dispatch(method, envelope, state).await
         }
-        Ok(AgentMethod::RegisterClient) => {
-            crate::clients::handle_register_client(envelope, state, current_unix_nanos()).await
-        }
-        Ok(AgentMethod::RevokeClient) => {
-            crate::clients::handle_revoke_client(envelope, state, current_unix_nanos()).await
-        }
         Ok(method) => ResponseEnvelope::Error(ErrorEnvelope::new(
             envelope.id.clone(),
             "ProtocolError",
@@ -1766,18 +1752,16 @@ async fn prepare_exec_dispatch(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     peer: Option<PeerIdentity>,
-    authenticated_automation: bool,
 ) -> ResponseEnvelope {
     let session = state.session_gate.lock().await;
     if !session.is_empty() {
         return error_response(envelope, "UnlockRequired", "OS session is locked or suspended");
     }
-    let response = crate::prepare_exec::handle_prepare_exec_with_auth(
+    let response = crate::prepare_exec::handle_prepare_exec_with_peer(
         envelope,
         state,
         current_unix_nanos(),
         peer,
-        authenticated_automation,
     )
     .await;
     drop(session);
@@ -2873,17 +2857,15 @@ async fn handle_request_grant(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     peer: Option<PeerIdentity>,
-    authenticated_automation: bool,
 ) -> ResponseEnvelope {
     let session = state.session_gate.lock().await;
     if !session.is_empty() {
         return error_response(envelope, "UnlockRequired", "OS session is locked or suspended");
     }
-    let authorized =
-        match authorize_grant_request(envelope, state, peer, authenticated_automation).await {
-            Ok(authorized) => authorized,
-            Err(response) => return response,
-        };
+    let authorized = match authorize_grant_request(envelope, state, peer).await {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let verification = if authorized.requires_verification() {
         let reason = grant_prompt_reason(
             authorized.secret.as_ref().and_then(SecretGrantCheck::store),
@@ -2973,7 +2955,6 @@ pub async fn authorize_grant_request(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     peer: Option<PeerIdentity>,
-    authenticated_automation: bool,
 ) -> Result<AuthorizedGrant, ResponseEnvelope> {
     let mut payload: crate::grant::RequestGrantPayload =
         serde_json::from_value(envelope.payload.clone()).map_err(|_| {
@@ -3043,15 +3024,7 @@ pub async fn authorize_grant_request(
     }
     let secret = match verification_actions {
         Some(actions) => Some(
-            check_secret_grant(
-                envelope,
-                state,
-                &payload,
-                actions,
-                authenticated_automation,
-                current_unix_nanos(),
-            )
-            .await?,
+            check_secret_grant(envelope, state, &payload, actions, current_unix_nanos()).await?,
         ),
         None => None,
     };
@@ -3164,18 +3137,10 @@ pub async fn authorize_secret_grant(
     state: &AgentSocketState,
     payload: &crate::grant::RequestGrantPayload,
     verification_actions: &[&str],
-    authenticated_automation: bool,
     now_unix_nanos: i128,
 ) -> Result<Option<GrantVerificationAudit>, ResponseEnvelope> {
-    let check = check_secret_grant(
-        envelope,
-        state,
-        payload,
-        verification_actions,
-        authenticated_automation,
-        now_unix_nanos,
-    )
-    .await?;
+    let check =
+        check_secret_grant(envelope, state, payload, verification_actions, now_unix_nanos).await?;
     if !check.required {
         return Ok(None);
     }
@@ -3191,7 +3156,6 @@ pub async fn check_secret_grant(
     state: &AgentSocketState,
     payload: &crate::grant::RequestGrantPayload,
     verification_actions: &[&str],
-    authenticated_automation: bool,
     now_unix_nanos: i128,
 ) -> Result<SecretGrantCheck, ResponseEnvelope> {
     use crate::GrantAction;
@@ -3242,9 +3206,7 @@ pub async fn check_secret_grant(
         }
     }
 
-    let required = if authenticated_automation {
-        false
-    } else if verification_actions.is_empty() {
+    let required = if verification_actions.is_empty() {
         state.enforce_daemon_user_verification
     } else {
         state

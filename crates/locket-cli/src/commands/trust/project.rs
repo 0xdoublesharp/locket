@@ -100,12 +100,7 @@ fn untrust_root_command(
     confirm_untrust_root(context, output, &hash)?;
     let timestamp = now_unix_nanos()?;
     let removed = store.untrust_project_root(resolved.config.project_id.as_str(), &hash)?;
-    let revoked = store.deny_directory_grants_for_root(
-        resolved.config.project_id.as_str(),
-        &hash,
-        timestamp,
-    )?;
-    write_trust_root_audit(context, &mut store, &resolved, &hash, "untrust", revoked, timestamp)?;
+    write_trust_root_audit(context, &mut store, &resolved, &hash, "untrust", 0, timestamp)?;
     writeln!(
         output,
         "{}",
@@ -113,7 +108,7 @@ fn untrust_root_command(
     )?;
     writeln!(output, "project_id: {}", resolved.config.project_id)?;
     writeln!(output, "root_hash: {}", format_hex(&hash))?;
-    writeln!(output, "directory_grants_revoked: {revoked}")?;
+    writeln!(output, "directory_grants_revoked: 0")?;
     writeln!(output, "live_grants: unavailable")?;
     Ok(())
 }

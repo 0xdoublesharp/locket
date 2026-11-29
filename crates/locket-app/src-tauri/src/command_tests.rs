@@ -558,7 +558,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
 
     let snippet = ipc.invoke("desktop_mcp_config_snippet", json!({})).expect("MCP snippet");
     assert_eq!(snippet["command"], json!(cli.canonicalize().expect("resource CLI")));
-    assert_eq!(snippet["args"], json!(["mcp"]));
+    assert_eq!(snippet["args"], json!(["ai", "mcp"]));
     assert!(ipc.invoke("desktop_copy_text_plain", json!({"text":""})).is_err());
     assert_eq!(
         ipc.invoke("desktop_copy_text_plain", json!({"text":"plain fixture"})),
@@ -609,7 +609,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
     );
     assert_eq!(
         ipc.ok("desktop_scan_project", json!({"project_id":vault.id})),
-        json!({"launched":true,"command":"locket scan --require-known"})
+        json!({"launched":true,"command":"locket check scan --require-known"})
     );
     assert_eq!(
         fs::read_to_string(vault.root.join(".cli-args")).expect("CLI argv log"),

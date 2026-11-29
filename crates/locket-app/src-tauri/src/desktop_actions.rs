@@ -540,7 +540,7 @@ pub(crate) struct DesktopMcpConfigSnippet {
 }
 
 fn mcp_config_snippet(command: String) -> Result<DesktopMcpConfigSnippet, String> {
-    let args = vec!["mcp".into()];
+    let args = vec!["ai".into(), "mcp".into()];
     let config =
         serde_json::json!({ "mcpServers": { "locket": { "command": command, "args": args } } });
     let json = serde_json::to_string_pretty(&config)
@@ -1559,8 +1559,8 @@ fn scan_project_with(
         "Scanning requires a connected project folder with locket.toml.".to_string()
     })?;
     let cli = resolve()?;
-    launch(&cli, root, &["scan", "--require-known"])?;
-    Ok(DesktopRunResponse { launched: true, command: "locket scan --require-known".into() })
+    launch(&cli, root, &["check", "scan", "--require-known"])?;
+    Ok(DesktopRunResponse { launched: true, command: "locket check scan --require-known".into() })
 }
 
 #[tauri::command]

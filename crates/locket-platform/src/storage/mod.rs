@@ -1,4 +1,3 @@
-pub mod automation_client_key;
 #[cfg(target_os = "macos")]
 pub mod clipboard;
 pub mod device_private_key;

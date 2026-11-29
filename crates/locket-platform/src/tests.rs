@@ -1111,18 +1111,11 @@ fn opens_only_regular_files_without_following_symlinks_or_waiting_on_fifos()
 fn memory_store_debug_reveals_neither_keys_nor_identifiers() -> Result<(), PlatformError> {
     let master = MemoryMasterKeyStore::default();
     let device = MemoryDevicePrivateKeyStorage::default();
-    let automation = crate::MemoryAutomationClientKeyStore::default();
     master.store_master_key(PROJECT_ID, &MASTER_KEY)?;
     device.store(DEVICE_ID_A, &PRIVATE_KEY_A)?;
-    crate::AutomationClientKeyStore::store_client_key(
-        &automation,
-        "lk_private_client",
-        &MASTER_KEY,
-    )?;
 
     assert_eq!(format!("{master:?}"), "MemoryMasterKeyStore { .. }");
     assert_eq!(format!("{device:?}"), "MemoryDevicePrivateKeyStorage { .. }");
-    assert_eq!(format!("{automation:?}"), "MemoryAutomationClientKeyStore { .. }");
     Ok(())
 }
 

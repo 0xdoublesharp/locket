@@ -85,7 +85,7 @@ async function cancelInitialize(): Promise<void> {
         </h3>
         <p class="welcome__card-copy">
           Keep personal API keys and tokens in <code>@shared</code>. Access them across projects, in
-          your terminal, and from AI agents via <code>locket mcp</code>.
+          your terminal, and from AI agents via <code>locket ai mcp</code>.
         </p>
         <ul class="welcome__bullets">
           <li><AppIcon name="check" :size="14" /> Works without a project folder</li>

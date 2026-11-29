@@ -108,7 +108,6 @@ check_model() {
 
 check_model AgentUnlockGrantLifecycle
 check_model AgentAuthzProtocol
-check_model AutomationClientAuth
 check_model SecretLifecycleAuditChain
 check_model BackupAndRecoveryLifecycle
 check_model SharedVaultIsolation

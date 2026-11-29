@@ -60,14 +60,6 @@ async fn issue_batch(
             "OS session is locked or suspended",
         ));
     }
-    // Automation clients never prompt, so they have nothing to batch.
-    if envelope.payload.get("auth").is_some() {
-        return Err(error_response(
-            envelope,
-            "AccessDenied",
-            "automation clients cannot request grant batches",
-        ));
-    }
     let items = envelope.payload.get("grants").and_then(Value::as_array).ok_or_else(|| {
         error_response(envelope, "ProtocolError", "invalid RequestGrantBatch payload")
     })?;
@@ -100,7 +92,7 @@ async fn issue_batch(
         }
         let item_envelope =
             RequestEnvelope::new(envelope.id.clone(), AgentMethod::RequestGrant, item.clone());
-        let mut grant = authorize_grant_request(&item_envelope, state, peer, false)
+        let mut grant = authorize_grant_request(&item_envelope, state, peer)
             .await
             .map_err(|response| item_error(envelope, index, total, item, response))?;
         let project_id = grant.payload.project_id.clone();

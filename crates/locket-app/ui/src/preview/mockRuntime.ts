@@ -46,7 +46,7 @@ import { validDeliveryUrl } from '../team/sync';
 import { unlinkAllConfirmation } from '../secret/sharedLinks';
 
 const workspace = '/Users/justin/Workspaces';
-const mcp = { command: 'locket', args: ['mcp'] };
+const mcp = { command: 'locket', args: ['ai', 'mcp'] };
 const noResponse = new Promise<never>(() => {});
 type PersistedSecret = SecretWireRow & { source: VersionSourceWire };
 const precedence: Record<SecretWireRow['source'], number> = {
@@ -1307,7 +1307,7 @@ export function createMockRuntime(params: URLSearchParams) {
       case 'desktop_run_policy':
         return { launched: true, command: `locket run ${request.policy_name}` };
       case 'desktop_scan_project':
-        return { launched: true, command: 'locket scan --require-known' };
+        return { launched: true, command: 'locket check scan --require-known' };
       case 'desktop_detect_commands':
         return request.project_id === 'acme-api'
           ? ['dev', 'test', 'lint', 'build'].map((name): DetectedCommandRow => {

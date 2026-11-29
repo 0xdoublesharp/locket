@@ -3184,7 +3184,6 @@ dependencies = [
  "locket-scan",
  "locket-store",
  "proptest",
- "rand 0.10.4",
  "rusqlite",
  "rustix",
  "rustls",
