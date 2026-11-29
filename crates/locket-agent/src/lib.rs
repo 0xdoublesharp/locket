@@ -120,15 +120,16 @@ pub const PROTOCOL_VERSION: u16 = 1;
 mod tests;
 
 pub use mutations::{
-    ApplyPolicyRequest, ApplyPolicyResponse, CopySecretToSharedResponse, CreateProfileResponse,
-    DeleteSecretResponse, EnvArchiveFields, EnvArchiveOutcome, ImportDiagnostic,
-    ImportDotenvRequest, ImportDotenvResponse, ImportDuplicateMatch, LinkSecretResponse,
-    MutationError, MutationScope, RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest,
-    RecordEnvArchiveResponse, RecordRunPolicyRequest, RecordRunPolicyResponse,
-    ReserveRunAuditRequest, ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy,
-    RunGrantAudit, RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit,
-    RunUserVerificationAudit, SHARED_LINK_UNLOCK_REQUIRED_MESSAGE, UnlinkSecretResponse,
-    apply_policy_with_master, import_dotenv_with_master,
+    ApplyPolicyRequest, ApplyPolicyResponse, CompareDotenvRequest, CompareDotenvResponse,
+    CopySecretToSharedResponse, CreateProfileResponse, DeleteSecretResponse, EnvArchiveFields,
+    EnvArchiveOutcome, ImportDiagnostic, ImportDotenvRequest, ImportDotenvResponse,
+    ImportDuplicateMatch, LinkSecretResponse, MutationError, MutationScope,
+    RUN_AUDIT_RESERVATION_MAX_SECONDS, RecordEnvArchiveRequest, RecordEnvArchiveResponse,
+    RecordRunPolicyRequest, RecordRunPolicyResponse, ReserveRunAuditRequest,
+    ReserveRunAuditResponse, RunCommandType, RunEndAuditFields, RunEndedBy, RunGrantAudit,
+    RunPolicyAudit, RunPolicyAuditStatus, RunPolicySecretAudit, RunUserVerificationAudit,
+    SHARED_LINK_UNLOCK_REQUIRED_MESSAGE, UnlinkSecretResponse, apply_policy_with_master,
+    import_dotenv_with_master,
 };
 
 pub mod team_sync;

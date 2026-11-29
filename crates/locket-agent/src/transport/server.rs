@@ -1572,6 +1572,9 @@ pub async fn dispatch_with_peer(
         Ok(AgentMethod::ImportDotenv) => {
             crate::mutations::handle_import_dotenv(envelope, state, current_unix_nanos()).await
         }
+        Ok(AgentMethod::CompareDotenv) => {
+            crate::mutations::handle_compare_dotenv(envelope, state, current_unix_nanos()).await
+        }
         Ok(AgentMethod::RecordEnvArchive) => {
             crate::mutations::handle_record_env_archive(envelope, state, current_unix_nanos()).await
         }

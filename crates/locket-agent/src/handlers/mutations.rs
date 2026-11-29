@@ -1,5 +1,8 @@
 //! Agent-owned dotenv imports and durable policy edits. Results contain metadata only.
 
+#[path = "compare_dotenv.rs"]
+mod compare_dotenv;
+pub use compare_dotenv::{CompareDotenvRequest, CompareDotenvResponse, handle_compare_dotenv};
 #[path = "desktop_crud.rs"]
 mod desktop_crud;
 pub use desktop_crud::handle_desktop_crud;

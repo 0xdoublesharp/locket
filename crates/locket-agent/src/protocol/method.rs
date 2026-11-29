@@ -97,6 +97,8 @@ pub enum AgentMethod {
     ListDuplicates,
     /// Import a selected dotenv file with an agent-owned key.
     ImportDotenv,
+    /// Compare a dotenv file with a profile's effective values, names only.
+    CompareDotenv,
     /// Record a completed dotenv archive as an agent-built `ENV_ARCHIVE` audit row.
     RecordEnvArchive,
     /// Reserve an agent-held `RUN_POLICY` audit row before a policy child starts.
@@ -175,6 +177,7 @@ impl AgentMethod {
             Self::ListSharedUsages => "ListSharedUsages",
             Self::ListDuplicates => "ListDuplicates",
             Self::ImportDotenv => "ImportDotenv",
+            Self::CompareDotenv => "CompareDotenv",
             Self::RecordEnvArchive => "RecordEnvArchive",
             Self::ReserveRunAudit => "ReserveRunAudit",
             Self::RecordRunPolicy => "RecordRunPolicy",
@@ -242,6 +245,7 @@ impl FromStr for AgentMethod {
             "ListSharedUsages" => Ok(Self::ListSharedUsages),
             "ListDuplicates" => Ok(Self::ListDuplicates),
             "ImportDotenv" => Ok(Self::ImportDotenv),
+            "CompareDotenv" => Ok(Self::CompareDotenv),
             "RecordEnvArchive" => Ok(Self::RecordEnvArchive),
             "ReserveRunAudit" => Ok(Self::ReserveRunAudit),
             "RecordRunPolicy" => Ok(Self::RecordRunPolicy),
