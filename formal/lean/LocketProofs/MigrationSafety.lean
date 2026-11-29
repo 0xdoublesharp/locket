@@ -363,9 +363,13 @@ moves the dotenv source into the archive directory, and when a dry run reports
   every skipped key's effective value was compared with the file and matched. An expired
   effective value never matches;
 * the consumer check, the rest of `ImportReport::archive_blocker` (`requestBlocker`): once the
-  values clear, a consumer warning not suppressed by `[import] ignore_warnings` (a Makefile
-  include, a Compose `env_file`, a script or loader that may still read the file) keeps the file
-  unless `--archive-despite-consumers` is given. Both modes run it before anything moves;
+  values clear, a blocking consumer warning (`ConsumerWarningKind::Blocking` in
+  `consumers.rs`: a Makefile include or recipe read, a Compose `env_file` or interpolation, a
+  script that reads, rewrites or recreates the file, a loader that throws when it is missing,
+  or an incomplete scan) not suppressed by `[import] ignore_warnings` keeps the file unless
+  `--archive-despite-consumers` is given. Advisory warnings (dependency-only notes, loaders that
+  tolerate a missing file) are reported and never read by the gate. Both modes, and each
+  `archive --fleet` plan and pre-move re-check, run it before anything moves;
 * the verification policy, when `--verify-policy` is given. The dry run only previews it
   (exists, approved, vault unlocked); the live run must also pass (`verifyPolicyAllowsArchive`).
 
@@ -415,7 +419,7 @@ def KeyOutcome.isSkipped : KeyOutcome → Bool
 
 inductive ArchiveBlock where
   | filteredKeys | noKeys | skippedKeys | valuesDiffer | valuesUnverified
-  /-- An unignored consumer warning, without `--archive-despite-consumers`. -/
+  /-- An unignored blocking consumer warning, without `--archive-despite-consumers`. -/
   | consumers
   deriving DecidableEq
 
@@ -535,8 +539,10 @@ structure ArchiveRequest where
   verifyPolicy : Option VerifyPolicyInput
   /-- `--archive-without-verify`. -/
   archiveWithoutVerify : Bool
-  /-- A consumer warning remains after `[import] ignore_warnings`. -/
-  consumerWarnings : Bool
+  /-- A blocking consumer warning remains after `[import] ignore_warnings`. -/
+  blockingConsumerWarnings : Bool
+  /-- An advisory consumer warning remains (reported, never gating). -/
+  advisoryConsumerWarnings : Bool
   /-- `--archive-despite-consumers`. -/
   archiveDespiteConsumers : Bool
 
@@ -544,26 +550,26 @@ structure ArchiveRequest where
 def ArchiveRequest.flagsValid (request : ArchiveRequest) : Bool :=
   !(request.archiveWithoutVerify && request.verifyPolicy.isSome)
 
-/-- Mirrors `ImportReport::archive_blocker`: the value check first, then unignored consumer
-warnings unless `--archive-despite-consumers`. -/
+/-- Mirrors `ImportReport::archive_blocker`: the value check first, then unignored blocking
+consumer warnings unless `--archive-despite-consumers`. Advisory warnings are not read. -/
 def requestBlocker (request : ArchiveRequest) : Option ArchiveBlock :=
   match archiveBlocker request.policy request.keys with
   | some block => some block
   | none =>
-    if request.consumerWarnings && !request.archiveDespiteConsumers then some .consumers
+    if request.blockingConsumerWarnings && !request.archiveDespiteConsumers then some .consumers
     else none
 
 /-- A clear request blocker means a clear value check, and no consumer warning or the flag. -/
 theorem requestBlocker_none (request : ArchiveRequest) (clear : requestBlocker request = none) :
     archiveBlocker request.policy request.keys = none ∧
-      (request.consumerWarnings = false ∨ request.archiveDespiteConsumers = true) := by
+      (request.blockingConsumerWarnings = false ∨ request.archiveDespiteConsumers = true) := by
   unfold requestBlocker at clear
   cases values : archiveBlocker request.policy request.keys with
   | some block => simp [values] at clear
   | none =>
     refine ⟨rfl, ?_⟩
-    cases warned : request.consumerWarnings <;> cases flag : request.archiveDespiteConsumers <;>
-      simp_all
+    cases warned : request.blockingConsumerWarnings <;>
+      cases flag : request.archiveDespiteConsumers <;> simp_all
 
 /-- A value blocker is the request's blocker: the flag never waives a value check. -/
 theorem requestBlocker_of_value_block (request : ArchiveRequest) (block : ArchiveBlock)
@@ -670,27 +676,37 @@ theorem without_verify_moves_on_destination_and_values (request : ArchiveRequest
     · simp [ArchiveRequest.flagsValid, flag, h] at valid
   simp [liveArchiveMoves, archiveGate, liveArchiveGate, noPolicy, policyRunClear]
 
-/-- Unignored consumer warnings keep the file in both modes unless the user passes
+/-- Unignored blocking consumer warnings keep the file in both modes unless the user passes
 `--archive-despite-consumers`, whatever else clears. -/
 theorem consumer_warnings_never_move_without_flag (request : ArchiveRequest)
-    (warned : request.consumerWarnings = true) (noFlag : request.archiveDespiteConsumers = false) :
+    (warned : request.blockingConsumerWarnings = true)
+    (noFlag : request.archiveDespiteConsumers = false) :
     liveArchiveMoves request = false ∧ dryRunWouldArchive request = false := by
   have notNone : (requestBlocker request).isNone = false := by
     unfold requestBlocker
     cases archiveBlocker request.policy request.keys <;> simp [warned, noFlag]
   simp [liveArchiveMoves, dryRunWouldArchive, archiveGate, notNone]
 
+/-- Advisory consumer warnings never gate the move: the gate is the same with or without them,
+in both modes. -/
+theorem advisory_warnings_never_block (request : ArchiveRequest) (advisory : Bool) :
+    liveArchiveMoves { request with advisoryConsumerWarnings := advisory } =
+        liveArchiveMoves request ∧
+      dryRunWouldArchive { request with advisoryConsumerWarnings := advisory } =
+        dryRunWouldArchive request := ⟨rfl, rfl⟩
+
 /-- `--archive-despite-consumers` waives only the consumer check: with it, the gate is the gate
-of the same request without consumer warnings. -/
+of the same request without blocking consumer warnings. -/
 theorem despite_consumers_waives_only_consumers (request : ArchiveRequest)
     (flag : request.archiveDespiteConsumers = true) :
-    liveArchiveMoves request = liveArchiveMoves { request with consumerWarnings := false } ∧
+    liveArchiveMoves request =
+        liveArchiveMoves { request with blockingConsumerWarnings := false } ∧
       dryRunWouldArchive request =
-        dryRunWouldArchive { request with consumerWarnings := false } := by
-  have same : requestBlocker request = requestBlocker { request with consumerWarnings := false } :=
-    by
-      unfold requestBlocker
-      cases archiveBlocker request.policy request.keys <;> simp [flag]
+        dryRunWouldArchive { request with blockingConsumerWarnings := false } := by
+  have same : requestBlocker request =
+      requestBlocker { request with blockingConsumerWarnings := false } := by
+    unfold requestBlocker
+    cases archiveBlocker request.policy request.keys <;> simp [flag]
   exact ⟨by simp only [liveArchiveMoves, same], by simp only [dryRunWouldArchive, same]⟩
 
 /-- The `ENV_ARCHIVE` metadata written after a move. -/
@@ -704,14 +720,15 @@ structure EnvArchiveRecord where
 /-- Mirrors `EnvArchiveRecord` in `finalize_archive_action`. -/
 def envArchiveRecord (request : ArchiveRequest) : EnvArchiveRecord :=
   ⟨request.verifyPolicy.isSome, request.archiveWithoutVerify,
-    request.consumerWarnings && request.archiveDespiteConsumers⟩
+    request.blockingConsumerWarnings && request.archiveDespiteConsumers⟩
 
 theorem env_archive_record_carries_flag (request : ArchiveRequest) :
     (envArchiveRecord request).archiveWithoutVerify = request.archiveWithoutVerify := rfl
 
-/-- A moved file with an unignored consumer warning records that the user archived despite it. -/
+/-- A moved file with an unignored blocking consumer warning records that the user archived
+despite it. -/
 theorem moved_past_consumers_is_recorded (request : ArchiveRequest)
-    (moves : liveArchiveMoves request = true) (warned : request.consumerWarnings = true) :
+    (moves : liveArchiveMoves request = true) (warned : request.blockingConsumerWarnings = true) :
     (envArchiveRecord request).archiveDespiteConsumers = true := by
   cases flag : request.archiveDespiteConsumers
   · have := (consumer_warnings_never_move_without_flag request warned flag).1
