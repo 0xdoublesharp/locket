@@ -102,19 +102,32 @@ Invite and approval dialogs show the authenticated project, team, role, profiles
 
 ## Formal work
 
-`formal/tla/TeamPairing.tla` (merged, v1 protocol) passes its invariants and its five canaries. Before implementation it must be updated to v2 (WP5c):
-- `ctx` fields in the code and transcript, including `delivery_hint`, `expires`, role and profiles; an attacker who alters them;
-- two invites and two projects (cross-invite and cross-project replay of request/reveal/confirm), the same key rebinding with a new nonce (`SingleDeviceBinding` counts `(D, Nb)` bindings), joiner resume reusing `Nb` and refusing a replacement code for the same invite (canary: resume accepts a replacement code after `Nb` is public);
-- careless approval allowed (approve without matching phrases), so "Limits" is checked as stated rather than assumed away;
-- separate owner and joiner clocks, `finalized_at` and provenance in packages, late pin after expiry, the joiner's hard cutoff;
-- non-atomic check-then-finalize as a canary for `InviteActiveAtMutation`; a canary for `PinnedOwnerConfirmed`.
-Also update `TeamSyncAndAuditWitness.tla` for outbox-queued first publication.
+[TeamPairing.tla](../../../formal/tla/TeamPairing.tla) models v2. The relay can alter every invite context field, substitute a code, and replay signed messages across two invite IDs and two projects. The model checks context binding in the commitment and transcript, one `(D, Nb)` binding per invite, and resume with the original code and nonce.
+
+An owner addition or joiner pin must agree with the intended peer unless the approving side accepted a mismatch or the compared phrases collided. The model counts mismatched approvals separately for owner and joiner and requires local approval and signed evidence regardless of those exceptions.
+
+The owner and joiner advance separate clocks. Finalization checks invite status, time, binding, and grant authority at the membership write and queues the first package in the same transaction. The pin checks package signer, active recipient, invite and transcript provenance, both signed times, and the joiner's hard cutoff. [TeamSyncAndAuditWitness.tla](../../../formal/tla/TeamSyncAndAuditWitness.tla) checks that the first publication comes from the enrollment outbox.
+
+TLC exhausted the combined pairing configuration in 11 minutes 47 seconds. The focused context, replay, and timing runs and the team sync model also passed.
+
+| Configuration | Distinct states | Depth |
+|---|---:|---:|
+| TeamPairing | 7,326,192 | 22 |
+| TeamPairingContext | 890 | 10 |
+| TeamPairingReplay | 304 | 10 |
+| TeamPairingTiming | 16,884 | 21 |
+| TeamSyncAndAuditWitness | 21,037 | 17 |
+
+All 15 canaries produced their expected traces. The reachability checks covered honest completion after resume, late pinning with a later epoch, the hard cutoff, and the documented effects of mismatched approvals and phrase collisions. The mutation checks covered absent and nonce-only commitments, multiple devices and same-key rebinding, replacement codes on resume, owner-only approval, an incorrect confirmation hash, revocation and expiry during split finalization, and pinning without joiner approval.
+
+The model uses one live exchange with signed traffic from prior exchanges in other scopes, bounded clocks and epochs, and at most one symbolic phrase collision. Hashes and signatures are abstract. Profile conflicts, storage and credential handling, encoding, and authentication UI remain implementation checks.
 
 ## History
 
 - v1 model (WP5): TLC found the owner could add and publish before the joiner answered; fixed by two-sided finalization.
 - v1.1 model (WP5b): passed with signed confirmations; found the joiner timing out on a late package; fixed by "expiry gates finalization, not delivery".
 - v1 review (Codex gpt-6.2-sol xhigh, Gemini 4 Neon high): both "sound with changes". v2 adds: full context binding and commitment over `ctx ‖ Na`; per-message signature domains and strict verification; persisted `Nb`; sealed names, no plaintext labels; joiner preflight; user-verified owner invite/approval bound to `(I, T)`; atomic finalize with outbox; provenance-based package selection and pin rules; owner-signed reject; cleanup; credential-safe delivery and `--manual` mode; corrected limits.
+- WP5c found no new design gap in the checked v2 model. The replacement-code canary showed why resume must compare `H(code)`. After `Nb` was published and the owner had bound the attacker's device, the replacement let the attacker choose matching phrases and obtain an unintended addition.
 
 ## Review gate
 
