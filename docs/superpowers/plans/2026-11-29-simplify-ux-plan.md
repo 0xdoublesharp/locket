@@ -111,4 +111,4 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 | WP1 renewing unlock | merged (`01c92a9a`); agent+CLI suites, clippy, TLC model/canary and all trace replays pass on the merge |
 | WP3 unlock when needed; `run --` | in progress |
 | WP4 one-step `setup` | in progress |
-| WP5 team join | design v2 + resume rule committed; v1.1 model merged; v2 model in progress; then one recheck, then implementation |
+| WP5 team join | design v2 + resume rule; v2 model merged (`a22a79c0`): 4 passing configs incl. all capabilities (7.3M states), 15 canaries fail as expected; one recheck (Gemini) in progress; then implementation |
