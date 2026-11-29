@@ -26,7 +26,8 @@ CONSTANTS
     ArchiveRowCanFail,    \* an ENV_ARCHIVE append (PENDING or SUCCESS) can fail
     ArchiveUnlinkCanFail,    \* the copy can fail, or the source can change or fail to unlink
     ArchiveRollbackCanFail,  \* the terminal FAILED rolled_back append can fail
-    ArchiveCanStop           \* Locket can stop right after the PENDING row
+    ArchiveCanStop,          \* Locket can stop right after the PENDING row
+    ArchiveReplyCanLose      \* a committed SUCCESS append's reply can be lost
 
 Profiles == {"dev", "prod"}
 Files == Projects \X Profiles
@@ -283,9 +284,12 @@ ArchiveReview(confirmed) ==
 \* and only then appends the SUCCESS row. A failed copy, a changed source or a
 \* failed unlink deletes the copy, leaves the source, and ends the operation
 \* with a FAILED rolled_back row. A failed SUCCESS append puts the source back
-\* (the restore is assumed to succeed) and leaves the operation PENDING.
+\* (the restore is assumed to succeed) and leaves the operation PENDING. A
+\* SUCCESS append that committed but whose reply was lost (replyLost) looks
+\* like a failure to the CLI, which reads the operation's audit state before
+\* restoring: SUCCESS stands, so it keeps the archive and reports it archived.
 \* Locket can also stop right after the PENDING row (stopped).
-ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk) ==
+ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk, replyLost) ==
     /\ phase = "archive_apply"
     /\ f \in archiveLeft
     /\ importOk \/ ArchiveCanFail
@@ -294,6 +298,7 @@ ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk) ==
     /\ unlinkOk \/ ArchiveUnlinkCanFail
     /\ rollbackOk \/ ArchiveRollbackCanFail
     /\ successOk \/ ArchiveRowCanFail
+    /\ ~replyLost \/ (ArchiveReplyCanLose /\ successOk)
     /\ archiveLeft' = archiveLeft \ {f}
     /\ CASE ~importOk ->
               /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "failed"]
@@ -313,6 +318,13 @@ ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk) ==
               /\ envArchiveRows' = envArchiveRows \cup {f}
               /\ rolledBackRows' = IF rollbackOk THEN rolledBackRows \cup {f} ELSE rolledBackRows
               /\ UNCHANGED <<onDisk, successRows>>
+         [] replyLost ->
+              \* audit_operation_state reads Succeeded: reconciled, not restored.
+              /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "archived"]
+              /\ onDisk' = onDisk \ {f}
+              /\ envArchiveRows' = envArchiveRows \cup {f}
+              /\ successRows' = successRows \cup {f}
+              /\ UNCHANGED rolledBackRows
          [] OTHER ->
               /\ archiveOutcome' = [archiveOutcome EXCEPT ![f] = "archived"]
               /\ onDisk' = onDisk \ {f}
@@ -334,8 +346,9 @@ Next ==
     \/ \E p \in Projects, result \in RunOutcomes \ {"none"} : VerifyRun(p, result)
     \/ ArchiveStart \/ ArchiveNonTty
     \/ \E confirmed \in BOOLEAN : ArchiveReview(confirmed)
-    \/ \E f \in Files, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk \in BOOLEAN :
-          ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk)
+    \/ \E f \in Files, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk, replyLost
+            \in BOOLEAN :
+          ArchiveOne(f, importOk, rowOk, stopped, unlinkOk, rollbackOk, successOk, replyLost)
 
 Spec == Init /\ [][Next]_vars
 
@@ -424,6 +437,11 @@ ArchiveAtomicWithRow ==
     \A f \in Files :
         /\ (f \notin onDisk) <=> (f \in successRows)
         /\ (f \in envArchiveRows \ (successRows \cup rolledBackRows)) => f \in onDisk
+
+\* The reported outcome agrees with the audit log: a file is reported archived
+\* exactly when its operation has a SUCCESS row, a lost reply included.
+ArchiveReportMatchesRows ==
+    \A f \in Files : (archiveOutcome[f] = "archived") <=> (f \in successRows)
 
 \* The batch survives partial failures: setup tries every confirmed project
 \* before it stops, verify stops early only on a Ctrl-C, and a completed verify

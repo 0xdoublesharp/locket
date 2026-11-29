@@ -283,6 +283,8 @@ pub struct ArchiveRowFields {
     pub archive_without_verify: bool,
     /// Archive operation id shared by the archive's rows.
     pub operation_id: String,
+    /// Absolute path the source is copied to, recorded before it moves.
+    pub archive_path: Option<String>,
 }
 
 impl GrantTable {

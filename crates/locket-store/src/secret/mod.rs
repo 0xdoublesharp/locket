@@ -11,8 +11,8 @@ mod queries;
 pub use discovery::{DiscoveredSecretRecord, SecretDiscoveryFilter};
 pub use expiry::{SecretExpirationNotice, SecretExpiryPolicy, SecretExpiryStatus};
 pub use links::{
-    DuplicateSecretMemberRecord, DuplicateValueGroupRecord, EffectiveSecret, ResolvedSecretLink,
-    SecretLinkRecord, SecretTransferAudit, SharedSecretUsageRecord,
+    DuplicateSecretMemberRecord, DuplicateValueGroupRecord, EffectiveSecret, ImportLayerSkip,
+    ResolvedSecretLink, SecretLinkRecord, SecretTransferAudit, SharedSecretUsageRecord,
 };
 
 /// Secret metadata row.

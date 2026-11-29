@@ -11,21 +11,25 @@ pub const SECRET_EXPIRED_MESSAGE: &str = "secret has expired; rotate or update e
 const NOTICE_WINDOW_NANOS: i64 = 7 * 86_400 * NANOS_PER_SECOND;
 
 pub fn check_secret_expiry(store: &Store, secret_id: &str) -> Result<(), CliError> {
+    if secret_has_expired(store, secret_id)? {
+        return Err(metadata_invalid_error(SECRET_EXPIRED_MESSAGE));
+    }
+    Ok(())
+}
+
+/// Whether `locket run` would refuse the secret as expired.
+pub fn secret_has_expired(store: &Store, secret_id: &str) -> Result<bool, CliError> {
     if store
         .current_schema_version()?
         .is_none_or(|version| version < i64::from(locket_store::SCHEMA_VERSION))
     {
-        return Ok(());
+        return Ok(false);
     }
     let now = now_unix_nanos()?;
-    if store
+    Ok(store
         .get_secret_expiry_policy(secret_id)?
         .and_then(|policy| policy.expires_at)
-        .is_some_and(|expires_at| expires_at <= now)
-    {
-        return Err(metadata_invalid_error(SECRET_EXPIRED_MESSAGE));
-    }
-    Ok(())
+        .is_some_and(|expires_at| expires_at <= now))
 }
 
 pub fn expiry_notices(

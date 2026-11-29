@@ -1734,13 +1734,11 @@ fn import_archive_if_matching_checks_the_machine_local_winner()
 }
 
 #[test]
-fn import_skips_names_another_source_already_resolves_and_archives_on_the_effective_value()
+fn import_skips_names_a_higher_source_already_resolves_and_archives_on_the_effective_value()
 -> Result<(), Box<dyn std::error::Error>> {
-    let canaries = ["effective-live-fixture", "effective-stale-fixture", "effective-team-fixture"];
-    for (source, live) in [
-        (crate::SecretSourceArg::MachineLocal, canaries[0]),
-        (crate::SecretSourceArg::TeamManaged, canaries[2]),
-    ] {
+    let canaries = ["effective-live-fixture", "effective-stale-fixture"];
+    let (source, live) = (crate::SecretSourceArg::MachineLocal, canaries[0]);
+    {
         let project = tempdir()?;
         let context = test_context(&project);
         let env = project.path().join(".env");
@@ -1790,6 +1788,38 @@ fn import_skips_names_another_source_already_resolves_and_archives_on_the_effect
         assert_eq!(report["delete_env"], "archived", "{report}");
         assert!(!env.exists());
     }
+    Ok(())
+}
+
+#[test]
+fn a_user_local_import_layers_over_a_team_managed_value_and_archives()
+-> Result<(), Box<dyn std::error::Error>> {
+    let canaries = ["layer-team-fixture", "layer-user-fixture"];
+    let project = tempdir()?;
+    let context = test_context(&project);
+    let env = project.path().join(".env");
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &canaries)?;
+    crate::set_secret_value(
+        &context,
+        &test_secret_write_args_for_source("TOKEN", crate::SecretSourceArg::TeamManaged),
+        canaries[0],
+        "manual",
+        1000,
+    )?;
+    // user-local outranks team-managed, so the import writes and runtime
+    // serves the imported value: the archive may go ahead.
+    fs::write(&env, format!("TOKEN={}\n", canaries[1]))?;
+    let args = ["import", ".env", "--archive", "backups", "--archive-if-matching", "--json"];
+    let (code, report) = run_env_json(&context, &args, &canaries)?;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["imported_names"], serde_json::json!(["TOKEN"]), "{report}");
+    assert_eq!(report["delete_env"], "archived", "{report}");
+    assert!(!env.exists());
+    let store = crate::open_store(&context)?;
+    let project_id = store.list_projects()?.first().ok_or("project")?.id.clone();
+    let profile = store.list_profiles(&project_id)?.first().ok_or("profile")?.id.clone();
+    assert!(store.get_active_secret(&project_id, &profile, "TOKEN", "user-local")?.is_some());
+    assert!(store.get_active_secret(&project_id, &profile, "TOKEN", "team-managed")?.is_some());
     Ok(())
 }
 
@@ -2746,5 +2776,54 @@ fn import_overwrite_checks_the_current_profile_policy_before_mutating()
     let report =
         import_env_to_target(&context, &mut store, &target, std::fs::File::open(&path)?, &options)?;
     assert_eq!(report["overwritten"], 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn import_verify_policy_under_another_profile_is_refused() -> Result<(), Box<dyn std::error::Error>>
+{
+    let project = tempdir()?;
+    let context = test_context(&project);
+    let canary = "verify-policy-profile-fixture";
+    run_env_command(&context, &["init", "--no-device", "--no-passkey"], &[])?;
+    run_env_command(&context, &["profile", "create", "prod"], &[])?;
+    let source = project.path().join(".env.prod");
+    fs::write(&source, format!("TOKEN={canary}\n"))?;
+    run_env_command(
+        &context,
+        &["policy", "add", "check", "--", "/bin/sh", "-c", "touch verification-ran"],
+        &[],
+    )?;
+    // `check` runs under the default profile, so it cannot verify a prod import.
+    let args = [
+        "import",
+        ".env.prod",
+        "--profile",
+        "prod",
+        "--archive",
+        "backups",
+        "--json",
+        "--verify-policy",
+        "check",
+    ];
+    for extra_args in [&["--dry-run"][..], &[][..]] {
+        let (code, report) = run_env_json(&context, &[&args[..], extra_args].concat(), &[canary])?;
+        assert_ne!(code, 0, "{report}");
+        let message = report["error"]["message"].as_str().unwrap_or_default().to_owned();
+        assert!(message.contains("profile 'prod'"), "{report}");
+        assert_ne!(report["delete_env"], "archived", "{report}");
+    }
+    let store = locket_store::Store::open(&context.store_path)?;
+    let project_id = crate::require_project(&context)?.config.project_id;
+    let prod = store.get_profile_by_name(project_id.as_str(), "prod")?.ok_or("prod")?;
+    assert!(
+        store.get_active_secret(project_id.as_str(), &prod.id, "TOKEN", "user-local")?.is_none(),
+        "the refused import wrote a value"
+    );
+    for path in ["verification-ran", "backups"] {
+        assert!(!project.path().join(path).exists());
+    }
+    assert!(source.is_file());
     Ok(())
 }

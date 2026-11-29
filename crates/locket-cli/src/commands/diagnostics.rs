@@ -38,6 +38,14 @@ enum CheckStatus {
     Skip,
 }
 
+/// Who reads the check details: the local terminal, or a shareable bundle
+/// that must not name local file paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DetailScope {
+    Local,
+    Shareable,
+}
+
 #[derive(Debug)]
 struct DiagnosticCheck {
     name: &'static str,
@@ -173,6 +181,7 @@ pub fn doctor_command(
         prune_runtime_session_secret_names,
         prune_legacy_keychain,
         prune_dry_run,
+        DetailScope::Local,
     );
     write_doctor_audit_if_available(context, &report)?;
     write_doctor_report(output, &report)?;
@@ -191,7 +200,8 @@ pub fn debug_bundle_command(
         ));
     }
 
-    let diagnostics = collect_diagnostics(context, false, false, false);
+    // A bundle is meant to be shared: no local file paths in check details.
+    let diagnostics = collect_diagnostics(context, false, false, false, DetailScope::Shareable);
     let project = resolve_project(&context.cwd)?;
     let redact_names = privacy_redact_names_enabled(context, false)?;
     let alias_replacements =
@@ -331,6 +341,7 @@ fn collect_diagnostics(
     prune_runtime_session_secret_names: bool,
     prune_legacy_keychain: bool,
     prune_dry_run: bool,
+    scope: DetailScope,
 ) -> DiagnosticReport {
     let mut checks = Vec::new();
 
@@ -389,6 +400,11 @@ fn collect_diagnostics(
                         prune_runtime_session_secret_names,
                     ));
                     checks.push(check_automation_client_nonces_pruning(&store));
+                    checks.push(check_stranded_env_archives(
+                        &store,
+                        project.config.project_id.as_str(),
+                        scope,
+                    ));
                     checks.push(
                         match store.get_profile_by_name(
                             project.config.project_id.as_str(),
@@ -672,6 +688,60 @@ fn check_bundle_conflict_index(store: &locket_store::Store) -> DiagnosticCheck {
             format!("unexpected secrets_bundle_conflict_idx columns={}", columns.join(",")),
         ),
         Err(error) => DiagnosticCheck::fail("bundle_conflict_index", false, error.to_string()),
+    }
+}
+
+/// Lists dotenv archives that stopped after their `PENDING` row while the
+/// copy they recorded still exists: Locket stopped (or could not put the
+/// source back) between the move and its `SUCCESS` row, so the source may be
+/// missing from the project.
+///
+/// `DetailScope::Local` names the copies; a shareable debug bundle gets only
+/// their count.
+fn check_stranded_env_archives(
+    store: &locket_store::Store,
+    project_id: &str,
+    scope: DetailScope,
+) -> DiagnosticCheck {
+    const NAME: &str = "stranded_env_archives";
+    let stranded = (|| {
+        let mut statement = store.connection().prepare(
+            "SELECT MAX(json_extract(metadata_json, '$.archive_path')) FROM audit_log \
+             WHERE project_id = ?1 AND action = 'ENV_ARCHIVE' \
+             GROUP BY json_extract(metadata_json, '$.operation_id') \
+             HAVING COUNT(*) = 1 AND MAX(status) = 'PENDING'",
+        )?;
+        let paths = statement
+            .query_map([project_id], |row| row.get::<_, Option<String>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, rusqlite::Error>(
+            paths
+                .into_iter()
+                .flatten()
+                .filter(|path| Path::new(path).is_file())
+                .collect::<Vec<_>>(),
+        )
+    })();
+    match stranded {
+        Ok(paths) if paths.is_empty() => DiagnosticCheck::pass(NAME, "none"),
+        Ok(paths) => {
+            let count = format!(
+                "{} dotenv archive(s) stopped after the copy and before the SUCCESS row",
+                paths.len()
+            );
+            DiagnosticCheck::warn(
+                NAME,
+                if scope == DetailScope::Local {
+                    format!(
+                        "{count}; if the source is missing from the project, move it back from: {}",
+                        paths.join(", ")
+                    )
+                } else {
+                    format!("{count}; run `locket doctor` for their paths")
+                },
+            )
+        }
+        Err(error) => DiagnosticCheck::fail(NAME, false, error.to_string()),
     }
 }
 

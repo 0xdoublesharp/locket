@@ -745,6 +745,9 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "applied_command_policy_count",
     "applied_profile_count",
     "archived_local_profile_count",
+    // `ENV_ARCHIVE` records where it copied a dotenv source, so a source
+    // moved before Locket stopped can be put back. Never the contents.
+    "archive_path",
     "applied_profile_key_count",
     "applied_secret_count",
     "applied_secret_version_count",

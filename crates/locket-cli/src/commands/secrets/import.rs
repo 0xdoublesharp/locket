@@ -143,7 +143,7 @@ pub fn import_selected_command(
         if selection.verify_policy.is_some() && !(1..=600).contains(&selection.verify_timeout) {
             Err(metadata_invalid_error("--verify-timeout must be between 1 and 600 seconds"))
         } else {
-            import_cli(context, output, args, selection)
+            import_cli(context, output, args, selection, None)
         };
     let (report, archive_error) = match result {
         Ok(result) => result,
@@ -176,19 +176,26 @@ pub struct ArchiveImportOutcome {
     pub archive_error: Option<String>,
 }
 
+/// A check run immediately before an archive moves the source (before its
+/// `PENDING` row). `Some(reason)` keeps the file in place as a blocked archive.
+pub type PreMoveGate<'a> = &'a dyn Fn(&Store) -> Option<String>;
+
 /// Runs `locket import <file> --profile <profile> --archive <dir>
 /// --archive-if-matching [--archive-without-verify]` through the same code
-/// path as the command, from `context.cwd`, without prompting.
+/// path as the command, from `context.cwd`, without prompting. `pre_move`
+/// re-checks the caller's own conditions right before the move.
 pub fn import_and_archive_if_matching(
     context: &RuntimeContext,
     file: &Path,
     profile: &str,
     archive_dir: &Path,
     archive_without_verify: bool,
+    pre_move: PreMoveGate<'_>,
 ) -> Result<ArchiveImportOutcome, CliError> {
     let (args, selection) =
         archive_if_matching_args(file, profile, archive_dir, archive_without_verify);
-    let (report, archive_error) = import_cli(context, &mut io::sink(), &args, &selection)?;
+    let (report, archive_error) =
+        import_cli(context, &mut io::sink(), &args, &selection, Some(pre_move))?;
     Ok(ArchiveImportOutcome {
         delete_env: report.delete_env,
         archived_to: report.archived_to,
@@ -483,6 +490,7 @@ fn import_cli(
     output: &mut impl Write,
     args: &ImportArgs,
     selection: &ImportSelectionArgs,
+    pre_move: Option<PreMoveGate<'_>>,
 ) -> Result<(ImportReport, Option<CliError>), CliError> {
     let resolved = require_import_project(context, selection)?;
     let mut store =
@@ -512,6 +520,11 @@ fn import_cli(
         }
     }
     let root = resolve_import_root(context, &store, &target, resolved, selection)?;
+    if let Some(name) = selection.verify_policy.as_deref() {
+        // Refuse before anything is written or a grant is asked for.
+        ArchiveVerification { context, store: &store, name, limit: verification_limit(selection) }
+            .require_target_profile(root.as_deref(), &target)?;
+    }
     let options = build_import_options(args, selection, confirmed_profiles);
     let file = open_env_file(&path)?;
     let archive_source = options
@@ -567,6 +580,7 @@ fn import_cli(
                     .as_deref()
                     .map(|name| (name, verification_limit(selection))),
                 selection.archive_without_verify,
+                pre_move,
             )
             .err()
         });
@@ -826,6 +840,7 @@ fn try_import_via_unlocked_agent(
         .map(|name| name.trim_end().to_owned());
     let source = source_arg_to_str(options.source);
     let verify_skipped = matches!(options.archive, Some(ArchivePolicy::VerifySkipped));
+    let verify_written = options.archive.is_some();
     let request = locket_agent::ImportDotenvRequest {
         scope: locket_agent::MutationScope {
             store_path: context.store_path.clone(),
@@ -849,6 +864,7 @@ fn try_import_via_unlocked_agent(
         exclude: exclude.into_iter().collect(),
         source: Some(source.to_owned()),
         verify_skipped,
+        verify_written,
     };
     let response: locket_agent::ImportDotenvResponse = crate::commands::exec::run::agent_invoke(
         context,
@@ -870,7 +886,9 @@ fn try_import_via_unlocked_agent(
     let skipped_names: BTreeSet<String> = response.skipped_names.into_iter().collect();
     let verified_matching_names: BTreeSet<String> =
         response.verified_matching_names.into_iter().collect();
-    let mismatched_names: BTreeSet<String> = response.mismatched_names.into_iter().collect();
+    let unserved_names: BTreeSet<String> = response.unserved_names.into_iter().collect();
+    let mut mismatched_names: BTreeSet<String> = response.mismatched_names.into_iter().collect();
+    mismatched_names.extend(unserved_names.iter().cloned());
     let filtered_out_names: BTreeSet<String> = response.filtered_out_names.into_iter().collect();
     let mut env_names = BTreeSet::new();
     env_names.extend(imported_names.iter().cloned());
@@ -918,6 +936,7 @@ fn try_import_via_unlocked_agent(
         verified_matching: verified_matching_names.len(),
         verified_matching_names,
         mismatched_names,
+        unserved_names,
         linked_names: BTreeSet::new(),
         promoted_names: BTreeSet::new(),
         filtered_out_names,
@@ -989,6 +1008,7 @@ fn finalize_archive_action(
     root: Option<&Path>,
     verify_policy: Option<(&str, ChildLimit)>,
     archive_without_verify: bool,
+    pre_move: Option<PreMoveGate<'_>>,
 ) -> Result<(), CliError> {
     report.archive_consumer_warnings = consumers::filter_ignored_archive_warnings(
         root,
@@ -1021,16 +1041,15 @@ fn finalize_archive_action(
         if let Some((name, limit)) = verify_policy {
             let verification = ArchiveVerification { context, store, name, limit };
             report.verify_policy = Some(name.to_owned());
-            report.verify_policy_status =
-                Some(match verification.preview(root, &report.project_id) {
-                    Ok(()) => "would-run",
-                    Err(error) => {
-                        report.verify_policy_blocked_reason =
-                            Some(classify_verify_policy_blocked_reason(&error));
-                        report.block_archive(&error);
-                        "blocked"
-                    }
-                });
+            report.verify_policy_status = Some(match verification.preview(root, target) {
+                Ok(()) => "would-run",
+                Err(error) => {
+                    report.verify_policy_blocked_reason =
+                        Some(classify_verify_policy_blocked_reason(&error));
+                    report.block_archive(&error);
+                    "blocked"
+                }
+            });
         }
         if report.archive_blocked_reason.is_none() {
             report.delete_env = "would-archive";
@@ -1052,7 +1071,7 @@ fn finalize_archive_action(
     if let Some((name, limit)) = verify_policy {
         let verification = ArchiveVerification { context, store, name, limit };
         report.verify_policy = Some(name.to_owned());
-        match verification.run(root, &report.project_id) {
+        match verification.run(root, target) {
             Ok(run) if run.verified => report.verify_policy_status = Some("passed"),
             Ok(run) => {
                 let status = run.status;
@@ -1075,6 +1094,11 @@ fn finalize_archive_action(
             }
         }
     }
+    // The caller's conditions, re-checked now rather than when it planned.
+    if let Some(reason) = pre_move.and_then(|gate| gate(store)) {
+        report.archive_blocked_reason = Some(reason);
+        return Ok(());
+    }
     // An archive is two ENV_ARCHIVE rows sharing one operation id. The rows'
     // writer is acquired first, then a PENDING row is appended before
     // anything moves. The source is then copied into the archive and removed,
@@ -1085,14 +1109,32 @@ fn finalize_archive_action(
     // archive, so a SUCCESS row never stands while the source remains.
     let mut audit =
         EnvArchiveAudit::prepare(context, store, target, root).map_err(archive_failure)?;
-    let operation_id = locket_core::id::ArchiveOperationId::generate()
-        .map_err(|_| archive_failure(metadata_invalid_error("archive id generation failed")))?
-        .into_string();
+    let Ok(operation_id) = locket_core::id::ArchiveOperationId::generate() else {
+        audit.release(context);
+        return Err(archive_failure(metadata_invalid_error("archive id generation failed")));
+    };
+    let operation_id = operation_id.into_string();
+    // The copy's name is fixed, from the operation id, before anything moves,
+    // so the PENDING row can say where a moved source is.
+    let token = operation_id
+        .strip_prefix(locket_core::id::ArchiveOperationId::PREFIX)
+        .unwrap_or(&operation_id);
+    let staged = match archive_destination(&directory, &format!("{prefix}{token}{suffix}")) {
+        Ok(staged) => staged,
+        Err(error) => {
+            audit.release(context);
+            return Err(archive_failure(metadata_invalid_error(format!(
+                "the archive destination could not be prepared, so the file was not moved: {error}"
+            ))));
+        }
+    };
+    let staged_path = staged.display().to_string();
     let archive = EnvArchiveRecord {
         source_file: path.file_name().and_then(OsStr::to_str).unwrap_or(".env"),
         verified_policy: verified_policy_name.as_deref(),
         archive_without_verify,
         operation_id: &operation_id,
+        archive_path: &staged_path,
     };
     if let Err(error) =
         audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Pending)
@@ -1121,17 +1163,14 @@ fn finalize_archive_action(
             path.display()
         )))
     };
-    let staged = match stage_env_archive(path, file, &original, &directory, &prefix, &suffix) {
-        Ok(staged) => staged,
-        Err(error) => {
-            return Err(rolled_back(
-                &mut audit,
-                store,
-                locket_agent::EnvArchiveOutcome::RolledBackCopyFailed,
-                error,
-            ));
-        }
-    };
+    if let Err(error) = stage_env_archive(path, file, &original, &staged) {
+        return Err(rolled_back(
+            &mut audit,
+            store,
+            locket_agent::EnvArchiveOutcome::RolledBackCopyFailed,
+            error,
+        ));
+    }
     #[cfg(test)]
     archive_test_seam::after_row(path);
     // The PENDING append may have taken an agent round trip: re-check the
@@ -1144,6 +1183,22 @@ fn finalize_archive_action(
     let recorded =
         audit.record(context, store, target, &archive, locket_agent::EnvArchiveOutcome::Archived);
     audit.release(context);
+    #[cfg(test)]
+    let recorded = recorded.and_then(|()| {
+        if archive_test_seam::lose_terminal_reply() {
+            // Simulates a reply lost after the SUCCESS row was committed.
+            return Err(metadata_invalid_error("fixture lost reply"));
+        }
+        Ok(())
+    });
+    // An error may be a lost reply after the row was committed: the audit log
+    // decides, as it does for a run's audit row.
+    let recorded = recorded.or_else(|error| {
+        match store.audit_operation_state(&target.project.id, "ENV_ARCHIVE", &operation_id) {
+            Ok(locket_store::AuditOperationState::Succeeded) => Ok(()),
+            _ => Err(error),
+        }
+    });
     if let Err(error) = recorded {
         // The operation stays PENDING, which records no archive: put the
         // source back so the file system agrees.
@@ -1157,9 +1212,11 @@ fn finalize_archive_action(
                 )
             }
             Err(restore) => format!(
-                "{} was moved to {} but the ENV_ARCHIVE SUCCESS row could not be written ({error}) and the file could not be put back ({restore}); its operation stays PENDING, which records no archive",
+                "{} was moved to {} but the ENV_ARCHIVE SUCCESS row could not be written ({error}) and the file could not be put back ({restore}); its operation stays PENDING, which records no archive. Move {} back to {} by hand; `locket doctor` lists archives left PENDING",
                 path.display(),
-                staged.display()
+                staged.display(),
+                staged.display(),
+                path.display()
             ),
         })));
     }
@@ -1170,19 +1227,33 @@ fn finalize_archive_action(
 
 /// Puts an archived source back after its `SUCCESS` row failed, without
 /// replacing a file created at `path` meanwhile.
+///
+/// The copy goes to a sibling temporary file that is synced and then
+/// hard-linked into place, so `path` either appears whole or not at all. The
+/// temporary name is not an env file name, and it is removed either way.
 fn restore_archived_source(staged: &Path, path: &Path, original: &fs::Metadata) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    let (directory, _) = input_parent(path).map_err(io::Error::other)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".locket-restore-").suffix(".tmp").rand_bytes(12);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        options.mode(original.permissions().mode() & 0o777);
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(original.permissions().mode() & 0o777));
     }
     #[cfg(not(unix))]
     let _ = original;
-    let mut restored = options.open(path)?;
-    io::copy(&mut fs::File::open(staged)?, &mut restored)?;
-    restored.sync_all()
+    let mut restored = builder.tempfile_in(directory)?;
+    io::copy(&mut fs::File::open(staged)?, restored.as_file_mut())?;
+    #[cfg(test)]
+    if archive_test_seam::fail_restore() {
+        return Err(io::Error::other("fixture restore failure"));
+    }
+    restored.as_file().sync_all()?;
+    fs::hard_link(restored.path(), path)?;
+    drop(restored);
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 /// Removes the copied dotenv source, unless it changed since it was copied.
@@ -1217,6 +1288,27 @@ pub mod archive_test_seam {
     thread_local! {
         static AFTER_ROW: RefCell<Option<Hook>> = RefCell::new(None);
         static STOP_AFTER_PENDING: Cell<bool> = const { Cell::new(false) };
+        static FAIL_RESTORE: Cell<bool> = const { Cell::new(false) };
+        static LOSE_TERMINAL_REPLY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Turns the next committed `SUCCESS` row's reply into an error, as a
+    /// reply lost after the commit would.
+    pub fn set_lose_terminal_reply() {
+        LOSE_TERMINAL_REPLY.with(|lose| lose.set(true));
+    }
+
+    pub(super) fn lose_terminal_reply() -> bool {
+        LOSE_TERMINAL_REPLY.with(|lose| lose.replace(false))
+    }
+
+    /// Fails the next restore of an archived source after its copy.
+    pub fn set_fail_restore() {
+        FAIL_RESTORE.with(|fail| fail.set(true));
+    }
+
+    pub(super) fn fail_restore() -> bool {
+        FAIL_RESTORE.with(|fail| fail.replace(false))
     }
 
     /// Runs `hook` with the source path after the next archive copy, before
@@ -1246,6 +1338,8 @@ struct EnvArchiveRecord<'a> {
     verified_policy: Option<&'a str>,
     archive_without_verify: bool,
     operation_id: &'a str,
+    /// Where the source is copied, recorded before it moves.
+    archive_path: &'a str,
 }
 
 /// Writer for the `ENV_ARCHIVE` rows of one archive, acquired before the
@@ -1315,6 +1409,7 @@ impl EnvArchiveAudit {
                     archive_without_verify: archive.archive_without_verify,
                     outcome,
                     operation_id: archive.operation_id.to_owned(),
+                    archive_path: Some(archive.archive_path.to_owned()),
                 };
                 let _: locket_agent::RecordEnvArchiveResponse =
                     crate::commands::exec::run::agent_invoke(
@@ -1333,6 +1428,7 @@ impl EnvArchiveAudit {
                     archive_without_verify: archive.archive_without_verify,
                     outcome,
                     operation_id: archive.operation_id,
+                    archive_path: Some(archive.archive_path),
                 }
                 .metadata_json();
                 let audit = AuditWrite {
@@ -1412,21 +1508,49 @@ impl ArchiveVerification<'_> {
         Ok((project, cwd))
     }
 
-    fn preview(&self, root: Option<&Path>, project_id: &str) -> Result<(), CliError> {
+    /// The profile the approved policy runs under, from the same project and
+    /// working directory as [`Self::run`].
+    fn policy_profile(
+        &self,
+        root: Option<&Path>,
+        project_id: &str,
+    ) -> Result<ProfileRecord, CliError> {
         let (project, cwd) = self.resolve(root, project_id)?;
         let source = require_approved_policy_source(self.store, &project, self.name)?;
         let effective = effective_command_policy(&source.document, &project, self.name, &cwd)?;
-        effective_policy_profile(self.store, &project, &effective)?;
-        Ok(())
+        effective_policy_profile(self.store, &project, &effective)
+    }
+
+    /// Refuses a policy that runs under another profile than the import's
+    /// target: its run says nothing about the values the archive would drop.
+    fn require_target_profile(
+        &self,
+        root: Option<&Path>,
+        target: &WriteTarget,
+    ) -> Result<(), CliError> {
+        match self.policy_profile(root, &target.project.id) {
+            Ok(profile) if profile.id != target.profile.id => Err(metadata_invalid_error(format!(
+                "--verify-policy {} runs under profile '{}', not the import's target profile '{}'; verify with a policy that runs under '{}'",
+                self.name, profile.name, target.profile.name, target.profile.name
+            ))),
+            // Other failures are reported where the policy is previewed or run.
+            _ => Ok(()),
+        }
+    }
+
+    fn preview(&self, root: Option<&Path>, target: &WriteTarget) -> Result<(), CliError> {
+        self.policy_profile(root, &target.project.id)?;
+        self.require_target_profile(root, target)
     }
 
     fn run(
         self,
         root: Option<&Path>,
-        project_id: &str,
+        target: &WriteTarget,
     ) -> Result<crate::commands::exec::run::VerificationRun, VerificationPolicyError> {
+        self.require_target_profile(root, target).map_err(VerificationPolicyError::Failed)?;
         let (project, cwd) =
-            self.resolve(root, project_id).map_err(VerificationPolicyError::Failed)?;
+            self.resolve(root, &target.project.id).map_err(VerificationPolicyError::Failed)?;
         let run_context = RuntimeContext { cwd, ..self.context.clone() };
         run_verification_policy(&run_context, &project, self.name, self.limit)
     }
@@ -1580,6 +1704,11 @@ struct ImportReport {
     verified_matching_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     mismatched_names: BTreeSet<String>,
+    /// Imported or overwritten names whose value runtime would not serve: a
+    /// higher-precedence source shadows it, or the row has expired. They are
+    /// also in `mismatched_names`.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    unserved_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     linked_names: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -1640,6 +1769,13 @@ impl ImportReport {
         if self.env_names.is_empty() {
             return Some("no keys to import".to_owned());
         }
+        // Every name must resolve at runtime to the file's value, written or not.
+        if !self.unserved_names.is_empty() {
+            return Some(format!(
+                "imported keys would not resolve to the file's values at runtime (a higher-precedence source shadows them, or they have expired): {}",
+                self.unserved_names.iter().map(String::as_str).collect::<Vec<_>>().join(", "),
+            ));
+        }
         if self.skipped == 0 {
             return None;
         }
@@ -1664,6 +1800,7 @@ const fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_import(
     context: &RuntimeContext,
     store: &mut Store,
@@ -1710,12 +1847,14 @@ fn run_import(
         let mut plan = planner.plan(store, &values)?;
         let verify_skipped = matches!(options.archive, Some(ArchivePolicy::VerifySkipped))
             && filtered_out_names.is_empty();
+        let verify_written = options.archive.is_some() && filtered_out_names.is_empty();
         let counts = planner.summarize(
             context,
             store,
             &values,
             &plan.actions,
             verify_skipped,
+            verify_written,
             agent_vault,
         )?;
         planner.collect_passive_duplicate_matches(context, store, &values, &mut plan)?;
@@ -1754,6 +1893,7 @@ fn run_import(
         verified_matching: counts.verified_matching.len(),
         verified_matching_names: counts.verified_matching,
         mismatched_names: counts.mismatched,
+        unserved_names: counts.unserved,
         linked_names: counts.linked,
         promoted_names: counts.promoted,
         filtered_out_names,
@@ -1796,6 +1936,8 @@ struct ImportNames {
     skipped: BTreeSet<String>,
     verified_matching: BTreeSet<String>,
     mismatched: BTreeSet<String>,
+    /// Written names runtime would not serve as written (also in `mismatched`).
+    unserved: BTreeSet<String>,
     linked: BTreeSet<String>,
     promoted: BTreeSet<String>,
 }
@@ -1877,12 +2019,12 @@ impl<'a> ImportPlanner<'a> {
                     ImportAction::Overwrite(Box::new(secret))
                 }
                 (None, Some(_)) => ImportAction::Skip,
-                // A name with a value from any source, including an `@shared`
-                // link, is skipped: a new row could shadow or override it.
+                // A name an `@shared` link serves, or that a higher-precedence
+                // source holds, is skipped; layering over a lower source writes.
                 (None, None)
                     if !self.options.overwrite
                         && store
-                            .resolve_effective_secret(project_id, profile_id, name)?
+                            .import_layer_skip(project_id, profile_id, name, self.source)?
                             .is_some() =>
                 {
                     ImportAction::Skip
@@ -1998,6 +2140,13 @@ impl<'a> ImportPlanner<'a> {
         }))
     }
 
+    /// Names each action and, for an archive, checks what runtime will serve:
+    /// with `verify_skipped`, each skipped name's effective value; with
+    /// `verify_written`, each written name's value after the write, which a
+    /// higher-precedence source may shadow and an expiry kept by a rotation
+    /// may refuse. It reads the pre-write snapshot, so a dry run and the real
+    /// import reach the same verdict.
+    #[allow(clippy::too_many_arguments)]
     fn summarize(
         &self,
         context: &RuntimeContext,
@@ -2005,59 +2154,39 @@ impl<'a> ImportPlanner<'a> {
         values: &[(String, Zeroizing<String>)],
         actions: &[ImportAction],
         verify_skipped: bool,
+        verify_written: bool,
         agent_vault: Option<AgentVaultState>,
     ) -> Result<ImportNames, CliError> {
         let mut names = ImportNames::default();
-        let mut consumer_unlock_verified = None;
-        let mut checked_shared_projects = BTreeSet::new();
+        let mut check = EffectiveValueCheck {
+            context,
+            consumer: &self.target.profile,
+            agent_vault,
+            unlock_verified: None,
+            checked_shared_projects: BTreeSet::new(),
+        };
         for ((name, value), action) in values.iter().zip(actions) {
             match action {
-                ImportAction::Import => &mut names.imported,
-                ImportAction::Overwrite(_) => &mut names.overwritten,
+                ImportAction::Import | ImportAction::Overwrite(_) => {
+                    if verify_written
+                        && !self.written_value_served(store, &mut check, name, value, action)?
+                    {
+                        names.mismatched.insert(name.clone());
+                        names.unserved.insert(name.clone());
+                    }
+                    if matches!(action, ImportAction::Import) {
+                        &mut names.imported
+                    } else {
+                        &mut names.overwritten
+                    }
+                }
                 ImportAction::Skip => {
                     if verify_skipped {
-                        let consumer = &self.target.profile;
-                        let unlock_verified = if let Some(verified) = consumer_unlock_verified {
-                            verified
-                        } else {
-                            let state = match agent_vault {
-                                Some(state) => state,
-                                None => probe_current_agent_vault(
-                                    context,
-                                    &consumer.project_id,
-                                    IMPORT_ACTION,
-                                )?,
-                            };
-                            let verified = verify_import_vault_unlock(state)?;
-                            consumer_unlock_verified = Some(verified);
-                            verified
-                        };
                         let secret_name = SecretName::new(name.as_str())
                             .map_err(|_| invalid_secret_name_error("invalid key in import plan"))?;
                         let secret =
-                            resolve_active_secret_in_profile(store, consumer, &secret_name)?;
-                        if secret.project_id != consumer.project_id
-                            && checked_shared_projects.insert(secret.project_id.clone())
-                        {
-                            require_linked_secret_access(
-                                context,
-                                store,
-                                consumer,
-                                &secret,
-                                unlock_verified,
-                            )
-                            .map_err(import_verification_key_error)?;
-                        }
-                        let vault_value = decrypt_secret_version(
-                            context,
-                            store,
-                            &secret.project_id,
-                            &secret.profile_id,
-                            &secret,
-                            secret.current_version,
-                        )
-                        .map_err(import_verification_key_error)?;
-                        if equal_value_bytes(value.as_bytes(), vault_value.as_bytes()) {
+                            resolve_active_secret_in_profile(store, check.consumer, &secret_name)?;
+                        if check.matches(store, &secret, value)? {
                             names.verified_matching.insert(name.clone());
                         } else {
                             names.mismatched.insert(name.clone());
@@ -2071,6 +2200,89 @@ impl<'a> ImportPlanner<'a> {
             .insert(name.clone());
         }
         Ok(names)
+    }
+
+    /// Whether runtime will serve `value` for a name this import writes: a
+    /// higher-precedence source or link must hold the same unexpired value,
+    /// and otherwise the written row must not carry a past expiry.
+    fn written_value_served(
+        &self,
+        store: &Store,
+        check: &mut EffectiveValueCheck<'_>,
+        name: &str,
+        value: &str,
+        action: &ImportAction,
+    ) -> Result<bool, CliError> {
+        let project_id = &self.target.project.id;
+        let profile_id = &self.target.profile.id;
+        if let Some(shadow) = store.shadowing_secret(project_id, profile_id, name, self.source)? {
+            return check.matches(store, &shadow.secret, value);
+        }
+        match action {
+            ImportAction::Overwrite(secret) => {
+                Ok(!crate::commands::secrets::expiry::secret_has_expired(store, &secret.id)?)
+            }
+            _ => Ok(true),
+        }
+    }
+}
+
+/// Compares import values with the vault for an archive, metadata only.
+struct EffectiveValueCheck<'a> {
+    context: &'a RuntimeContext,
+    consumer: &'a ProfileRecord,
+    agent_vault: Option<AgentVaultState>,
+    unlock_verified: Option<bool>,
+    checked_shared_projects: BTreeSet<String>,
+}
+
+impl EffectiveValueCheck<'_> {
+    /// Whether `secret`, as runtime would serve it, holds exactly `value`. An
+    /// expired secret never matches: `locket run` refuses it.
+    fn matches(
+        &mut self,
+        store: &Store,
+        secret: &SecretRecord,
+        value: &str,
+    ) -> Result<bool, CliError> {
+        let unlock_verified = if let Some(verified) = self.unlock_verified {
+            verified
+        } else {
+            let state = match self.agent_vault {
+                Some(state) => state,
+                None => probe_current_agent_vault(
+                    self.context,
+                    &self.consumer.project_id,
+                    IMPORT_ACTION,
+                )?,
+            };
+            *self.unlock_verified.insert(verify_import_vault_unlock(state)?)
+        };
+        if secret.project_id != self.consumer.project_id
+            && self.checked_shared_projects.insert(secret.project_id.clone())
+        {
+            require_linked_secret_access(
+                self.context,
+                store,
+                self.consumer,
+                secret,
+                unlock_verified,
+            )
+            .map_err(import_verification_key_error)?;
+        }
+        if crate::commands::secrets::expiry::secret_has_expired(store, &secret.id)? {
+            return Ok(false);
+        }
+        let vault_value = decrypt_secret_version(
+            self.context,
+            store,
+            &secret.project_id,
+            &secret.profile_id,
+            secret,
+            secret.current_version,
+        )
+        .map_err(import_verification_key_error)?;
+        Ok(equal_value_bytes(value.as_bytes(), vault_value.as_bytes()))
     }
 }
 
@@ -2388,17 +2600,9 @@ fn format_name_set(names: &BTreeSet<String>) -> String {
     }
 }
 
-/// Copies the dotenv source into the archive directory and returns the copy.
-/// The source stays in place; the caller removes it once the `ENV_ARCHIVE`
-/// row is written.
-fn stage_env_archive(
-    path: &Path,
-    mut source: fs::File,
-    original: &fs::Metadata,
-    directory: &Path,
-    prefix: &str,
-    suffix: &str,
-) -> Result<PathBuf, CliError> {
+/// Creates the archive directory and returns the path of the copy named
+/// `name` in it, checked like the copy itself. Nothing is written yet.
+fn archive_destination(directory: &Path, name: &str) -> Result<PathBuf, CliError> {
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
     #[cfg(unix)]
@@ -2407,38 +2611,50 @@ fn stage_env_archive(
         directories.mode(0o700);
     }
     directories.create(directory)?;
-    let directory = validate_archive_directory(directory)?.canonicalize()?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(prefix).suffix(suffix).rand_bytes(12);
+    let archived = validate_archive_directory(directory)?.canonicalize()?.join(name);
+    require_archive_git_ignore(&archived)?;
+    Ok(archived)
+}
+
+/// Copies the dotenv source to `archived`, which must not exist yet. The
+/// source stays in place; the caller removes it once the copy is durable.
+fn stage_env_archive(
+    path: &Path,
+    mut source: fs::File,
+    original: &fs::Metadata,
+    archived: &Path,
+) -> Result<(), CliError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `create_new` (O_EXCL) also refuses a symbolic link at `archived`.
+        options.mode(0o600);
     }
-    let mut backup = builder.tempfile_in(&directory)?;
-    require_archive_git_ignore(backup.path())?;
-
-    source.rewind()?;
-    let copied =
-        io::copy(&mut source.take(original.len().saturating_add(1)), backup.as_file_mut())?;
-    if copied != original.len() || !same_archive_source(original, &fs::symlink_metadata(path)?)? {
-        return Err(metadata_invalid_error("dotenv source changed during import"));
-    }
-    backup.as_file().sync_all()?;
-    let (_, archived) = backup.keep().map_err(|error| error.error)?;
-    let settled = (|| {
+    let mut backup = options.open(archived)?;
+    let copied = (|| {
+        source.rewind()?;
+        let copied = io::copy(&mut source.take(original.len().saturating_add(1)), &mut backup)?;
+        if copied != original.len() || !same_archive_source(original, &fs::symlink_metadata(path)?)?
+        {
+            return Err(metadata_invalid_error("dotenv source changed during import"));
+        }
+        backup.sync_all()?;
         #[cfg(unix)]
-        fs::File::open(&directory)?.sync_all()?;
+        if let Some(directory) = archived.parent() {
+            fs::File::open(directory)?.sync_all()?;
+        }
         if !same_archive_source(original, &fs::symlink_metadata(path)?)? {
             return Err(metadata_invalid_error("dotenv source changed during import"));
         }
         Ok::<_, CliError>(())
     })();
-    if let Err(error) = settled {
-        let _ignored = fs::remove_file(&archived);
+    if let Err(error) = copied {
+        let _ignored = fs::remove_file(archived);
         return Err(error);
     }
-    Ok(archived)
+    Ok(())
 }
 
 fn validate_archive_directory(path: &Path) -> Result<PathBuf, CliError> {
@@ -2617,4 +2833,38 @@ fn unquote_env_value(value: &str) -> String {
         }
     }
     value.to_owned()
+}
+
+#[cfg(all(test, unix))]
+mod restore_tests {
+    use std::fs;
+
+    use super::{archive_test_seam, restore_archived_source};
+
+    #[test]
+    fn a_restore_that_fails_mid_copy_leaves_no_partial_env_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = tempfile::tempdir()?;
+        let staged = workspace.path().join("archived-copy");
+        fs::write(&staged, "TOKEN=restore-fixture\n")?;
+        let original = fs::metadata(&staged)?;
+        let project = workspace.path().join("project");
+        fs::create_dir(&project)?;
+        let path = project.join(".env");
+
+        archive_test_seam::set_fail_restore();
+        assert!(restore_archived_source(&staged, &path, &original).is_err());
+        assert!(!path.exists(), "a partial .env was left behind");
+        assert_eq!(fs::read_dir(&project)?.count(), 0, "the temporary copy was left behind");
+
+        restore_archived_source(&staged, &path, &original)?;
+        assert_eq!(fs::read_to_string(&path)?, "TOKEN=restore-fixture\n");
+        assert_eq!(fs::read_dir(&project)?.count(), 1);
+        // A file created meanwhile is never replaced.
+        fs::write(&path, "NEW=1\n")?;
+        assert!(restore_archived_source(&staged, &path, &original).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "NEW=1\n");
+        assert_eq!(fs::read_dir(&project)?.count(), 1);
+        Ok(())
+    }
 }

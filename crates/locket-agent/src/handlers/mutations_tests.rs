@@ -93,6 +93,7 @@ impl Fixture {
             exclude: Vec::new(),
             source: None,
             verify_skipped: false,
+            verify_written: false,
         }
     }
     fn policy(&self) -> ApplyPolicyRequest {
@@ -2218,6 +2219,7 @@ async fn explicit_profile_import_verify_skipped_and_orphan_profile_repair_work_i
         exclude: vec!["SKIP_ME".into()],
         source: Some("user-local".into()),
         verify_skipped: false,
+        verify_written: false,
     };
     let first = success(
         handle_import_dotenv(&envelope(AgentMethod::ImportDotenv, &req), &state, NOW).await,
@@ -2252,6 +2254,7 @@ async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_te
         archive_without_verify: false,
         outcome: EnvArchiveOutcome::Pending,
         operation_id: "lk_archive_fixture".into(),
+        archive_path: None,
     };
     let call = |state: &crate::AgentSocketState, request: &RecordEnvArchiveRequest| {
         let envelope = envelope(AgentMethod::RecordEnvArchive, request);
@@ -2362,6 +2365,7 @@ async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_te
         archive_without_verify: false,
         outcome: EnvArchiveOutcome::RolledBackUnlinkFailed,
         operation_id: "lk_archive_fixture",
+        archive_path: None,
     }
     .metadata_json();
     let late_row = AuditWrite {
@@ -2400,6 +2404,74 @@ async fn record_env_archive_builds_two_phase_rows_and_holds_the_grant_for_one_te
         store.audit_operation_state(PROJECT, "ENV_ARCHIVE", "lk_archive_rollback")?,
         locket_store::AuditOperationState::Failed
     );
+    assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_terminal_archive_row_returns_the_recorded_outcome_without_a_second_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    let archive_path = "/archive/app/app-1-fixture-.env";
+    let mut request = RecordEnvArchiveRequest {
+        scope: fixture.scope.clone(),
+        source_file: ".env".into(),
+        verified_policy: None,
+        archive_without_verify: true,
+        outcome: EnvArchiveOutcome::Pending,
+        operation_id: "lk_archive_repeat".into(),
+        archive_path: Some("relative/path".into()),
+    };
+    let call = |state: &crate::AgentSocketState, request: &RecordEnvArchiveRequest| {
+        let envelope = envelope(AgentMethod::RecordEnvArchive, request);
+        let state = state.clone();
+        async move { handle_record_env_archive(&envelope, &state, NOW).await }
+    };
+    let state = fixture.state(GrantAction::ImportDotenv).await;
+    assert_eq!(code(call(&state, &request).await), "MetadataInvalid");
+    request.archive_path = Some(archive_path.into());
+    let pending = call(&state, &request).await;
+    let ResponseEnvelope::Success(_) = pending else {
+        panic!("pending record failed: {pending:?}")
+    };
+    // A rollback cannot claim an operation that is still PENDING.
+    request.outcome = EnvArchiveOutcome::RolledBackCopyFailed;
+    let other = fixture.state(GrantAction::ImportDotenv).await;
+    assert_eq!(code(call(&other, &request).await), "GrantRequired");
+
+    request.outcome = EnvArchiveOutcome::Archived;
+    request.archive_path = Some("/elsewhere/spoofed".into());
+    let ResponseEnvelope::Success(first) = call(&state, &request).await else {
+        panic!("archive record failed")
+    };
+    assert_eq!(first.payload["recorded"], true);
+    assert_eq!(first.payload.get("already_recorded"), None);
+    // The reply is lost and the CLI asks again: the same outcome comes back.
+    let ResponseEnvelope::Success(repeat) = call(&state, &request).await else {
+        panic!("a repeated terminal row must return the recorded outcome")
+    };
+    assert_eq!(repeat.payload["already_recorded"], true);
+    // A different terminal outcome is refused, as is another operation.
+    request.outcome = EnvArchiveOutcome::RolledBackUnlinkFailed;
+    assert_eq!(code(call(&state, &request).await), "GrantRequired");
+    request.outcome = EnvArchiveOutcome::Archived;
+    request.operation_id = "lk_archive_unknown".into();
+    assert_eq!(code(call(&state, &request).await), "GrantRequired");
+
+    let store = fixture.store();
+    let mut statement = store.connection().prepare(
+        "SELECT status, metadata_json FROM audit_log WHERE action = 'ENV_ARCHIVE' ORDER BY sequence",
+    )?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, "PENDING");
+    assert_eq!(rows[1].0, "SUCCESS");
+    for (_, metadata) in &rows {
+        let metadata: Value = serde_json::from_str(metadata)?;
+        assert_eq!(metadata["archive_path"], archive_path, "{metadata}");
+    }
     assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
     Ok(())
 }
@@ -2841,22 +2913,27 @@ async fn dotenv_import_skips_and_verifies_against_the_effective_value_under_sour
     assert!(shadowed.get("imported_names").is_none());
     assert!(store.get_active_secret(PROJECT, PROFILE, "BAR", "user-local")?.is_none());
 
-    // Only team-managed: a plain import does not create a user-local override.
+    // Only team-managed: a user-local import layers over it, and that row is
+    // what runtime serves and a later import compares with.
     set_link_fixture_value(&state, &scope, "BAZ", "team-managed", "team-baz").await;
-    let plain = fixture.import("BAZ=override-baz\n", false);
+    let mut plain = fixture.import("BAZ=override-baz\n", false);
+    plain.source = Some("user-local".into());
     let team = success(import_with_fresh_grant(&fixture, &state, &plain).await);
-    assert_eq!(team["skipped_names"], json!(["BAZ"]));
-    assert!(team.get("skipped_linked_names").is_none());
-    assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_none());
+    assert_eq!(team["imported_names"], json!(["BAZ"]));
+    assert!(team.get("skipped_names").is_none());
+    assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_some());
     let matching =
-        success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=team-baz\n")).await);
+        success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=override-baz\n")).await);
     assert_eq!(matching["verified_matching_names"], json!(["BAZ"]));
+    let outdated =
+        success(import_with_fresh_grant(&fixture, &state, &verify("BAZ=team-baz\n")).await);
+    assert_eq!(outdated["mismatched_names"], json!(["BAZ"]));
 
-    // `--overwrite` still writes the import source.
-    let mut overwrite = fixture.import("BAZ=override-baz\n", true);
+    // `--overwrite` rotates the import source.
+    let mut overwrite = fixture.import("BAZ=override-baz-2\n", true);
     overwrite.source = Some("user-local".into());
     let written = success(import_with_fresh_grant(&fixture, &state, &overwrite).await);
-    assert_eq!(written["imported_names"], json!(["BAZ"]));
+    assert_eq!(written["overwritten_names"], json!(["BAZ"]));
     assert!(store.get_active_secret(PROJECT, PROFILE, "BAZ", "user-local")?.is_some());
     Ok(())
 }

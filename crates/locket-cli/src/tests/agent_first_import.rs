@@ -167,10 +167,17 @@ fn agent_routed_archive_if_matching_archives_and_audits_like_the_local_path()
 
     let rows = env_archive_rows(&fixture.local)?;
     assert_eq!(rows.len(), 4, "{rows:?}");
-    // Each writer leaves PENDING then SUCCESS; only the operation id differs.
+    // Each writer leaves PENDING then SUCCESS; only the operation id and the
+    // copy it names differ.
+    for row in rows.iter().chain(&local_rows) {
+        assert!(row["archive_path"].as_str().is_some_and(|path| path.starts_with('/')), "{row}");
+    }
     let without_operation = |row: &serde_json::Value| {
         let mut row = row.clone();
-        row.as_object_mut().map(|object| object.remove("operation_id"));
+        row.as_object_mut().map(|object| {
+            object.remove("operation_id");
+            object.remove("archive_path")
+        });
         row
     };
     for (agent, local) in rows[2..].iter().zip(&local_rows) {
@@ -684,5 +691,177 @@ fn protected_writes_refuse_an_agent_endpoint_that_does_not_answer()
     assert!(!fixture.project.path().join("backups").exists());
     let store = crate::open_store(&fixture.local)?;
     assert!(store.get_profile_by_name(project_id.as_str(), "staging")?.is_none());
+    Ok(())
+}
+
+/// Whether `dev` holds an active `name` row for `source`.
+fn dev_has_source_row(
+    fixture: &Fixture,
+    name: &str,
+    source: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let store = crate::open_store(&fixture.local)?;
+    let project_id = crate::require_project(&fixture.local)?.config.project_id;
+    let dev = store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("dev")?;
+    Ok(store.get_active_secret(project_id.as_str(), &dev.id, name, source)?.is_some())
+}
+
+/// Runs `args` and parses its JSON report, checking it exits 0.
+fn run_json(
+    context: &RuntimeContext,
+    args: &[&str],
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let (code, output) = run(context, args)?;
+    assert_eq!(code, 0, "{output}");
+    Ok(serde_json::from_str(&output)?)
+}
+
+/// Runs `flow` with the local context, or with an unlocked fixture agent's
+/// context while the keychain refuses, and checks the agent path read no key.
+fn with_route(
+    fixture: &Fixture,
+    through_agent: bool,
+    flow: impl FnOnce(&RuntimeContext) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !through_agent {
+        return flow(&fixture.local);
+    }
+    let agent = FixtureAgent::start(&fixture.agent_context)?;
+    FixtureAgent::unlock(&fixture.agent_context)?;
+    fixture.keys.start_refusing();
+    let result = flow(&fixture.agent_context);
+    let loads = fixture.keys.loads();
+    agent.stop()?;
+    result?;
+    assert_eq!(loads, 0, "the agent path must not read the keychain");
+    Ok(())
+}
+
+#[test]
+fn import_layers_into_a_higher_source_and_skips_a_shadowed_or_existing_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    for through_agent in [false, true] {
+        let fixture = fixture()?;
+        for (name, source, value) in [
+            ("LAYERED", crate::SecretSourceArg::UserLocal, "layer-user-local-fixture"),
+            ("SHADOWED", crate::SecretSourceArg::MachineLocal, "layer-machine-local-fixture"),
+        ] {
+            crate::set_secret_value(
+                &fixture.local,
+                &test_secret_write_args_for_source(name, source),
+                value,
+                "manual",
+                1000,
+            )?;
+        }
+        fs::write(fixture.project.path().join(".env.local"), "LAYERED=layer-new-fixture\n")?;
+        fs::write(
+            fixture.project.path().join(".env"),
+            "SHADOWED=layer-shadowed-fixture\nLAYERED=layer-other-fixture\n",
+        )?;
+        with_route(&fixture, through_agent, |context| {
+            // A machine-local import over a user-local value is intended layering.
+            let report = run_json(
+                context,
+                &["import", ".env.local", "--source", "machine-local", "--keep", "--json"],
+            )?;
+            assert_eq!(report["imported_names"], serde_json::json!(["LAYERED"]), "{report}");
+            // A user-local import under a machine-local value would be
+            // shadowed, and a name the target source already holds is kept.
+            let report = run_json(context, &["import", ".env", "--keep", "--json"])?;
+            assert_eq!(report["imported"], 0, "{report}");
+            assert_eq!(report["skipped_names"], serde_json::json!(["LAYERED", "SHADOWED"]));
+            Ok(())
+        })?;
+        assert!(dev_has_source_row(&fixture, "LAYERED", "machine-local")?);
+        assert!(dev_has_source_row(&fixture, "LAYERED", "user-local")?);
+        assert!(!dev_has_source_row(&fixture, "SHADOWED", "user-local")?);
+    }
+    Ok(())
+}
+
+/// Stores `value` for `name` in `dev` under `source`.
+fn set_dev_value(
+    fixture: &Fixture,
+    name: &str,
+    source: crate::SecretSourceArg,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    crate::set_secret_value(
+        &fixture.local,
+        &test_secret_write_args_for_source(name, source),
+        value,
+        "manual",
+        1000,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn an_overwrite_archive_is_blocked_when_a_higher_source_shadows_the_written_value()
+-> Result<(), Box<dyn std::error::Error>> {
+    for through_agent in [false, true] {
+        let fixture = fixture()?;
+        set_dev_value(&fixture, "TOKEN", crate::SecretSourceArg::MachineLocal, "shadow-live")?;
+        let source = fixture.project.path().join(".env");
+        fs::write(&source, "TOKEN=shadow-written\nOTHER=shadow-other\n")?;
+        with_route(&fixture, through_agent, |context| {
+            for extra in [&["--dry-run"][..], &[][..]] {
+                let args = [
+                    &["import", ".env", "--overwrite", "--archive", "backups", "--json"][..],
+                    extra,
+                ]
+                .concat();
+                let report = run_json(context, &args)?;
+                assert_eq!(report["delete_env"], "kept", "{report}");
+                assert_eq!(report["mismatched_names"], serde_json::json!(["TOKEN"]), "{report}");
+                let reason = report["archive_blocked_reason"].as_str().unwrap_or_default();
+                assert!(reason.contains("TOKEN") && !reason.contains("OTHER"), "{report}");
+                assert!(!report.to_string().contains("shadow-"), "{report}");
+            }
+            Ok(())
+        })?;
+        assert!(source.is_file());
+        assert_eq!(archived_files(&fixture.project.path().join("backups"))?, 0);
+        // The overwrite still wrote the import source.
+        assert!(dev_has_source_row(&fixture, "TOKEN", "user-local")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_expired_effective_secret_never_matches_for_an_archive()
+-> Result<(), Box<dyn std::error::Error>> {
+    for through_agent in [false, true] {
+        let fixture = fixture()?;
+        set_dev_value(&fixture, "TOKEN", crate::SecretSourceArg::UserLocal, "expired-value")?;
+        {
+            let store = crate::open_store(&fixture.local)?;
+            let project_id = crate::require_project(&fixture.local)?.config.project_id;
+            let dev = store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("dev")?;
+            let secret = store
+                .get_active_secret(project_id.as_str(), &dev.id, "TOKEN", "user-local")?
+                .ok_or("secret")?;
+            let policy =
+                locket_store::SecretExpiryPolicy { expires_at: Some(1), rotate_after_days: None };
+            assert!(store.set_secret_expiry_policy(&secret.id, policy, 2)?);
+        }
+        let source = fixture.project.path().join(".env");
+        fs::write(&source, "TOKEN=expired-value\n")?;
+        with_route(&fixture, through_agent, |context| {
+            let skipped = ["import", ".env", "--archive", "backups", "--archive-if-matching"];
+            let report = run_json(context, &[&skipped[..], &["--json"][..]].concat())?;
+            assert_eq!(report["delete_env"], "kept", "{report}");
+            assert_eq!(report["mismatched_names"], serde_json::json!(["TOKEN"]), "{report}");
+            // Overwriting keeps the expiry, so runtime would still refuse it.
+            let overwrite = ["import", ".env", "--overwrite", "--archive", "backups", "--json"];
+            let report = run_json(context, &overwrite)?;
+            assert_eq!(report["delete_env"], "kept", "{report}");
+            assert_eq!(report["mismatched_names"], serde_json::json!(["TOKEN"]), "{report}");
+            Ok(())
+        })?;
+        assert!(source.is_file());
+        assert_eq!(archived_files(&fixture.project.path().join("backups"))?, 0);
+    }
     Ok(())
 }

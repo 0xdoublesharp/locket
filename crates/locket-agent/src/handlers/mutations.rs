@@ -112,6 +112,12 @@ pub struct ImportDotenvRequest {
     /// return metadata-only matching/mismatched key names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_skipped: bool,
+    /// When `true` (an archiving import), check before each write that runtime
+    /// will serve the written value: a higher-precedence source holding
+    /// another value, or an expiry the rotation keeps, lists the name in
+    /// `unserved_names`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_written: bool,
 }
 
 /// Request to record that the CLI archived an imported dotenv source.
@@ -137,6 +143,11 @@ pub struct RecordEnvArchiveRequest {
     /// Archive operation id (`lk_archive_…`) shared by the operation's
     /// `PENDING` row and its terminal row.
     pub operation_id: String,
+    /// Absolute path the source is copied to (metadata only, never its
+    /// contents). The `PENDING` row records it, so a source moved before
+    /// Locket stopped can be found and put back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<String>,
 }
 
 /// What an `ENV_ARCHIVE` row records.
@@ -215,6 +226,8 @@ pub struct EnvArchiveFields<'a> {
     pub outcome: EnvArchiveOutcome,
     /// Archive operation id shared by the operation's rows.
     pub operation_id: &'a str,
+    /// Absolute path the source is copied to, if known.
+    pub archive_path: Option<&'a str>,
 }
 
 impl EnvArchiveFields<'_> {
@@ -233,6 +246,9 @@ impl EnvArchiveFields<'_> {
             "archive_without_verify": self.archive_without_verify,
             "operation_id": self.operation_id,
         });
+        if let Some(path) = self.archive_path {
+            metadata["archive_path"] = json!(path);
+        }
         if let Some(reason) = self.outcome.failure_reason() {
             metadata["rolled_back"] = json!(true);
             metadata["failure_reason"] = json!(reason);
@@ -246,6 +262,10 @@ impl EnvArchiveFields<'_> {
 pub struct RecordEnvArchiveResponse {
     /// `true` once the audit row is committed.
     pub recorded: bool,
+    /// The terminal row was already committed by an earlier request of the
+    /// same operation (its reply was lost); nothing new was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_recorded: bool,
 }
 
 /// Safe parser diagnostic.
@@ -317,6 +337,10 @@ pub struct ImportDotenvResponse {
     /// Metadata-only list of skipped secret names that differ from vault values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mismatched_names: Vec<String>,
+    /// Metadata-only list of written names runtime would not serve as written
+    /// (`verify_written`): shadowed by another value, or expired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unserved_names: Vec<String>,
     /// Metadata-only list of secret names filtered out by `only`/`exclude`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filtered_out_names: Vec<String>,
@@ -649,11 +673,19 @@ pub async fn handle_record_env_archive(
             authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?
         } else {
             let (cache_guard, master, row) =
-                authorize_archive_rollback(&typed.scope, state, now).await?;
+                match authorize_archive_rollback(&typed.scope, state, now).await {
+                    Ok(authorized) => authorized,
+                    // A repeat after a lost reply finds its grant spent and
+                    // returns the outcome the first request committed.
+                    Err(error) => {
+                        return already_recorded_terminal(&typed, state, now).await.ok_or(error);
+                    }
+                };
             typed.source_file = row.source_file;
             typed.verified_policy = row.verified_policy;
             typed.archive_without_verify = row.archive_without_verify;
             typed.operation_id = row.operation_id;
+            typed.archive_path = row.archive_path;
             (cache_guard, master)
         };
         let pin = cache_guard
@@ -668,7 +700,10 @@ pub async fn handle_record_env_archive(
             &master,
             i64::try_from(now).map_err(|_| storage())?,
         )?;
-        drop(cache_guard);
+        // Keep the unlock cache locked through the grant update, in the
+        // cache -> grants order every other handler takes, so a lock or a
+        // second archive request cannot interleave between the row and the
+        // grant it holds.
         if let Some(grant) = typed.scope.grant_id.as_deref() {
             let mut grants = state.grants.lock().await;
             let held = typed.outcome == EnvArchiveOutcome::Pending
@@ -679,16 +714,47 @@ pub async fn handle_record_env_archive(
                         verified_policy: typed.verified_policy.clone(),
                         archive_without_verify: typed.archive_without_verify,
                         operation_id: typed.operation_id.clone(),
+                        archive_path: typed.archive_path.clone(),
                     },
                 );
             if !held {
                 grants.revoke(grant);
             }
         }
+        drop(cache_guard);
         Ok(recorded)
     }
     .await;
     response(request, result)
+}
+
+/// The reply to a terminal row request whose operation already ended with
+/// the requested status, or `None`. Reads metadata only: the operation's row
+/// statuses, keyed by its unguessable id, in the requested project.
+async fn already_recorded_terminal(
+    request: &RecordEnvArchiveRequest,
+    state: &crate::AgentSocketState,
+    now: i128,
+) -> Option<RecordEnvArchiveResponse> {
+    if !valid_archive_operation_id(&request.operation_id) {
+        return None;
+    }
+    let cache = state.unlock_cache.clone().lock_owned().await;
+    let pin = cache.lookup(&request.scope.project_id, now)?.store_identity.as_ref();
+    let (store, _) = state.open_store(&request.scope.store_path, pin, false).ok()?;
+    let ended = store
+        .audit_operation_state(&request.scope.project_id, "ENV_ARCHIVE", &request.operation_id)
+        .ok()?;
+    drop(cache);
+    let repeated = match ended {
+        locket_store::AuditOperationState::Succeeded => {
+            request.outcome == EnvArchiveOutcome::Archived
+        }
+        locket_store::AuditOperationState::Failed => request.outcome.failure_reason().is_some(),
+        locket_store::AuditOperationState::Unknown
+        | locket_store::AuditOperationState::Incomplete => false,
+    };
+    repeated.then_some(RecordEnvArchiveResponse { recorded: true, already_recorded: true })
 }
 
 /// Consumes the grant held for an archive's terminal row and returns the
@@ -741,6 +807,18 @@ fn archive_source_file_name(value: &str) -> Result<&str, MutationError> {
     Ok(value)
 }
 
+fn archive_path_value(value: &str) -> Result<&str, MutationError> {
+    // A path is metadata the user chose; bound it and keep it printable.
+    if value.is_empty()
+        || value.len() > 4096
+        || !Path::new(value).is_absolute()
+        || value.chars().any(char::is_control)
+    {
+        return Err(failure("MetadataInvalid", "archive path must be an absolute path"));
+    }
+    Ok(value)
+}
+
 fn archive_policy_name(value: &str) -> Result<&str, MutationError> {
     // Policy names are free-form TOML keys; only bound the size and reject control characters.
     if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
@@ -763,6 +841,7 @@ fn record_env_archive_in_store(
     if !valid_archive_operation_id(&request.operation_id) {
         return Err(failure("MetadataInvalid", "archive operation id is invalid"));
     }
+    let archive_path = request.archive_path.as_deref().map(archive_path_value).transpose()?;
     let audit_key = unwrap_audit_key_with_master(store, &request.scope.project_id, master)
         .map_err(|_| storage())?;
     let metadata_json = EnvArchiveFields {
@@ -773,6 +852,7 @@ fn record_env_archive_in_store(
         archive_without_verify: request.archive_without_verify,
         outcome: request.outcome,
         operation_id: &request.operation_id,
+        archive_path,
     }
     .metadata_json();
     let audit = AuditWrite {
@@ -787,7 +867,7 @@ fn record_env_archive_in_store(
     };
     // A terminal row needs this operation's PENDING row, and nothing after it.
     store.append_audit_phase(audit_key.as_ref(), &audit, &request.operation_id)?;
-    Ok(RecordEnvArchiveResponse { recorded: true })
+    Ok(RecordEnvArchiveResponse { recorded: true, already_recorded: false })
 }
 
 /// Handle a durable editor mutation and publish its committed policy metadata.
@@ -897,6 +977,7 @@ fn import_dotenv_in_store(
     document.entries = active_entries;
     // Like the local path, verify skipped values only when the whole file is in scope.
     let verify_skipped = request.verify_skipped && filtered_out_names.is_empty();
+    let verify_written = request.verify_written && filtered_out_names.is_empty();
     let verify = SkipVerification { request, master, shared_ctx, timestamp };
     let shared_fp = shared_ctx.and_then(|(cache, identity)| {
         crate::shared_links::shared_fingerprint_key_from_cache(
@@ -918,6 +999,7 @@ fn import_dotenv_in_store(
         skipped_linked_names: Vec::new(),
         verified_matching_names: Vec::new(),
         mismatched_names: Vec::new(),
+        unserved_names: Vec::new(),
         filtered_out_names,
         duplicate_matches: Vec::new(),
         diagnostics: document
@@ -972,13 +1054,25 @@ fn import_dotenv_in_store(
                             verify.check(&store, &entry.key, &entry.value, &mut result)?;
                         }
                     }
-                    ImportEntryAction::Write { rotate: true } => {
-                        result.overwritten += 1;
-                        result.overwritten_names.push(entry.key.clone());
-                    }
-                    ImportEntryAction::Write { rotate: false } => {
-                        result.imported += 1;
-                        result.imported_names.push(entry.key.clone());
+                    ImportEntryAction::Write { rotate } => {
+                        if verify_written
+                            && !verify.served(
+                                &store,
+                                source_name,
+                                &entry.key,
+                                &entry.value,
+                                rotate,
+                            )?
+                        {
+                            result.unserved_names.push(entry.key.clone());
+                        }
+                        if rotate {
+                            result.overwritten += 1;
+                            result.overwritten_names.push(entry.key.clone());
+                        } else {
+                            result.imported += 1;
+                            result.imported_names.push(entry.key.clone());
+                        }
                     }
                 }
             }
@@ -1222,6 +1316,10 @@ fn import_dotenv_in_store(
                 }
                 continue;
             };
+            // Judge the write against the pre-write rows, as the dry run does.
+            if verify_written && !verify.served(store, source_name, &entry.key, &value, rotate)? {
+                result.unserved_names.push(entry.key.clone());
+            }
             let operation = SetSecretOperation {
                 project_id: &request.scope.project_id,
                 profile_id: &request.scope.profile_id,
@@ -1311,17 +1409,68 @@ impl SkipVerification<'_> {
         let profile_id = &self.request.scope.profile_id;
         // Compare with the value runtime serves, never the import source's row:
         // a higher-precedence source may shadow it.
-        let decrypted = match store.resolve_effective_secret(project_id, profile_id, name)? {
-            None => return Ok(()),
-            Some(effective) if effective.linked => self.decrypt_linked(store, &effective.secret)?,
-            Some(effective) => self.decrypt_local(store, &effective.secret)?,
+        let Some(effective) = store.resolve_effective_secret(project_id, profile_id, name)? else {
+            return Ok(());
         };
-        if constant_time_equal(candidate.as_bytes(), decrypted.as_bytes()) {
+        if self.matches(store, &effective, candidate)? {
             result.verified_matching_names.push(name.to_owned());
         } else {
             result.mismatched_names.push(name.to_owned());
         }
         Ok(())
+    }
+
+    /// Whether runtime will serve `candidate` once it is written to `source`:
+    /// a higher-precedence source or link must hold the same unexpired value,
+    /// and otherwise a rotated row must not carry a past expiry. The CLI's
+    /// local import applies the same rule.
+    fn served(
+        &self,
+        store: &Store,
+        source: &str,
+        name: &str,
+        candidate: &str,
+        rotate: bool,
+    ) -> Result<bool, MutationError> {
+        let project_id = &self.request.scope.project_id;
+        let profile_id = &self.request.scope.profile_id;
+        if let Some(shadow) = store.shadowing_secret(project_id, profile_id, name, source)? {
+            return self.matches(store, &shadow, candidate);
+        }
+        if rotate
+            && let Some(existing) =
+                store.get_secret_by_source(project_id, profile_id, name, source)?
+        {
+            return Ok(!super::secrets::secret_has_expired(
+                store,
+                &existing.id,
+                i128::from(self.timestamp),
+            )?);
+        }
+        Ok(true)
+    }
+
+    /// Whether `effective` holds exactly `candidate`. An expired secret never
+    /// matches: runtime refuses it.
+    fn matches(
+        &self,
+        store: &Store,
+        effective: &locket_store::EffectiveSecret,
+        candidate: &str,
+    ) -> Result<bool, MutationError> {
+        let decrypted = if effective.linked {
+            self.decrypt_linked(store, &effective.secret)?
+        } else {
+            self.decrypt_local(store, &effective.secret)?
+        };
+        if super::secrets::secret_has_expired(
+            store,
+            &effective.secret.id,
+            i128::from(self.timestamp),
+        )? {
+            return Ok(false);
+        }
+        Ok(constant_time_equal(candidate.as_bytes(), decrypted.as_bytes()))
     }
 
     fn decrypt_local(
@@ -1426,12 +1575,21 @@ fn plan_import_entry<'a>(
             Err(failure("SecretDeleted", "an imported name has a deleted source"))
         }
         Some(_) if !request.overwrite => Ok(ImportEntryAction::Skip),
-        // A name that already has a value from any source, including an
-        // `@shared` link, is skipped: a new row could shadow or override it.
+        // A request that omits its source never writes beside another
+        // source's row (the write would refuse it), so it skips the name.
+        None if !request.overwrite
+            && request.source.is_none()
+            && !store.list_secrets_by_name(project_id, profile_id, name)?.is_empty() =>
+        {
+            Ok(ImportEntryAction::Skip)
+        }
+        // A name an `@shared` link serves, or that a higher-precedence source
+        // holds, is skipped; layering over a lower source writes. The CLI's
+        // local import decides with the same store rule.
         None if !request.overwrite => {
-            match store.resolve_effective_secret(project_id, profile_id, name)? {
-                Some(effective) if effective.linked => Ok(ImportEntryAction::SkipLinked),
-                Some(_) => Ok(ImportEntryAction::Skip),
+            match store.import_layer_skip(project_id, profile_id, name, source_name)? {
+                Some(locket_store::ImportLayerSkip::Linked) => Ok(ImportEntryAction::SkipLinked),
+                Some(locket_store::ImportLayerSkip::Shadowed) => Ok(ImportEntryAction::Skip),
                 None => Ok(ImportEntryAction::Write { rotate: false }),
             }
         }
