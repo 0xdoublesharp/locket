@@ -91,7 +91,7 @@ fn setup_project(
             return Err(crate::secret_already_exists_error("project already initialized"));
         }
         if super::init::setup_is_initialized(context, project)? {
-            super::bootstrap::bootstrap_command(context, output)?;
+            super::bootstrap::setup_checklist(context, output, project)?;
             if terminal.can_prompt() {
                 let store = crate::open_store(context)?;
                 if store.project_root_is_trusted(

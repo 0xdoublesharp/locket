@@ -25,6 +25,17 @@ pub fn bootstrap_command(
     Ok(())
 }
 
+/// Shows the same checklist without opening the audit key before setup's next step.
+pub(super) fn setup_checklist(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    resolved: &ResolvedProject,
+) -> Result<(), CliError> {
+    let store = crate::commands::discovery::require_metadata_store(context)?;
+    let report = collect_bootstrap_report(context, resolved, &store)?;
+    write_bootstrap_report(output, &report)
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum HookState {
     Installed,

@@ -177,7 +177,11 @@ pub(super) fn setup_is_initialized(
         return Ok(false);
     }
     let store = crate::commands::discovery::require_metadata_store(context)?;
-    Ok(inspect_init_state(&store, &resolved.config, &resolved.root)?.is_complete(false))
+    let project_id = resolved.config.project_id.as_str();
+    Ok(store.get_project(project_id)?.is_some()
+        && store
+            .get_profile_by_name(project_id, resolved.config.default_profile.as_str())?
+            .is_some())
 }
 
 /// Provisions a reviewed project before its policy file is published. The
