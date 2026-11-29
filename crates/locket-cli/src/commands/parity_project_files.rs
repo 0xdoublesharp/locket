@@ -187,8 +187,11 @@ fn project_files_report(context: &RuntimeContext, args: &ParityArgs) -> Result<V
                     outcomes.push(FileOutcome::new(file, "unreadable", Some(error.to_string())));
                 }
                 Ok(mut entries) => {
-                    let profile =
-                        profiles.iter().find(|profile| profile.name == file.target_profile);
+                    // The fleet scan matches profile names case-insensitively.
+                    let profile = profiles
+                        .iter()
+                        .find(|profile| profile.name.eq_ignore_ascii_case(&file.target_profile))
+                        .filter(|_| !file.target_profile_missing);
                     match profile {
                         None => {
                             let mut outcome = FileOutcome::new(
@@ -290,7 +293,10 @@ fn project_files_report(context: &RuntimeContext, args: &ParityArgs) -> Result<V
     let mut vault_only_count = 0_usize;
     let mut profile_reports = Vec::new();
     for (name, file_names) in &union {
-        let Some(profile) = profiles.iter().find(|profile| &profile.name == name) else { continue };
+        let Some(profile) = profiles.iter().find(|profile| profile.name.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
         let vault_only: Vec<String> =
             crate::active_profile_secret_names(&store, &target.project_id, &profile.id)?
                 .difference(file_names)

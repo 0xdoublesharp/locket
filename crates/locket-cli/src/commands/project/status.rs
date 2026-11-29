@@ -787,14 +787,28 @@ pub fn env_archive_locations(
     rows.flatten().collect()
 }
 
+/// The archive's file and profile names, aliased under `privacy.redact_names`
+/// (a file name such as `.env.<profile>` can name a profile too).
+fn env_archive_labels(location: &EnvArchiveLocation, redact: bool) -> (String, Option<String>) {
+    if redact {
+        (
+            privacy_alias("env_file", &location.source_file),
+            location.profile.as_deref().map(|profile| privacy_alias("profile", profile)),
+        )
+    } else {
+        (location.source_file.clone(), location.profile.clone())
+    }
+}
+
 fn env_archive_locations_json(locations: &[EnvArchiveLocation], redact_paths: bool) -> Value {
     Value::Array(
         locations
             .iter()
             .map(|location| {
+                let (file, profile) = env_archive_labels(location, redact_paths);
                 json!({
-                    "file": location.source_file,
-                    "profile": location.profile,
+                    "file": file,
+                    "profile": profile,
                     "archive_path": if redact_paths { None } else { location.archive_path.as_deref() },
                     "location_recorded": location.archive_path.is_some(),
                     "archived_at_unix_nanos": location.archived_at_unix_nanos,
@@ -805,14 +819,14 @@ fn env_archive_locations_json(locations: &[EnvArchiveLocation], redact_paths: bo
 }
 
 fn format_env_archive_location(location: &EnvArchiveLocation, redact_paths: bool) -> String {
-    let profile =
-        location.profile.as_deref().map_or_else(String::new, |profile| format!(" [{profile}]"));
+    let (file, profile) = env_archive_labels(location, redact_paths);
+    let profile = profile.map_or_else(String::new, |profile| format!(" [{profile}]"));
     let place = match &location.archive_path {
         None => ARCHIVE_LOCATION_NOT_RECORDED.to_owned(),
         Some(_) if redact_paths => "-> (path hidden by privacy.redact_names)".to_owned(),
         Some(path) => format!("-> {path}"),
     };
-    format!("{}{profile} {place}", location.source_file)
+    format!("{file}{profile} {place}")
 }
 
 /// The default profile is what `locket run` uses, so it is always runnable
@@ -1637,8 +1651,7 @@ pub fn fleet_status_json(
             "needs_policy": summary.needs_policy,
             "missing_root": summary.missing_root,
             "unmanaged_dirs": summary.unmanaged_scanned.then_some(summary.unmanaged.len()),
-            "unmanaged_tracked_templates_only":
-                summary.unmanaged_scanned.then_some(summary.unmanaged_tracked_only.len()),
+            "unmanaged_tracked_templates_only": summary.unmanaged_tracked_only.len(),
             "unmanaged_scanned": summary.unmanaged_scanned,
         },
         "projects": projects,
@@ -1756,9 +1769,7 @@ fn write_fleet_next_commands(
 fn write_unmanaged_text(output: &mut impl Write, summary: &FleetSummary) -> Result<(), CliError> {
     if !summary.unmanaged_scanned {
         writeln!(output, "unmanaged: not scanned (pass --scan-unmanaged <DIR> to look for them)")?;
-    } else if summary.unmanaged.is_empty() {
-        writeln!(output, "unmanaged: none found")?;
-    } else {
+    } else if !summary.unmanaged.is_empty() {
         writeln!(output, "unmanaged plaintext ({} directories):", summary.unmanaged.len())?;
         for entry in &summary.unmanaged {
             let formatted = entry

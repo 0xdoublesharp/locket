@@ -2072,7 +2072,7 @@ fn run_with_context(
         Command::Setup { command } => project::setup::setup_command(context, output, command)?,
         Command::Completion(args) => completion_command(output, args.shell)?,
         Command::Doctor(args) => {
-            return diagnostics::doctor_command(
+            let result = diagnostics::doctor_command(
                 context,
                 output,
                 args.prune_runtime_session_secret_names,
@@ -2080,6 +2080,12 @@ fn run_with_context(
                 args.dry_run,
                 args.json,
             );
+            return match result {
+                Err(error) if args.json => {
+                    commands::discovery::write_json_result(output, Err(error))
+                }
+                other => other,
+            };
         }
         Command::Debug { command } => debug::debug_command(context, output, command)?,
         Command::Init(args) => project::init::init(context, output, args)?,

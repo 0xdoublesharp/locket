@@ -914,7 +914,7 @@ fn fleet_without_scan_unmanaged_reports_unmanaged_as_not_scanned() -> TestResult
     assert_eq!(fleet_json["summary"]["unmanaged_dirs"], 0, "{fleet_json}");
     assert_eq!(fleet_json["summary"]["unmanaged_scanned"], true, "{fleet_json}");
     let text = fleet.text(&["--scan-unmanaged", &scan_root])?;
-    assert!(text.contains("unmanaged: none found"), "{text}");
+    assert!(!text.contains("unmanaged: not scanned"), "{text}");
     Ok(())
 }
 
@@ -979,6 +979,23 @@ fn archived_projects_show_where_each_file_went_or_that_it_was_not_recorded() -> 
     assert_eq!(status["archives"][0]["archive_path"], path.as_str(), "{status}");
     let (_, text) = cli(&ctx, &["status"])?;
     assert!(text.contains(&format!("archived: .env [dev] -> {path}")), "{text}");
+
+    // Under privacy.redact_names the file, profile and path are hidden.
+    cli(&ctx, &["config", "set", "privacy.redact_names", "true"])?;
+    let (_, text) = cli(&ctx, &["status"])?;
+    let lines: Vec<&str> = text.lines().filter(|line| line.starts_with("archived:")).collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for line in lines {
+        assert!(!line.contains(".env") && !line.contains("[dev]"), "{text}");
+    }
+    assert!(!text.contains(&path), "{text}");
+    let (_, status) = cli(&ctx, &["status", "--json"])?;
+    let status: serde_json::Value = serde_json::from_str(&status)?;
+    let archive = &status["archives"][0];
+    assert_eq!(archive["archive_path"], serde_json::Value::Null, "{status}");
+    assert_eq!(archive["location_recorded"], true, "{status}");
+    assert_ne!(archive["file"], ".env", "{status}");
+    assert_ne!(archive["profile"], "dev", "{status}");
     Ok(())
 }
 

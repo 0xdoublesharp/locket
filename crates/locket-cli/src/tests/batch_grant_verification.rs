@@ -480,3 +480,26 @@ fn keys_requiring_interaction_cost_one_verification_and_no_dialog() -> TestResul
     assert_eq!(keys.prompted_loads(), 0, "no Keychain dialog");
     Ok(())
 }
+
+#[test]
+fn parity_project_files_over_two_profiles_verifies_once() -> TestResult {
+    let enforced = Enforced::new()?;
+    let fleet = &enforced.fleet;
+    let alpha = project_with_prod_file(fleet, "alpha")?;
+    enforced.unlock(&[&alpha])?;
+
+    let (code, out) = cli(&alpha, &["parity", "--project-files", "--json"])?;
+    assert_eq!(code, 0, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(report["route"], "agent", "{report}");
+    let compared = report["files"]
+        .as_array()
+        .ok_or("files")?
+        .iter()
+        .filter(|file| file["status"] == "compared")
+        .count();
+    assert_eq!(compared, 2, "{report}");
+    assert_eq!(enforced.verifier.calls(), 1, "one approval for every file: {out}");
+    assert_eq!(enforced.live_grants()?, 0, "every comparison grant is spent or revoked");
+    Ok(())
+}
