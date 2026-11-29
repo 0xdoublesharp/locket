@@ -11,8 +11,9 @@ pub enum SessionLockSource {
     /// Explicit `Lock` RPC or `locket lock`.
     #[default]
     Explicit,
-    /// Unlock TTL or idle timeout elapsed.
-    IdleTimeout,
+    /// The unlock lifetime (`--ttl` or `agent.unlock_ttl`) elapsed. The
+    /// lifetime is absolute: use does not extend it, so there is no idle timer.
+    TtlExpired,
     /// Agent process is exiting.
     ProcessExit,
     /// System sleep notification.
@@ -31,7 +32,7 @@ impl SessionLockSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Explicit => "explicit",
-            Self::IdleTimeout => "idle_timeout",
+            Self::TtlExpired => "ttl_expired",
             Self::ProcessExit => "process_exit",
             Self::SystemSleep => "system_sleep",
             Self::ScreenLock => "screen_lock",
@@ -56,6 +57,41 @@ impl SessionLockOutcome {
     pub const fn changed(self) -> bool {
         self.cached_keys_cleared > 0 || self.live_grants_revoked > 0
     }
+}
+
+/// Metadata-only notice of one lock event, given to the daemon's lock
+/// observer (the `agent.log` writer). Holds counts only: no project ids,
+/// names, or key material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LockEvent {
+    /// Source of the lock event.
+    pub source: SessionLockSource,
+    /// Number of vaults whose unlocked keys were cleared.
+    pub vaults_cleared: usize,
+    /// Number of live grants revoked.
+    pub live_grants_revoked: usize,
+    /// Event timestamp in Unix nanoseconds.
+    pub timestamp_unix_nanos: i128,
+}
+
+/// Callback the daemon runs on each lock event that cleared anything, and on
+/// every explicit lock. It must not block for long and must not fail.
+pub type LockObserver = std::sync::Arc<dyn Fn(&LockEvent) + Send + Sync>;
+
+/// Why and when the agent last locked one project, kept in memory so status
+/// can say why a vault is locked. Unix timestamps are whole seconds.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LastLockStatus {
+    /// Source of the lock event.
+    pub source: SessionLockSource,
+    /// When the agent locked the vault: the unlock expiry for `ttl_expired`.
+    pub locked_at_unix: i64,
+    /// When the vault had been unlocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlocked_at_unix: Option<i64>,
+    /// The unlock lifetime the vault had been unlocked with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
 }
 
 /// Audit append context for a `LOCK` row.
@@ -174,7 +210,7 @@ mod tests {
     fn session_lock_source_as_str_covers_every_variant() {
         let cases = [
             (SessionLockSource::Explicit, "explicit"),
-            (SessionLockSource::IdleTimeout, "idle_timeout"),
+            (SessionLockSource::TtlExpired, "ttl_expired"),
             (SessionLockSource::ProcessExit, "process_exit"),
             (SessionLockSource::SystemSleep, "system_sleep"),
             (SessionLockSource::ScreenLock, "screen_lock"),
@@ -193,8 +229,8 @@ mod tests {
 
     #[test]
     fn session_lock_source_serializes_snake_case() -> Result<(), serde_json::Error> {
-        let s = serde_json::to_string(&SessionLockSource::IdleTimeout)?;
-        assert_eq!(s, "\"idle_timeout\"");
+        let s = serde_json::to_string(&SessionLockSource::TtlExpired)?;
+        assert_eq!(s, "\"ttl_expired\"");
         let parsed: SessionLockSource = serde_json::from_str("\"system_sleep\"")?;
         assert_eq!(parsed, SessionLockSource::SystemSleep);
         Ok(())

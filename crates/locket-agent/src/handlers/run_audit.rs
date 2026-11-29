@@ -26,7 +26,7 @@
 //! the child live and die, not how it exited.
 //!
 //! The reserved key can only append audit rows: it cannot decrypt secrets.
-//! An idle-timeout expiry keeps reservations so long dev servers still record
+//! An unlock TTL expiry keeps reservations so long dev servers still record
 //! their outcome; an explicit lock, an OS session lock, a team-sync
 //! invalidation, and agent shutdown discard them. Reservations of launchers
 //! that exited without recording are purged on the next reservation.

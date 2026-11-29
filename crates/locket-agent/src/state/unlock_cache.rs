@@ -117,6 +117,18 @@ impl UnlockEntry {
         self.inserted_at_unix_nanos.saturating_add(i128::from(ttl_nanos))
     }
 
+    /// When the entry was unlocked, in Unix nanoseconds.
+    #[must_use]
+    pub const fn unlocked_at_unix_nanos(&self) -> i128 {
+        self.inserted_at_unix_nanos
+    }
+
+    /// The absolute unlock lifetime the entry was created with.
+    #[must_use]
+    pub const fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
     /// Returns true if `now_unix_nanos` is at or after the expiry.
     #[must_use]
     pub fn is_expired(&self, now_unix_nanos: i128) -> bool {

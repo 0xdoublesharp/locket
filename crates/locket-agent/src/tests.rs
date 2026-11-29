@@ -6303,6 +6303,92 @@ async fn regression_project_expiry_keeps_cache_eviction_ordered_with_grant_revoc
     Ok(())
 }
 
+type RecordedLocks = std::sync::Arc<std::sync::Mutex<Vec<crate::LockEvent>>>;
+
+fn recording_lock_observer() -> (crate::LockObserver, RecordedLocks) {
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&events);
+    let observer: crate::LockObserver = std::sync::Arc::new(move |event: &crate::LockEvent| {
+        if let Ok(mut events) = sink.lock() {
+            events.push(*event);
+        }
+    });
+    (observer, events)
+}
+
+#[tokio::test]
+async fn ttl_expiry_is_reported_as_ttl_expired_with_the_unlock_times()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::session_lock::SessionLockSource;
+
+    let (observer, events) = recording_lock_observer();
+    let state = crate::AgentSocketState::locked("test").with_lock_observer(observer);
+    let unlocked_at: i128 = 1_000 * 1_000_000_000;
+    for (project, ttl) in [("p-1", 3_600), ("p-2", 7_200)] {
+        state.unlock_cache.lock().await.insert(
+            project.into(),
+            crate::UnlockEntry::new(
+                vec![7; 32],
+                unlocked_at,
+                std::time::Duration::from_secs(ttl),
+                crate::UnlockMethod::OsKeychain,
+            ),
+        );
+    }
+    let before = state.status_snapshot(unlocked_at).await;
+    assert_eq!(before.unlocked_until_unix, Some(1_000 + 3_600), "earliest expiry");
+    assert!(before.last_lock.is_none());
+
+    // The sweep runs late; the record keeps the unlock's own expiry.
+    let swept_at = unlocked_at + 3_700 * 1_000_000_000;
+    assert_eq!(state.expire_unlocks(swept_at).await?, 1);
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].source, SessionLockSource::TtlExpired);
+    assert_eq!(events[0].vaults_cleared, 1);
+
+    let locked = state.status_snapshot_for_project("p-1", swept_at).await;
+    assert_eq!(locked.lock_state, crate::LockState::Locked);
+    assert!(locked.unlocked_until_unix.is_none());
+    let last = locked.last_lock.ok_or("last lock")?;
+    assert_eq!(last.source, SessionLockSource::TtlExpired);
+    assert_eq!(last.locked_at_unix, 1_000 + 3_600);
+    assert_eq!(last.unlocked_at_unix, Some(1_000));
+    assert_eq!(last.ttl_seconds, Some(3_600));
+    let json = serde_json::to_value(state.status_snapshot_for_project("p-1", swept_at).await)?;
+    assert_eq!(json["last_lock"]["source"], "ttl_expired");
+
+    let held = state.status_snapshot_for_project("p-2", swept_at).await;
+    assert_eq!(held.unlocked_until_unix, Some(1_000 + 7_200));
+    assert!(held.last_lock.is_none());
+
+    // A later lock of the same project replaces the expiry record.
+    state.lock_for_session_event(SessionLockSource::ScreenLock, swept_at).await?;
+    let replaced = state.last_lock("p-2").await.ok_or("p-2 lock")?;
+    assert_eq!(replaced.source, SessionLockSource::ScreenLock);
+    assert_eq!(state.last_lock("p-1").await.ok_or("p-1")?.source, SessionLockSource::TtlExpired);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lock_observer_sees_explicit_locks_but_not_empty_session_unlocks()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::session_lock::SessionLockSource;
+
+    let (observer, events) = recording_lock_observer();
+    let state = crate::AgentSocketState::locked("test").with_lock_observer(observer);
+    // A wake or screen unlock clears nothing and is not logged.
+    state.lock_for_native_session_event(SessionLockSource::ScreenLock, false, 1).await?;
+    assert!(events.lock().map_err(|_| "poisoned")?.is_empty());
+    let lock = RequestEnvelope::new("lock", AgentMethod::Lock, json!({}));
+    assert!(matches!(crate::dispatch(&lock, &state).await, ResponseEnvelope::Success(_)));
+    let events = events.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].source, SessionLockSource::Explicit);
+    assert_eq!(events[0].vaults_cleared, 0);
+    Ok(())
+}
+
 mod unlock_batch_tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -6481,6 +6567,7 @@ mod unlock_batch_tests {
                 success.payload["unlocked"][index],
                 json!({
                     "project_id": id, "ttl_seconds": ttl, "expires_at": expiry,
+                    "unlocked_until_unix": expiry.div_euclid(1_000_000_000),
                 })
             );
             let row = fixture.store.list_exportable_audit_rows(id)?.pop().unwrap();
@@ -6496,6 +6583,11 @@ mod unlock_batch_tests {
         assert_eq!(deadlines[2] - deadlines[1], 360_000_000_000);
         assert!(verification_times.windows(2).all(|pair| pair[0] == pair[1]));
         drop(cache);
+        // The batch reports its earliest expiry.
+        assert_eq!(
+            success.payload["unlocked_until_unix"],
+            json!(deadlines[0].div_euclid(1_000_000_000))
+        );
 
         let request =
             RequestEnvelope::new("lock-one", AgentMethod::Lock, json!({"project_id": "one"}));

@@ -186,7 +186,7 @@ impl FixtureAgent {
     }
 
     /// Evicts every cached unlock as if its TTL had elapsed, writing the
-    /// idle-timeout `LOCK` rows the daemon would.
+    /// `ttl_expired` `LOCK` rows the daemon would.
     pub(super) fn expire_all_unlocks(&self) -> Result<usize, Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let far_future = i128::from(i64::MAX);
