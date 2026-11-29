@@ -595,12 +595,22 @@ fn fleet_verify_names_the_ttl_expiry_the_agent_recorded() -> TestResult {
     let projects = locked_fleet(&enforced)?;
     enforced.unlock(&[&projects[0], &projects[1]])?;
     enforced.agent.as_ref().ok_or("agent")?.expire_all_unlocks()?;
-    let snapshot = crate::commands::agent::request_project_status_snapshot(
-        &crate::agent_socket_path(&projects[0]),
-        &project_id(&projects[0])?,
-    )?;
-    let last_lock = &snapshot["last_lock"];
-    assert_eq!(last_lock["source"], "ttl_expired", "{snapshot}");
+    // The two vaults may unlock in different seconds; the message names the
+    // most recent lock, so expect the later of the two records.
+    let mut last_locks = Vec::new();
+    for project in &projects[..2] {
+        let snapshot = crate::commands::agent::request_project_status_snapshot(
+            &crate::agent_socket_path(project),
+            &project_id(project)?,
+        )?;
+        let last_lock = snapshot["last_lock"].clone();
+        assert_eq!(last_lock["source"], "ttl_expired", "{snapshot}");
+        last_locks.push(last_lock);
+    }
+    let last_lock = last_locks
+        .iter()
+        .max_by_key(|record| record["locked_at_unix"].as_i64().unwrap_or(i64::MIN))
+        .ok_or("last_lock")?;
     let label = crate::commands::agent::local_time_label;
     let expired_at = label(last_lock["locked_at_unix"].as_i64().ok_or("locked_at")?);
     let unlocked_at = label(last_lock["unlocked_at_unix"].as_i64().ok_or("unlocked_at")?);
