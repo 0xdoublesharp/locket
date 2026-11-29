@@ -2746,6 +2746,9 @@ fn run_audit_fields(policy: &str) -> RunPolicyAudit {
         }),
         grant: None,
         failure_reason: None,
+        ready_when: None,
+        verification: None,
+        env_probe: None,
     }
 }
 

@@ -165,6 +165,39 @@ pub enum RunEndedBy {
     Timeout,
 }
 
+/// Outcome of a policy's `ready_when` probe during a `--verify-for` run.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunReadyWhenOutcome {
+    /// The probe succeeded at least once before the deadline.
+    Passed,
+    /// The probe never succeeded before the deadline.
+    Failed,
+}
+
+/// A verification that checked delivery without running the policy's command.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunVerificationKind {
+    /// `fleet verify --env-only`: Locket's own probe child reported which
+    /// names arrived, and the CLI compared their values with the source files.
+    EnvProbe,
+}
+
+/// Names-only result of an env probe. Never a value.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEnvProbeAudit {
+    /// Source env files compared, relative to the project root.
+    pub files: Vec<String>,
+    /// Names the files provide that the policy delivers.
+    pub checked: Vec<String>,
+    /// Checked names that did not arrive in the probe child.
+    pub missing: Vec<String>,
+    /// Checked names that arrived with a value other than the file's.
+    pub mismatched: Vec<String>,
+}
+
 /// Saved command shape.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -283,6 +316,15 @@ pub struct RunPolicyAudit {
     /// `runtime_session_insert_failed`. Such a run is always `FAILED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// `ready_when` probe outcome of a `--verify-for` run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_when: Option<RunReadyWhenOutcome>,
+    /// Set when the run verified delivery without running the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<RunVerificationKind>,
+    /// Names-only result of an env probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_probe: Option<RunEnvProbeAudit>,
 }
 
 impl RunPolicyAudit {
@@ -339,6 +381,20 @@ impl RunPolicyAudit {
         if let Some(reason) = &self.failure_reason {
             metadata["failure_reason"] = json!(reason);
         }
+        if let Some(ready_when) = self.ready_when {
+            metadata["ready_when"] = json!(ready_when);
+        }
+        if let Some(verification) = self.verification {
+            metadata["verification"] = json!(verification);
+        }
+        if let Some(probe) = &self.env_probe {
+            metadata["env_probe"] = json!({
+                "files": probe.files,
+                "checked": probe.checked,
+                "missing": probe.missing,
+                "mismatched": probe.mismatched,
+            });
+        }
         if let Some(digest) = &self.policy_digest {
             metadata["policy_digest"] = json!(digest);
         }
@@ -380,6 +436,17 @@ impl RunPolicyAudit {
                     && list_ok(&entry.sources)
                     && entry.selected_source.as_deref().is_none_or(label_ok)
             });
+        let probe_ok = self.env_probe.as_ref().is_none_or(|probe| {
+            [&probe.files, &probe.checked, &probe.missing, &probe.mismatched]
+                .iter()
+                .all(|list| list_ok(list))
+                && (self.status == RunPolicyAuditStatus::Failed
+                    || (probe.missing.is_empty()
+                        && probe.mismatched.is_empty()
+                        && !probe.checked.is_empty()))
+        }) && self.env_probe.is_some() == self.verification.is_some()
+            && (self.ready_when != Some(RunReadyWhenOutcome::Failed)
+                || self.status == RunPolicyAuditStatus::Failed);
         let grant_ok = self.grant.as_ref().is_none_or(|grant| {
             label_ok(&grant.process_start_time)
                 && grant.directory_hash.as_deref().is_none_or(valid_digest)
@@ -389,6 +456,7 @@ impl RunPolicyAudit {
             && labels.iter().all(|label| label_ok(label))
             && lists.iter().all(|list| list_ok(list))
             && secrets_ok
+            && probe_ok
             && grant_ok
             && self.confirmation_source.as_deref().is_none_or(label_ok)
             && self.failure_reason.as_deref().is_none_or(label_ok)
@@ -999,7 +1067,50 @@ mod tests {
             run_end: None,
             grant: None,
             failure_reason: failure_reason.map(str::to_owned),
+            ready_when: None,
+            verification: None,
+            env_probe: None,
         }
+    }
+
+    #[test]
+    fn readiness_and_env_probe_fields_are_bounded_and_rendered() {
+        use super::{RunEnvProbeAudit, RunReadyWhenOutcome, RunVerificationKind};
+        let failed_probe = RunPolicyAudit {
+            ready_when: Some(RunReadyWhenOutcome::Failed),
+            ..fields(RunPolicyAuditStatus::Success, None)
+        };
+        assert!(failed_probe.validate("dev").is_err(), "a failed ready_when cannot succeed");
+        let failed_row =
+            RunPolicyAudit { status: RunPolicyAuditStatus::Failed, ..failed_probe.clone() };
+        assert!(failed_row.validate("dev").is_ok());
+        assert_eq!(failed_row.metadata_json()["ready_when"], "failed");
+        assert!(
+            fields(RunPolicyAuditStatus::Success, None).metadata_json().get("ready_when").is_none()
+        );
+
+        let probe = |checked: &[&str], mismatched: &[&str]| RunEnvProbeAudit {
+            files: vec![".env".into()],
+            checked: checked.iter().map(|name| (*name).to_owned()).collect(),
+            missing: Vec::new(),
+            mismatched: mismatched.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        let passed = RunPolicyAudit {
+            verification: Some(RunVerificationKind::EnvProbe),
+            env_probe: Some(probe(&["API_KEY"], &[])),
+            ..fields(RunPolicyAuditStatus::Success, None)
+        };
+        assert!(passed.validate("dev").is_ok());
+        let metadata = passed.metadata_json();
+        assert_eq!(metadata["verification"], "env_probe");
+        assert_eq!(metadata["env_probe"]["checked"][0], "API_KEY");
+        let mismatch =
+            RunPolicyAudit { env_probe: Some(probe(&["API_KEY"], &["API_KEY"])), ..passed.clone() };
+        assert!(mismatch.validate("dev").is_err(), "a mismatch cannot succeed");
+        let vacuous = RunPolicyAudit { env_probe: Some(probe(&[], &[])), ..passed.clone() };
+        assert!(vacuous.validate("dev").is_err(), "a probe that checked nothing cannot succeed");
+        let unpaired = RunPolicyAudit { verification: None, ..passed };
+        assert!(unpaired.validate("dev").is_err());
     }
 
     #[test]

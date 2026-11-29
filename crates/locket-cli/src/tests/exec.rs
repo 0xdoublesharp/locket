@@ -618,7 +618,10 @@ fn run_redaction_skips_trivial_and_public_values_but_not_sensitive_ones()
     assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     assert!(stdout.contains("host=http://localhost:14323/ debug=true"), "{stdout}");
     assert!(stdout.contains("password=[REDACTED:locket]"), "{stdout}");
-    assert!(stdout.contains("userinfo=[REDACTED:locket] password-only=[REDACTED:locket]"), "{stdout}");
+    assert!(
+        stdout.contains("userinfo=[REDACTED:locket] password-only=[REDACTED:locket]"),
+        "{stdout}"
+    );
     assert!(stdout.contains("site=public-site-name"), "{stdout}");
     assert!(!stdout.contains("hunter2pw"), "{stdout}");
     Ok(())

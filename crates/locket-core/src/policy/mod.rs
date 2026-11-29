@@ -6,6 +6,7 @@ mod edit;
 mod env_source;
 mod error;
 mod path_scope;
+mod ready_when;
 mod secret_acl;
 mod variable_contract;
 pub use variable_contract::{
@@ -22,6 +23,7 @@ pub use edit::{
 pub use env_source::ExternalEnvSource;
 pub use error::PolicyParseError;
 pub use path_scope::PathEnvSet;
+pub use ready_when::{HttpReadiness, ReadyWhen, is_loopback_host};
 pub use secret_acl::SecretAccessPolicy;
 #[cfg(kani)]
 pub(crate) use secret_acl::glob_matches;

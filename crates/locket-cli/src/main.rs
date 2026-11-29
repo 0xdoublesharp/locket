@@ -3454,6 +3454,7 @@ fn effective_command_policy_for_argv(
         require_agent: false,
         allow_extra_args: false,
         ttl: LocketDuration::from_secs(15 * 60),
+        ready_when: None,
     };
     let canonical_cwd = cwd.canonicalize()?;
     let path_scope = policy_document.path_scope_for(&resolved.root, &canonical_cwd).cloned();
@@ -3587,6 +3588,10 @@ pub(crate) struct RuntimePolicyAuditInput<'a> {
     pub run_end: Option<&'a RunEndAudit>,
     /// Why Locket's own bookkeeping failed the run.
     pub failure_reason: Option<&'a str>,
+    /// `ready_when` probe outcome of a `--verify-for` run with one.
+    pub ready_when: Option<locket_agent::RunReadyWhenOutcome>,
+    /// Names-only result of an env probe, for `fleet verify --env-only`.
+    pub env_probe: Option<&'a locket_agent::RunEnvProbeAudit>,
 }
 
 /// Builds the typed, metadata-only `RUN_POLICY` fields shared by the local
@@ -3666,6 +3671,9 @@ pub(crate) fn runtime_policy_audit_fields(
                 .map(|scope| format_hex(&Sha256::digest(scope.cwd.to_string_lossy().as_bytes()))),
         }),
         failure_reason: input.failure_reason.map(str::to_owned),
+        ready_when: input.ready_when,
+        verification: input.env_probe.map(|_| locket_agent::RunVerificationKind::EnvProbe),
+        env_probe: input.env_probe.cloned(),
     }
 }
 

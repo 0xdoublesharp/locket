@@ -7,6 +7,7 @@ mod docker_context;
 pub mod env;
 #[allow(clippy::module_inception)]
 pub mod exec;
+pub mod ready_probe;
 pub mod run;
 pub mod run_audit;
 

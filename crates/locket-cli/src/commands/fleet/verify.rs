@@ -126,6 +126,8 @@ pub struct VerifyRunResult {
     /// The run's audit row counts toward readiness. A `passed` uptime run the
     /// agent did not observe is recorded but not counted.
     pub counted: bool,
+    /// `passed` or `failed` when the policy's `ready_when` probe was polled.
+    pub ready_when: Option<&'static str>,
     /// The policy's child process was started. A run that errored before the
     /// spawn (locked vault, missing project) started no containers.
     #[serde(skip)]
@@ -464,6 +466,7 @@ fn verify_one(
     };
     let spawned = std::cell::Cell::new(false);
     let counted = std::cell::Cell::new(false);
+    let ready_when = std::cell::Cell::new(None);
     let result = |status, ended_by, exit_code, error| VerifyRunResult {
         run: run.clone(),
         status,
@@ -471,6 +474,7 @@ fn verify_one(
         exit_code,
         error,
         counted: counted.get(),
+        ready_when: ready_when.get(),
         spawned: spawned.get(),
     };
     let row_context = project_context(context, std::path::Path::new(&run.root));
@@ -482,6 +486,10 @@ fn verify_one(
         Ok(verification) => {
             let ended_by = Some(verification.ended_by.as_str());
             let exit_code = verification.status.code();
+            ready_when.set(verification.ready_when.map(|outcome| match outcome {
+                locket_agent::RunReadyWhenOutcome::Passed => "passed",
+                locket_agent::RunReadyWhenOutcome::Failed => "failed",
+            }));
             if verification.verified {
                 counted.set(verification.counted);
                 result("passed", ended_by, exit_code, None)

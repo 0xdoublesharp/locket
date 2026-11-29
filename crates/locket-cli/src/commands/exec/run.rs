@@ -291,6 +291,9 @@ pub(in crate::commands) struct PolicyRun {
     pub(in crate::commands) ended_by: EndedBy,
     pub(in crate::commands) uptime: Duration,
     ready_after: Option<Duration>,
+    /// Outcome of the policy's `ready_when` probe, when a `--verify-for`
+    /// run polled one.
+    pub(in crate::commands) ready_when: Option<locket_agent::RunReadyWhenOutcome>,
 }
 
 pub(in crate::commands) enum VerificationPolicyError {
@@ -634,6 +637,12 @@ fn run_and_score(
 fn write_run_verdict(diagnostics: &mut impl Write, run: &PolicyRun) -> io::Result<()> {
     let uptime = run.uptime.as_secs();
     let ended_by = run.ended_by.as_str();
+    if run.ready_when == Some(locket_agent::RunReadyWhenOutcome::Failed) {
+        return writeln!(
+            diagnostics,
+            "run not verified: ended_by={ended_by} after {uptime}s; the policy's ready_when probe never succeeded before the deadline"
+        );
+    }
     match run.ready_after {
         Some(ready_after) if run.verified => writeln!(
             diagnostics,
@@ -669,6 +678,8 @@ pub(in crate::commands) struct VerificationRun {
     /// See [`PolicyRun::counted`].
     pub(in crate::commands) counted: bool,
     pub(in crate::commands) ended_by: EndedBy,
+    /// See [`PolicyRun::ready_when`].
+    pub(in crate::commands) ready_when: Option<locket_agent::RunReadyWhenOutcome>,
 }
 
 /// Runs a saved policy for import verification, keeping child output off stdout.
@@ -730,6 +741,7 @@ pub(in crate::commands) fn run_verification_policy_tracked(
             verified: run.verified,
             counted: run.counted,
             ended_by: run.ended_by,
+            ready_when: run.ready_when,
         }),
     }
 }
@@ -859,8 +871,23 @@ fn run_policy_status(
         stdin_is_terminal || super::child_signals::test_seams::assume_terminal();
     let forward_interrupt = supervision.own_process_group() || !stdin_is_terminal;
     let signals = ChildSignalWatch::begin(forward_interrupt);
+    // A `--verify-for` run of a policy with `ready_when` polls the probe from
+    // the spawn until the deadline.
+    let ready_probe = std::cell::RefCell::new(None);
+    let ready_when = match (mode.limit, policy.ready_when.as_ref()) {
+        (Some(ChildLimit::VerifyFor(duration)), Some(ready_when)) => Some((ready_when, duration)),
+        _ => None,
+    };
     // The agent observes the child's lifetime itself, from its PID.
-    let observe_child = |pid| audit_writer.observe_child(context, &run_id, pid);
+    let observe_child = |pid| {
+        if let Some((ready_when, duration)) = ready_when {
+            ready_probe.replace(Some(super::ready_probe::ReadinessProbe::start(
+                ready_when,
+                Instant::now() + duration,
+            )));
+        }
+        audit_writer.observe_child(context, &run_id, pid);
+    };
     let outcome = execute_runtime_child(
         context,
         &RuntimeExecutionRequest {
@@ -883,7 +910,16 @@ fn run_policy_status(
         spawned.set(true);
     }
     let ready_after = ChildLimit::ready_after(mode.limit);
-    let verified = outcome.verified(ready_after);
+    let ready_when = ready_probe.take().map(|probe| {
+        if probe.finish() {
+            locket_agent::RunReadyWhenOutcome::Passed
+        } else {
+            locket_agent::RunReadyWhenOutcome::Failed
+        }
+    });
+    // A policy's `ready_when` probe must also have succeeded.
+    let verified = outcome.verified(ready_after)
+        && ready_when != Some(locket_agent::RunReadyWhenOutcome::Failed);
     let audit_status = if verified {
         locket_agent::RunPolicyAuditStatus::Success
     } else {
@@ -908,6 +944,8 @@ fn run_policy_status(
         insecure_argv,
         run_end: Some(&run_end),
         failure_reason: outcome.failure_reason,
+        ready_when,
+        env_probe: None,
     });
     let audit = audit_writer.write(context, &mut store, resolved, &profile, &fields);
     drop(signals);
@@ -923,7 +961,7 @@ fn run_policy_status(
             resolved.config.project_id.as_str(),
             &run_id,
         );
-    Ok(PolicyRun { status, verified, counted, ended_by, uptime, ready_after })
+    Ok(PolicyRun { status, verified, counted, ended_by, uptime, ready_after, ready_when })
 }
 
 fn authorize_run_invocation(

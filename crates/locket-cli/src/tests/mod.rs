@@ -499,6 +499,7 @@ mod e2e_policy_run;
 mod exec;
 mod fleet_batch;
 mod fleet_status;
+mod fleet_verify_ux;
 mod grants_agent_diag;
 mod history_purge_import;
 mod ide_env_consumer;
