@@ -63,7 +63,7 @@ pub async fn handle_compare_dotenv(
         let (cache_guard, master) =
             authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?;
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let opened = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -198,7 +198,7 @@ impl Comparison<'_> {
         let locked = || failure("UnlockRequired", SHARED_LINK_UNLOCK_REQUIRED_MESSAGE);
         let (cache, identity) = self.shared.ok_or_else(locked)?;
         let entry = cache
-            .lookup(&target.project_id, self.timestamp)
+            .lookup(&target.project_id)
             .filter(|entry| entry.store_identity.as_ref().is_none_or(|pin| pin == identity))
             .ok_or_else(locked)?;
         let shared_master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;

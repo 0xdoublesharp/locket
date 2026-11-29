@@ -167,8 +167,6 @@ pub async fn handle_named_pipe_connection(
     mut stream: NamedPipeServer,
     state: crate::server::AgentSocketState,
 ) -> io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-
     let connection_id = state
         .next_connection_id()
         .ok_or_else(|| io::Error::other("agent connection IDs exhausted"))?;
@@ -179,12 +177,7 @@ pub async fn handle_named_pipe_connection(
         let Some(request) = super::server::read_one_frame(&mut stream, &mut buffer).await? else {
             return Ok(());
         };
-        let response = crate::server::dispatch_with_peer(&request, &state, Some(peer)).await;
-        let frame = crate::framing::encode_frame(&response, crate::DEFAULT_MAX_MESSAGE_SIZE)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let frame = zeroize::Zeroizing::new(frame);
-        stream.write_all(&frame).await?;
-        stream.flush().await?;
+        super::server::dispatch_and_write(&request, &state, peer, &mut stream).await?;
     }
 }
 

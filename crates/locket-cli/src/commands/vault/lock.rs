@@ -603,13 +603,17 @@ fn unlock_ttl(context: &RuntimeContext, explicit: Option<u64>) -> Result<u64, Cl
         return Ok(seconds);
     }
     let config = read_user_config(context)?;
-    let Some(value) = config_get_value(&config, "agent.unlock_ttl") else { return Ok(900) };
+    let Some(value) = config_get_value(&config, "agent.unlock_max")
+        .or_else(|| config_get_value(&config, "agent.unlock_ttl"))
+    else {
+        return Ok(12 * 60 * 60);
+    };
     value
         .as_str()
         .and_then(|value| locket_core::Duration::from_str(value).ok())
         .map(|duration| duration.as_secs())
         .filter(|seconds| (1..=86_400).contains(seconds))
-        .ok_or_else(|| metadata_invalid_error("agent.unlock_ttl must be between 1s and 24h"))
+        .ok_or_else(|| metadata_invalid_error("agent.unlock_max must be between 1s and 24h"))
 }
 
 #[derive(serde::Serialize)]
@@ -884,7 +888,9 @@ fn locked_vaults_reason(last_locks: &[&serde_json::Value]) -> String {
         return "the vaults are locked in the agent".to_owned();
     };
     let source = record.get("source").and_then(serde_json::Value::as_str).unwrap_or("unknown");
-    if source == "ttl_expired" {
+    if source == "idle_expired" {
+        format!("the agent unlock expired after inactivity at {}", label(locked_at))
+    } else if source == "ttl_expired" {
         format!(
             "the agent unlock expired at {}{}",
             label(locked_at),

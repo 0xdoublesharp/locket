@@ -703,8 +703,10 @@ pub fn ended_unlock(last_lock: &Value) -> String {
 fn write_agent_status_snapshot(output: &mut impl Write, snapshot: &Value) -> Result<(), io::Error> {
     let lock_state = snapshot.get("lock_state").and_then(Value::as_str).unwrap_or("unknown");
     writeln!(output, "lock_state: {lock_state}")?;
-    if let Some(ttl) = snapshot.get("unlock_ttl_seconds").and_then(Value::as_u64) {
-        writeln!(output, "unlock_ttl_seconds: {ttl}")?;
+    for key in ["unlock_ttl_seconds", "unlock_idle_seconds", "unlock_max_seconds"] {
+        if let Some(seconds) = snapshot.get(key).and_then(Value::as_u64) {
+            writeln!(output, "{key}: {seconds}")?;
+        }
     }
     if let Some(until) = snapshot.get("unlocked_until_unix").and_then(Value::as_i64) {
         writeln!(output, "unlocked_until: {}", local_time_label(until))?;
@@ -1259,6 +1261,7 @@ fn remove_stale_unix_endpoint(socket: &Path, pid_file: &Path) -> Result<bool, Cl
 pub fn run_internal_agent_serve(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(), CliError> {
     let args = InternalAgentServeArgs {
@@ -1267,9 +1270,10 @@ pub fn run_internal_agent_serve(
         require_session_monitoring: args.require_session_monitoring,
     };
     let store_path = store_path.to_path_buf();
+    let config_path = config_path.to_path_buf();
     let log_path = log_path.to_path_buf();
     locket_platform::run_with_native_session_loop(move || {
-        run_internal_agent_worker(&args, &store_path, &log_path)
+        run_internal_agent_worker(&args, &store_path, &config_path, &log_path)
     })?
 }
 
@@ -1306,6 +1310,7 @@ fn lock_log_fields(event: &locket_agent::LockEvent) -> Value {
 fn run_internal_agent_worker(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(), CliError> {
     // Daemon-startup ordering invariant:
@@ -1337,7 +1342,7 @@ fn run_internal_agent_worker(
             return Err(in_use());
         }
         remove_stale_unix_endpoint(&args.socket, &args.pid_file)?;
-        let (listener, state) = bind_and_record(args, store_path, log_path)?;
+        let (listener, state) = bind_and_record(args, store_path, config_path, log_path)?;
         let sync_task = locket_agent::team_sync::spawn_team_sync_poll(state.clone());
         let expiry_task = state.spawn_unlock_expiry();
         let mut owns_pid_file = false;
@@ -1364,6 +1369,7 @@ fn run_internal_agent_worker(
 fn bind_and_record(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(tokio::net::UnixListener, locket_agent::AgentSocketState), CliError> {
     use locket_agent::{AgentSocketConfig, AgentSocketState, bind_socket_listener};
@@ -1379,6 +1385,7 @@ fn bind_and_record(
     let state = AgentSocketState::for_canonical_store(env!("CARGO_PKG_VERSION"), store_path)
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true)
+        .with_unlock_config_path(config_path.to_path_buf())
         .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
     Ok((listener, state))
 }
@@ -1569,6 +1576,7 @@ async fn next_native_session_event(
 pub fn run_internal_agent_serve(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(), CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -1582,6 +1590,7 @@ pub fn run_internal_agent_serve(
         )
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true)
+        .with_unlock_config_path(config_path.to_path_buf())
         .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
         let mut observer = start_session_observer(&state, args.require_session_monitoring).await?;
         write_pid_file(&args.pid_file).map_err(|error| io::Error::other(error.to_string()))?;
@@ -1626,6 +1635,7 @@ pub fn run_internal_agent_serve(
 pub fn run_internal_agent_serve(
     _args: &InternalAgentServeArgs,
     _store_path: &Path,
+    _config_path: &Path,
     _log_path: &Path,
 ) -> Result<(), CliError> {
     Err(typed_cli_error(
@@ -2145,8 +2155,12 @@ mod tests {
         fs::write(&pid_file, &existing_pid)?;
         let args = InternalAgentServeArgs { socket, pid_file, require_session_monitoring: false };
 
-        let result =
-            run_internal_agent_worker(&args, &context.store_path, &crate::agent_log_path(&context));
+        let result = run_internal_agent_worker(
+            &args,
+            &context.store_path,
+            &context.config_path,
+            &crate::agent_log_path(&context),
+        );
 
         assert!(matches!(
             result,

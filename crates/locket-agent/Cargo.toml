@@ -68,6 +68,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
 x25519-dalek = { workspace = true, features = ["static_secrets"] }
 tempfile = { workspace = true }

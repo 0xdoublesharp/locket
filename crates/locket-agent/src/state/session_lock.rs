@@ -11,9 +11,10 @@ pub enum SessionLockSource {
     /// Explicit `Lock` RPC or `locket lock`.
     #[default]
     Explicit,
-    /// The unlock lifetime (`--ttl` or `agent.unlock_ttl`) elapsed. The
-    /// lifetime is absolute: use does not extend it, so there is no idle timer.
+    /// The monotonic maximum lifetime (`--ttl` or `agent.unlock_max`) elapsed.
     TtlExpired,
+    /// No secret was delivered before the idle deadline elapsed.
+    IdleExpired,
     /// Agent process is exiting.
     ProcessExit,
     /// System sleep notification.
@@ -33,6 +34,7 @@ impl SessionLockSource {
         match self {
             Self::Explicit => "explicit",
             Self::TtlExpired => "ttl_expired",
+            Self::IdleExpired => "idle_expired",
             Self::ProcessExit => "process_exit",
             Self::SystemSleep => "system_sleep",
             Self::ScreenLock => "screen_lock",
@@ -84,7 +86,7 @@ pub type LockObserver = std::sync::Arc<dyn Fn(&LockEvent) + Send + Sync>;
 pub struct LastLockStatus {
     /// Source of the lock event.
     pub source: SessionLockSource,
-    /// When the agent locked the vault: the unlock expiry for `ttl_expired`.
+    /// When the agent locked the vault: the session deadline for expiry events.
     pub locked_at_unix: i64,
     /// When the vault had been unlocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]

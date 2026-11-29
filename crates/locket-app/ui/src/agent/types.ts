@@ -17,6 +17,8 @@ export interface AgentStatus {
   live_grant_count: number;
   agent_version: string;
   unlock_ttl_seconds: number | null;
+  unlock_idle_seconds?: number | null;
+  unlock_max_seconds?: number | null;
   running_session_count: number;
   scan_warning_count: number;
   scan_warning_count_known?: boolean;
@@ -505,6 +507,8 @@ export interface WriteConfigChanges {
   ui_density?: UiDensitySetting | null;
   editor_default?: string | null;
   agent_autostart?: boolean | null;
+  agent_unlock_idle?: string | null;
+  agent_unlock_max?: string | null;
   agent_unlock_ttl?: string | null;
   runtime_session_secret_name_retention?: string | null;
   reveal_ttl?: string | null;
@@ -552,6 +556,8 @@ export interface AgentConfigSettings {
   ui_density?: UiDensitySetting;
   editor_default?: string | null;
   agent_autostart?: boolean;
+  agent_unlock_idle?: string | null;
+  agent_unlock_max?: string | null;
   agent_unlock_ttl: string | null;
   runtime_session_secret_name_retention?: string | null;
   reveal_ttl?: string | null;

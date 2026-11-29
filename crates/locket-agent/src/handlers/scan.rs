@@ -144,7 +144,7 @@ pub async fn handle_scan(
     };
 
     let cache = state.unlock_cache.lock().await;
-    let entry = cache.lookup(project_id, now_unix_nanos);
+    let entry = cache.lookup(project_id);
     let grant_validation = if let Some(grant_id) = typed.grant_id.as_deref() {
         let grants = state.grants.lock().await;
         grants.validate(

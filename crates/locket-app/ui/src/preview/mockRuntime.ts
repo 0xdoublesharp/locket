@@ -90,6 +90,8 @@ export function createMockRuntime(params: URLSearchParams) {
     editor_default: string | null;
     agent_autostart: boolean;
     agent_unlock_ttl: string | null;
+    agent_unlock_max: string | null;
+    agent_unlock_idle: string | null;
     runtime_session_secret_name_retention: string | null;
     reveal_ttl: string | null;
     rotation_max_grace_ttl: string | null;
@@ -105,6 +107,8 @@ export function createMockRuntime(params: URLSearchParams) {
     editor_default: null,
     agent_autostart: false,
     agent_unlock_ttl: '1h',
+    agent_unlock_max: '1h',
+    agent_unlock_idle: null,
     runtime_session_secret_name_retention: null,
     reveal_ttl: null,
     rotation_max_grace_ttl: null,
@@ -1037,7 +1041,12 @@ export function createMockRuntime(params: URLSearchParams) {
         if (changes.editor_default) config.editor_default = changes.editor_default;
         if (typeof changes.agent_autostart === 'boolean')
           config.agent_autostart = changes.agent_autostart;
-        if (changes.agent_unlock_ttl) config.agent_unlock_ttl = changes.agent_unlock_ttl;
+        const unlockMaximum = changes.agent_unlock_max ?? changes.agent_unlock_ttl;
+        if (typeof unlockMaximum === 'string') {
+          config.agent_unlock_max = unlockMaximum;
+          config.agent_unlock_ttl = unlockMaximum;
+        }
+        if (typeof changes.agent_unlock_idle === 'string') config.agent_unlock_idle = changes.agent_unlock_idle;
         if (changes.runtime_session_secret_name_retention)
           config.runtime_session_secret_name_retention =
             changes.runtime_session_secret_name_retention;
@@ -1055,7 +1064,11 @@ export function createMockRuntime(params: URLSearchParams) {
           Object.assign(verification, changes.user_verification_required_for);
         for (const key of changes.unset_keys ?? []) {
           if (key === 'editor.default') config.editor_default = null;
-          if (key === 'agent.unlock_ttl') config.agent_unlock_ttl = null;
+          if (key === 'agent.unlock_ttl' || key === 'agent.unlock_max') {
+            config.agent_unlock_max = null;
+            config.agent_unlock_ttl = null;
+          }
+          if (key === 'agent.unlock_idle') config.agent_unlock_idle = null;
           if (key === 'runtime.session_secret_name_retention')
             config.runtime_session_secret_name_retention = null;
           if (key === 'reveal.ttl') config.reveal_ttl = null;

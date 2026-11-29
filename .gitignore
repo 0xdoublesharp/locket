@@ -63,3 +63,6 @@ crates/locket-app/ui/.vite/
 crates/locket-app/src-tauri/target/
 crates/locket-app/src-tauri/gen/
 /.claude
+
+# TLC counterexample dumps
+formal/tla/*_TTrace_*

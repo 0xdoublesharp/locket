@@ -22,6 +22,7 @@ import {
   auditRowVerified,
   configuredDurationSeconds,
   unlockTtl,
+  DEFAULT_UNLOCK_MAX_SECONDS,
   projectStatusMatches,
 } from './dashboard/health';
 import { scopedProjectContext, actionAvailability } from './dashboard/context';
@@ -542,7 +543,8 @@ const settings = ref<SettingsState>({
   uiDensity: 'comfortable',
   editorDefault: null,
   agentAutostart: false,
-  unlockTtlSeconds: 900,
+  unlockTtlSeconds: DEFAULT_UNLOCK_MAX_SECONDS,
+  unlockIdle: null,
   unlockTtl: null,
   sessionSecretNameRetention: null,
   revealTtl: null,
@@ -620,8 +622,9 @@ function applyAgentConfig(config: AgentConfigSettings): void {
     uiDensity: config.ui_density ?? 'comfortable',
     editorDefault: config.editor_default ?? null,
     agentAutostart: config.agent_autostart ?? false,
-    unlockTtlSeconds: configuredDurationSeconds(config.agent_unlock_ttl) || 900,
-    unlockTtl: config.agent_unlock_ttl,
+    unlockTtlSeconds: unlockTtl(configuredDurationSeconds(config.agent_unlock_max ?? config.agent_unlock_ttl)),
+    unlockTtl: config.agent_unlock_max ?? config.agent_unlock_ttl,
+    unlockIdle: config.agent_unlock_idle ?? null,
     sessionSecretNameRetention: config.runtime_session_secret_name_retention ?? null,
     revealTtl: config.reveal_ttl ?? null,
     rotationMaxGraceTtl: config.rotation_max_grace_ttl ?? null,
@@ -711,7 +714,7 @@ async function handleSettingsPatch(changes: WriteConfigChanges): Promise<void> {
   if (!isCurrent()) return;
   if (result.ok) {
     applyAgentConfig(result.value.settings);
-    settingsNotice.value = changes.agent_unlock_ttl
+    settingsNotice.value = changes.agent_unlock_max || changes.agent_unlock_idle || changes.agent_unlock_ttl
       ? 'Vault session duration saved.'
       : 'Settings saved.';
   } else {

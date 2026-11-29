@@ -13,7 +13,10 @@ use locket_store::{AuditWrite, RuntimeSessionSecretNameRetention, SCHEMA_VERSION
 use serde_json::{Value, json};
 
 use crate::commands::agent::{agent_snapshot_version, request_status_snapshot};
-use crate::commands::config::spec::{CONFIG_KEY_SPECS, config_get_value, read_user_config};
+use crate::commands::config::spec::{
+    CONFIG_KEY_SPECS, UNLOCK_CONFIG_CONFLICT, config_get_value, read_user_config,
+    unlock_max_conflict,
+};
 use crate::runtime::error::corrupt_db_error;
 use crate::{
     CliError, GITIGNORE_FILE, HOOK_BEGIN, LOCKET_TOML, RuntimeContext, absolutize, agent_log_path,
@@ -423,6 +426,9 @@ fn collect_diagnostics(
     scope: DetailScope,
 ) -> DiagnosticReport {
     let mut checks = Vec::new();
+    if read_user_config(context).is_ok_and(|config| unlock_max_conflict(&config)) {
+        checks.push(DiagnosticCheck::warn("agent_unlock_max", UNLOCK_CONFIG_CONFLICT));
+    }
 
     match resolve_project(&context.cwd) {
         Ok(Some(project)) => {

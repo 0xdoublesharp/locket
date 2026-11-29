@@ -184,7 +184,7 @@ pub async fn handle_desktop_crud(
         } else {
             "unlock the selected vault before retrying"
         };
-        let entry = cache.lookup(&scope.project_id, now).ok_or_else(|| unlock_required(locked))?;
+        let entry = cache.lookup(&scope.project_id).ok_or_else(|| unlock_required(locked))?;
         let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
         let (mut store, identity) = state
             .open_store(&scope.store_path, entry.store_identity.as_ref(), false)
@@ -497,7 +497,7 @@ fn consumer_audit_keys<'a>(
     usages: &'a [locket_store::SharedSecretUsageRecord],
     cache: &UnlockCache,
     identity: &StoreFileIdentity,
-    now: i128,
+    _now: i128,
 ) -> Result<BTreeMap<&'a str, zeroize::Zeroizing<KeyBytes>>, MutationError> {
     let consumers: BTreeMap<_, _> = usages
         .iter()
@@ -506,9 +506,8 @@ fn consumer_audit_keys<'a>(
     let mut unlocked = Vec::new();
     let mut locked = BTreeSet::new();
     for (project_id, project_name) in consumers {
-        if let Some(entry) = cache
-            .lookup(project_id, now)
-            .filter(|entry| entry.store_identity.as_ref() == Some(identity))
+        if let Some(entry) =
+            cache.lookup(project_id).filter(|entry| entry.store_identity.as_ref() == Some(identity))
         {
             unlocked.push((project_id, entry));
         } else {
@@ -751,9 +750,7 @@ fn copy_to_shared(
                 "set up the Global Vault before copying the secret",
             )
         })?;
-    let target_entry = cache
-        .lookup(&target.id, i128::from(timestamp))
-        .ok_or_else(|| unlock_required(TARGET_LOCKED))?;
+    let target_entry = cache.lookup(&target.id).ok_or_else(|| unlock_required(TARGET_LOCKED))?;
     if target_entry.store_identity.as_ref().is_some_and(|pin| pin != identity) {
         return Err(failure("AccessDenied", "the Global Vault does not match the selected store"));
     }
@@ -1057,7 +1054,7 @@ fn promote_secret(
                 skipped_locked_count += 1;
                 continue;
             }
-            let Some(other_entry) = cache.lookup(&member.project_id, i128::from(timestamp)) else {
+            let Some(other_entry) = cache.lookup(&member.project_id) else {
                 skipped_locked_count += 1;
                 continue;
             };

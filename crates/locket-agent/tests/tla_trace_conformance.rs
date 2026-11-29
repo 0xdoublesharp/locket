@@ -369,26 +369,46 @@ impl Trace {
 struct GrantTrace<'a> {
     fixture: &'a Fixture,
     trace: Trace,
-    grant: Option<(String, bool)>,
-    cutoff: i64,
+    grant: Option<(String, bool, u8)>,
     tick: u8,
 }
 
 impl GrantTrace<'_> {
+    async fn unlock(&self, project: Project, ticks: u64) -> ResponseEnvelope {
+        let f = self.fixture;
+        f.state.master_key_store.store_master_key(project.id, &project.master()).unwrap();
+        f.rpc(
+            AgentMethod::Unlock,
+            json!({
+                "project_id": project.id, "ttl_seconds": ticks * 60, "idle_seconds": 120,
+                "audit": {"store_path": f.path, "profile_id": project.profile},
+            }),
+        )
+        .await
+    }
+
+    async fn tick(&mut self, expired: usize) {
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        self.tick += 1;
+        assert_eq!(self.fixture.state.expire_unlocks(i128::from(now())).await.unwrap(), expired);
+        self.record("tick", "<<>>").await;
+    }
+
     async fn record(&mut self, action: &str, input: impl Display + Send) {
         let f = self.fixture;
-        let sample = if self.tick == 0 { now() } else { self.cutoff };
-        let deadline = |absolute| if absolute <= i128::from(self.cutoff) { 1 } else { 2 };
-        let cache = f.state.unlock_cache.lock().await;
-        let key = |p: Project| {
-            cache
-                .lookup(p.id, i128::from(sample))
-                .map_or(0, |entry| deadline(entry.expires_at_unix_nanos()))
+        let sample = i128::from(now());
+        let a = f.state.status_snapshot_for_project(A.id, sample).await;
+        let b = f.state.status_snapshot_for_project(B.id, sample).await;
+        let key = |ttl: Option<u64>| {
+            ttl.map_or(0, |seconds| (u64::from(self.tick) + seconds.div_ceil(60)).min(4))
         };
-        let keys = format!("[ProjA |-> {}, ProjB |-> {}]", key(A), key(B));
-        drop(cache);
+        let keys = format!(
+            "[ProjA |-> {}, ProjB |-> {}]",
+            key(a.unlock_ttl_seconds),
+            key(b.unlock_ttl_seconds)
+        );
         let table = f.state.grants.lock().await;
-        let grant = self.grant.as_ref().and_then(|(id, confirmed)| {
+        let grant = self.grant.as_ref().and_then(|(id, confirmed, issued_at)| {
             table.get(id).map(|record| {
                 let project = [A, B].into_iter().find(|p| p.id == record.project_id).unwrap();
                 let profile =
@@ -404,7 +424,7 @@ impl GrantTrace<'_> {
                     "[project |-> {:?}, profile |-> {profile:?}, action |-> {action:?}, \
                          deadline |-> {}, confirmed |-> {}]",
                     project.label,
-                    deadline(record.expires_at_unix_nanos),
+                    (u64::from(*issued_at) + record.ttl_seconds.div_ceil(60)).min(4),
                     tla_bool(*confirmed)
                 )
             })
@@ -440,7 +460,7 @@ impl GrantTrace<'_> {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unlock_grant_lifecycle() {
     let fixture = Fixture::new(&[(A, false), (B, true)]);
     // The fixture setup is outside the trace. Start the observed daemon locked.
@@ -449,26 +469,18 @@ async fn unlock_grant_lifecycle() {
     success(fixture.set_secret(A, &writer, "user-local", A_VALUE, None).await);
     success(fixture.rpc(AgentMethod::Lock, json!({"project_id": A.id})).await);
 
-    // Tick jumps across a 30-second key deadline but stays inside the
-    // 120-second deadlines. Project actual cached expiry onto that boundary.
-    let mut run = GrantTrace {
-        fixture: &fixture,
-        trace: Trace::default(),
-        grant: None,
-        cutoff: now() + 60 * SECOND,
-        tick: 0,
-    };
+    let mut run = GrantTrace { fixture: &fixture, trace: Trace::default(), grant: None, tick: 0 };
     run.record("init", "<<>>").await;
-    success(fixture.unlock(A, 30).await);
+    success(run.unlock(A, 1).await);
     run.record("unlock", r#"<< {"ProjA"}, 1 >>"#).await;
-    success(fixture.unlock(B, 120).await);
+    success(run.unlock(B, 2).await);
     run.record("unlock", r#"<< {"ProjB"}, 2 >>"#).await;
 
     let rejected = fixture.grant(B, GrantAction::ResolveReference, false).await;
     assert_eq!(denial(rejected), "ConfirmationFailed");
     run.record("grantDenied", r#"<< "ProjB", "dangerous", FALSE >>"#).await;
     let approved = fixture.grant(B, GrantAction::ResolveReference, true).await;
-    run.grant = Some((grant_id(approved), true));
+    run.grant = Some((grant_id(approved), true, run.tick));
     run.record("grant", r#"<< "ProjB", "dangerous", "resolve", 2, TRUE >>"#).await;
     success(fixture.rpc(AgentMethod::Lock, json!({"project_id": A.id})).await);
     run.record("lock", r#"<< "ProjA" >>"#).await;
@@ -484,30 +496,31 @@ async fn unlock_grant_lifecycle() {
     );
     run.record("revoke", "<<>>").await;
 
-    success(fixture.unlock(A, 30).await);
-    run.record("unlock", r#"<< {"ProjA"}, 1 >>"#).await;
-    run.grant = Some((fixture.grant_id(A, GrantAction::PrepareExec).await, false));
+    success(run.unlock(A, 3).await);
+    run.record("unlock", r#"<< {"ProjA"}, 3 >>"#).await;
+    run.tick(0).await;
+    run.grant = Some((fixture.grant_id(A, GrantAction::PrepareExec).await, false, run.tick));
     run.record("grant", r#"<< "ProjA", "normal", "prepare", 2, FALSE >>"#).await;
-    run.resolve(A, &fixture.binding, true).await;
     run.resolve(A, &GrantBinding::new(std::process::id(), "wrong-start"), false).await;
     run.resolve(B, &fixture.binding, false).await;
-    assert_eq!(fixture.state.expire_unlocks(i128::from(run.cutoff)).await.unwrap(), 1);
-    run.tick = 1;
-    run.record("tick", "<<>>").await;
+    run.resolve(A, &fixture.binding, true).await;
+    run.tick(1).await;
+    run.resolve(A, &fixture.binding, true).await;
+    run.tick(1).await;
     run.resolve(A, &fixture.binding, false).await;
 
     let result = fixture
         .state
-        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(run.cutoff))
+        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(now()))
         .await
         .unwrap();
-    assert_eq!(result.cached_keys_cleared, 1);
+    assert_eq!(result.cached_keys_cleared, 0);
     run.record("nativeLock", "<<>>").await;
     assert_eq!(denial(fixture.unlock(B, 120).await), "UnlockRequired");
     run.record("unlockDenied", r#"<< "ProjB" >>"#).await;
     fixture
         .state
-        .lock_for_native_session_event(SessionLockSource::ScreenLock, false, i128::from(run.cutoff))
+        .lock_for_native_session_event(SessionLockSource::ScreenLock, false, i128::from(now()))
         .await
         .unwrap();
     run.record("resume", "<<>>").await;
@@ -537,10 +550,10 @@ async fn unlock_grant_lifecycle() {
     let scoped_lock = fixture.rpc(AgentMethod::Lock, json!({"project_id": A.id})).await;
     success(scoped_lock);
     run.record("lock", r#"<< "ProjA" >>"#).await;
-    assert!(fixture.state.unlock_cache.lock().await.lookup(B.id, i128::from(now())).is_some());
+    assert!(fixture.state.unlock_cache.lock().await.lookup(B.id).is_some());
     let native_lock = fixture
         .state
-        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(run.cutoff))
+        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(now()))
         .await
         .unwrap();
     assert_eq!(native_lock.cached_keys_cleared, 1);
@@ -915,10 +928,9 @@ impl SharedTrace<'_> {
     async fn record(&mut self, action: &str, input: impl Display + Send) {
         let f = self.fixture;
         let cache = f.state.unlock_cache.lock().await;
-        let sample = i128::from(now());
         let unlocked = [A, B, SHARED]
             .into_iter()
-            .filter(|project| cache.lookup(project.id, sample).is_some())
+            .filter(|project| cache.lookup(project.id).is_some())
             .map(|project| format!("{:?}", project.label))
             .collect::<Vec<_>>()
             .join(", ");
@@ -1140,10 +1152,9 @@ impl SharedLinksTrace {
         read: Option<Project>,
     ) {
         let cache = f.state.unlock_cache.lock().await;
-        let stamp = i128::from(now());
         let unlocked = [A, B, SHARED]
             .into_iter()
-            .filter(|project| cache.lookup(project.id, stamp).is_some())
+            .filter(|project| cache.lookup(project.id).is_some())
             .map(|project| format!("{:?}", project.label))
             .collect::<Vec<_>>()
             .join(", ");
@@ -1651,8 +1662,7 @@ async fn authenticated_team_publication_after_revocation() {
 }
 
 async fn authorization_snapshot(fixture: &Fixture, outcome: &str, grant: Option<&str>) -> String {
-    let unlocked =
-        fixture.state.unlock_cache.lock().await.lookup(A.id, i128::from(now())).is_some();
+    let unlocked = fixture.state.unlock_cache.lock().await.lookup(A.id).is_some();
     let blocked = fixture.session_blocked().await;
     let table = fixture.state.grants.lock().await;
     assert_eq!(table.len(), usize::from(grant.is_some()));

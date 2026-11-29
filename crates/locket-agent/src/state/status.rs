@@ -49,9 +49,14 @@ pub struct StatusPayload {
     /// Live daemon core-dump and debugger-attachment hardening state, absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_dump_hardening: Option<String>,
-    /// Remaining unlock TTL, in whole seconds, when an unlock cache
-    /// entry is live. `None` when the agent is locked.
+    /// Seconds until the live vault's earlier deadline.
     pub unlock_ttl_seconds: Option<u64>,
+    /// Idle timeout in seconds, absent when disabled or locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_idle_seconds: Option<u64>,
+    /// Maximum lifetime from unlock in seconds, absent when locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_max_seconds: Option<u64>,
     /// Earliest unlock expiry among live entries, in Unix seconds: when the
     /// first held vault locks. `None` when the agent is locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +106,8 @@ impl StatusPayload {
             session_monitoring: None,
             core_dump_hardening: None,
             unlock_ttl_seconds: None,
+            unlock_idle_seconds: None,
+            unlock_max_seconds: None,
             unlocked_until_unix: None,
             last_lock: None,
             running_session_count: 0,

@@ -606,7 +606,7 @@ async fn authorize(
         return Err(failure("GrantRequired", "a matching live grant is required"));
     }
     let entry = cache
-        .lookup(&scope.project_id, now)
+        .lookup(&scope.project_id)
         .ok_or_else(|| failure("UnlockRequired", "unlock the selected project before retrying"))?;
     let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
     Ok((cache, master))
@@ -676,13 +676,13 @@ async fn authorize_import_promotion(
         grants.revoke(grant_id);
     }
     if !cache
-        .lookup(&request.scope.project_id, now)
+        .lookup(&request.scope.project_id)
         .is_some_and(|entry| entry.store_identity.as_ref() == Some(identity))
     {
         return Err(failure("UnlockRequired", "unlock the source vault before promoting secrets"));
     }
     let target_entry = cache
-        .lookup(&profile.project_id, now)
+        .lookup(&profile.project_id)
         .filter(|entry| entry.store_identity.as_ref() == Some(identity))
         .ok_or_else(|| {
             failure("UnlockRequired", "unlock the Global Vault before promoting secrets")
@@ -703,7 +703,7 @@ pub async fn handle_import_dotenv(
         let (cache_guard, master) =
             authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?;
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (store, store_identity) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -773,7 +773,7 @@ pub async fn handle_record_env_archive(
             (cache_guard, master)
         };
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (mut store, _) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -859,13 +859,13 @@ pub(super) mod archive_seam {
 async fn already_recorded_terminal(
     request: &RecordEnvArchiveRequest,
     state: &crate::AgentSocketState,
-    now: i128,
+    _now: i128,
 ) -> Option<RecordEnvArchiveResponse> {
     if !valid_archive_operation_id(&request.operation_id) {
         return None;
     }
     let cache = state.unlock_cache.clone().lock_owned().await;
-    let pin = cache.lookup(&request.scope.project_id, now)?.store_identity.as_ref();
+    let pin = cache.lookup(&request.scope.project_id)?.store_identity.as_ref();
     let (store, _) = state.open_store(&request.scope.store_path, pin, false).ok()?;
     let ended = store
         .audit_operation_state(&request.scope.project_id, "ENV_ARCHIVE", &request.operation_id)
@@ -913,7 +913,7 @@ async fn authorize_archive_rollback(
         )
         .map_err(|_| required())?;
     let entry = cache
-        .lookup(&scope.project_id, now)
+        .lookup(&scope.project_id)
         .ok_or_else(|| failure("UnlockRequired", "unlock the selected project before retrying"))?;
     let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
     Ok((cache, master, row))
@@ -1008,7 +1008,7 @@ pub async fn handle_apply_policy(
         let (cache_guard, master) =
             authorize(&typed.scope, GrantAction::ApplyPolicy, state, now).await?;
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (store, _) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -1045,7 +1045,7 @@ pub async fn handle_approve_command_policies(
         let (cache_guard, master) =
             authorize(&typed.scope, GrantAction::ApplyPolicy, state, now).await?;
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (store, _) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -1770,7 +1770,7 @@ impl SkipVerification<'_> {
         let locked = || failure("UnlockRequired", SHARED_LINK_UNLOCK_REQUIRED_MESSAGE);
         let (cache, identity) = self.shared_ctx.ok_or_else(locked)?;
         let entry = cache
-            .lookup(&target.project_id, i128::from(self.timestamp))
+            .lookup(&target.project_id)
             .filter(|entry| entry.store_identity.as_ref().is_none_or(|pin| pin == identity))
             .ok_or_else(locked)?;
         let shared_master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;

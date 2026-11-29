@@ -378,12 +378,7 @@ async fn real_passphrase_unlock_then_dispatch_import_and_policy_without_keychain
     );
     assert!(matches!(crate::dispatch(&unlock, &state).await, ResponseEnvelope::Success(_)));
     assert_eq!(
-        state
-            .unlock_cache
-            .lock()
-            .await
-            .lookup(PROJECT, crate::server::current_unix_nanos())
-            .map(UnlockEntry::method),
+        state.unlock_cache.lock().await.lookup(PROJECT).map(UnlockEntry::method),
         Some(UnlockMethod::Passphrase)
     );
     for action in [GrantAction::ImportDotenv, GrantAction::ApplyPolicy] {
@@ -426,15 +421,7 @@ async fn real_passphrase_unlock_then_dispatch_import_and_policy_without_keychain
     let mut lock = lock;
     lock.payload = json!({});
     assert!(matches!(crate::dispatch(&lock, &state).await, ResponseEnvelope::Success(_)));
-    assert_eq!(
-        state
-            .unlock_cache
-            .lock()
-            .await
-            .lookup(PROJECT, crate::server::current_unix_nanos())
-            .map(UnlockEntry::method),
-        None
-    );
+    assert_eq!(state.unlock_cache.lock().await.lookup(PROJECT).map(UnlockEntry::method), None);
     Ok(())
 }
 
@@ -532,7 +519,7 @@ async fn lock_waits_for_authorized_policy_commit_and_snapshot_publication()
     drop(snapshots);
     assert!(matches!(writer.await?, ResponseEnvelope::Success(_)));
     assert!(matches!(lock.await?, ResponseEnvelope::Success(_)));
-    assert!(state.unlock_cache.lock().await.lookup(PROJECT, NOW).is_none());
+    assert!(state.unlock_cache.lock().await.lookup(PROJECT).is_none());
     Ok(())
 }
 
@@ -1518,7 +1505,7 @@ async fn shared_link_mutations_list_metadata_and_enforce_dangerous_confirmation(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resolve_reference_obeys_shared_link_precedence_and_global_vault_lock()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::resolve::handle_resolve;
@@ -1551,8 +1538,50 @@ async fn resolve_reference_obeys_shared_link_precedence_and_global_vault_lock()
         let secret = store.get_active_secret(PROJECT, PROFILE, "TOKEN", source)?.unwrap();
         store.tombstone_secret(&secret.id, 2_000)?;
     }
-    let linked = success(handle_resolve(&resolve, &state, NOW).await);
+    let live = locket_platform::current_process_binding()?;
+    let binding = crate::GrantBinding::new(live.pid, live.process_start_time);
+    let peer = crate::PeerIdentity::new(state.daemon_uid, Some(binding.pid), 0);
+    for id in [PROJECT, SHARED_PROJECT] {
+        let master = state.unlock_cache.lock().await.lookup(id).unwrap().key_bytes().to_vec();
+        state.unlock_cache.lock().await.insert(
+            id.into(),
+            UnlockEntry::new_zeroizing(
+                zeroize::Zeroizing::new(master),
+                0,
+                Duration::from_secs(60),
+                Some(Duration::from_secs(10)),
+                UnlockMethod::Passphrase,
+            ),
+        );
+    }
+    let now = crate::server::current_unix_nanos();
+    let grant = RequestEnvelope::new(
+        "grant",
+        AgentMethod::RequestGrant,
+        json!({
+            "project_id": PROJECT, "profile_id": PROFILE, "action": "ResolveReference",
+            "ttl_seconds": 45, "binding": binding,
+        }),
+    );
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let grant = success(crate::dispatch_with_peer(&grant, &state, Some(peer)).await);
+    let mut valid_resolve = resolve.clone();
+    valid_resolve.payload["grant_id"] = grant["grant_id"].clone();
+    valid_resolve.payload["binding"] = json!(binding);
+    for id in [PROJECT, SHARED_PROJECT] {
+        let status = state.status_snapshot_for_project(id, now).await;
+        assert_eq!(
+            status.unlock_ttl_seconds,
+            Some(4),
+            "grant and status must leave {id} unchanged"
+        );
+    }
+    let linked = success(crate::dispatch_with_peer(&valid_resolve, &state, Some(peer)).await);
     assert_eq!(linked["value"], CANARY);
+    for id in [PROJECT, SHARED_PROJECT] {
+        let status = state.status_snapshot_for_project(id, now).await;
+        assert_eq!(status.unlock_ttl_seconds, Some(10), "linked delivery must renew {id}");
+    }
 
     state.unlock_cache.lock().await.evict(SHARED_PROJECT);
     let locked = handle_resolve(&resolve, &state, NOW).await;
@@ -2937,7 +2966,7 @@ async fn run_audit_reservation_requires_a_live_grant_and_an_approved_policy_for_
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn run_audit_reservation_survives_idle_expiry_and_is_idempotent_and_process_bound()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
@@ -2958,6 +2987,7 @@ async fn run_audit_reservation_survives_idle_expiry_and_is_idempotent_and_proces
 
     // The unlock expires and the grant is revoked while the run is still
     // going; the reservation stays and needs neither.
+    tokio::time::advance(std::time::Duration::from_hours(24)).await;
     assert_eq!(state.expire_unlocks(i128::from(i64::MAX)).await?, 1);
     state.grants.lock().await.revoke("lk_grant_run");
     let mut request = RecordRunPolicyRequest {
