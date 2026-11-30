@@ -517,12 +517,12 @@ fn describe_last_lock(last_lock: &Value) -> Option<String> {
     let source = last_lock.get("source")?.as_str()?;
     let locked_at = last_lock.get("locked_at_unix")?.as_i64()?;
     if source == "idle_expired" {
-        let suffix = last_lock
-            .get("unlocked_at_unix")
-            .and_then(Value::as_i64)
-            .map_or_else(String::new, |unlocked_at| {
+        let suffix = last_lock.get("unlocked_at_unix").and_then(Value::as_i64).map_or_else(
+            String::new,
+            |unlocked_at| {
                 format!(" (after inactivity; unlocked at {})", local_time_label(unlocked_at))
-            });
+            },
+        );
         return Some(format!("{source} at {}{suffix}", local_time_label(locked_at)));
     }
     Some(format!("{source} at {}{}", local_time_label(locked_at), ended_unlock(last_lock)))

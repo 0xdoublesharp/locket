@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
 use ed25519_dalek::SigningKey;
@@ -27,9 +27,10 @@ use crate::{
 };
 use team_sync::pairing::{self, Attempt};
 
-use super::{device, members, sync::failure};
+use super::{device, members, remote, sync::failure};
 
 const POLL: Duration = Duration::from_secs(2);
+const REVEAL_HINT_AFTER: Duration = Duration::from_secs(20);
 
 fn now() -> team_sync::Result<i64> {
     now_unix_nanos()
@@ -163,7 +164,7 @@ pub(super) fn invite(
         .collect();
     grants.sort_by(|a, b| a.id.cmp(&b.id));
     let dangerous = grants.iter().any(|p| p.dangerous);
-    let mut delivery = pairing::delivery(&store, project).map_err(failure)?;
+    let delivery = pairing::delivery(&store, project).map_err(failure)?;
     let new_folder = if !args.manual && delivery.0 == DeliveryHint::Manual {
         let answer = ask(
             context,
@@ -183,6 +184,119 @@ pub(super) fn invite(
             "Allow future automatic delivery of dangerous profiles through this folder? [y/N]",
         )?
         .eq_ignore_ascii_case("y");
+    ensure_pairing_unlocked(context, &store, project)?;
+    let (id, encoded_code) = if let Some(minutes) = agent_invite_minutes(ttl) {
+        create_invite_via_agent(
+            context,
+            output,
+            project,
+            &args.name,
+            role,
+            &grants,
+            minutes,
+            dangerous,
+            new_folder.as_deref(),
+            args.manual,
+            allow_automatic_dangerous,
+        )?
+    } else {
+        create_invite_locally(
+            context,
+            &mut store,
+            &resolved,
+            args,
+            role,
+            &names,
+            grants,
+            delivery,
+            new_folder,
+            allow_automatic_dangerous,
+            ttl,
+        )?
+    };
+    writeln!(
+        output,
+        "Send this code to {}. From the project directory they run `locket team join <code>`.",
+        args.name
+    )?;
+    writeln!(output, "{encoded_code}")?;
+    writeln!(
+        output,
+        "Invite {}. Resume with `locket team pending {}`.",
+        pairing::id_text(&id),
+        pairing::id_text(&id)
+    )?;
+    output.flush()?;
+    let master = load_master_key(context, project)?.0;
+    review(context, output, &mut store, project, &id, &master, None, true)
+}
+
+#[derive(serde::Deserialize)]
+struct CreatedInviteReply {
+    code: String,
+    id: String,
+}
+
+const fn agent_invite_minutes(ttl_seconds: u64) -> Option<i64> {
+    if !ttl_seconds.is_multiple_of(60) {
+        return None;
+    }
+    let minutes = ttl_seconds / 60;
+    if minutes >= 5 && minutes <= 43_200 { Some(minutes.cast_signed()) } else { None }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_invite_via_agent(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    project: &str,
+    label: &str,
+    role: &str,
+    grants: &[GrantedProfile],
+    expires_in_minutes: i64,
+    confirm_dangerous: bool,
+    folder: Option<&Path>,
+    manual: bool,
+    allow_automatic_dangerous: bool,
+) -> Result<(InviteId, String), CliError> {
+    writeln!(output, "Approve this team invite in the local verification prompt.")?;
+    output.flush()?;
+    let profile_ids: Vec<&str> = grants.iter().map(|grant| grant.id.as_str()).collect();
+    let created: CreatedInviteReply = agent_invoke(
+        context,
+        AgentMethod::CreateJoinInvite,
+        &serde_json::json!({
+            "project_id": project,
+            "label": label,
+            "role": role,
+            "profile_ids": profile_ids,
+            "expires_in_minutes": expires_in_minutes,
+            "confirm_dangerous": confirm_dangerous,
+            "folder": folder,
+            "manual": manual,
+            "allow_automatic_dangerous": allow_automatic_dangerous,
+        }),
+        "create team invite",
+    )?;
+    let id = invite_id(&created.id)?;
+    Ok((id, created.code))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_invite_locally(
+    context: &RuntimeContext,
+    store: &mut Store,
+    resolved: &crate::ResolvedProject,
+    args: &TeamInviteArgs,
+    role: &str,
+    names: &[String],
+    grants: Vec<GrantedProfile>,
+    mut delivery: (DeliveryHint, Option<PathBuf>),
+    new_folder: Option<PathBuf>,
+    allow_automatic_dangerous: bool,
+    ttl: u64,
+) -> Result<(InviteId, String), CliError> {
+    let project = resolved.config.project_id.as_str();
     require_user_verification(
         context,
         "team invite",
@@ -194,7 +308,7 @@ pub(super) fn invite(
             names.join(", ")
         ),
     )?;
-    let local = device::ensure_pairing_device(context, &mut store, &resolved)?;
+    let local = device::ensure_pairing_device(context, store, resolved)?;
     let identity = team_sync::identity(&local).map_err(failure)?;
     if store.get_team_by_project(project)?.is_none() {
         members::team_init_command(
@@ -204,15 +318,14 @@ pub(super) fn invite(
         )?;
     }
     let master = load_master_key(context, project)?.0;
-    team_sync::initialize_owner(&mut store, project, &identity, now().map_err(failure)?)
+    team_sync::initialize_owner(store, project, &identity, now().map_err(failure)?)
         .map_err(failure)?;
     let key_root = device::device_private_key_root(context)?;
     if let Some(folder) = new_folder {
-        team_sync::configure_folder(&store, project, &folder, &key_root, allow_automatic_dangerous)
+        team_sync::configure_folder(store, project, &folder, &key_root, allow_automatic_dangerous)
             .map_err(failure)?;
         delivery = (DeliveryHint::Folder, Some(folder));
     }
-    ensure_pairing_unlocked(context, &store, project)?;
     let now = now_unix_nanos()? / 1_000_000_000;
     let expires =
         now.checked_add(i64::try_from(ttl).map_err(|_| CliError::Time)?).ok_or(CliError::Time)?;
@@ -220,7 +333,7 @@ pub(super) fn invite(
         delivery.0 = DeliveryHint::Manual;
     }
     let code = pairing::create_invite(
-        &mut store,
+        store,
         project,
         &master,
         &args.name,
@@ -234,20 +347,8 @@ pub(super) fn invite(
     )
     .map_err(failure)?;
     let id = code.ctx.invite_id;
-    writeln!(
-        output,
-        "Send this code to {}. From the project directory they run `locket team join <code>`.",
-        args.name
-    )?;
-    writeln!(output, "{}", code.encode().map_err(failure)?)?;
-    writeln!(
-        output,
-        "Invite {}. Resume with `locket team pending {}`.",
-        pairing::id_text(&id),
-        pairing::id_text(&id)
-    )?;
-    output.flush()?;
-    review(context, output, &mut store, project, &id, &master, None, true)
+    let encoded = code.encode().map_err(failure)?;
+    Ok((id, encoded))
 }
 
 fn owner_signer(
@@ -506,7 +607,8 @@ fn finish_owner(
         )?;
     }
     if hint != DeliveryHint::Manual {
-        team_sync::flush_outbox_with_master(store, project, Some(master)).map_err(failure)?;
+        team_sync::flush_pairing_outbox_with_master(store, project, id, Some(master))
+            .map_err(failure)?;
     }
     writeln!(output, "Added {} to the team.", info.label)?;
     Ok(())
@@ -520,6 +622,49 @@ fn local_folder(context: &RuntimeContext, path: &Path) -> Result<PathBuf, CliErr
         &device::device_private_key_root(context)?,
     )
     .map_err(failure)
+}
+
+fn join_folder(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    args: &TeamJoinArgs,
+    saved: Option<&Attempt>,
+    code: &Code,
+) -> Result<Option<PathBuf>, CliError> {
+    if let Some(attempt) = saved {
+        if (args.manual && attempt.folder.is_some())
+            || args
+                .folder
+                .as_deref()
+                .map(|path| local_folder(context, path))
+                .transpose()?
+                .is_some_and(|path| Some(&path) != attempt.folder.as_ref())
+        {
+            let saved_location = attempt.folder.as_ref().map_or_else(
+                || "manual pairing".to_owned(),
+                |folder| format!("the saved folder {}", folder.display()),
+            );
+            return Err(metadata_invalid_error(format!(
+                "resume this invite with {saved_location}. To start over, run `locket team join --abandon` and ask the owner for a new code"
+            )));
+        }
+        return Ok(attempt.folder.clone());
+    }
+    if args.manual || code.ctx.delivery_hint.requires_manual() {
+        if args.folder.is_some() {
+            return Err(metadata_invalid_error("this join uses manual pairing"));
+        }
+        return Ok(None);
+    }
+    let path = if let Some(path) = &args.folder {
+        path.clone()
+    } else {
+        PathBuf::from(ask(context, output, "Enter your local path to the shared folder.")?)
+    };
+    if path.as_os_str().is_empty() {
+        return Err(metadata_invalid_error("a shared folder path is required"));
+    }
+    Ok(Some(local_folder(context, &path)?))
 }
 
 pub(super) fn join(
@@ -589,33 +734,7 @@ pub(super) fn join(
     if saved.as_ref().is_none_or(|attempt| attempt.approval.is_none()) {
         interactive(context)?;
     }
-    let folder = if let Some(attempt) = &saved {
-        if (args.manual && attempt.folder.is_some())
-            || (args.folder.is_some()
-                && args.folder.as_deref().map(|p| local_folder(context, p)).transpose()?.as_ref()
-                    != attempt.folder.as_ref())
-        {
-            return Err(metadata_invalid_error(
-                "resume with the delivery location saved for this invite",
-            ));
-        }
-        attempt.folder.clone()
-    } else if args.manual || code.ctx.delivery_hint.requires_manual() {
-        if args.folder.is_some() {
-            return Err(metadata_invalid_error("this join uses manual pairing"));
-        }
-        None
-    } else {
-        let path = if let Some(path) = &args.folder {
-            path.clone()
-        } else {
-            PathBuf::from(ask(context, output, "Enter your local path to the shared folder.")?)
-        };
-        if path.as_os_str().is_empty() {
-            return Err(metadata_invalid_error("a shared folder path is required"));
-        }
-        Some(local_folder(context, &path)?)
-    };
+    let folder = join_folder(context, output, args, saved.as_ref(), code)?;
     drop(read_only);
     let mut store = open_store(context)?;
     pairing::check_join_preflight(&store, project, code, now().map_err(failure)?)
@@ -661,6 +780,25 @@ fn check_deadline(store: &mut Store, attempt: &Attempt) -> Result<(), CliError> 
     Ok(())
 }
 
+fn send_join_request(
+    output: &mut impl Write,
+    attempt: &Attempt,
+    signer: &SigningKey,
+) -> Result<Option<Instant>, CliError> {
+    let req = Message::sign(Body::Request(attempt.request.clone()), signer).map_err(failure)?;
+    if let Some(folder) = &attempt.folder {
+        pairing::put_message(folder, &req, None).map_err(failure)?;
+        writeln!(output, "Wrote the .lkreq request to {}.", folder.display())?;
+        writeln!(output, "Waiting for the owner. You can resume with `locket team join`.")?;
+        output.flush()?;
+        Ok(Some(Instant::now()))
+    } else {
+        writeln!(output, "Send this signed request to the owner.")?;
+        write_paste_block(output, &req)?;
+        Ok(None)
+    }
+}
+
 fn join_phrase(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -670,16 +808,8 @@ fn join_phrase(
     sealing: &KeyBytes,
     signer: &SigningKey,
 ) -> Result<bool, CliError> {
-    let req = Message::sign(Body::Request(attempt.request.clone()), signer).map_err(failure)?;
     let id = &attempt.code.ctx.invite_id;
-    if let Some(folder) = &attempt.folder {
-        pairing::put_message(folder, &req, None).map_err(failure)?;
-        writeln!(output, "Waiting for the owner. You can resume with `locket team join`.")?;
-        output.flush()?;
-    } else {
-        writeln!(output, "Send this signed request to the owner.")?;
-        write_paste_block(output, &req)?;
-    }
+    let mut waiting_since = send_join_request(output, attempt, signer)?;
     loop {
         check_deadline(store, attempt)?;
         let messages = if let Some(folder) = &attempt.folder {
@@ -754,7 +884,16 @@ fn join_phrase(
             }
             return Ok(yes);
         }
-        if attempt.folder.is_some() {
+        if let Some(folder) = &attempt.folder {
+            if waiting_since.is_some_and(|started| started.elapsed() >= REVEAL_HINT_AFTER) {
+                writeln!(
+                    output,
+                    "Still watching {}. Check that both machines are using the same synced folder and that the owner's agent is unlocked.",
+                    folder.display()
+                )?;
+                output.flush()?;
+                waiting_since = None;
+            }
             std::thread::sleep(POLL);
         } else {
             writeln!(output, "The pasted message could not be verified for this invite.")?;
@@ -964,9 +1103,7 @@ fn remote_hint_join_packages(
             }
         }
         DeliveryHint::WebDav { url } => {
-            let has_secret = std::env::var("LOCKET_WEBDAV_SECRET")
-                .or_else(|_| std::env::var("LOCKET_WEBDAV_TOKEN"))
-                .is_ok_and(|value| !value.trim().is_empty());
+            let has_secret = remote::env_value(remote::WEBDAV_SECRET)?.is_some();
             let username = std::env::var("LOCKET_WEBDAV_USERNAME")
                 .ok()
                 .filter(|value| !value.trim().is_empty());

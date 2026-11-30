@@ -1286,7 +1286,8 @@ fn shared_list_json_emits_valid_json() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn check_command_handles_untrusted_project_root_gracefully() -> Result<(), Box<dyn std::error::Error>> {
+fn check_command_handles_untrusted_project_root_gracefully()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let context = test_context(&directory);
     run_with_context(

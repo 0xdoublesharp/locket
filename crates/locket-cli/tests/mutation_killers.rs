@@ -639,7 +639,7 @@ env_mode = "strict"
             ("optional_secrets=['OPTIONAL_SETTING']", "locket run serve"),
             (
                 "required_secrets=['NEEDED']\nexternal_env_sources=['ide']",
-                "locket env inspect serve",
+                "locket env inspect --policy serve",
             ),
             ("shared_secrets=['SHARED_SETTING']", "locket set SHARED_SETTING --project @shared"),
         ] {
@@ -1048,7 +1048,7 @@ env_mode = "strict"
         let root = project.path();
         let _stop_daemon = StopAgent(root);
         let store = initialize_project_store(root)?;
-        seed_fixture_audit_key(&store, root)?;
+        seed_fixture_initialized_keys(&store, root)?;
         fs::write(
             root.join("locket.toml"),
             format!(
@@ -1193,25 +1193,56 @@ env_mode = "strict"
         store: &Store,
         root: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use locket_crypto::{
-            HkdfWrapInfo, KeyPurpose, KeyWrapAad, derive_wrapping_key_v1, key_wrap_aad_v1,
-            wrap_key_material_v1,
-        };
+        use locket_crypto::KeyPurpose;
         use locket_platform::PassphraseFallbackMasterKeyStore;
 
         let master = [7; 32];
         let fallback =
             PassphraseFallbackMasterKeyStore::new(vault_dir(root)?.join("passphrase-fallback"));
         fallback.store_master_key(PROJECT, &master, FIXTURE_PASSPHRASE.as_bytes(), 1)?;
-        let id = "lk_key_mutation_audit";
-        let purpose = KeyPurpose::Audit;
-        let wrapping = derive_wrapping_key_v1(&master, &HkdfWrapInfo::new(PROJECT, None, purpose))?;
-        let aad = key_wrap_aad_v1(&KeyWrapAad::new(PROJECT, id, None, 0, purpose.into()))?;
+        seed_fixture_key(store, &master, "lk_key_mutation_audit", None, KeyPurpose::Audit)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seed_fixture_initialized_keys(
+        store: &Store,
+        root: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use locket_crypto::KeyPurpose;
+
+        seed_fixture_audit_key(store, root)?;
+        let master = [7; 32];
+        for (id, profile_id, purpose) in [
+            ("lk_key_mutation_metadata", None, KeyPurpose::ProjectMetadata),
+            ("lk_key_mutation_secret", Some(PROFILE), KeyPurpose::ProfileSecret),
+            ("lk_key_mutation_fingerprint", Some(PROFILE), KeyPurpose::ProfileFingerprint),
+        ] {
+            seed_fixture_key(store, &master, id, profile_id, purpose)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seed_fixture_key(
+        store: &Store,
+        master: &[u8; 32],
+        id: &str,
+        profile_id: Option<&str>,
+        purpose: locket_crypto::KeyPurpose,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use locket_crypto::{
+            HkdfWrapInfo, KeyWrapAad, derive_wrapping_key_v1, key_wrap_aad_v1, wrap_key_material_v1,
+        };
+
+        let wrapping =
+            derive_wrapping_key_v1(master, &HkdfWrapInfo::new(PROJECT, profile_id, purpose))?;
+        let aad = key_wrap_aad_v1(&KeyWrapAad::new(PROJECT, id, profile_id, 0, purpose.into()))?;
         let wrapped = wrap_key_material_v1(&wrapping, &[11; 32], &aad)?;
         store.insert_key(&locket_store::KeyRecord {
             id: id.to_owned(),
             project_id: PROJECT.to_owned(),
-            profile_id: None,
+            profile_id: profile_id.map(str::to_owned),
             purpose: purpose.as_str().to_owned(),
             wrapped_material: wrapped.ciphertext,
             nonce: wrapped.nonce,

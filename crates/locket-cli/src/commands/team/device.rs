@@ -12,6 +12,7 @@ use locket_store::{AuditContext, AuditWrite, DeviceRecord, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -36,7 +37,7 @@ pub fn device_command(
     command: DeviceCommand,
 ) -> Result<(), CliError> {
     match command {
-        DeviceCommand::Init(args) => device_init_command(context, output, &args),
+        DeviceCommand::Init(args) => device_init_command(context, output, &args, None),
         DeviceCommand::Pubkey => device_pubkey_command(context, output),
         DeviceCommand::Add(args) => device_add_command(context, output, &args),
         DeviceCommand::List(args) => device_list_command(context, output, &args),
@@ -44,11 +45,21 @@ pub fn device_command(
     }
 }
 
+/// Device rows and key files added during project initialization.
+#[derive(Debug, Default)]
+pub struct DeviceInitWrites {
+    /// The row inserted by this invocation.
+    pub device_id: Option<String>,
+    /// Newly created private-key envelope paths.
+    pub key_paths: Vec<PathBuf>,
+}
+
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) fn device_init_command(
     context: &RuntimeContext,
     output: &mut impl Write,
     args: &DeviceInitArgs,
+    mut writes: Option<&mut DeviceInitWrites>,
 ) -> Result<(), CliError> {
     let resolved = require_project(context)?;
     let mut store = open_store(context)?;
@@ -82,15 +93,16 @@ pub(crate) fn device_init_command(
             "register a local device",
         )?
     };
+    let generated = generate_local_device_record(project_id, timestamp)?;
     let GeneratedLocalDevice { record: device, signing_private_key, sealing_private_key } =
-        generate_local_device_record(project_id, timestamp)?;
+        &generated;
     let recovery_update = if existing_replacement.is_some() {
         prepare_recovery_envelope_for_replacement_device(
             context,
             &resolved,
-            &device,
-            &signing_private_key,
-            &sealing_private_key,
+            device,
+            signing_private_key,
+            sealing_private_key,
         )?
     } else {
         None
@@ -102,16 +114,14 @@ pub(crate) fn device_init_command(
         .as_ref()
         .map(|update| update.snapshot.lock_unchanged(context))
         .transpose()?;
-    let storage = build_device_private_key_storage(context, project_id)?;
-    storage.store(&device.id, &sealing_private_key)?;
-    storage.for_signing().store(&device.fingerprint, &signing_private_key)?;
+    store_device_keys(context, &generated, writes.as_mut().map(|writes| &mut writes.key_paths))?;
     if let Some((existing, verification)) = existing_replacement {
         replace_local_device_with_audit(
             context,
             &mut store,
             project_id,
             &existing,
-            &device,
+            device,
             verification,
             timestamp,
         )?;
@@ -121,38 +131,67 @@ pub(crate) fn device_init_command(
         }
         // Retain the old sealing envelope for deliberate recovery of old bundles.
     } else {
-        store.insert_device(&device)?;
+        store.insert_device(device)?;
+        if let Some(writes) = writes {
+            writes.device_id = Some(device.id.clone());
+        }
         write_device_audit_if_available(
             context,
             &mut store,
             project_id,
             "DEVICE_ADD",
             "device init",
-            &device,
+            device,
             user_verification,
         )?;
         if let Some(bootstrap_recovery) = bootstrap_recovery {
-            save_bootstrap_recovery_envelope_with_device(
-                &resolved.root,
-                &resolved.config,
-                &bootstrap_recovery,
-                &device,
-                &signing_private_key,
-                &sealing_private_key,
-                timestamp,
-            )?;
-            display_bootstrap_recovery_code(
+            write_bootstrap_recovery(
                 context,
                 output,
-                &resolved.config,
-                &bootstrap_recovery.code_bytes,
+                &resolved,
+                &bootstrap_recovery,
+                &generated,
+                timestamp,
             )?;
         }
     }
-    let descriptor = encode_device_descriptor(&device)?;
+    let descriptor = encode_device_descriptor(device)?;
+    write_device_init_summary(output, "initialized", device, Some(&descriptor))
+}
 
-    write_device_init_summary(output, "initialized", &device, Some(&descriptor))?;
-    Ok(())
+fn store_device_keys(
+    context: &RuntimeContext,
+    generated: &GeneratedLocalDevice,
+    mut new_key_paths: Option<&mut Vec<PathBuf>>,
+) -> Result<(), CliError> {
+    let GeneratedLocalDevice { record: device, signing_private_key, sealing_private_key } =
+        generated;
+    let storage = build_device_private_key_storage(context, &device.project_id)?;
+    store_device_key(&storage, &device.id, sealing_private_key, new_key_paths.as_deref_mut())?;
+    store_device_key(
+        &storage.for_signing(),
+        &device.fingerprint,
+        signing_private_key,
+        new_key_paths,
+    )
+}
+
+fn store_device_key(
+    storage: &WrappedLocalFileDevicePrivateKeyStorage,
+    id: &str,
+    key: &locket_crypto::KeyBytes,
+    new_key_paths: Option<&mut Vec<PathBuf>>,
+) -> Result<(), CliError> {
+    if let Some(new_key_paths) = new_key_paths {
+        let path = storage.envelope_path(id)?;
+        match fs::symlink_metadata(&path) {
+            // Track before storing: a final directory sync can fail after the file is written.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => new_key_paths.push(path),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(storage.store(id, key)?)
 }
 
 fn write_device_init_summary(
@@ -510,25 +549,15 @@ pub fn join_request(context: &RuntimeContext, output: &mut impl Write) -> Result
             Some(&encode_device_descriptor(&device)?),
         );
     }
-    let (GeneratedLocalDevice { record, signing_private_key, sealing_private_key }, master, now) =
-        bootstrap_pairing_device(context, &mut store, &resolved)?;
+    let (generated, master, now) = bootstrap_pairing_device(context, &mut store, &resolved)?;
     let material = create_bootstrap_recovery_material(now)?;
     let material = BootstrapRecoveryMaterial { master_key: master, ..material };
-    save_bootstrap_recovery_envelope_with_device(
-        &resolved.root,
-        &resolved.config,
-        &material,
-        &record,
-        &signing_private_key,
-        &sealing_private_key,
-        now,
-    )?;
-    display_bootstrap_recovery_code(context, output, &resolved.config, &material.code_bytes)?;
+    write_bootstrap_recovery(context, output, &resolved, &material, &generated, now)?;
     write_device_init_summary(
         output,
         "ready for team join",
-        &record,
-        Some(&encode_device_descriptor(&record)?),
+        &generated.record,
+        Some(&encode_device_descriptor(&generated.record)?),
     )
 }
 
@@ -929,32 +958,31 @@ fn create_bootstrap_recovery_material(
     })
 }
 
-fn save_bootstrap_recovery_envelope_with_device(
-    root: &Path,
-    config: &ProjectConfig,
+fn write_bootstrap_recovery(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    resolved: &ResolvedProject,
     material: &BootstrapRecoveryMaterial,
-    device: &DeviceRecord,
-    signing_private_key: &locket_crypto::KeyBytes,
-    sealing_private_key: &locket_crypto::KeyBytes,
+    generated: &GeneratedLocalDevice,
     timestamp: i64,
 ) -> Result<(), CliError> {
-    let recovery_dir = root.join(".locket").join("recovery");
+    let recovery_dir = resolved.root.join(".locket").join("recovery");
     let envelope = RecoveryEnvelope {
         kdf_profile_id: material.kdf.kdf_profile_id.clone(),
         created_at_unix_nanos: i128::from(timestamp),
         entries: recovery_entries_for_device(
             &material.recovery_root,
             &material.kdf.kdf_profile_id,
-            config.project_id.as_str(),
+            resolved.config.project_id.as_str(),
             material.master_key.as_ref(),
-            device,
-            signing_private_key,
-            sealing_private_key,
+            &generated.record,
+            &generated.signing_private_key,
+            &generated.sealing_private_key,
         )?,
     };
     locket_platform::save_recovery_state(&recovery_dir, &material.kdf, &envelope)
         .map_err(|error| metadata_invalid_error(format!("save recovery envelope: {error}")))?;
-    Ok(())
+    display_bootstrap_recovery_code(context, output, &resolved.config, &material.code_bytes)
 }
 
 fn recovery_entries_for_device(

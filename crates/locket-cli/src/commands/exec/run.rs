@@ -1330,7 +1330,10 @@ fn resolve_run_policy(
         && run_args.runner_args.is_empty()
         && run_args.argv.is_empty()
     {
-        return Ok((load_command_policy_or_audit_denial(context, store, resolved, policy_name)?, false));
+        return Ok((
+            load_command_policy_or_audit_denial(context, store, resolved, policy_name)?,
+            false,
+        ));
     }
     let source = read_locket_toml(&resolved.root.join(crate::LOCKET_TOML))?;
     let document = PolicyDocument::from_toml_value(&source)
@@ -1359,15 +1362,8 @@ fn resolve_run_policy(
             false,
         ));
     }
-    let approved = propose_and_persist_run_policy(
-        context,
-        output,
-        store,
-        resolved,
-        source,
-        document,
-        argv,
-    )?;
+    let approved =
+        propose_and_persist_run_policy(context, output, store, resolved, source, document, argv)?;
     Ok((approved, true))
 }
 
@@ -2961,6 +2957,7 @@ pub fn agent_rpc_deadline(method: locket_agent::AgentMethod) -> std::time::Durat
         | AgentMethod::RequestGrant
         | AgentMethod::RequestGrantBatch
         | AgentMethod::PrepareExec
+        | AgentMethod::CreateJoinInvite
         | AgentMethod::ApproveJoin => USER_VERIFICATION_RPC_DEADLINE,
         // Sent between the spawn and the wait; a slow agent must not stall
         // supervision of the running child.
@@ -3011,6 +3008,7 @@ fn agent_exchange_error(
         method,
         locket_agent::AgentMethod::RequestGrant
             | locket_agent::AgentMethod::RequestGrantBatch
+            | locket_agent::AgentMethod::CreateJoinInvite
             | locket_agent::AgentMethod::ApproveJoin
     ) && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     {

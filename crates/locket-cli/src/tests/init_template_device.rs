@@ -2249,13 +2249,15 @@ fn init_resume_failure_rolls_back_new_store_rows_and_master_key()
     store.insert_project_if_absent(config.project_id.as_str(), &config.name, 1_000)?;
     drop(store);
 
+    let mut output = Vec::new();
     let result = run_with_context(
-        Cli::try_parse_from(["locket", "init", "--no-device", "--no-passkey"])?,
+        Cli::try_parse_from(["locket", "init", "--no-passkey"])?,
         &context,
-        &mut Vec::new(),
+        &mut output,
     );
 
     assert_error_contains(result, "unterminated Locket managed block");
+    assert!(String::from_utf8(output)?.contains("wrapped-local-file"));
     assert_eq!(
         std::fs::read_to_string(directory.path().join("locket.toml"))?,
         original_config_text
@@ -2281,6 +2283,11 @@ fn init_resume_failure_rolls_back_new_store_rows_and_master_key()
     assert_eq!(count_rows("keys")?, 0);
     assert_eq!(count_rows("project_roots")?, 0);
     assert_eq!(count_rows("audit_log")?, 0);
+    assert_eq!(count_rows("devices")?, 0);
+    let key_root = crate::commands::team::device::device_private_key_root(&context)?;
+    for name in ["devices", "device-signing-v2"] {
+        assert!(std::fs::read_dir(key_root.join(name))?.next().is_none());
+    }
     Ok(())
 }
 

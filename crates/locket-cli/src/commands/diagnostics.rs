@@ -1320,9 +1320,8 @@ fn check_legacy_automation_clients(context: &RuntimeContext, fix: bool) -> Optio
     if fix {
         use super::legacy_automation_clients::{delete_key, purge, store_allows_keychain_delete};
 
-        let allow_keychain =
-            !crate::commands::default_home::is_side_by_side(context)
-                && store_allows_keychain_delete(&context.store_path);
+        let allow_keychain = !crate::commands::default_home::is_side_by_side(context)
+            && store_allows_keychain_delete(&context.store_path);
         return match purge(&context.store_path, |path, reference| {
             delete_key(path, reference, allow_keychain)
         }) {

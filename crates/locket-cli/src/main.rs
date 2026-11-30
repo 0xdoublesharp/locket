@@ -175,6 +175,9 @@ enum Command {
         /// Local or built-in template name.
         #[arg(long, alias = "template")]
         from_template: Option<String>,
+        /// Import dotenv dollar and backtick expressions as literal text.
+        #[arg(long)]
+        literal: bool,
         /// Setup guide.
         #[command(subcommand)]
         command: Option<SetupCommand>,
@@ -2164,12 +2167,13 @@ fn run_with_context(
         }
         Command::New(args) => new_command(context, output, &args)?,
         Command::Bootstrap => project::bootstrap::bootstrap_command(context, output)?,
-        Command::Setup { init, from_template, command } => {
+        Command::Setup { init, from_template, literal, command } => {
             project::setup::setup_command(
                 context,
                 output,
                 &init,
                 from_template.as_deref(),
+                literal,
                 command,
             )?;
         }

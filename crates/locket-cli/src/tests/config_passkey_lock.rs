@@ -24,7 +24,11 @@ fn unlock_max_alias_round_trips_and_explicit_max_takes_precedence()
     let list = String::from_utf8(list_out)?;
     let warnings = String::from_utf8(list_err)?;
     assert_eq!(list.matches("warning:").count(), 0, "warnings must go to stderr: {list}");
-    assert_eq!(warnings.matches("warning:").count(), 1, "expected conflict warning on stderr: {warnings}");
+    assert_eq!(
+        warnings.matches("warning:").count(),
+        1,
+        "expected conflict warning on stderr: {warnings}"
+    );
     assert!(list.contains("agent.unlock_max=4h"));
     assert_eq!(config(&["get", "agent.unlock_ttl"])?.trim(), "4h");
     config(&["set", "agent.unlock_ttl", "6h"])?;

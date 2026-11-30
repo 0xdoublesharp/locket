@@ -688,7 +688,7 @@ fn merge_locations(
     }
 }
 
-fn is_static_check_policy(name: &str) -> bool {
+pub(super) fn is_static_check_policy(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(lower.as_str(), "lint" | "typecheck" | "type-check" | "format" | "check")
         || lower.starts_with("lint:")

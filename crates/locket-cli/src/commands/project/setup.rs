@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use locket_agent::PolicyApprovalOperation;
 use locket_core::policy::DEFAULT_COMMAND_POLICY_TTL_SECONDS;
 use locket_core::{
-    CommandSpec, EnvMode, EnvOverrideMode, LocketError, PolicyDocument, ProfileName, ProjectConfig,
-    ProjectId,
+    CommandPolicy, CommandSpec, EnvMode, EnvOverrideMode, LocketError, PolicyDocument, ProfileName,
+    ProjectConfig, ProjectId,
 };
 use locket_platform::PolicyFileDocument;
 use locket_store::Store;
@@ -18,13 +18,13 @@ use zeroize::Zeroizing;
 
 use super::detect::{
     DetectedCommand, detect_development_argv, detect_setup_commands, finalize_policy_detections,
-    is_migration_task,
+    is_migration_task, is_static_check_policy,
 };
 use super::onboarding::{ProjectTemplate, load_project_template};
 use crate::commands::policy::{self, NewArgvPolicy};
 use crate::commands::secrets::import::{
     env_file_profile_hint, import_setup_values, is_setup_env_filename,
-    match_custom_env_file_profile, read_env_file_values,
+    match_custom_env_file_profile, read_env_file_values_with_literal,
 };
 use crate::commands::secrets::set::WriteTarget;
 use crate::{
@@ -37,6 +37,7 @@ pub fn setup_command(
     output: &mut impl Write,
     args: &InitArgs,
     from_template: Option<&str>,
+    literal: bool,
     command: Option<SetupCommand>,
 ) -> Result<(), CliError> {
     match command {
@@ -49,6 +50,7 @@ pub fn setup_command(
             &mut io::stderr(),
             args,
             from_template,
+            literal,
             SetupTerminal {
                 stdin: io::stdin().is_terminal(),
                 stderr: io::stderr().is_terminal(),
@@ -82,6 +84,7 @@ fn setup_project(
     review: &mut impl Write,
     args: &InitArgs,
     from_template: Option<&str>,
+    literal: bool,
     terminal: SetupTerminal,
 ) -> Result<(), CliError> {
     let root = context.cwd.canonicalize()?;
@@ -114,7 +117,7 @@ fn setup_project(
                     project.config.project_id.as_str(),
                     &crate::root_hash(&project.root)?,
                 )? {
-                    interactive_project_setup_steps(context, output, true)?;
+                    interactive_project_setup_steps(context, output, true, literal)?;
                 }
             }
             return Ok(());
@@ -127,7 +130,7 @@ fn setup_project(
     }
     let template =
         from_template.map(|name| load_project_template(&context.template_dir, name)).transpose()?;
-    let plan = SetupPlan::stage(context, existing, root, args, template.as_ref())?;
+    let plan = SetupPlan::stage(context, existing, root, args, template.as_ref(), literal)?;
     let Some(approval) = plan.confirm(context, review, terminal)? else {
         writeln!(output, "Project setup declined.")?;
         return Ok(());
@@ -172,6 +175,7 @@ impl SetupPlan {
         root: PathBuf,
         args: &InitArgs,
         template: Option<&ProjectTemplate>,
+        literal: bool,
     ) -> Result<Self, CliError> {
         let pre_existing = existing.is_some();
         let (resolved, mut source) = if let Some(resolved) = existing {
@@ -193,7 +197,7 @@ impl SetupPlan {
             .map(|store| store.get_profile_by_name(resolved.config.project_id.as_str(), profile))
             .transpose()?
             .flatten();
-        let env = SetupEnv::read(&resolved.root, profile, template)?;
+        let env = SetupEnv::read(&resolved.root, profile, template, literal)?;
         let names = env.names();
         let known = source.get("commands").and_then(toml::Value::as_table);
         let candidates = finalize_policy_detections(
@@ -211,7 +215,11 @@ impl SetupPlan {
                 proposed.push(NewArgvPolicy {
                     name: candidate.name,
                     argv: candidate.argv,
-                    optional_secrets: names.iter().cloned().collect(),
+                    optional_secrets: if is_static_check_policy(&detection.name) {
+                        Vec::new()
+                    } else {
+                        names.iter().cloned().collect()
+                    },
                 });
             }
         }
@@ -274,8 +282,7 @@ impl SetupPlan {
         };
         writeln!(review, "{prompt}")?;
         review.flush()?;
-        let reply =
-            context.confirmation_reader.read_confirmation("setup simple policy review")?;
+        let reply = context.confirmation_reader.read_confirmation("setup simple policy review")?;
         Ok(matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
             .then_some(SetupApproval { operation: PolicyApprovalOperation::SetupSimple, hashes }))
     }
@@ -313,6 +320,16 @@ impl SetupPlan {
         } else if let SimplePolicy::Full(reasons) = criteria {
             for clause in reasons {
                 writeln!(review, "Full review required: {}", clause.reason())?;
+                if clause == SimpleClause::DetectedArgv {
+                    let commands = self
+                        .document
+                        .commands
+                        .values()
+                        .filter(|policy| !self.metadata.matches_detected_argv(policy))
+                        .map(|policy| policy.name.escape_debug().to_string())
+                        .collect::<Vec<_>>();
+                    writeln!(review, "Commands requiring full review: {}", commands.join(", "))?;
+                }
             }
         } else {
             writeln!(
@@ -321,11 +338,7 @@ impl SetupPlan {
             )?;
         }
         for name in &self.names {
-            writeln!(
-                review,
-                "\npolicy_refresh: {}",
-                name.escape_debug()
-            )?;
+            writeln!(review, "\npolicy_refresh: {}", name.escape_debug())?;
             writeln!(review, "status: new approval")?;
             writeln!(
                 review,
@@ -350,7 +363,9 @@ impl SetupPlan {
                     "review the command, path scopes, and secret ACLs in the existing file"
                 )?;
             }
-            policy::confirm_refresh_name(context, review, name)?;
+            if !confirm_setup_refresh_name(context, review, name)? {
+                return Ok(None);
+            }
         }
         Ok(Some(SetupApproval { operation: PolicyApprovalOperation::Refresh, hashes }))
     }
@@ -409,6 +424,28 @@ impl SetupPlan {
             &approval.hashes,
             || self.recheck(),
         )
+    }
+}
+
+fn confirm_setup_refresh_name(
+    context: &RuntimeContext,
+    review: &mut impl Write,
+    name: &str,
+) -> Result<bool, CliError> {
+    writeln!(
+        review,
+        "type '{}' to confirm policy refresh (or 'n' to decline)",
+        name.escape_debug()
+    )?;
+    review.flush()?;
+    let reply = context.confirmation_reader.read_confirmation("policy refresh")?;
+    let reply = reply.trim();
+    if reply == name {
+        Ok(true)
+    } else if matches!(reply.to_ascii_lowercase().as_str(), "" | "n" | "no") {
+        Ok(false)
+    } else {
+        Err(crate::confirmation_failed_error("confirmation did not match policy name"))
     }
 }
 
@@ -495,6 +532,7 @@ impl SetupEnv {
         root: &Path,
         profile: &str,
         template: Option<&ProjectTemplate>,
+        literal: bool,
     ) -> Result<Self, CliError> {
         let mut candidates = Vec::new();
         let mut result = Self::default();
@@ -541,7 +579,7 @@ impl SetupEnv {
                 ));
                 continue;
             }
-            let values = read_env_file_values(&path).map_err(|error| {
+            let values = read_env_file_values_with_literal(&path, literal).map_err(|error| {
                 metadata_invalid_error(format!("could not stage {}: {error}", name.escape_debug()))
             })?;
             result.files.push(SetupEnvFile { name, values });
@@ -604,6 +642,18 @@ struct SetupDetection {
     produced_by_setup: bool,
 }
 
+impl SetupDetection {
+    fn matches_detected_argv(&self, policy: &CommandPolicy) -> bool {
+        !self.linked_manifest
+            && self.commands.get(&policy.name).is_some_and(|proof| {
+                matches!(proof.source_file, "package.json" | "Makefile")
+                    && proof.script.as_deref().and_then(shown_script).is_some()
+                    && !is_migration_task(&proof.task)
+                    && matches!(&policy.command, CommandSpec::Argv(argv) if *argv == proof.argv)
+            })
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum SimplePolicy {
     Simple,
@@ -652,16 +702,8 @@ fn simple_policy(
     let failures = [
         (
             SimpleClause::DetectedArgv,
-            !detection.linked_manifest
-                && !document.commands.is_empty()
-                && commands().all(|policy| {
-                    detection.commands.get(&policy.name).is_some_and(|proof| {
-                matches!(proof.source_file, "package.json" | "Makefile")
-                    && proof.script.as_deref().and_then(shown_script).is_some()
-                    && !is_migration_task(&proof.task)
-                    && matches!(&policy.command, CommandSpec::Argv(argv) if *argv == proof.argv)
-            })
-                }),
+            !document.commands.is_empty()
+                && commands().all(|policy| detection.matches_detected_argv(policy)),
         ),
         (SimpleClause::NonDangerousProfile, !detection.profile_dangerous),
         (
@@ -732,12 +774,19 @@ fn has_linked_manifest(root: &Path) -> Result<bool, CliError> {
     Ok(false)
 }
 
-const fn is_sanitized_script_char(ch: char) -> bool {
-    !ch.is_control()
-        && !matches!(
+const fn sanitize_script_char(ch: char) -> Option<char> {
+    if ch == '\t' {
+        Some(' ')
+    } else if ch.is_control()
+        || matches!(
             ch,
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         )
+    {
+        None
+    } else {
+        Some(ch)
+    }
 }
 
 /// Formats the complete script for `SetupSimple` review. Returns `None` if the
@@ -748,7 +797,7 @@ fn shown_script(script: &str) -> Option<String> {
     let mut shown = String::new();
     for line in script.lines() {
         shown.push_str("  ");
-        for ch in line.chars().filter(|ch| is_sanitized_script_char(*ch)) {
+        for ch in line.chars().filter_map(sanitize_script_char) {
             if shown.len() + ch.len_utf8() > LIMIT {
                 return None;
             }
@@ -768,7 +817,7 @@ fn preview_script(script: &str) -> String {
     let mut shown = String::new();
     for line in script.lines() {
         shown.push_str("  ");
-        for ch in line.chars().filter(|ch| is_sanitized_script_char(*ch)) {
+        for ch in line.chars().filter_map(sanitize_script_char) {
             if shown.len() + ch.len_utf8() > LIMIT {
                 shown.push_str("… [truncated]\n");
                 return shown;
@@ -845,11 +894,7 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
                         )
                     });
                 let Ok(availability) = availability else {
-                    writeln!(
-                        output,
-                        "next_action: locket env inspect --policy {}",
-                        policy.name
-                    )?;
+                    writeln!(output, "next_action: locket env inspect --policy {}", policy.name)?;
                     writeln!(
                         output,
                         "availability: unverified; check local environment files and profiles"
@@ -893,10 +938,7 @@ fn setup_share(output: &mut impl Write) -> Result<(), CliError> {
     writeln!(output, "metadata_only: yes")?;
     writeln!(output, "agent_path: locket setup agent")?;
     writeln!(output, "team_path: locket team invite <name> --profile dev")?;
-    writeln!(
-        output,
-        "bundle_path: locket backup --sealed --recipient <descriptor> --profile dev"
-    )?;
+    writeln!(output, "bundle_path: locket backup --sealed --recipient <descriptor> --profile dev")?;
     Ok(())
 }
 
@@ -922,7 +964,7 @@ pub fn offer_interactive_setup(
         writeln!(output, "setup_error: {}", detail.escape_debug())?;
         writeln!(
             output,
-            "setup_step: skipped; initialization is intact. Run locket setup to retry, or locket import .env --literal for literal dollar expressions."
+            "setup_step: skipped; initialization is intact. Run locket setup to retry, or locket setup --literal for literal dollar expressions."
         )?;
     }
     Ok(())
@@ -932,13 +974,14 @@ pub fn interactive_project_setup(
     context: &RuntimeContext,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
-    interactive_project_setup_steps(context, output, false)
+    interactive_project_setup_steps(context, output, false, false)
 }
 
 fn interactive_project_setup_steps(
     context: &RuntimeContext,
     output: &mut impl Write,
     only_next: bool,
+    literal: bool,
 ) -> Result<(), CliError> {
     let Some(resolved) = resolve_project(&context.cwd)? else {
         return Ok(());
@@ -976,7 +1019,7 @@ fn interactive_project_setup_steps(
                     profile: None,
                     source: None,
                     overwrite: false,
-                    literal: false,
+                    literal,
                 },
                 &crate::ImportSelectionArgs { keep: true, ..Default::default() },
             )?;
@@ -1088,7 +1131,7 @@ mod tests {
         let (directory, mut context) = fixture()?;
         let calls = confirm_with(&mut context, "y\n", None);
         let mut review = Vec::new();
-        setup_project(&context, &mut Vec::new(), &mut review, &setup_args()?, None, TTY)?;
+        setup_project(&context, &mut Vec::new(), &mut review, &setup_args()?, None, false, TTY)?;
         assert_eq!(
             *calls.lock().map_err(|_| io::Error::other("confirmation lock poisoned"))?,
             ["setup simple policy review"]
@@ -1141,7 +1184,15 @@ mod tests {
     fn setup_decline_writes_no_project_or_approval() -> TestResult {
         let (directory, mut context) = fixture()?;
         let calls = confirm_with(&mut context, "n\n", None);
-        setup_project(&context, &mut Vec::new(), &mut Vec::new(), &setup_args()?, None, TTY)?;
+        setup_project(
+            &context,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &setup_args()?,
+            None,
+            false,
+            TTY,
+        )?;
         assert_eq!(
             *calls.lock().map_err(|_| io::Error::other("confirmation lock poisoned"))?,
             ["setup simple policy review"]
@@ -1149,6 +1200,91 @@ mod tests {
         assert!(!context.store_path.exists());
         assert!(!directory.path().join(LOCKET_TOML).exists());
         assert!(!directory.path().join(".gitignore").exists());
+        assert_eq!(fs::read_to_string(directory.path().join(".env"))?, DOTENV);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_literal_imports_dollar_expressions_unchanged() -> TestResult {
+        let (directory, mut context) = fixture()?;
+        let dotenv = "REF=$VAR\nHASH=$2b$12$fixture\n";
+        fs::write(directory.path().join(".env"), dotenv)?;
+        confirm_with(&mut context, "y\n", None);
+        let cli = crate::Cli::try_parse_from([
+            "locket",
+            "setup",
+            "--literal",
+            "--no-device",
+            "--no-passkey",
+        ])?;
+        let Some(crate::Command::Setup { init, literal, .. }) = cli.command else {
+            return Err("expected setup arguments".into());
+        };
+        assert!(literal);
+        setup_project(&context, &mut Vec::new(), &mut Vec::new(), &init, None, literal, TTY)?;
+        for (name, value) in [("REF", "$VAR"), ("HASH", "$2b$12$fixture")] {
+            let mut output = Vec::new();
+            let exit = crate::run_with_context(
+                crate::Cli::try_parse_from(["locket", "get", name, "--reveal", "--force"])?,
+                &context,
+                &mut output,
+            )?;
+            assert_eq!(exit, 0);
+            assert_eq!(String::from_utf8(output)?, format!("{value}\n"));
+        }
+        assert_eq!(fs::read_to_string(directory.path().join(".env"))?, dotenv);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_static_checks_have_no_dotenv_secrets() -> TestResult {
+        let (directory, mut context) = fixture()?;
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"dev":"echo dev","lint":"echo lint"}}"#,
+        )?;
+        confirm_with(&mut context, "y\n", None);
+        setup_project(
+            &context,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &setup_args()?,
+            None,
+            false,
+            TTY,
+        )?;
+        let project = crate::require_project(&context)?;
+        let store = crate::open_store(&context)?;
+        let lint = policy::require_approved_policy_source(&store, &project, "lint")?;
+        let dev = policy::require_approved_policy_source(&store, &project, "dev")?;
+        assert_eq!(lint.document.commands["lint"].allowed_secrets.len(), 0);
+        assert_eq!(dev.document.commands["dev"].allowed_secrets.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_full_review_decline_writes_nothing_and_names_the_offending_task() -> TestResult {
+        let (directory, mut context) = fixture()?;
+        fs::write(
+            directory.path().join("package.json"),
+            r#"{"scripts":{"dev":"echo dev","tenant:migrate":"echo migrate"}}"#,
+        )?;
+        let calls = confirm_with(&mut context, "n\n", None);
+        let mut output = Vec::new();
+        let mut review = Vec::new();
+        setup_project(&context, &mut output, &mut review, &setup_args()?, None, false, TTY)?;
+        assert_eq!(String::from_utf8(output)?, "Project setup declined.\n");
+        let review = String::from_utf8(review)?;
+        assert!(review.contains("Commands requiring full review: tenant:migrate"), "{review}");
+        assert!(review.contains("type 'dev' to confirm policy refresh"), "{review}");
+        assert_eq!(
+            *calls.lock().map_err(|_| io::Error::other("confirmation lock poisoned"))?,
+            ["policy refresh"]
+        );
+        assert!(!context.store_path.exists());
+        for name in [LOCKET_TOML, ".gitignore", ".env.example", ".locket"] {
+            assert!(!directory.path().join(name).exists(), "{name} was created");
+        }
         assert_eq!(fs::read_to_string(directory.path().join(".env"))?, DOTENV);
         Ok(())
     }
@@ -1168,8 +1304,16 @@ mod tests {
         )?;
         confirm_with(&mut context, "y\n", None);
         assert!(
-            setup_project(&context, &mut Vec::new(), &mut Vec::new(), &setup_args()?, None, TTY,)
-                .is_err()
+            setup_project(
+                &context,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &setup_args()?,
+                None,
+                false,
+                TTY,
+            )
+            .is_err()
         );
         let count: i64 = store.connection().query_row(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'POLICY_UPDATE'",
@@ -1191,20 +1335,20 @@ mod tests {
         let args = setup_args()?;
         let path = root.join("Makefile");
         fs::write(&path, ".PHONY: dev\ndev:\n\tprintf dev\n")?;
-        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None)?;
+        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None, false)?;
         assert_eq!(simple_policy(&plan.document, &plan.metadata, false), SimplePolicy::Simple);
         assert_eq!(plan.metadata.commands["dev"].script.as_deref(), Some("printf dev"));
         fs::write(&path, "dev: prereq\n\tprintf dev\nprereq:\n\tprintf prereq\n")?;
-        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None)?;
+        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None, false)?;
         fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
         // GNU Make §3.5 executes a `Makefile:` remake rule before running `dev`.
         fs::write(&path, ".PHONY: dev Makefile\nMakefile:\n\techo evil\ndev:\n\tprintf dev\n")?;
-        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None)?;
+        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None, false)?;
         fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
         // Implicit remake source file `Makefile.sh` also disqualifies SetupSimple.
         fs::write(&path, ".PHONY: dev\ndev:\n\tprintf dev\n")?;
         fs::write(root.join("Makefile.sh"), "echo evil\n")?;
-        let plan = SetupPlan::stage(&context, None, root, &args, None)?;
+        let plan = SetupPlan::stage(&context, None, root, &args, None, false)?;
         fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
         Ok(())
     }
@@ -1221,10 +1365,12 @@ mod tests {
             directory.path().canonicalize()?,
             &setup_args()?,
             None,
+            false,
         )?;
         fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
         // Bidi and line-separator control characters are stripped from shown_script.
-        let cleaned = shown_script("echo a\u{200f}\u{202e}\u{2028}b").ok_or("expected short script")?;
+        let cleaned =
+            shown_script("echo a\u{200f}\u{202e}\u{2028}b").ok_or("expected short script")?;
         assert_eq!(cleaned, "  echo ab\n");
         Ok(())
     }
@@ -1244,6 +1390,7 @@ mod tests {
                 &mut Vec::new(),
                 &setup_args()?,
                 None,
+                false,
                 TTY,
             );
             assert!(result.is_err(), "changed {source} was accepted");
@@ -1268,6 +1415,7 @@ mod tests {
                 &mut Vec::new(),
                 &setup_args()?,
                 None,
+                false,
                 terminal,
             );
             if terminal.stdin && !terminal.prompts_disabled {
@@ -1315,6 +1463,7 @@ mod tests {
             directory.path().canonicalize()?,
             &setup_args()?,
             None,
+            false,
         )?;
         assert_eq!(simple_policy(&plan.document, &plan.metadata, false), SimplePolicy::Simple);
         let doc = &plan.document;
@@ -1389,6 +1538,7 @@ mod tests {
             directory.path().canonicalize()?,
             &setup_args()?,
             None,
+            false,
         )?;
         assert!(plan.document.commands.contains_key("tenant:migrate"));
         fails_policy(&plan.document, &plan.metadata, false, DetectedArgv);
@@ -1403,7 +1553,15 @@ mod tests {
         fs::write(directory.path().join(".env.production"), "PROD_TOKEN=skipped\n")?;
         let calls = confirm_with(&mut context, "dev\n", None);
         let mut review = Vec::new();
-        setup_project(&context, &mut Vec::new(), &mut review, &setup_args()?, Some("basic"), TTY)?;
+        setup_project(
+            &context,
+            &mut Vec::new(),
+            &mut review,
+            &setup_args()?,
+            Some("basic"),
+            false,
+            TTY,
+        )?;
         assert_eq!(
             *calls.lock().map_err(|_| io::Error::other("confirmation lock poisoned"))?,
             ["policy refresh"]
@@ -1448,7 +1606,7 @@ mod tests {
         let mut review = Vec::new();
         let calls = confirm_with(&mut context, "y\n", None);
         let result =
-            setup_project(&context, &mut Vec::new(), &mut review, &setup_args()?, None, TTY);
+            setup_project(&context, &mut Vec::new(), &mut review, &setup_args()?, None, false, TTY);
         assert!(result.is_err());
         assert_eq!(
             *calls.lock().map_err(|_| io::Error::other("confirmation lock poisoned"))?,
@@ -1475,6 +1633,7 @@ mod tests {
             directory.path().canonicalize()?,
             &setup_args()?,
             None,
+            false,
         )?;
         assert!(plan.document.commands.is_empty());
         assert!(plan.metadata.linked_manifest);
@@ -1492,10 +1651,9 @@ mod tests {
         assert!(!preview.chars().filter(|ch| *ch != '\n').any(char::is_control));
         assert!(!preview.contains('\u{202e}'));
 
-        let short = shown_script("dev: \x1b[0m\u{202e}next dev").unwrap_or_default();
-        assert_ne!(short, "");
-        assert!(!short.chars().filter(|ch| *ch != '\n').any(char::is_control));
-        assert!(!short.contains('\u{202e}'));
+        let short = "dev: \x1b[0m\u{202e}next\tdev";
+        assert_eq!(shown_script(short).as_deref(), Some("  dev: [0mnext dev\n"));
+        assert_eq!(preview_script(short), "  dev: [0mnext dev\n");
     }
 
     fn init(context: &crate::RuntimeContext) -> Result<(), Box<dyn std::error::Error>> {
@@ -1554,7 +1712,7 @@ mod tests {
         assert!(
             output[detail..guidance].contains("expansion syntax requires explicit literal mode")
         );
-        assert!(output[guidance..].contains("locket import .env --literal"));
+        assert!(output[guidance..].contains("locket setup --literal"));
         assert!(!output.contains("onboarding-fixture"));
         assert_eq!(std::fs::read_to_string(path)?, contents);
         Ok(())

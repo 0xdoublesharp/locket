@@ -285,12 +285,17 @@ fn resolve_compose_locket_env(
 ) -> Result<(ProfileRecord, locket_exec::EnvMap), CliError> {
     let (profile, selections) = select_policy_secrets(store, resolved, effective, policy)?;
     crate::commands::agent::ensure_agent_running_for_execution(context)?;
-    let unlock = ExecutionUnlock { context, store, profile: &profile, policy, selections: &selections };
+    let unlock =
+        ExecutionUnlock { context, store, profile: &profile, policy, selections: &selections };
     let agent_values = unlock.retry_if_locked(&mut std::io::stderr(), |after_unlock| {
         if after_unlock {
             source.require_current(store, resolved, &policy.name)?;
         }
-        let state = crate::commands::agent::probe_agent_vault(context, &profile.project_id);
+        let state = crate::commands::agent::probe_matching_agent_vault(
+            context,
+            &profile.project_id,
+            "run a Compose policy",
+        )?;
         super::run::agent_delivers_values(
             context,
             &profile,
@@ -312,10 +317,8 @@ fn resolve_compose_locket_env(
             source,
             &selections,
         )?;
-        let _reference_grant = super::run::ReferenceGrant::new(
-            context,
-            agent_access.resolve_grant_id.clone(),
-        );
+        let _reference_grant =
+            super::run::ReferenceGrant::new(context, agent_access.resolve_grant_id.clone());
         let locket_env = super::run::policy_locket_env_via_agent(
             context,
             resolved,

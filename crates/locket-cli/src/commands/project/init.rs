@@ -18,6 +18,7 @@ use locket_platform::{RecoveryEnvelope, RecoveryKdfToml, save_recovery_state};
 use locket_store::{AuditWrite, Store};
 use serde_json::json;
 
+use crate::commands::team::device::{DeviceInitWrites, device_init_command};
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{
     CliError, confirmation_failed_error, invalid_profile_name_error, metadata_invalid_error,
@@ -87,7 +88,7 @@ pub fn init(
                 return write_already_initialized(output, &resolved, is_parent_project);
             }
 
-            let rollback = InitRollback::capture(
+            let mut rollback = InitRollback::capture(
                 &store,
                 &resolved.root,
                 resolved.config.project_id.as_str(),
@@ -105,15 +106,13 @@ pub fn init(
                 args.no_device,
                 args.register_passkey,
                 args.no_passkey,
-            );
-            let completion = match result {
-                Ok(completion) => completion,
-                Err(error) => {
-                    rollback.rollback(context, &store, true);
-                    return Err(error);
-                }
-            };
-            write_init_summary(output, &resolved.config, completion, true)?;
+                &mut rollback.device_writes,
+            )
+            .and_then(|completion| write_init_summary(output, &resolved.config, completion, true));
+            if let Err(error) = result {
+                rollback.rollback(context, &store, true);
+                return Err(error);
+            }
             if io::stdin().is_terminal() && !crate::runtime::prompts::prompts_disabled() {
                 super::setup::offer_interactive_setup(context, output)?;
             }
@@ -139,7 +138,7 @@ pub fn init(
         return Err(metadata_invalid_error("locket.toml already exists but could not be resolved"));
     }
 
-    let rollback =
+    let mut rollback =
         InitRollback::capture(&store, &context.cwd, config.project_id.as_str(), true, true)?;
     write_project_config(&config_path, &config)?;
     let result = complete_init(
@@ -153,15 +152,13 @@ pub fn init(
         args.no_device,
         args.register_passkey,
         args.no_passkey,
-    );
-    let completion = match result {
-        Ok(completion) => completion,
-        Err(error) => {
-            rollback.rollback(context, &store, true);
-            return Err(error);
-        }
-    };
-    write_init_summary(output, &config, completion, false)?;
+        &mut rollback.device_writes,
+    )
+    .and_then(|completion| write_init_summary(output, &config, completion, false));
+    if let Err(error) = result {
+        rollback.rollback(context, &store, true);
+        return Err(error);
+    }
     if io::stdin().is_terminal() && !crate::runtime::prompts::prompts_disabled() {
         super::setup::offer_interactive_setup(context, output)?;
     }
@@ -200,7 +197,7 @@ pub(super) fn commit_setup(
         let root = &resolved.root;
         let timestamp = now_unix_nanos()?;
         let state = inspect_init_state(&store, config, root)?;
-        let rollback = InitRollback::capture(
+        let mut rollback = InitRollback::capture(
             &store,
             root,
             config.project_id.as_str(),
@@ -217,7 +214,7 @@ pub(super) fn commit_setup(
             published = true;
             // Device and passkey commands resolve the published project by walking from cwd.
             // Keep setup output concise by suppressing the verbose `device init` banner.
-            finish_init(
+            let completion = finish_init(
                 context,
                 output,
                 &mut store,
@@ -230,27 +227,25 @@ pub(super) fn commit_setup(
                 args.register_passkey,
                 !args.register_passkey,
                 true,
-            )
-        })();
-        let completion = match result {
-            Ok(completion) => completion,
-            Err(error) => {
-                rollback.rollback(context, &store, published);
-                return Err(error);
-            }
-        };
-        if let Some(template) = template {
-            let mut names = crate::active_profile_secret_names(
-                &store,
-                config.project_id.as_str(),
-                &default_profile(&store, config)?.id,
+                &mut rollback.device_writes,
             )?;
-            names.extend(template.expected_secrets.iter().cloned());
-            crate::write_example_block(root, &names)?;
-        } else {
-            crate::support::project_files::refresh_example_for_project_if_enabled(context);
+            if let Some(template) = template {
+                let mut names = crate::active_profile_secret_names(
+                    &store,
+                    config.project_id.as_str(),
+                    &default_profile(&store, config)?.id,
+                )?;
+                names.extend(template.expected_secrets.iter().cloned());
+                crate::write_example_block(root, &names)?;
+            } else {
+                crate::support::project_files::refresh_example_for_project_if_enabled(context);
+            }
+            write_init_summary(output, config, completion, state.project_present)
+        })();
+        if result.is_err() {
+            rollback.rollback(context, &store, published);
         }
-        write_init_summary(output, config, completion, state.project_present)
+        result
     })
 }
 
@@ -317,6 +312,7 @@ impl FileSnapshot {
 #[derive(Debug)]
 struct StoreSnapshot {
     profile_ids: BTreeSet<String>,
+    device_ids: BTreeSet<String>,
     key_ids: BTreeSet<String>,
     root_hashes: BTreeSet<Vec<u8>>,
     secret_ids: BTreeSet<String>,
@@ -340,6 +336,11 @@ impl StoreSnapshot {
                 "SELECT id FROM profiles WHERE project_id = ?1",
                 project_id,
             )?,
+            device_ids: string_set(
+                store,
+                "SELECT id FROM devices WHERE project_id = ?1",
+                project_id,
+            )?,
             key_ids: string_set(store, "SELECT id FROM keys WHERE project_id = ?1", project_id)?,
             root_hashes: bytes_set(
                 store,
@@ -360,14 +361,20 @@ impl StoreSnapshot {
         })
     }
 
-    fn rollback_new_rows(&self, store: &Store, project_id: &str) {
+    fn rollback_new_rows(&self, store: &Store, project_id: &str, device_id: Option<&str>) {
+        if let Some(id) = device_id
+            && !self.device_ids.contains(id)
+        {
+            let _ignored = store
+                .connection()
+                .execute("DELETE FROM devices WHERE project_id = ?1 AND id = ?2", (project_id, id));
+        }
         if let Ok(ids) =
             string_set(store, "SELECT id FROM secrets WHERE project_id = ?1", project_id)
         {
             for id in ids.difference(&self.secret_ids) {
-                let _ignored = store
-                    .connection()
-                    .execute("DELETE FROM secrets WHERE id = ?1", [id]);
+                let _ignored =
+                    store.connection().execute("DELETE FROM secrets WHERE id = ?1", [id]);
             }
         }
         if let Ok(names) =
@@ -427,6 +434,7 @@ struct InitRollback {
     store_snapshot: StoreSnapshot,
     config_snapshot: FileSnapshot,
     snapshots: Vec<FileSnapshot>,
+    device_writes: DeviceInitWrites,
     recovery_dir: PathBuf,
     recovery_dir_existed: bool,
     locket_dir: PathBuf,
@@ -456,6 +464,7 @@ impl InitRollback {
             store_snapshot: StoreSnapshot::capture(store, project_id)?,
             config_snapshot,
             snapshots,
+            device_writes: DeviceInitWrites::default(),
             recovery_dir_existed: recovery_dir.exists(),
             recovery_dir,
             locket_dir_existed: locket_dir.exists(),
@@ -467,7 +476,14 @@ impl InitRollback {
         if self.remove_store_project {
             let _ignored = store.delete_project(&self.project_id);
         } else {
-            self.store_snapshot.rollback_new_rows(store, &self.project_id);
+            self.store_snapshot.rollback_new_rows(
+                store,
+                &self.project_id,
+                self.device_writes.device_id.as_deref(),
+            );
+        }
+        for path in &self.device_writes.key_paths {
+            let _ignored = fs::remove_file(path);
         }
         if self.master_key_rollback.should_delete() {
             context.master_key_cache.remove(&self.project_id);
@@ -575,6 +591,7 @@ fn complete_init(
     no_device: bool,
     register_passkey: bool,
     no_passkey: bool,
+    device_writes: &mut DeviceInitWrites,
 ) -> Result<InitCompletion, CliError> {
     let keys = prepare_init(context, output, store, config, root, timestamp)?;
     finish_init(
@@ -590,6 +607,7 @@ fn complete_init(
         register_passkey,
         no_passkey,
         false,
+        device_writes,
     )
 }
 
@@ -625,11 +643,12 @@ fn finish_init(
     register_passkey: bool,
     no_passkey: bool,
     quiet_device: bool,
+    device_writes: &mut DeviceInitWrites,
 ) -> Result<InitCompletion, CliError> {
     if quiet_device {
-        maybe_init_device(context, &mut io::sink(), no_device);
+        maybe_init_device(context, &mut io::sink(), no_device, device_writes);
     } else {
-        maybe_init_device(context, output, no_device);
+        maybe_init_device(context, output, no_device, device_writes);
     }
     let recovery_code_bytes = if recovery_code {
         ensure_initial_recovery_envelope(
@@ -663,14 +682,17 @@ fn finish_init(
 /// Run `device init` automatically as part of `init`, swallowing any
 /// failure with a stderr warning so the vault remains usable. Skipped
 /// when the user passes `--no-device`.
-fn maybe_init_device(context: &RuntimeContext, output: &mut impl Write, no_device: bool) {
+fn maybe_init_device(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    no_device: bool,
+    device_writes: &mut DeviceInitWrites,
+) {
     if no_device {
         return;
     }
     let device_args = crate::DeviceInitArgs { force: false };
-    if let Err(error) =
-        crate::commands::team::device::device_init_command(context, output, &device_args)
-    {
+    if let Err(error) = device_init_command(context, output, &device_args, Some(device_writes)) {
         let mut stderr = std::io::stderr();
         let _ = writeln!(
             stderr,

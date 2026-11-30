@@ -2472,14 +2472,24 @@ fn import_verification_unlock_required() -> CliError {
 /// # Errors
 ///
 /// Fails when the file cannot be read or has a syntax error.
-pub fn read_env_file_values(
-    path: &std::path::Path,
+pub fn read_env_file_values(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
+    read_env_file_values_with_literal(path, false)
+}
+
+/// Parses dotenv entries for setup, optionally preserving literal expressions.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or has a syntax error.
+pub fn read_env_file_values_with_literal(
+    path: &Path,
+    literal: bool,
 ) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
     let file = locket_platform::open_regular_file(path)?;
-    let parsed = env_files::read_env_file(file, false)?;
+    let parsed = env_files::read_env_file(file, literal)?;
     if let Some(first) = parsed.errors.first() {
         return Err(metadata_invalid_error(format!(
-            "the env file has syntax errors (line {}: {}; if values contain unquoted `$`, run `locket import --literal` after setup)",
+            "the env file has syntax errors (line {}: {}; if values contain unquoted `$`, use `locket setup --literal` or `locket import --literal`)",
             first.line, first.message
         )));
     }

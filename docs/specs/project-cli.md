@@ -130,6 +130,7 @@ locket policy refresh --all [--project <PROJECT>... | --fleet]
 locket fleet verify [--verify-for <DURATION>] [--verify-timeout <SECONDS>] [--project <PROJECT>...] [--env-only] [--rerun] [--show-output] [--json]
 locket archive --fleet [--archive-root <DIR>] [--without-verify <PROJECT>...] [--project <PROJECT>...] [--json]
 locket migrate --fleet [--ttl <SECONDS>] [--verify-for <DURATION>] [--verify-timeout <SECONDS>] [--archive-root <DIR>] [--without-verify <PROJECT>...]
+locket setup [--literal]
 locket setup [status|agent|share]
 locket setup --from-template <name>
 locket project trust-root
@@ -141,9 +142,9 @@ locket completion <shell>
 
 Bare `locket` behaves as `locket status`. It shows the active project and profile, vault and agent state, running sessions, scan warnings, trusted-root state, and a suggested next action. When `privacy.redact_names = true`, status output uses stable local aliases while preserving counts and next-action guidance.
 
-In a fresh project, run `locket setup` in a terminal. Setup stages the project configuration, previews the keys in local dotenv files, and reviews detected commands before saving. The default profile is `dev`. It keeps the original files and skips existing values. Dotenv templates and files assigned to another profile are excluded. A new project with only [simple policies](policy.md#setup-approval) has one confirmation for all of them. Other policies require the typed policy-name review. Declining leaves the staged setup unsaved, and setup does not run project commands.
+In a fresh project, run `locket setup` in a terminal. Setup stages the project configuration, previews the keys in local dotenv files, and reviews detected commands before saving. The default profile is `dev`. It keeps the original files and skips existing values. Dotenv templates and files assigned to another profile are excluded. Use `locket setup --literal` to preserve dollar and backtick expressions in dotenv values. A new project with only [simple policies](policy.md#setup-approval) has one confirmation for all of them. Other policies require the typed policy-name review. Declining leaves the staged setup unsaved, and setup does not run project commands.
 
-In an initialized project, `locket setup` shows the bootstrap checklist and offers the next available setup step. `locket setup status` reports setup metadata and next actions. `locket setup agent` shows the receiver, maintainer, and acceptance commands. `locket setup share` links the agent, team, and sealed-bundle workflows.
+In an initialized project, `locket setup` shows the bootstrap checklist and offers the next available setup step. `locket setup status` reports setup metadata and next actions. `locket setup agent` shows how the owner runs `locket team invite <name>` and the teammate runs `locket team join <code>`. Both compare the phrase and grant on a trusted call. `locket setup share` links the agent, team, and sealed-bundle workflows.
 
 `locket setup --from-template <name>` reads a local template from `~/.locket/templates/<name>.toml` or uses a built-in template. Templates may specify profiles, expected secret names, metadata, and command policies. Template command policies receive full review. The hidden `init`, `new`, and `bootstrap` commands retain their existing behavior.
 

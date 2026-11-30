@@ -44,7 +44,10 @@ impl ExecutionUnlock<'_> {
         let targets = self.unlock_targets()?;
         // The original failure may have raced with a separate unlock. Do not
         // request fresh verification unless a needed vault is still locked.
-        let Some((subject, profiles)) = targets else { return check(true) };
+        let Some((subject, profiles)) = targets else {
+            self.require_unchanged_profile(self.profile)?;
+            return check(true);
+        };
         if profiles.iter().any(|profile| profile.dangerous) {
             return Err(original);
         }
@@ -64,15 +67,21 @@ impl ExecutionUnlock<'_> {
             }
         })?;
         // A profile may have been marked dangerous while verification was open.
-        for profile in profiles {
-            let current = self.store.get_profile_by_name(&profile.project_id, &profile.name)?;
-            if current.as_ref() != Some(&profile) {
-                return Err(metadata_invalid_error(
-                    "execution profile changed during unlock; retry the command",
-                ));
-            }
+        self.require_unchanged_profile(self.profile)?;
+        for profile in profiles.iter().filter(|profile| profile.id != self.profile.id) {
+            self.require_unchanged_profile(profile)?;
         }
         check(true)
+    }
+
+    fn require_unchanged_profile(&self, profile: &ProfileRecord) -> Result<(), CliError> {
+        let current = self.store.get_profile_by_name(&profile.project_id, &profile.name)?;
+        if current.as_ref() != Some(profile) {
+            return Err(metadata_invalid_error(
+                "execution profile changed during unlock; retry the command",
+            ));
+        }
+        Ok(())
     }
 
     fn unlock_targets(&self) -> Result<Option<(String, Vec<ProfileRecord>)>, CliError> {
@@ -159,13 +168,15 @@ fn display_cwd(cwd: &Path) -> String {
     let shortened = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
-        .and_then(|home| cwd.strip_prefix(&home).ok().map(|rel| {
-            if rel.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", rel.to_string_lossy())
-            }
-        }));
+        .and_then(|home| {
+            cwd.strip_prefix(&home).ok().map(|rel| {
+                if rel.as_os_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~/{}", rel.to_string_lossy())
+                }
+            })
+        });
     display_text(shortened.as_deref().unwrap_or_else(|| raw.as_ref()), 96)
 }
 
@@ -182,8 +193,10 @@ fn verification_recipient(policy: &CommandPolicy, cwd: &Path) -> String {
                 format!("{runner} run {target}")
             }
             [runner, target, ..]
-                if matches!(runner.as_str(), "cargo" | "make" | "just" | "task" | "uv" | "poetry")
-                    && is_safe_subcommand(target) =>
+                if matches!(
+                    runner.as_str(),
+                    "cargo" | "make" | "just" | "task" | "uv" | "poetry"
+                ) && is_safe_subcommand(target) =>
             {
                 format!("{runner} {target}")
             }

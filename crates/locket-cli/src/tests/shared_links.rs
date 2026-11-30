@@ -606,8 +606,8 @@ fn mcp_shared_links_use_metadata_only_and_import_modes() -> Result<(), Box<dyn s
 #[test]
 fn linked_cli_value_access_checks_the_live_agent_even_with_both_keys_available()
 -> Result<(), Box<dyn std::error::Error>> {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::os::unix::net::UnixListener;
+    use crate::runtime::prompts::with_auto_unlock_gate;
+    use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
     use std::time::Duration;
 
     let workspace = tempfile::tempdir()?;
@@ -678,7 +678,7 @@ fn linked_cli_value_access_checks_the_live_agent_even_with_both_keys_available()
         &context,
         &["get", "RPC_URL", "--project", "linked-consumer", "--reveal", "--force"],
     );
-    let run = crate::runtime::prompts::with_auto_unlock_gate(false, || run_cli_args(&context, &["run", "check"]));
+    let run = with_auto_unlock_gate(false, || run_cli_args(&context, &["run", "check"]));
     let effective = crate::load_effective_command_policy(&resolved, "check", &context.cwd)?;
     let docker = crate::commands::exec::docker::resolve_policy_locket_env(
         &context,
