@@ -118,6 +118,10 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 
 ### Branch gates (2026-11-29)
 
+- Final HEAD (`34cdee04`+): workspace clippy and all TLA+ trace replays pass; `make test` passes except two tests in `crates/locket-cli/tests/formal_noninterference_conformance.rs` (`import` reports "the running agent did not report its version"). They fail identically on `main` (`033ee394`) when built in cargo-steward's default target directory and pass with `CARGO_TARGET_DIR=/Volumes/Scratch/locket/cargo/integrate`, so this is a pre-existing environment dependency, not a regression. Follow-up: find why the target directory changes the agent probe result.
+- Store upgrade: new columns on existing tables are added with guarded `ALTER TABLE`; `upgrades_existing_team_sync_outbound_rows_to_statement_v1` covers a 0.3.25 `team_sync_outbound`.
+- Size: Rust outside tests 152,642 → 156,240 lines (+3,598); all Rust +2,695. The ~9k lines removed with shell integration and automation clients are outweighed by team join, its formats and models, renewing unlock and one-step setup.
+
 - `scripts/formal-check.sh`: all nineteen TLC configurations, twenty expected violations and all sixteen Lean modules pass.
 
 - `make ci-local`: fmt, Tauri security, clippy, all tests, leak canary and bench policy pass. `supply-chain-local` fails on RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3 and 5.0.0, AVX-512 backend), published 2026-11-29. The lockfile entries are unchanged from `main`, so `main` fails the same check; no Locket build enables AVX-512. Follow-up: bump to `curve25519-dalek >= 5.1.0` and find the 4.1.3 dependent, in its own change.
