@@ -8,8 +8,8 @@ mod prune;
 mod snapshot;
 pub mod transport;
 pub use folder::{
-    SyncStatus, configure_folder, configure_folder_guarded, flush_outbox, flush_outbox_with_master,
-    status, sync_folder, sync_folder_guarded,
+    SyncStatus, configure_folder, configure_folder_guarded, flush_configured_outbox, flush_outbox,
+    flush_outbox_with_master, status, sync_folder, sync_folder_guarded,
 };
 pub use keys::{load_key, store_key};
 use locket_core::team_package::DeviceIdentity;
@@ -89,7 +89,7 @@ pub use crate::handlers::team_sync::spawn_team_sync_poll;
 pub use transport::{
     CredentialMode, JoinPackages, PutOutcome, RemoteTestResult, TeamTransport, TransportConfig,
     TransportSecretInput, TransportSummary, WebDavAuthKind, clear_transport, configure_transport,
-    configure_transport_guarded, list_and_read_configured_join_packages,
+    configure_transport_guarded, has_configured_transport, list_and_read_configured_join_packages,
     list_and_read_configured_join_packages_for_recipient, list_and_read_join_packages,
     list_and_read_join_packages_for_recipient, read_package_file, test_configured_transport,
     test_transport,

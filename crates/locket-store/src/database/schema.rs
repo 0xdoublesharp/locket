@@ -55,7 +55,7 @@ pub fn initialize_schema(connection: &mut Connection) -> Result<(), StoreError> 
         (
             "team_sync_outbound",
             "statement_version",
-            "ALTER TABLE team_sync_outbound ADD COLUMN statement_version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE team_sync_outbound ADD COLUMN statement_version INTEGER NOT NULL DEFAULT 1 CHECK(statement_version IN (1, 2))",
         ),
         (
             "team_join_invites",

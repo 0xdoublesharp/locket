@@ -127,6 +127,11 @@ impl PolicyIndexWriter {
     ) -> Result<(), CliError> {
         match self {
             Self::Agent(approval) => {
+                if operation == PolicyApprovalOperation::SetupSimple {
+                    return Err(metadata_invalid_error(
+                        "setup_simple policy approval is only permitted during local setup",
+                    ));
+                }
                 let policies = names
                     .iter()
                     .map(|name| {

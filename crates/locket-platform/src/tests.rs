@@ -1175,6 +1175,34 @@ fn without_keyring_user_interaction_is_reentrant() {
 }
 
 #[test]
+fn delete_legacy_automation_client_key_respects_disabled_keyring_prompts() {
+    let service = crate::LocketInstance::current().keyring_service();
+    let result = crate::without_keyring_prompts(|| {
+        crate::delete_legacy_automation_client_key(
+            "lk_client_test",
+            Some(service),
+            Some("automation-client:lk_client_test"),
+        )
+    });
+    assert!(matches!(result, Err(PlatformError::KeyringInteractionRequired)));
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_policy_file_document_uses_0644_permissions() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("locket.toml");
+    let value: toml::Value = toml::from_str("schema_version = 1\n")?;
+    let doc = crate::PolicyFileDocument::stage_new(path.clone(), value);
+    doc.save()?;
+    let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    Ok(())
+}
+
+#[test]
 fn prune_verified_legacy_keys_deletes_only_verified_wrapped_entries() -> Result<(), PlatformError> {
     use crate::LegacyKeychainMigration as _;
     use std::collections::BTreeMap;

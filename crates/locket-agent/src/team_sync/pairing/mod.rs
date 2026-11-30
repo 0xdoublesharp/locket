@@ -7,7 +7,7 @@ mod owner;
 mod setup;
 
 pub(crate) use owner::cancel_at;
-pub(crate) use setup::{DesktopInviteContext, can_invite, prepare_desktop_invite};
+pub(crate) use setup::{DesktopInviteContext, prepare_desktop_invite};
 
 pub use exchange::{confirmed_folder, delivery, folder_messages, put_message};
 pub use joiner::{
@@ -17,9 +17,10 @@ pub use joiner::{
 pub(crate) use owner::approve;
 pub use owner::poll_owner;
 pub use owner::{
-    InviteReview, InviteSummary, create_invite, inspect_invite, other_requests, package_for_invite,
-    receive, reject_invite, reveal_message,
+    InviteReview, InviteSummary, check_invite_label_available, create_invite, inspect_invite,
+    other_requests, package_for_invite, receive, reject_invite, reveal_message,
 };
+pub use setup::can_invite;
 
 use locket_core::team_join::{Hash, InviteId};
 use locket_crypto::KeyBytes;

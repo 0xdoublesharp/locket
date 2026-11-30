@@ -1382,6 +1382,84 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn expired_unrelated_vault_does_not_fail_secret_delivery_for_live_vault()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{PeerIdentity, RequestGrantPayload};
+        use tokio::io::AsyncReadExt as _;
+
+        let fixture = build_fixture()?;
+        let binding = locket_platform::current_process_binding()?;
+        let binding = GrantBinding::new(binding.pid, binding.process_start_time);
+        let state = AgentSocketState::locked("test");
+        let peer = PeerIdentity::new(state.daemon_uid, Some(binding.pid), 0);
+        {
+            let mut cache = state.unlock_cache.lock().await;
+            cache.insert(
+                PROJECT_ID.into(),
+                UnlockEntry::new_zeroizing(
+                    zeroize::Zeroizing::new(fixture.master_key.to_vec()),
+                    0,
+                    Duration::from_secs(60),
+                    Some(Duration::from_secs(10)),
+                    UnlockMethod::Passphrase,
+                ),
+            );
+            cache.insert(
+                "unrelated_short_vault".to_owned(),
+                UnlockEntry::new(
+                    vec![9_u8; 32],
+                    0,
+                    Duration::from_secs(1),
+                    UnlockMethod::Passphrase,
+                ),
+            );
+        }
+        let issue = RequestEnvelope::new(
+            "grant",
+            AgentMethod::RequestGrant,
+            serde_json::to_value(RequestGrantPayload {
+                project_id: PROJECT_ID.into(),
+                profile_id: PROFILE_ID.into(),
+                policy_name: None,
+                action: GrantAction::Reveal,
+                confirm_dangerous: false,
+                ttl_seconds: 45,
+                binding: binding.clone(),
+            })?,
+        );
+        let ResponseEnvelope::Success(grant) =
+            crate::dispatch_with_peer(&issue, &state, Some(peer)).await
+        else {
+            return Err("grant not issued".into());
+        };
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let request = RequestEnvelope::new(
+            "req-live-while-other-expired",
+            AgentMethod::Reveal,
+            json!({
+                "secret_name": SECRET_NAME,
+                "profile_id": PROFILE_ID,
+                "project_id": PROJECT_ID,
+                "store_path": fixture.store_path,
+                "grant_id": grant.payload["grant_id"],
+                "binding": binding,
+            }),
+        );
+        let (mut stream, mut reader) = tokio::io::duplex(4096);
+        crate::server::dispatch_and_write(&request, &state, peer, &mut stream).await?;
+        drop(stream);
+        let mut frame = Vec::new();
+        reader.read_to_end(&mut frame).await?;
+        let (response, _) =
+            crate::decode_response_frame(&frame, crate::DEFAULT_MAX_MESSAGE_SIZE)?;
+        assert!(
+            matches!(response, ResponseEnvelope::Success(ref value) if value.payload["value"] == fixture.expected_value),
+            "live vault delivery must succeed despite unrelated expired vault: {response:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn handle_copy_returns_value_and_ttl_audit() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;

@@ -132,8 +132,15 @@ impl PolicyFileDocument {
             let mut temporary =
                 tempfile::Builder::new().prefix(".locket-policy-").tempfile_in(parent)?;
             temporary.write_all(rendered.as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                temporary.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
+            }
             temporary.as_file().sync_all()?;
             temporary.persist_noclobber(&self.path).map_err(|error| error.error)?;
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
             return Ok(());
         }
         let mut original = OpenOptions::new().read(true).write(true).open(&self.path)?;

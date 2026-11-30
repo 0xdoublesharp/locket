@@ -398,7 +398,11 @@ pub async fn handle_approve_join(
             &transcript,
             sync_now,
             Some(&authorization),
-        )
+        )?;
+        // Deliver an explicitly finalized first package right away rather than
+        // waiting for the background poll or failing on !allow_dangerous.
+        let _ = team_sync::flush_configured_outbox(store, &project, &key);
+        Ok(())
     })
     .await
     {

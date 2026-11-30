@@ -872,6 +872,16 @@ fn upgrades_existing_team_sync_outbound_rows_to_statement_v1() -> Result<(), Box
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!(row, (3, 1));
+    assert!(
+        fixture
+            .store
+            .connection()
+            .execute(
+                "INSERT INTO team_sync_outbound VALUES ('legacy', 'bad', 4, 'd', 'c', 99, 3)",
+                [],
+            )
+            .is_err()
+    );
     Ok(())
 }
 

@@ -94,6 +94,10 @@ pub struct CreatedJoinInvite {
 pub struct JoinInviteList {
     pub can_invite: bool,
     pub delivery: JoinInviteDelivery,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub team: String,
     pub profiles: Vec<GrantedProfile>,
     pub invites: Vec<pairing::InviteSummary>,
 }
@@ -211,6 +215,7 @@ pub async fn handle_list_join_invites(
         // The ordinary background worker also advances this exchange. While the
         // owner is watching, process ready folder messages at the UI poll rate.
         pairing::poll_owner(store, &project, &key, sync_now, Some(&authorization))?;
+        let _ = crate::team_sync::flush_configured_outbox(store, &project, &key);
         let _guard = authorization()?;
         list(store, &project, &key)
     })
@@ -261,12 +266,23 @@ fn list(
     } else {
         Vec::new()
     };
+    let project_name = store.get_project(project)?.map(|record| record.name).unwrap_or_default();
+    let team_name = store
+        .get_team_by_project(project)?
+        .map_or_else(|| project_name.clone(), |record| record.name);
     let delivery = match pairing::delivery(store, project)?.0 {
         DeliveryHint::Folder => JoinInviteDelivery::SharedFolder,
         DeliveryHint::Manual => JoinInviteDelivery::ChooseFolder,
         _ => JoinInviteDelivery::Manual,
     };
-    Ok(JoinInviteList { can_invite, delivery, profiles, invites })
+    Ok(JoinInviteList {
+        can_invite,
+        delivery,
+        project: project_name,
+        team: team_name,
+        profiles,
+        invites,
+    })
 }
 
 pub async fn handle_cancel_join_invite(

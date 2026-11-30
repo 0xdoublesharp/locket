@@ -25,6 +25,10 @@ pub fn delete_legacy_automation_client_key(
         .into());
     }
 
+    if crate::keyring_prompts_disabled() {
+        return Err(PlatformError::KeyringInteractionRequired);
+    }
+
     let entry = Entry::new(expected_service, &expected_account)?;
     match entry.delete_credential() {
         Ok(()) => Ok(true),

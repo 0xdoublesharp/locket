@@ -92,6 +92,7 @@ pub fn check_join_preflight(store: &Store, project: &str, code: &Code, now: i64)
     if store.join_attempt_status(project, &code.ctx.invite_id)?.is_some() {
         return Err(reject("this invite has already been closed on this machine"));
     }
+    check_grants(store, &code.ctx)?;
     Ok(())
 }
 
@@ -169,9 +170,10 @@ fn check_collisions<'a>(
             if !store.list_secrets_by_profile(project, &profile.id)?.is_empty()
                 || !store.list_active_secret_links_by_profile(project, &profile.id)?.is_empty()
             {
-                return Err(reject(
-                    "populated local profile collides with this invite; resolve the profile before joining",
-                ));
+                let profile_label = locket_core::team_join::display_name(&profile.name);
+                return Err(reject(&format!(
+                    "populated local profile '{profile_label}' collides with this invite; resolve the profile before joining"
+                )));
             }
         }
     }

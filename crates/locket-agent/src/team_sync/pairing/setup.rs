@@ -16,6 +16,10 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use super::super::{Result, identity, load_key, nanos, reject, snapshot, transport};
 use super::{confirmed_folder, create_invite, delivery};
 
+/// Reports whether the local device is eligible to invite teammates to `project`.
+///
+/// # Errors
+/// Returns an error if team, device, or trust-anchor metadata cannot be read.
 pub fn can_invite(store: &Store, project: &str) -> Result<bool> {
     let Some(team) = store.get_team_by_project(project)? else {
         return Ok(snapshot::anchor(store, project)?.is_none());
@@ -63,6 +67,19 @@ pub fn prepare_desktop_invite(
     }
     let metadata = store.get_project(project)?.ok_or_else(|| reject("project missing"))?;
     let team = store.get_team_by_project(project)?;
+    let display_label = display_name(label);
+    if display_label.trim().is_empty() {
+        return Err(reject("invalid invite label"));
+    }
+    let now = i64::try_from(crate::server::current_unix_nanos() / 1_000_000_000)
+        .map_err(|_| reject("clock unavailable"))?;
+    super::owner::check_recipient_name(
+        store,
+        project,
+        team.as_ref().map(|team| team.id.as_str()),
+        &display_label,
+    )?;
+    super::owner::check_pending_invite_name(store, project, &display_label, now)?;
     let mut profiles: Vec<_> = store
         .list_profiles(project)?
         .into_iter()
@@ -256,8 +273,7 @@ fn create_local_device(
         SigningKey::from_bytes(&signing).verifying_key().to_bytes(),
         PublicKey::from(&StaticSecret::from(*sealing)).to_bytes(),
     );
-    let name = std::env::var("HOSTNAME")
-        .ok()
+    let name = locket_platform::local_hostname()
         .map(|hostname| display_name(&hostname))
         .filter(|hostname| !hostname.trim().is_empty())
         .unwrap_or_else(|| "local-device".into());

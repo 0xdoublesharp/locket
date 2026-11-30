@@ -1188,3 +1188,48 @@ async fn joiner_cutoff_respected_closes_an_approved_attempt_even_with_a_valid_pa
     );
     assert_eq!(team_sync::status(&f.receiver, A.id).unwrap().epoch, 0);
 }
+
+#[tokio::test]
+async fn dangerous_folder_join_flushes_first_package_and_offline_folder_preserves_terminal_history() {
+    let mut f = Exchange::with_grant(DeliveryHint::Folder, 41, 42, true);
+    let attempt = f.begin();
+    let request = f.request(&attempt);
+    service::put_message(&f.folder, &request, Some(&f.receiver_id)).unwrap();
+    f.poll();
+    let reveal = service::folder_messages(&f.folder, &f.code.ctx.invite_id)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let peer = f.peer(&attempt, &reveal);
+    let confirmation = service::decide(
+        &mut f.receiver,
+        &attempt,
+        &reveal,
+        &RECEIVER_MASTER,
+        &RECEIVER_SEALING,
+        &f.joiner,
+        true,
+        true,
+        f.start,
+    )
+    .unwrap();
+    service::put_message(&f.folder, &confirmation, Some(&f.receiver_id)).unwrap();
+    f.poll();
+    // ApproveJoin over the agent RPC finalizes AND immediately flushes the first .lkpkg
+    // even though the folder was configured with allow_dangerous = false.
+    f.approve(peer.transcript).await;
+    assert_eq!(f.row().status, "used");
+    let packages: Vec<_> = std::fs::read_dir(&f.folder)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".lkpkg"))
+        .collect();
+    assert_eq!(packages.len(), 1, "first package must be flushed immediately for dangerous profile");
+
+    // Re-polling after the shared folder goes offline must NOT mark historical used invites as errored.
+    std::fs::remove_dir_all(&f.folder).unwrap();
+    f.poll();
+    assert_eq!(f.row().status, "used");
+    assert_eq!(f.row().last_error, None);
+}

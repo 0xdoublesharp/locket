@@ -1408,7 +1408,10 @@ async fn stream_status(
     loop {
         tokio::select! {
             event = subscriber.next_event_with_heartbeat(heartbeat) => {
-                let Some(event) = event else { return ConnectionOutcome::Errored; };
+                let Some(mut event) = event else { return ConnectionOutcome::Errored; };
+                if event.is_heartbeat() || event.sequence == 1 {
+                    event.status = state.status_snapshot(current_unix_nanos()).await;
+                }
                 let Ok(payload) = serde_json::to_value(&event) else {
                     return ConnectionOutcome::Errored;
                 };
@@ -1651,8 +1654,7 @@ pub async fn dispatch_and_write(
         return write_rpc_response(stream, &unlock_required_for_delivery(envelope)).await;
     };
     let now = tokio::time::Instant::now();
-    let deadline =
-        cache.next_expiry().unwrap_or(deadline).min(deadline).min(now + Duration::from_millis(100));
+    let deadline = deadline.min(now + Duration::from_millis(100));
     if deadline <= now {
         drop(cache);
         return write_rpc_response(stream, &unlock_required_for_delivery(envelope)).await;
@@ -1930,12 +1932,22 @@ async fn dispatch_prepared(
             format!("method {} is not implemented in this build", method.as_str()),
             false,
         )),
-        Err(_) => ResponseEnvelope::Error(ErrorEnvelope::new(
-            envelope.id.clone(),
-            "ProtocolError",
-            "unknown agent method",
-            false,
-        )),
+        Err(_) => {
+            let message = if matches!(
+                envelope.kind.as_str(),
+                "ClientHello" | "RegisterClient" | "RevokeClient"
+            ) {
+                "automation clients were removed in 0.4"
+            } else {
+                "unknown agent method"
+            };
+            ResponseEnvelope::Error(ErrorEnvelope::new(
+                envelope.id.clone(),
+                "ProtocolError",
+                message,
+                false,
+            ))
+        }
     }
 }
 
@@ -2336,12 +2348,21 @@ fn validate_unlock_batch(
             },
         ));
     }
-    if request.reason_detail.is_some() && (request.all || batch_size > 2) {
-        return Err(error_response(
-            envelope,
-            "MetadataInvalid",
-            "execution unlock requires explicit vaults",
-        ));
+    if let Some(detail) = request.reason_detail.as_deref() {
+        if request.all || batch_size > 2 {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "execution unlock requires explicit vaults",
+            ));
+        }
+        if sanitize_unlock_text(detail, 224).trim().is_empty() {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "execution unlock requires a nonempty reason detail",
+            ));
+        }
     }
     let mut project_ids = BTreeSet::new();
     for project in &request.projects {
@@ -2493,6 +2514,13 @@ fn unlock_verification_reason(
             error_response(envelope, "AccessDenied", "could not read unlock verification policy")
         })?;
     if let Some(detail) = payload.reason_detail.as_deref() {
+        if sanitize_unlock_text(detail, 224).trim().is_empty() {
+            return Err(error_response(
+                envelope,
+                "MetadataInvalid",
+                "execution unlock requires a nonempty reason detail",
+            ));
+        }
         let opened = opened.ok_or_else(|| {
             error_response(envelope, "AccessDenied", "execution unlock requires a vault database")
         })?;
@@ -2552,9 +2580,19 @@ fn execution_unlock_reason(labels: &[String], detail: &str) -> String {
 }
 
 fn sanitize_unlock_text(value: &str, limit: usize) -> String {
-    let mut chars = value.chars().filter(|character| {
-        !character.is_control()
-            && !matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    let mut chars = value.chars().filter_map(|character| {
+        if matches!(character, '\n' | '\r' | '\t') {
+            Some(' ')
+        } else if character.is_control()
+            || matches!(
+                character,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            None
+        } else {
+            Some(character)
+        }
     });
     let mut text: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {
@@ -2570,11 +2608,11 @@ fn execution_unlock_reason_names_the_targets_and_bounds_untrusted_detail() {
     let detail = format!("npm run dev\n\u{1b}\u{202e}{}", "é".repeat(300));
     let reason = execution_unlock_reason(&labels, &detail);
     assert!(reason.starts_with(
-        "unlock the Locket vaults app (dev), Global Vault (default) and give their secrets to npm run dev"
+        "unlock the Locket vaults app (dev), Global Vault (default) and give their secrets to npm run dev é"
     ));
     assert!(!reason.chars().any(char::is_control));
     assert!(!reason.contains('\u{202e}'));
-    assert_eq!(reason.chars().filter(|character| *character == 'é').count(), 213);
+    assert_eq!(reason.chars().filter(|character| *character == 'é').count(), 212);
     assert!(reason.ends_with("..."));
 }
 

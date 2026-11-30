@@ -395,9 +395,7 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
     let mut setup = request(&digest);
     setup.operation = locket_agent::PolicyApprovalOperation::SetupSimple;
     let script_hash = "a".repeat(64);
-    setup.policies[0].script_sha256 = Some(script_hash.clone());
-    let mut without_grant = setup.clone();
-    without_grant.scope.grant_id = None;
+    setup.policies[0].script_sha256 = Some(script_hash);
     let invoke_setup = |request: &locket_agent::ApproveCommandPoliciesRequest| {
         crate::commands::exec::run::agent_invoke::<_, serde_json::Value>(
             &fixture.agent,
@@ -406,12 +404,9 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
             "approval for test",
         )
     };
-    assert!(invoke_setup(&without_grant).is_err());
-    assert_eq!(invoke_setup(&setup)?["approved"], json!(["check"]));
-    let rows = policy_update_rows(&fixture.local)?;
-    let setup_audit = rows.last().ok_or("setup approval was not audited")?;
-    assert_eq!(setup_audit["approval"], "setup_simple");
-    assert_eq!(setup_audit["script_sha256"], script_hash);
+    let setup_error =
+        invoke_setup(&setup).err().ok_or("SetupSimple must not be accepted over agent RPC")?;
+    assert!(setup_error.to_string().contains("local setup"), "{setup_error}");
     let index = policy_index_names(&fixture.local);
     agent.stop()?;
     let stale = stale.err().ok_or("a digest other than the current source was approved")?;

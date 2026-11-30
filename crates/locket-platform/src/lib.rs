@@ -377,6 +377,33 @@ pub fn default_local_user_verifier() -> std::sync::Arc<dyn LocalUserVerifier + S
     }
 }
 
+/// Returns the local machine's hostname for default device naming.
+///
+/// Checks `HOSTNAME` and `COMPUTERNAME` environment variables first, then
+/// falls back to the OS kernel hostname (`uname`) on Unix so GUI apps launched
+/// without a shell environment (such as macOS desktop apps) still resolve a
+/// meaningful hostname instead of `"local-device"`.
+#[must_use]
+pub fn local_hostname() -> Option<String> {
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.strip_suffix(".local").unwrap_or(trimmed).to_owned());
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let nodename = rustix::system::uname().nodename().to_string_lossy().into_owned();
+        let trimmed = nodename.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.strip_suffix(".local").unwrap_or(trimmed).to_owned());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

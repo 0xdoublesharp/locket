@@ -54,8 +54,17 @@ impl DeliveryHint {
     }
 
     fn valid(&self) -> bool {
+        let safe_text = |value: &str| {
+            !value.chars().any(|character| {
+                character.is_control()
+                    || matches!(
+                        character,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
+        };
         let safe_url = |value: &str| {
-            !value.chars().any(char::is_control)
+            safe_text(value)
                 && url::Url::parse(value).is_ok_and(|url| {
                     matches!(url.scheme(), "https" | "http")
                         && url.host().is_some()
@@ -69,9 +78,7 @@ impl DeliveryHint {
             Self::S3 { bucket, region, prefix, endpoint, .. } => {
                 !bucket.is_empty()
                     && !region.is_empty()
-                    && [bucket, region, prefix]
-                        .into_iter()
-                        .all(|s| !s.chars().any(char::is_control))
+                    && [bucket, region, prefix].into_iter().all(|s| safe_text(s))
                     && endpoint.as_deref().is_none_or(safe_url)
             }
             Self::WebDav { url } => safe_url(url),

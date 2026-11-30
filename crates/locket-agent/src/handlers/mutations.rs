@@ -1104,13 +1104,16 @@ fn approve_policies_in_store(
             "command configuration changed during approval; review it again and retry",
         )
     };
+    if matches!(request.operation, PolicyApprovalOperation::SetupSimple) {
+        return Err(failure(
+            "MetadataInvalid",
+            "setup_simple policy approval is only permitted during local setup",
+        ));
+    }
     let mut rows = Vec::with_capacity(request.policies.len());
     for approval in &request.policies {
-        match (request.operation, approval.script_sha256.as_deref()) {
-            (PolicyApprovalOperation::SetupSimple, Some(hash))
-                if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
-            (PolicyApprovalOperation::SetupSimple, _) | (_, Some(_)) => return Err(metadata()),
-            (_, None) => {}
+        if approval.script_sha256.is_some() {
+            return Err(metadata());
         }
         let policy = parsed
             .commands

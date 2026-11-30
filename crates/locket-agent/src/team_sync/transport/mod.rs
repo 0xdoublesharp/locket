@@ -240,6 +240,14 @@ pub(super) struct ConfiguredTransport {
     pub(super) allow_dangerous: bool,
 }
 
+/// Reports whether the project currently has an enabled team sync transport configured.
+///
+/// # Errors
+/// Returns a store error if the configuration table cannot be queried.
+pub fn has_configured_transport(store: &Store, project: &str) -> Result<bool> {
+    Ok(configured(store, project)?.is_some())
+}
+
 pub(super) fn configured(store: &Store, project: &str) -> Result<Option<ConfiguredTransport>> {
     // Named access to the optional new columns also supports locked, read-only
     // status queries against vaults that have not yet run the schema upgrade.

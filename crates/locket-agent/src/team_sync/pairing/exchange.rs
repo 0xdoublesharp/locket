@@ -225,6 +225,64 @@ fn read_messages(
         .collect())
 }
 
+pub(super) struct InviteFolderPresence {
+    pub(super) non_owner_reject_files: bool,
+    pub(super) owner_reject_file: bool,
+}
+
+/// Scans a shared folder once and summarizes which invite IDs currently have
+/// exchange files on disk, avoiding repeated directory scans per terminal invite.
+pub(super) fn scan_folder_presence(
+    path: &Path,
+) -> Result<std::collections::HashMap<String, InviteFolderPresence>> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(reject("choose an existing regular shared folder"));
+    }
+    let mut presence = std::collections::HashMap::<String, InviteFolderPresence>::new();
+    for (i, entry) in fs::read_dir(path)?.enumerate() {
+        if i >= 100_000 {
+            return Err(reject("shared folder has too many entries"));
+        }
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some((kind, rest)) = name.strip_prefix("join-").and_then(|s| s.split_once('-')) else {
+            continue;
+        };
+        if rest.len() < 32 {
+            continue;
+        }
+        let (id_hex, suffix) = rest.split_at(32);
+        if data_encoding::HEXLOWER.decode(id_hex.as_bytes()).is_err() {
+            continue;
+        }
+        let valid_sender = |ext: &str| {
+            suffix.strip_prefix('-').and_then(|s| s.strip_suffix(ext)).is_some_and(|s| {
+                s.len() == 8 && data_encoding::HEXLOWER.decode(s.as_bytes()).is_ok()
+            })
+        };
+        let is_owner_reject = kind == "reject" && suffix == "-owner.lkrej";
+        let matches_protocol = match kind {
+            "request" => valid_sender(".lkreq"),
+            "reveal" => suffix == ".lkrev",
+            "confirm" => valid_sender(".lkcnf"),
+            "reject" => is_owner_reject || valid_sender(".lkrej"),
+            _ => false,
+        };
+        if matches_protocol && entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let state = presence.entry(id_hex.to_owned()).or_insert(InviteFolderPresence {
+                non_owner_reject_files: false,
+                owner_reject_file: false,
+            });
+            if is_owner_reject {
+                state.owner_reject_file = true;
+            } else {
+                state.non_owner_reject_files = true;
+            }
+        }
+    }
+    Ok(presence)
+}
+
 pub(super) fn prune(path: &Path, invite: &InviteId, keep_reject: bool) -> Result<()> {
     for name in names(path, invite)?
         .into_iter()

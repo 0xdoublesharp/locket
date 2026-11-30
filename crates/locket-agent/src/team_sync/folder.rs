@@ -161,6 +161,16 @@ pub fn flush_outbox(store: &Store, project: &str) -> Result<usize> {
     flush_outbox_with_master(store, project, None)
 }
 
+/// Upload queued packages if an enabled delivery transport is configured; returns `Ok(0)` when none is configured.
+/// # Errors
+/// Returns an error if an enabled transport, its credentials, or storage fail.
+pub fn flush_configured_outbox(store: &Store, project: &str, master: &KeyBytes) -> Result<usize> {
+    if transport::configured(store, project)?.is_none() {
+        return Ok(0);
+    }
+    flush_outbox_with_master(store, project, Some(master))
+}
+
 /// Upload queued packages, using the master key if the backend needs vault credentials.
 /// # Errors
 /// Returns an error if the transport, credentials, or storage fail.
@@ -278,6 +288,9 @@ pub fn sync_folder_guarded(
     let storage =
         WrappedLocalFileDevicePrivateKeyStorage::new(configured.key_root, project, memory);
     if owner == local {
+        // Retry already queued ciphertext first (for example, an explicitly approved
+        // pairing first package) even when automatic dangerous-profile publication is off.
+        let initial_delivery = flush_to(store, project, transport)?;
         let shared_profiles = super::shared_profile_ids(store, project)?;
         if !allow_dangerous
             && store
@@ -293,8 +306,6 @@ pub fn sync_folder_guarded(
             return Err(reject(message));
         }
         let signing = storage.for_signing().load(&local.fingerprint)?;
-        // Retry already queued ciphertext even when a newer publication cannot be prepared.
-        let initial_delivery = flush_to(store, project, transport)?;
         let publication = super::publish_with_warnings(
             store,
             project,

@@ -133,3 +133,18 @@ fn colliding_phrases_do_not_reuse_signed_approval_evidence() {
     confirmation.body = Body::Confirm(Decision::new(&code.ctx, second));
     assert!(confirmation.verify(&reveal.request.device).is_err());
 }
+
+#[test]
+fn delivery_hint_rejects_bidi_overrides() {
+    let (mut code, reveal, _, _) = fixture();
+    code.ctx.delivery_hint = DeliveryHint::S3 {
+        bucket: "bucket\u{202e}evil".into(),
+        region: "us-east-1".into(),
+        prefix: "team/".into(),
+        endpoint: None,
+        path_style: false,
+    };
+    assert!(Code::new(code.ctx.clone(), &reveal.owner_nonce).is_err());
+    code.ctx.delivery_hint = DeliveryHint::WebDav { url: "https://example.com/\u{2066}share".into() };
+    assert!(Code::new(code.ctx, &reveal.owner_nonce).is_err());
+}

@@ -81,17 +81,9 @@ pub fn create_invite(
         if label.trim().is_empty() || expires <= now {
             return Err(reject("invalid invite label or expiry"));
         }
-        check_recipient_name(store, project, &ctx.team_id, &label)?;
+        check_recipient_name(store, project, Some(&ctx.team_id), &label)?;
         store.expire_join_invites(project, now)?;
-        let reserved: bool = store.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM team_join_invites
-             WHERE project_id=?1 AND label=?2 AND status IN ('open','bound'))",
-            params![project, label],
-            |row| row.get(0),
-        )?;
-        if reserved {
-            return Err(reject("name is already reserved by a pending invite"));
-        }
+        check_pending_invite_name(store, project, &label, now)?;
         let nonce = Zeroizing::new(random()?);
         let code = Code::new(ctx, &nonce)?;
         let id = code.ctx.invite_id;
@@ -119,18 +111,69 @@ pub fn create_invite(
     })
 }
 
-fn check_recipient_name(store: &Store, project: &str, team: &str, label: &str) -> Result<()> {
-    let (member, device): (bool, bool) = store.connection().query_row(
-        "SELECT EXISTS(SELECT 1 FROM team_members WHERE team_id=?1 AND display_name=?3),
-                EXISTS(SELECT 1 FROM devices WHERE project_id=?2 AND name=?3 AND revoked_at IS NULL)",
-        params![team, project, label],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+pub(super) fn check_recipient_name(
+    store: &Store,
+    project: &str,
+    team: Option<&str>,
+    label: &str,
+) -> Result<()> {
+    let member: bool = if let Some(team) = team {
+        store.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM team_members WHERE team_id=?1 AND display_name=?2)",
+            params![team, label],
+            |row| row.get(0),
+        )?
+    } else {
+        false
+    };
+    let device: bool = store.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE project_id=?1 AND name=?2 AND revoked_at IS NULL)",
+        params![project, label],
+        |row| row.get(0),
     )?;
     if member {
         return Err(reject("name is already used by a team member"));
     }
     if device {
         return Err(reject("name is already used by an active device"));
+    }
+    Ok(())
+}
+
+/// Validate that `label` is non-empty and does not collide with an existing
+/// member, active device, or unexpired pending invite before prompting the owner.
+///
+/// # Errors
+/// Rejects empty or colliding recipient names.
+pub fn check_invite_label_available(
+    store: &Store,
+    project: &str,
+    label: &str,
+    now: i64,
+) -> Result<()> {
+    let label = display_name(label);
+    if label.trim().is_empty() {
+        return Err(reject("invalid invite label"));
+    }
+    let team = store.get_team_by_project(project)?.map(|team| team.id);
+    check_recipient_name(store, project, team.as_deref(), &label)?;
+    check_pending_invite_name(store, project, &label, now)
+}
+
+pub(super) fn check_pending_invite_name(
+    store: &Store,
+    project: &str,
+    label: &str,
+    now: i64,
+) -> Result<()> {
+    let reserved: bool = store.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM team_join_invites
+         WHERE project_id=?1 AND label=?2 AND status IN ('open','bound') AND expires >= ?3)",
+        params![project, label, now],
+        |row| row.get(0),
+    )?;
+    if reserved {
+        return Err(reject("name is already reserved by a pending invite"));
     }
     Ok(())
 }
@@ -388,8 +431,15 @@ fn bind(
     let local = store
         .find_device(&ctx.project_id, &owner.id)?
         .ok_or_else(|| reject("owner device missing"))?;
+    let raw_owner_label = if !local.label.trim().is_empty() {
+        local.label.as_str()
+    } else if !local.name.trim().is_empty() {
+        local.name.as_str()
+    } else {
+        "owner"
+    };
     let names = Names {
-        owner_label: display_name(&local.label),
+        owner_label: display_name(raw_owner_label),
         team_name: display_name(&team.name),
         project_name: display_name(&project.name),
     };
@@ -494,7 +544,7 @@ fn finalize(
         if store.bundle_recipient_is_denied(project, &device.sealing_key)? {
             return Err(reject("recipient was revoked"));
         }
-        check_recipient_name(store, project, &code.ctx.team_id, &row.label)?;
+        check_recipient_name(store, project, Some(&code.ctx.team_id), &row.label)?;
         let profiles: Vec<_> = code.ctx.profiles.iter().map(|p| p.id.clone()).collect();
         let now = clock()?;
         if now > row.expires {
@@ -605,6 +655,7 @@ pub fn poll_owner(
         rows = store.join_invites(project)?;
     }
     let folder = delivery(store, project)?.1;
+    let folder_presence = folder.as_deref().map(exchange::scan_folder_presence);
     let owner = match snapshot::local_owner(store, project) {
         Ok(owner) => Some(owner),
         Err(super::super::SyncError::Rejected(_)) => None,
@@ -612,6 +663,8 @@ pub fn poll_owner(
     };
     let mut recording_error = Ok(());
     for row in rows {
+        let was_active = matches!(row.status.as_str(), "open" | "bound");
+        let presence = folder_presence.as_ref().and_then(|res| res.as_ref().ok());
         let result = poll_invite(
             store,
             project,
@@ -619,10 +672,11 @@ pub fn poll_owner(
             &row,
             owner.as_ref(),
             folder.as_deref(),
+            presence,
             clock,
             authorization,
         );
-        let error = result.err().map(|error| error.to_string());
+        let error = if was_active { result.err().map(|error| error.to_string()) } else { None };
         if error != row.last_error {
             let _guard = authorization.map(|authorize| authorize()).transpose()?;
             let recorded = store.set_join_invite_error(project, &row.id, error.as_deref());
@@ -639,20 +693,24 @@ fn poll_invite(
     row: &JoinInviteRecord,
     owner: Option<&(String, DeviceIdentity)>,
     folder: Option<&Path>,
+    folder_presence: Option<&std::collections::HashMap<String, exchange::InviteFolderPresence>>,
     clock: impl Fn() -> Result<i64> + Copy,
     authorization: Option<&CommitAuthorization>,
 ) -> Result<()> {
     let id = &row.id;
     let folder = folder.filter(|_| !row.manual);
+    let was_active = matches!(row.status.as_str(), "open" | "bound");
     let Some((team, owner)) = owner else {
-        let _guard = authorization.map(|authorize| authorize()).transpose()?;
-        store.close_join_invite(project, id, "revoked", None)?;
-        if let Some(folder) = folder {
-            exchange::prune(folder, id, false)?;
+        if was_active {
+            let _guard = authorization.map(|authorize| authorize()).transpose()?;
+            store.close_join_invite(project, id, "revoked", None)?;
+            if let Some(folder) = folder {
+                exchange::prune(folder, id, false)?;
+            }
         }
         return Ok(());
     };
-    if matches!(row.status.as_str(), "open" | "bound") {
+    if was_active {
         let code = Code::decode(&row.code)?;
         if owner.fingerprint != code.ctx.owner_fingerprint || team != &code.ctx.team_id {
             let _guard = authorization.map(|authorize| authorize()).transpose()?;
@@ -705,6 +763,27 @@ fn poll_invite(
             } else {
                 None
             };
+            // Skip repeated directory scans/writes for already-terminal invites
+            // once their folder state is clean (or if the folder is offline).
+            if !was_active {
+                let Some(presence) = folder_presence else {
+                    return Ok(());
+                };
+                let state = presence.get(&id_text(id));
+                let has_stray = state.is_some_and(|s| s.non_owner_reject_files);
+                let has_reject = state.is_some_and(|s| s.owner_reject_file);
+                let needs_prune = has_stray || (cancellation.is_none() && has_reject);
+                if !needs_prune && cancellation.is_none() {
+                    return Ok(());
+                }
+                if needs_prune {
+                    exchange::prune(folder, id, cancellation.is_some())?;
+                }
+                if let Some(message) = cancellation {
+                    exchange::put_message(folder, &message, None)?;
+                }
+                return Ok(());
+            }
             exchange::prune(folder, id, cancellation.is_some())?;
             if let Some(message) = cancellation {
                 exchange::put_message(folder, &message, None)?;

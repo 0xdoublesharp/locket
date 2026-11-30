@@ -5870,6 +5870,29 @@ mod unlock_batch_tests {
         assert_error(response, "MetadataInvalid");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn execution_unlock_rejects_empty_or_control_only_reason_detail()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
+        for detail in ["", "   ", "\n\t\u{202e}\u{1b}"] {
+            let mut single_payload = fixture.item("one", 30);
+            single_payload["reason_detail"] = json!(detail);
+            let single = RequestEnvelope::new("empty-single", AgentMethod::Unlock, single_payload);
+            assert_error(crate::dispatch(&single, &fixture.state).await, "MetadataInvalid");
+
+            let batch = RequestEnvelope::new(
+                "empty-batch",
+                AgentMethod::UnlockBatch,
+                json!({
+                    "reason_detail": detail,
+                    "projects": [fixture.item("one", 30)],
+                }),
+            );
+            assert_error(crate::dispatch(&batch, &fixture.state).await, "MetadataInvalid");
+        }
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -5881,7 +5904,9 @@ async fn retired_automation_requests_are_refused_before_local_dispatch() {
         assert!(request.method().is_err());
         assert!(matches!(
             crate::dispatch(&request, &state).await,
-            ResponseEnvelope::Error(error) if error.error == "ProtocolError"
+            ResponseEnvelope::Error(error)
+                if error.error == "ProtocolError"
+                    && error.message == "automation clients were removed in 0.4"
         ));
     }
     let mut request = RequestEnvelope::new("local", AgentMethod::Status, json!({}));
