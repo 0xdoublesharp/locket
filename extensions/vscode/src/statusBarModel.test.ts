@@ -69,7 +69,7 @@ test('heartbeat events surface a "last seen" detail in the tooltip', () => {
   assert.match(heartbeat.tooltip, /last seen sequence 11/u);
 });
 
-test('heartbeatTooltipPlan refreshes the tooltip without changing the badge', () => {
+test('heartbeatTooltipPlan refreshes the live countdown tooltip without changing the badge', () => {
   const base = statusPayloadBarPlan({
     lock_state: 'unlocked',
     live_grant_count: 1,
@@ -82,10 +82,11 @@ test('heartbeatTooltipPlan refreshes the tooltip without changing the badge', ()
     lock_state: 'unlocked',
     live_grant_count: 1,
     agent_version: 'test-agent',
-    unlock_ttl_seconds: 60,
+    unlock_ttl_seconds: 30,
   });
   assert.equal(refreshed.text, base.text, 'badge text must be preserved');
   assert.equal(refreshed.background, base.background);
+  assert.match(refreshed.tooltip, /locks in 30s/u);
   assert.match(refreshed.tooltip, /last seen sequence 9/u);
 });
 

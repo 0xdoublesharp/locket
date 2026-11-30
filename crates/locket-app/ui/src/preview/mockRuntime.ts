@@ -1088,7 +1088,7 @@ export function createMockRuntime(params: URLSearchParams) {
         return;
       case 'agent_unlock': {
         const { project_id, ttl_seconds } = request as unknown as UnlockRequest;
-        unlockedProjects.set(project_id, ttl_seconds);
+        unlockedProjects.set(project_id, ttl_seconds ?? 7200);
         return;
       }
       case 'desktop_create_profile':

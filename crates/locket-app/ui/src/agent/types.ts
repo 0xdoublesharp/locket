@@ -843,7 +843,7 @@ export interface DesktopSavePolicyRequest {
 }
 export interface UnlockRequest {
   project_id: string;
-  ttl_seconds: number;
+  ttl_seconds?: number;
   source: { kind: 'os-keychain' } | { kind: 'passphrase'; passphrase: string };
   audit?: { profile_id: string };
 }

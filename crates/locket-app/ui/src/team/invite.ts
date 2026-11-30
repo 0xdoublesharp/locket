@@ -284,21 +284,6 @@ export function teamInviteRevokeCliCommand(inviteId: string): string {
   return `locket team revoke-invite ${shellQuote(inviteId.trim())}`;
 }
 
-export function agentInviteRequestCliCommand(deviceDescriptor: string): string {
-  return `locket agent invite request --device ${shellQuote(deviceDescriptor.trim())}`;
-}
-
-export function agentInviteCreateCliCommand(
-  state: TeamInviteIssueFormState,
-  options: TeamInviteIssueCommandOptions = {},
-): string {
-  return inviteCreateCliCommand('locket agent invite create', state, options);
-}
-
-export function agentInviteAcceptCliCommand(inviteText: string): string {
-  return inviteAcceptCliCommand('locket agent invite accept -', inviteText, 'LOCKET_AGENT_INVITE');
-}
-
 function inviteCreateCliCommand(
   baseCommand: string,
   state: TeamInviteIssueFormState,

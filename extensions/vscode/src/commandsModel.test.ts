@@ -133,12 +133,15 @@ test('package.json declares every routed command id and lists them in the palett
   }
 });
 
-test('unlock request defaults to passphrase: null with audit metadata', () => {
+test('unlock request defaults to passphrase: null and omits ttl_seconds for agent config defaults', () => {
   const request = buildUnlockRequest('lk_proj_demo', '/tmp/store.db', 'prof-dev', null);
   assert.equal(request.project_id, 'lk_proj_demo');
   assert.equal(request.passphrase, null);
-  assert.equal(request.ttl_seconds, 1800);
+  assert.equal('ttl_seconds' in request, false);
   assert.deepEqual(request.audit, { store_path: '/tmp/store.db', profile_id: 'prof-dev' });
+
+  const explicit = buildUnlockRequest('lk_proj_demo', '/tmp/store.db', 'prof-dev', null, 600);
+  assert.equal(explicit.ttl_seconds, 600);
 });
 
 test('unlock request retries with the supplied passphrase', () => {

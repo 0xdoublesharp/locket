@@ -12,9 +12,6 @@ import {
   defaultAcceptForm,
   defaultIssueForm,
   defaultRevokeForm,
-  agentInviteAcceptCliCommand,
-  agentInviteCreateCliCommand,
-  agentInviteRequestCliCommand,
   filterTeamInviteRows,
   issueDangerousConfirmationMatches,
   issueRequiresDangerousConfirmation,
@@ -35,6 +32,7 @@ import type { AuditWireRow } from '../agent/types';
 
 interface Props {
   projectId?: string;
+  isShared?: boolean;
   initialProfileId?: string;
   privacyMode?: boolean;
   confirmDangerous?: (action: string) => Promise<string | false | undefined>;
@@ -126,6 +124,10 @@ const revokeCanSubmit = computed<boolean>(
   () => props.metadataLoaded && revokeValidation.value.valid,
 );
 
+const isSharedVault = computed<boolean>(() =>
+  Boolean(props.isShared || props.projectId?.startsWith('lk_proj_shared_')),
+);
+
 const issueCliCommand = computed<string | null>(() =>
   issueCanSubmit.value ? teamInviteIssueCliCommand(issueForm.value) : null,
 );
@@ -134,17 +136,6 @@ const acceptCliCommand = computed<string | null>(() =>
 );
 const revokeCliCommand = computed<string | null>(() =>
   revokeCanSubmit.value ? teamInviteRevokeCliCommand(revokeForm.value.inviteId) : null,
-);
-const agentRequestCliCommand = computed<string | null>(() =>
-  props.metadataLoaded && issueForm.value.deviceDescriptor.trim().length > 0
-    ? agentInviteRequestCliCommand(issueForm.value.deviceDescriptor)
-    : null,
-);
-const agentIssueCliCommand = computed<string | null>(() =>
-  issueCanSubmit.value ? agentInviteCreateCliCommand(issueForm.value) : null,
-);
-const agentAcceptCliCommand = computed<string | null>(() =>
-  acceptCanSubmit.value ? agentInviteAcceptCliCommand(acceptForm.value.inviteText) : null,
 );
 
 function refresh(): void {
@@ -190,11 +181,14 @@ function statusBadge(status: TeamInviteRow['status']): string {
       </div>
     </header>
 
-    <p class="view__notice">
+    <p v-if="isSharedVault" class="view__notice">
+      Team pairing is available for project vaults, not the Global Vault.
+    </p>
+    <p v-else class="view__notice">
       To join a team, run <code>locket team join &lt;code&gt;</code> in the project folder.
     </p>
     <TeamJoinPanel
-      v-if="projectId && !privacyMode"
+      v-if="projectId && !isSharedVault && !privacyMode"
       :key="projectId"
       :project-id="projectId"
       :initial-profile-id="initialProfileId"
@@ -386,18 +380,6 @@ function statusBadge(status: TeamInviteRow['status']): string {
                 label="Issue invite command"
                 data-testid="team-invite-issue-cli-command"
               />
-              <CommandHandoff
-                v-if="agentRequestCliCommand"
-                :command="agentRequestCliCommand"
-                label="Agent request command"
-                data-testid="agent-invite-request-cli-command"
-              />
-              <CommandHandoff
-                v-if="agentIssueCliCommand"
-                :command="agentIssueCliCommand"
-                label="Agent invite command"
-                data-testid="agent-invite-create-cli-command"
-              />
               <span v-else class="view__muted">Complete the fields to show the CLI command.</span>
             </div>
           </form>
@@ -446,12 +428,6 @@ function statusBadge(status: TeamInviteRow['status']): string {
                 :command="acceptCliCommand"
                 label="Accept pasted invite command"
                 data-testid="team-invite-accept-cli-command"
-              />
-              <CommandHandoff
-                v-if="agentAcceptCliCommand"
-                :command="agentAcceptCliCommand"
-                label="Accept pasted agent invite command"
-                data-testid="agent-invite-accept-cli-command"
               />
               <span v-else class="view__muted">Complete the checks to show the CLI command.</span>
             </div>

@@ -814,7 +814,6 @@ describe('vault unlock in the mounted app', () => {
     expect(invoke).toHaveBeenCalledWith('agent_unlock', {
       request: {
         project_id: target.project_id,
-        ttl_seconds: 900,
         source: { kind: 'os-keychain' },
         audit: { profile_id: target.profile_id },
       },

@@ -39,7 +39,6 @@ const loadError = ref('');
 const dialog = ref<DialogState | null>(null);
 const modal = useTemplateRef<HTMLDialogElement>('modal');
 const cancelControl = useTemplateRef<HTMLButtonElement>('cancel');
-const nameControl = useTemplateRef<HTMLInputElement>('teammate-name');
 const heading = useTemplateRef<HTMLElement>('heading');
 const returnFocus = ref<HTMLElement | null>(null);
 const error = ref('');
@@ -99,6 +98,39 @@ function formatExpiry(seconds: number): string {
   return Number.isFinite(date.getTime()) ? formatTime(date.toISOString(), 'datetime') : 'Unknown';
 }
 
+function sameBytes(a: number[] | null, b: number[] | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((byte, index) => byte === b[index]);
+}
+
+function reconcileDialog(invites: JoinInvite[]): void {
+  const current = dialog.value;
+  if (busy.value || !current) return;
+  if (current.kind !== 'review' && current.kind !== 'reject' && current.kind !== 'revoke') return;
+  const latest = invites.find((item) => item.id === current.invite.id);
+  if (current.kind === 'review') {
+    if (
+      !latest ||
+      latest.state !== 'bound' ||
+      latest.approved ||
+      !latest.review ||
+      !latest.transcript_hash ||
+      !sameBytes(latest.transcript_hash, current.invite.transcript_hash)
+    ) {
+      dialog.value = null;
+    } else {
+      dialog.value = { kind: 'review', invite: latest };
+    }
+    return;
+  }
+  if (current.kind === 'reject') {
+    dialog.value = latest && latest.state === 'bound' ? { kind: 'reject', invite: latest } : null;
+    return;
+  }
+  dialog.value = latest && latest.state === 'open' ? { kind: 'revoke', invite: latest } : null;
+}
+
 async function refresh(force = false) {
   if (loading.value && !force) return;
   const current = reads.begin();
@@ -109,10 +141,18 @@ async function refresh(force = false) {
   if (result.ok) {
     data.value = result.value;
     loadError.value = '';
+    reconcileDialog(result.value.invites);
   } else {
     data.value = null;
     loadError.value = displayError(result.error);
-    if (!busy.value && dialog.value?.kind === 'review') dialog.value = null;
+    if (
+      !busy.value &&
+      (dialog.value?.kind === 'review' ||
+        dialog.value?.kind === 'reject' ||
+        dialog.value?.kind === 'revoke')
+    ) {
+      dialog.value = null;
+    }
   }
 }
 
@@ -146,8 +186,7 @@ watch(dialog, async (next) => {
   if (next !== dialog.value || !modal.value) return;
   if (next) {
     if (!modal.value.open) modal.value.showModal();
-    if (next.kind === 'invite') nameControl.value?.focus();
-    else cancelControl.value?.focus();
+    cancelControl.value?.focus();
   } else {
     modal.value.close();
     if (returnFocus.value?.isConnected) returnFocus.value.focus();
@@ -305,7 +344,12 @@ function cancelInvite() {
         </div>
         <div class="join-panel__actions">
           <button
-            v-if="joinInviteStatus(invite) === 'Phrase ready'"
+            v-if="
+              invite.state === 'bound' &&
+              !invite.approved &&
+              invite.review &&
+              invite.transcript_hash
+            "
             type="button"
             class="companion-button"
             :aria-label="`Review phrase for ${joinDisplayText(invite.label)}`"
@@ -343,10 +387,20 @@ function cancelInvite() {
     >
       <template v-if="dialog?.kind === 'invite'">
         <h3 id="team-join-dialog-title">Invite teammate</h3>
-        <form class="join-dialog__form" @submit.prevent="createInvite">
+        <dl v-if="data?.project || data?.team" class="join-dialog__details">
+          <template v-if="data.project">
+            <dt>Project</dt>
+            <dd>{{ joinDisplayText(data.project) }}</dd>
+          </template>
+          <template v-if="data.team">
+            <dt>Team</dt>
+            <dd>{{ joinDisplayText(data.team) }}</dd>
+          </template>
+        </dl>
+        <div class="join-dialog__form">
           <label>
             Teammate name
-            <input ref="teammate-name" v-model="name" maxlength="80" required autofocus />
+            <input v-model="name" maxlength="80" required />
           </label>
           <label>
             Role
@@ -390,18 +444,26 @@ function cancelInvite() {
           </template>
           <p v-if="error" class="join-panel__error" role="alert">{{ error }}</p>
           <div class="join-panel__actions join-dialog__actions">
-            <button type="button" class="companion-button" :disabled="busy" @click="close">
+            <button
+              ref="cancel"
+              type="button"
+              class="companion-button companion-button--primary"
+              :disabled="busy"
+              autofocus
+              @click="close"
+            >
               Cancel
             </button>
             <button
-              type="submit"
-              class="companion-button companion-button--primary"
+              type="button"
+              class="companion-button"
               :disabled="busy || !canCreate"
+              @click="createInvite"
             >
               {{ busy ? 'Creating…' : 'Create invite' }}
             </button>
           </div>
-        </form>
+        </div>
       </template>
       <template v-else-if="dialog?.kind === 'code' || dialog?.kind === 'cancellation'">
         <h3 id="team-join-dialog-title">

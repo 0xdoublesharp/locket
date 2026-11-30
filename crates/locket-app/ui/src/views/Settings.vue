@@ -27,6 +27,7 @@ const props = defineProps<{
 const emit = defineEmits<{ update: [patch: WriteConfigChanges] }>();
 
 const presets = ['15m', '1h', '4h', '8h', '12h', '24h'];
+const idlePresets = ['15m', '1h', '2h', '4h', 'off'];
 const themeOptions = [
   { value: 'system', label: 'System' },
   { value: 'light', label: 'Light' },
@@ -40,11 +41,6 @@ const redactionOptions = [
   { value: 'auto', label: 'Auto' },
   { value: 'always', label: 'Always' },
   { value: 'never', label: 'Never' },
-] as const;
-const shellOptions = [
-  { value: 'off', label: 'Off' },
-  { value: 'prompt-only', label: 'Prompt only' },
-  { value: 'hook', label: 'Hook' },
 ] as const;
 const updateChannelOptions = [
   { value: 'off', label: 'Off' },
@@ -144,10 +140,11 @@ function saveDuration(value: string): void {
   emit('update', { agent_unlock_max: next });
 }
 
-function saveIdle(): void {
-  const next = idle.value.trim();
+function saveIdle(value: string = idle.value): void {
+  const next = value.trim();
   if (!next) {
     idleError.value = '';
+    idle.value = '';
     emit('update', { unset_keys: ['agent.unlock_idle'] });
     return;
   }
@@ -157,6 +154,7 @@ function saveIdle(): void {
     return;
   }
   idleError.value = '';
+  idle.value = next;
   emit('update', { agent_unlock_idle: next });
 }
 
@@ -419,11 +417,32 @@ async function copyAgentPrompt(): Promise<void> {
             <button type="submit" :disabled="loading || !canEditVault || !duration.trim()">
               Save duration
             </button>
+            <button
+              v-if="state.unlockTtl"
+              type="button"
+              aria-label="Reset maximum unlock duration"
+              :disabled="loading || !canEditVault"
+              @click="emit('update', { unset_keys: ['agent.unlock_max'] })"
+            >
+              Reset
+            </button>
           </form>
           <p id="settings-duration-error" class="settings__error" role="status">
             {{ durationError }}
           </p>
-          <form class="settings__actions settings__duration-form" @submit.prevent="saveIdle">
+          <div class="settings__actions" aria-label="Idle timeout presets">
+            <button
+              v-for="preset in idlePresets"
+              :key="preset"
+              type="button"
+              :aria-pressed="(state.unlockIdle ?? '2h') === preset"
+              :disabled="loading || !canEditVault"
+              @click="saveIdle(preset)"
+            >
+              {{ preset }}
+            </button>
+          </div>
+          <form class="settings__actions settings__duration-form" @submit.prevent="saveIdle()">
             <label class="settings__duration">
               Idle timeout (enter off to disable)
               <input
@@ -438,6 +457,15 @@ async function copyAgentPrompt(): Promise<void> {
               />
             </label>
             <button type="submit" :disabled="loading || !canEditVault">Save idle timeout</button>
+            <button
+              v-if="state.unlockIdle"
+              type="button"
+              aria-label="Reset idle timeout"
+              :disabled="loading || !canEditVault"
+              @click="emit('update', { unset_keys: ['agent.unlock_idle'] })"
+            >
+              Reset
+            </button>
           </form>
           <p id="settings-idle-error" class="settings__error" role="status">{{ idleError }}</p>
           <label class="settings__switch">
@@ -478,7 +506,9 @@ async function copyAgentPrompt(): Promise<void> {
         </section>
         <section class="settings__card" aria-labelledby="settings-limits">
           <h3 id="settings-limits"><AppIcon name="clock" /> Retention &amp; TTL limits</h3>
-          <p>Configure reveal windows, rotation grace caps, and runtime session metadata retention.</p>
+          <p>
+            Configure reveal windows, rotation grace caps, and runtime session metadata retention.
+          </p>
           <form class="settings__actions settings__duration-form" @submit.prevent="saveRevealTtl">
             <label class="settings__duration">
               Reveal TTL (max 5m)
@@ -640,7 +670,7 @@ async function copyAgentPrompt(): Promise<void> {
           <p>Uses aliases in project, secret, and activity views and the menu bar.</p>
         </section>
         <section class="settings__card" aria-labelledby="settings-cli">
-          <h3 id="settings-cli"><AppIcon name="settings" /> CLI &amp; shell workflow</h3>
+          <h3 id="settings-cli"><AppIcon name="settings" /> CLI workflow</h3>
           <div class="settings__field">
             <span class="settings__label">Command output redaction</span>
             <div class="settings__actions" aria-label="Command output redaction">
@@ -656,21 +686,6 @@ async function copyAgentPrompt(): Promise<void> {
               </button>
             </div>
           </div>
-          <div class="settings__field">
-            <span class="settings__label">Shell integration</span>
-            <div class="settings__actions" aria-label="Shell integration">
-              <button
-                v-for="option in shellOptions"
-                :key="option.value"
-                type="button"
-                :aria-pressed="(state.shellIntegration ?? 'off') === option.value"
-                :disabled="loading || !canEditVault"
-                @click="emit('update', { shell_integration: option.value })"
-              >
-                {{ option.label }}
-              </button>
-            </div>
-          </div>
           <label class="settings__switch">
             <input
               type="checkbox"
@@ -680,7 +695,10 @@ async function copyAgentPrompt(): Promise<void> {
             />
             <span>Auto-refresh <code>.env.example</code> on secret changes</span>
           </label>
-          <form class="settings__actions settings__duration-form" @submit.prevent="saveEditorDefault">
+          <form
+            class="settings__actions settings__duration-form"
+            @submit.prevent="saveEditorDefault"
+          >
             <label class="settings__duration settings__duration--wide">
               Default editor
               <input

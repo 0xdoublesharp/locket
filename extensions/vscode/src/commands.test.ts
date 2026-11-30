@@ -89,7 +89,7 @@ test('run policy executes the trusted CLI in an interactive terminal using real 
 test('unlock infers project/store/profile IDs and only prompts for passphrase if needed',async()=>{
   const calls:unknown[]=[];
   await command('locket.unlock',client(async(method,payload)=>{calls.push({method,payload});return {};}));
-  assert.deepEqual(calls,[{method:'Unlock',payload:{project_id:project.projectId,passphrase:null,ttl_seconds:1800,audit:{store_path:project.storePath,profile_id:project.defaultProfileId}}}]);
+  assert.deepEqual(calls,[{method:'Unlock',payload:{project_id:project.projectId,passphrase:null,audit:{store_path:project.storePath,profile_id:project.defaultProfileId}}}]);
   assert.deepEqual(prompts,[]);
 });
 

@@ -272,10 +272,10 @@ it('exposes and validates all user config.toml sections in Settings', async () =
       agentAutostart: false,
       unlockTtlSeconds: 900,
       unlockTtl: '15m',
+      unlockIdle: '2h',
       sessionSecretNameRetention: '90d',
       revealTtl: '60s',
       rotationMaxGraceTtl: '7d',
-      shellIntegration: 'off',
       updatesChannel: 'off',
       updatesManifestUrl: 'https://updates.example.test/manifest.json',
       exampleAutoRefresh: true,
@@ -307,10 +307,18 @@ it('exposes and validates all user config.toml sections in Settings', async () =
     expect(onUpdate).toHaveBeenLastCalledWith({ ui_density: 'compact' });
     await click(button(root, 'Always'));
     expect(onUpdate).toHaveBeenLastCalledWith({ run_redact_output: 'always' });
-    await click(button(root, 'Prompt only'));
-    expect(onUpdate).toHaveBeenLastCalledWith({ shell_integration: 'prompt-only' });
+    expect(nodeText(root)).not.toContain('Shell integration');
     await click(button(root, 'Stable'));
     expect(onUpdate).toHaveBeenLastCalledWith({ updates_channel: 'stable' });
+
+    const session = byProp(root, 'aria-labelledby', 'settings-session');
+    const idlePresets = byProp(session, 'aria-label', 'Idle timeout presets');
+    await click(button(idlePresets, 'off'));
+    expect(onUpdate).toHaveBeenLastCalledWith({ agent_unlock_idle: 'off' });
+    await click(byProp(session, 'aria-label', 'Reset maximum unlock duration'));
+    expect(onUpdate).toHaveBeenLastCalledWith({ unset_keys: ['agent.unlock_max'] });
+    await click(byProp(session, 'aria-label', 'Reset idle timeout'));
+    expect(onUpdate).toHaveBeenLastCalledWith({ unset_keys: ['agent.unlock_idle'] });
 
     await check(control(root, 'Autostart agent'), true);
     expect(onUpdate).toHaveBeenLastCalledWith({ agent_autostart: true });

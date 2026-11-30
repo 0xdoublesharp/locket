@@ -85,10 +85,10 @@ test('first unlock attempt sends passphrase: null and announces vault unlocked o
     const unlockRequest = requiredAt(observed, 0);
     assert.equal(unlockRequest.kind, 'Unlock');
     const payload = unlockRequest.payload as Record<string, unknown>;
-    // Wire shape from agent-real-unlock: { project_id, passphrase, ttl_seconds, audit }.
+    // Wire shape from agent-real-unlock: { project_id, passphrase, audit } (omitting ttl_seconds).
     assert.equal(payload.project_id, PROJECT_ID);
     assert.equal(payload.passphrase, null);
-    assert.equal(payload.ttl_seconds, 1800);
+    assert.equal('ttl_seconds' in payload, false);
     assert.deepEqual(payload.audit, { store_path: STORE_PATH, profile_id: null });
     assert.equal(ui.passphrasePrompts.count, 0);
     assert.deepEqual(ui.info, ['vault unlocked']);

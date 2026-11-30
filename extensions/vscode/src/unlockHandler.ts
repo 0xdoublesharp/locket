@@ -7,7 +7,7 @@
 // and notifications into the dependency callbacks below.
 //
 // Wire shape mirrors the agent-real-unlock contract:
-//   { project_id, passphrase: Option<String>, ttl_seconds, audit: { store_path, profile_id } }
+//   { project_id, passphrase: Option<String>, ttl_seconds?: u64, audit: { store_path, profile_id } }
 // The first attempt always sends `passphrase: null` so the agent can
 // try the OS-keychain unwrap path. Only when the agent returns the
 // typed `UnlockRequired` error do we collect a passphrase from the

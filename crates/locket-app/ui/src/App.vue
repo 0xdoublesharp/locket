@@ -2696,7 +2696,6 @@ async function handleUnlock(
   try {
     const result = await unlockVault({
       project_id: projectId,
-      ttl_seconds: unlockTtl(settings.value.unlockTtlSeconds),
       source,
       ...(profileId ? { audit: { profile_id: profileId } } : {}),
     });
@@ -3794,6 +3793,7 @@ onUnmounted(() => {
       <TeamInviteView
         v-else-if="currentView === 'team'"
         :project-id="activeContext?.project_id"
+        :is-shared="selectedIsShared"
         :initial-profile-id="activeContext?.profile_id"
         :privacy-mode="settings.privacyRedactNames"
         :audit-rows="rawAuditRows"

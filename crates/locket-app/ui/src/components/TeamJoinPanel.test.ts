@@ -14,7 +14,6 @@ import {
   nodeBy,
   nodeText,
   settle,
-  submit,
 } from '../test/renderer';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: () => true }));
@@ -52,7 +51,14 @@ const ready: JoinInvite = {
 
 const mounted: ReturnType<typeof mountComponent>[] = [];
 function load(invites: JoinInvite[] = []): JoinInvites {
-  return { can_invite: true, delivery: 'shared_folder', profiles, invites };
+  return {
+    can_invite: true,
+    delivery: 'shared_folder',
+    project: 'Acme API',
+    team: 'Platform',
+    profiles,
+    invites,
+  };
 }
 
 function panel() {
@@ -69,7 +75,7 @@ afterEach(() => {
   rpc.mockReset();
 });
 
-it('requires separate dangerous-profile consent, shows the agent code and copies it verbatim', async () => {
+it('requires separate dangerous-profile consent, focuses Cancel, shows project/team, and copies the agent code verbatim', async () => {
   const code = 'lkjoin1_synthetic';
   rpc
     .mockResolvedValueOnce(load())
@@ -79,7 +85,11 @@ it('requires separate dangerous-profile consent, shows the agent code and copies
   const { root } = panel();
   await settle();
   await click(button(root, 'Invite teammate'));
-  expect(root.focused).toBe(control(root, 'Teammate name'));
+  const dialog = nodeBy(root, (node) => node.tag === 'dialog');
+  expect(root.focused).toBe(button(dialog, 'Cancel'));
+  expect(findNode(dialog, (node) => node.tag === 'form')).toBeUndefined();
+  expect(nodeText(dialog)).toContain('Project Acme API');
+  expect(nodeText(dialog)).toContain('Team Platform');
   await input(control(root, 'Teammate name'), 'Alex');
   expect(button(root, 'Create invite').props.disabled).toBe(false);
 
@@ -87,13 +97,14 @@ it('requires separate dangerous-profile consent, shows the agent code and copies
   await check(dangerous);
   const confirm = control(root, 'I confirm sharing the selected dangerous profiles.');
   expect(button(root, 'Create invite').props.disabled).toBe(true);
-  await submit(root);
+  (button(root, 'Create invite').props.onClick as () => void)();
+  await settle();
   expect(rpc).toHaveBeenCalledTimes(1);
   await check(confirm);
   await check(control(root, 'dev'), false);
   expect(button(root, 'Create invite').props.disabled).toBe(true);
   await check(confirm);
-  await submit(root);
+  await click(button(root, 'Create invite'));
 
   expect(rpc).toHaveBeenCalledWith('desktop_team_join_invite', {
     request: {
@@ -233,7 +244,7 @@ it('discards an invite code that arrives after switching projects', async () => 
   await settle();
   await click(button(view.root, 'Invite teammate'));
   await input(control(view.root, 'Teammate name'), 'Alex');
-  await submit(view.root);
+  await click(button(view.root, 'Create invite'));
   view.setProps({ projectId: 'lk_proj_b' });
   await settle();
   issued.resolve({ code: 'lkjoin1_obsolete', label: 'Alex' });
@@ -255,7 +266,7 @@ it('creates a manual invite on a remote backend and shows the CLI continuation',
   await settle();
   await click(button(root, 'Invite teammate'));
   await input(control(root, 'Teammate name'), 'Alex');
-  await submit(root);
+  await click(button(root, 'Create invite'));
   expect(nodeText(root)).toContain(`locket team pending ${base.id}`);
   expect(rpc).toHaveBeenNthCalledWith(2, 'desktop_team_join_invite', {
     request: {
@@ -286,4 +297,50 @@ it('rejects a pending manual join from the list and offers its signed cancellati
   });
   expect(nodeText(dialog)).toContain('Send this signed cancellation to your teammate.');
   expect(nodeText(dialog)).toContain(cancellation);
+});
+
+it('preserves terminal status and Review phrase access when last_error is present', async () => {
+  rpc.mockResolvedValue(
+    load([
+      { ...ready, id: '1', label: 'ReadyWithErr', last_error: 'Shared folder temporarily offline' },
+      { ...base, id: '2', label: 'DoneWithErr', state: 'used', last_error: 'Stale error' },
+      { ...base, id: '3', label: 'RevokedWithErr', state: 'revoked', last_error: 'Stale error' },
+    ]),
+  );
+  const { root } = panel();
+  await settle();
+  const readyRow = nodeBy(
+    root,
+    (node) => node.tag === 'li' && nodeText(node).startsWith('ReadyWithErr'),
+  );
+  expect(nodeText(readyRow)).toContain('Phrase ready');
+  expect(nodeText(readyRow)).toContain('Shared folder temporarily offline');
+  expect(button(readyRow, 'Review phrase for ReadyWithErr')).toBeDefined();
+
+  const doneRow = nodeBy(
+    root,
+    (node) => node.tag === 'li' && nodeText(node).startsWith('DoneWithErr'),
+  );
+  expect(nodeText(doneRow)).toContain('Finalized');
+  expect(nodeText(doneRow)).not.toContain('Error');
+
+  const revokedRow = nodeBy(
+    root,
+    (node) => node.tag === 'li' && nodeText(node).startsWith('RevokedWithErr'),
+  );
+  expect(nodeText(revokedRow)).toContain('Revoked');
+});
+
+it('closes an open review or revoke dialog when polling sees the invite changed or vanished', async () => {
+  const changedHash = Array.from({ length: 32 }, (_, index) => 255 - index);
+  rpc
+    .mockResolvedValueOnce(load([ready]))
+    .mockResolvedValueOnce(load([{ ...ready, transcript_hash: changedHash }]));
+  const { root } = panel();
+  await settle();
+  await click(button(root, 'Review phrase for <Alex>'));
+  const dialog = nodeBy(root, (node) => node.tag === 'dialog');
+  expect(dialog.open).toBe(true);
+  await click(button(root, 'Refresh pending joins'));
+  expect(dialog.open).toBe(false);
 });

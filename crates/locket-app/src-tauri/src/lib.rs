@@ -417,7 +417,8 @@ struct DesktopUnlockAudit {
 #[derive(Deserialize)]
 struct DesktopUnlockRequest {
     project_id: String,
-    ttl_seconds: u64,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
     source: UnlockSource,
     #[serde(default)]
     audit: Option<DesktopUnlockAudit>,
@@ -426,7 +427,8 @@ struct DesktopUnlockRequest {
 #[derive(Serialize)]
 struct AgentUnlockPayload<'a> {
     project_id: &'a str,
-    ttl_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     passphrase: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1432,14 +1434,22 @@ mod tests {
 
         let request = DesktopUnlockRequest {
             project_id: "lk_proj_test".to_owned(),
-            ttl_seconds: 60,
+            ttl_seconds: None,
             source: UnlockSource::OsKeychain,
             audit: None,
         };
         let payload = serde_json::to_value(request.agent_payload())?;
+        assert!(payload.get("ttl_seconds").is_none());
         assert!(payload.get("passphrase").is_none());
         assert!(payload.get("method").is_none());
         assert!(payload.get("audit").is_none());
+
+        let omitted: DesktopUnlockRequest = serde_json::from_value(serde_json::json!({
+            "project_id": "lk_proj_test",
+            "source": {"kind": "os-keychain"}
+        }))?;
+        let omitted_payload = serde_json::to_value(omitted.agent_payload())?;
+        assert!(omitted_payload.get("ttl_seconds").is_none());
 
         Ok(())
     }

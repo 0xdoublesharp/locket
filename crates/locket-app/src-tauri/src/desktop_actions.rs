@@ -199,7 +199,7 @@ fn open_project_at(store_path: &Path, path: &Path) -> Result<DesktopProjectConte
     }
     if !store.project_root_is_trusted(project_id, &root_hash(&root)).map_err(metadata_error)? {
         return Err(
-            "This folder is not trusted for the project. Run `locket trust` in this folder first."
+            "This folder is not trusted for the project. Run `locket project trust-root` in this folder first."
                 .into(),
         );
     }

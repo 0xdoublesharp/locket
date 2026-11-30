@@ -27,6 +27,8 @@ export interface JoinInvite {
 export interface JoinInvites {
   can_invite: boolean;
   delivery: 'choose_folder' | 'shared_folder' | 'manual';
+  project?: string;
+  team?: string;
   profiles: JoinProfile[];
   invites: JoinInvite[];
 }
@@ -49,10 +51,9 @@ export interface CreatedJoinInvite {
 }
 
 export function joinInviteStatus(invite: JoinInvite): string {
-  if (invite.last_error) return 'Error';
   switch (invite.state) {
     case 'open':
-      return 'Waiting for request';
+      return invite.last_error ? 'Error' : 'Waiting for request';
     case 'bound':
       if (invite.approved) return 'Waiting for teammate';
       return invite.review && invite.transcript_hash ? 'Phrase ready' : 'Waiting for phrase';
@@ -65,7 +66,7 @@ export function joinInviteStatus(invite: JoinInvite): string {
     case 'expired':
       return 'Expired';
     default:
-      return 'Unknown state';
+      return invite.last_error ? 'Error' : 'Unknown state';
   }
 }
 

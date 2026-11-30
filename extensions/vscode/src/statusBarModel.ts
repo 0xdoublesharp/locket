@@ -17,33 +17,43 @@ export function connectingStatusBarPlan(): StatusBarPlan {
 /// Render a plan from a stream `StatusEvent`. Both `status` and
 /// `heartbeat` events refresh the lock-state badge; the tooltip always
 /// reflects the event kind so users can read the heartbeat timestamp.
-export function statusEventBarPlan(event: StatusEvent): StatusBarPlan {
+export function statusEventBarPlan(event: StatusEvent, nowMs?: number): StatusBarPlan {
   const detail = event.kind === 'heartbeat'
     ? `last seen sequence ${event.sequence} (heartbeat)`
     : `sequence ${event.sequence}`;
-  return statusPayloadBarPlan(event, detail);
+  return statusPayloadBarPlan(event, detail, nowMs);
 }
 
 /// Refresh just the tooltip on a heartbeat without recomputing the
-/// badge. Returned plan reuses the most recent status snapshot's text
-/// and background so the badge does not flicker between heartbeats.
+/// badge. Rebuilds the tooltip from the live heartbeat payload so the
+/// remaining unlock countdown and grant count stay current.
 export function heartbeatTooltipPlan(
   base: StatusBarPlan,
   event: StatusEvent,
+  nowMs?: number,
 ): StatusBarPlan {
+  const refreshed = statusEventBarPlan(event, nowMs);
   return {
     text: base.text,
     background: base.background,
-    tooltip: `${base.tooltip.split(' (last seen')[0]} (last seen sequence ${event.sequence})`,
+    tooltip: refreshed.tooltip,
   };
 }
 
-export function statusPayloadBarPlan(status: StatusPayload, detail = 'snapshot'): StatusBarPlan {
+export function statusPayloadBarPlan(
+  status: StatusPayload,
+  detail = 'snapshot',
+  nowMs?: number,
+): StatusBarPlan {
   const grants = `${status.live_grant_count} live grant${status.live_grant_count === 1 ? '' : 's'}`;
+  const remainingSeconds =
+    typeof status.unlocked_until_unix === 'number' && nowMs !== undefined
+      ? Math.max(0, Math.ceil(status.unlocked_until_unix - nowMs / 1000))
+      : status.unlock_ttl_seconds;
   const ttl =
-    status.unlock_ttl_seconds === null || status.unlock_ttl_seconds === undefined
+    remainingSeconds === null || remainingSeconds === undefined
       ? ''
-      : `, locks in ${status.unlock_ttl_seconds}s`;
+      : `, locks in ${remainingSeconds}s`;
   switch (status.lock_state) {
     case 'unlocked':
       return {
