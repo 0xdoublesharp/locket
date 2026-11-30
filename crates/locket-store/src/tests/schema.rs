@@ -850,6 +850,31 @@ fn upgrades_existing_team_sync_folder_rows() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// A 0.3.25 store has `team_sync_outbound` without `statement_version`;
+/// reopening must add it and treat existing recipients as v1.
+#[test]
+fn upgrades_existing_team_sync_outbound_rows_to_statement_v1() -> Result<(), Box<dyn Error>> {
+    let mut fixture = open_initialized_store()?;
+    fixture.store.connection().execute_batch(
+        "DROP TABLE team_sync_outbound;
+         CREATE TABLE team_sync_outbound (
+             project_id TEXT NOT NULL, recipient TEXT NOT NULL, epoch INTEGER NOT NULL,
+             digest TEXT NOT NULL, content_digest TEXT NOT NULL, expires_at INTEGER NOT NULL,
+             PRIMARY KEY(project_id,recipient)
+         );
+         INSERT INTO team_sync_outbound VALUES ('legacy', 'device', 3, 'd', 'c', 99);",
+    )?;
+    fixture.store.initialize_schema()?;
+    fixture.store.initialize_schema()?;
+    let row: (i64, i64) = fixture.store.connection().query_row(
+        "SELECT epoch, statement_version FROM team_sync_outbound WHERE recipient = 'device'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(row, (3, 1));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn store_open_tightens_wal_and_shm_sidecars_to_0600_on_unix() -> Result<(), Box<dyn Error>> {
