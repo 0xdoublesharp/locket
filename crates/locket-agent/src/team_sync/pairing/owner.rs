@@ -663,7 +663,6 @@ pub fn poll_owner(
     };
     let mut recording_error = Ok(());
     for row in rows {
-        let was_active = matches!(row.status.as_str(), "open" | "bound");
         let presence = folder_presence.as_ref().and_then(|res| res.as_ref().ok());
         let result = poll_invite(
             store,
@@ -676,8 +675,10 @@ pub fn poll_owner(
             clock,
             authorization,
         );
-        let error = if was_active { result.err().map(|error| error.to_string()) } else { None };
-        if error != row.last_error {
+        let current = invite(store, project, &row.id)?;
+        let error = result.err().filter(|_| matches!(current.status.as_str(), "open" | "bound"));
+        let error = error.map(|error| error.to_string());
+        if error != current.last_error {
             let _guard = authorization.map(|authorize| authorize()).transpose()?;
             let recorded = store.set_join_invite_error(project, &row.id, error.as_deref());
             recording_error = recording_error.and(recorded);

@@ -8,9 +8,10 @@ mod prune;
 mod snapshot;
 pub mod transport;
 pub use folder::{
-    SyncStatus, configure_folder, configure_folder_guarded, flush_configured_outbox, flush_outbox,
-    flush_outbox_with_master, status, sync_folder, sync_folder_guarded,
+    SyncStatus, configure_folder, configure_folder_guarded, flush_outbox, flush_outbox_with_master,
+    flush_pairing_outbox_with_master, status, sync_folder, sync_folder_guarded,
 };
+pub(crate) use folder::{flush_configured_pairing_outbox, poll_folder_guarded};
 pub use keys::{load_key, store_key};
 use locket_core::team_package::DeviceIdentity;
 use locket_store::DeviceRecord;

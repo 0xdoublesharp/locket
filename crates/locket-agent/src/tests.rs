@@ -3762,6 +3762,52 @@ mod server_tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn subscription_heartbeat_preserves_order_when_it_expires_an_unlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        let state = AgentSocketState::locked("test-version");
+        let now = crate::server::current_unix_nanos();
+        state.unlock_cache.lock().await.insert(
+            "project".into(),
+            crate::UnlockEntry::new(
+                vec![7; 32],
+                now,
+                Duration::from_secs(1),
+                crate::UnlockMethod::Passphrase,
+            ),
+        );
+        state.publish_status_snapshot(now).await;
+        let heartbeat_interval = Duration::from_secs(2);
+        state.set_test_heartbeat_interval(heartbeat_interval).await;
+        let (mut client, server) = UnixStream::pair()?;
+        let server = tokio::spawn(handle_connection(server, state));
+        let request = RequestEnvelope::new("sub", AgentMethod::SubscribeStatus, json!({}));
+        let mut buffer = Vec::new();
+        let initial = request_success_frame(&mut client, &mut buffer, &request, "initial").await?;
+        assert_eq!(initial.payload()["kind"], "status");
+        assert_eq!(initial.payload()["lock_state"], "unlocked");
+
+        tokio::time::advance(heartbeat_interval).await;
+        for (sequence, kind, lock_state) in [(2, "heartbeat", "unlocked"), (3, "status", "locked")]
+        {
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_required_response_frame(&mut client, &mut buffer, kind),
+            )
+            .await??;
+            let event = expect_success(response, kind)?;
+            assert_eq!(event.payload()["sequence"], sequence);
+            assert_eq!(event.payload()["kind"], kind);
+            assert_eq!(event.payload()["lock_state"], lock_state);
+        }
+        tokio::time::resume();
+        drop(client);
+        assert_eq!(server.await?, ConnectionOutcome::PeerClosed);
+        Ok(())
+    }
+
     fn malformed_request_frames() -> Result<Vec<Vec<u8>>, ProtocolError> {
         let mut unsupported = RequestEnvelope::new("version", AgentMethod::Status, Value::Null);
         unsupported.v = PROTOCOL_VERSION + 1;
@@ -5114,6 +5160,40 @@ fn regression_rejects_response_envelopes_whose_body_disagrees_with_the_status()
         decode_response_frame(&frame, DEFAULT_MAX_MESSAGE_SIZE),
         Err(ProtocolError::UnsupportedVersion { version: 99 }),
     ));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_snapshot_broadcasts_expiry_before_background_sweep()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+
+    let state = crate::AgentSocketState::locked("test");
+    let now = 1_000_000_000;
+    state.unlock_cache.lock().await.insert(
+        "project".into(),
+        crate::UnlockEntry::new(
+            vec![7; 32],
+            now,
+            Duration::from_secs(1),
+            crate::UnlockMethod::Passphrase,
+        ),
+    );
+    state.publish_status_snapshot(now).await;
+    let mut subscriber = state.status_hub.subscribe().await;
+    let initial = subscriber.next_event().await.ok_or("missing initial status")?;
+    assert_eq!(initial.status.lock_state, crate::LockState::Unlocked);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let snapshot = state.status_snapshot(now + 1_000_000_000).await;
+    assert_eq!(snapshot.lock_state, crate::LockState::Locked);
+    let expired = tokio::time::timeout(Duration::from_secs(1), subscriber.next_event())
+        .await?
+        .ok_or("missing expiry event")?;
+    assert!(expired.is_state_change());
+    assert_eq!(expired.sequence, initial.sequence + 1);
+    assert_eq!(expired.status.lock_state, crate::LockState::Locked);
+    assert!(expired.status.last_lock.is_some());
     Ok(())
 }
 

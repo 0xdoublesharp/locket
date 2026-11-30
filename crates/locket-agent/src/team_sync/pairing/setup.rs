@@ -50,8 +50,13 @@ pub struct DesktopInviteContext {
     delivery: DeliveryHint,
     folder: Option<std::path::PathBuf>,
     configure_folder: bool,
+    manual: bool,
+    allow_automatic_dangerous: bool,
 }
 
+/// Resolve the grant and delivery details for local user verification.
+/// # Errors
+/// Rejects invalid ownership, grant, or delivery settings.
 pub fn prepare_desktop_invite(
     store: &Store,
     store_path: &Path,
@@ -61,6 +66,8 @@ pub fn prepare_desktop_invite(
     profile_ids: &[locket_core::ProfileId],
     confirm_dangerous: bool,
     folder: Option<&Path>,
+    manual: bool,
+    allow_automatic_dangerous: bool,
 ) -> Result<DesktopInviteContext> {
     if !can_invite(store, project)? {
         return Err(reject("only the local team owner can invite teammates"));
@@ -106,6 +113,8 @@ pub fn prepare_desktop_invite(
         (hint, current, None) => (hint, current, false),
         _ => return Err(reject("The delivery backend changed. Refresh and try again.")),
     };
+    let delivery =
+        if manual && delivery == DeliveryHint::Folder { DeliveryHint::Manual } else { delivery };
     Ok(DesktopInviteContext {
         project: project.into(),
         project_name: metadata.name.clone(),
@@ -117,14 +126,21 @@ pub fn prepare_desktop_invite(
         delivery,
         folder,
         configure_folder,
+        manual,
+        allow_automatic_dangerous,
     })
 }
 
 impl DesktopInviteContext {
     pub fn verification_reason(&self, expiry: i64) -> String {
         let profiles = self.profiles.iter().map(GrantedProfile::prompt_label).collect::<Vec<_>>();
+        let automatic = if self.configure_folder && self.allow_automatic_dangerous {
+            " Allow future automatic delivery of dangerous profiles through this folder."
+        } else {
+            ""
+        };
         format!(
-            "Invite {} to project {}, team {}, as {} with profiles {}. Code expires in {expiry} minutes.",
+            "Invite {} to project {}, team {}, as {} with profiles {}. Code expires in {expiry} minutes.{automatic}",
             self.label,
             display_name(&self.project_name),
             display_name(&self.team_name),
@@ -133,6 +149,9 @@ impl DesktopInviteContext {
         )
     }
 
+    /// Create the invite after local user verification and a fresh scope check.
+    /// # Errors
+    /// Rejects changed invite details or failed identity, transport, and invite writes.
     pub fn issue(
         self,
         store: &mut Store,
@@ -184,8 +203,13 @@ impl DesktopInviteContext {
             }
             super::super::initialize_owner(store, project, &identity(&device)?, now)?;
             if let Some(folder) = self.folder.as_deref().filter(|_| self.configure_folder) {
-                // Granting a dangerous profile never opts in to automatic dangerous delivery.
-                transport::configure_join_folder(store, project, folder, root, false)?;
+                transport::configure_join_folder(
+                    store,
+                    project,
+                    folder,
+                    root,
+                    self.allow_automatic_dangerous,
+                )?;
             }
             let code = create_invite(
                 store,
@@ -195,7 +219,7 @@ impl DesktopInviteContext {
                 &self.role,
                 self.profiles,
                 self.delivery,
-                false,
+                self.manual,
                 root,
                 expires,
                 now,

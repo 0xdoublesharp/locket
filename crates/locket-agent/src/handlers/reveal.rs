@@ -1451,8 +1451,7 @@ mod tests {
         drop(stream);
         let mut frame = Vec::new();
         reader.read_to_end(&mut frame).await?;
-        let (response, _) =
-            crate::decode_response_frame(&frame, crate::DEFAULT_MAX_MESSAGE_SIZE)?;
+        let (response, _) = crate::decode_response_frame(&frame, crate::DEFAULT_MAX_MESSAGE_SIZE)?;
         assert!(
             matches!(response, ResponseEnvelope::Success(ref value) if value.payload["value"] == fixture.expected_value),
             "live vault delivery must succeed despite unrelated expired vault: {response:?}"

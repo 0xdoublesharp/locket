@@ -248,10 +248,9 @@ pub(super) fn scan_folder_presence(
         let Some((kind, rest)) = name.strip_prefix("join-").and_then(|s| s.split_once('-')) else {
             continue;
         };
-        if rest.len() < 32 {
+        let Some((id_hex, suffix)) = rest.split_at_checked(32) else {
             continue;
-        }
-        let (id_hex, suffix) = rest.split_at(32);
+        };
         if data_encoding::HEXLOWER.decode(id_hex.as_bytes()).is_err() {
             continue;
         }
@@ -298,10 +297,26 @@ pub(super) fn prune(path: &Path, invite: &InviteId, keep_reject: bool) -> Result
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn folder_presence_skips_names_with_non_ascii_invite_ids()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let malformed = format!("join-request-{}é.lkreq", "a".repeat(31));
+        fs::write(folder.path().join(malformed), [])?;
+        let valid = "b".repeat(32);
+        fs::write(folder.path().join(format!("join-reveal-{valid}.lkrev")), [])?;
+
+        let presence = scan_folder_presence(folder.path())?;
+        assert_eq!(presence.len(), 1);
+        assert!(presence.contains_key(&valid));
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn confirmed_folder_resolves_aliased_private_paths_before_they_exist() -> Result<()> {
         let temporary = tempfile::tempdir()?;

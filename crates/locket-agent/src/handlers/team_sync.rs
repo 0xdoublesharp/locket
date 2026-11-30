@@ -399,9 +399,9 @@ pub async fn handle_approve_join(
             sync_now,
             Some(&authorization),
         )?;
-        // Deliver an explicitly finalized first package right away rather than
-        // waiting for the background poll or failing on !allow_dangerous.
-        let _ = team_sync::flush_configured_outbox(store, &project, &key);
+        // Deliver this invite's finalized first package right away.
+        let _guard = authorization()?;
+        let _ = team_sync::flush_configured_pairing_outbox(store, &project, Some(&invite));
         Ok(())
     })
     .await
@@ -446,8 +446,11 @@ async fn run_cached_sync(
         }
         let now = i64::try_from(crate::server::current_unix_nanos() / 1_000_000_000)
             .map_err(|_| team_sync::SyncError::Rejected("clock unavailable".into()))?;
-        let result =
-            team_sync::sync_folder_guarded(store, &project, &key, now, Some(&authorization));
+        let result = if request.is_some() {
+            team_sync::sync_folder_guarded(store, &project, &key, now, Some(&authorization))
+        } else {
+            team_sync::poll_folder_guarded(store, &project, &key, now, &authorization)
+        };
         let message = result.as_ref().err().map(ToString::to_string);
         if let Some(message) = message {
             store.connection().execute(

@@ -781,16 +781,26 @@ impl AgentSocketState {
     /// time until the first vault locks. The agent reports `Locked` when
     /// no live entry remains.
     pub async fn status_snapshot(&self, now_unix_nanos: i128) -> StatusPayload {
-        let _ = self.expire_unlocks(now_unix_nanos).await;
-        let summary = {
-            let cache = self.unlock_cache.lock().await;
-            let now = tokio::time::Instant::now();
-            cache
-                .entries_for_status()
-                .filter(|entry| !entry.is_expired(now))
-                .min_by_key(|entry| entry.deadline())
-                .map(|entry| LiveUnlockStatus::new(entry, now))
-        };
+        self.status_snapshot_inner(now_unix_nanos, false).await
+    }
+
+    async fn status_snapshot_inner(&self, now_unix_nanos: i128, publish: bool) -> StatusPayload {
+        let mut cache = self.unlock_cache.lock().await;
+        let expiry = self.expire_cached_unlocks(&mut cache, now_unix_nanos).await;
+        let snapshot = self.snapshot_from_cache(&cache, now_unix_nanos).await;
+        drop(cache);
+        if publish && matches!(expiry, Ok(0)) {
+            self.status_hub.publish(snapshot.clone()).await;
+        }
+        snapshot
+    }
+
+    async fn snapshot_from_cache(
+        &self,
+        cache: &crate::unlock_cache::UnlockCache,
+        now_unix_nanos: i128,
+    ) -> StatusPayload {
+        let summary = live_unlock_status(cache);
         let grant_count = {
             let grants = self.grants.lock().await;
             grants.live_count(None, now_unix_nanos)
@@ -878,9 +888,7 @@ impl AgentSocketState {
     }
 
     pub(crate) async fn publish_status_snapshot(&self, now_unix_nanos: i128) -> StatusPayload {
-        let snapshot = self.status_snapshot(now_unix_nanos).await;
-        self.status_hub.publish(snapshot.clone()).await;
-        snapshot
+        self.status_snapshot_inner(now_unix_nanos, true).await
     }
 
     /// Records the latest unresolved scan-warning count for compact
@@ -1076,13 +1084,11 @@ impl AgentSocketState {
         now
     }
 
-    /// Evicts expired project keys and revokes grants before a subsequent unlock.
+    /// Evicts expired project keys, revokes grants, and publishes the resulting status.
     ///
     /// # Errors
     /// Returns an audit storage error after key and grant removal has completed.
     pub async fn expire_unlocks(&self, now: i128) -> Result<usize, StoreError> {
-        #[cfg(test)]
-        self.expiry_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut cache = self.unlock_cache.lock().await;
         self.expire_cached_unlocks(&mut cache, now).await
     }
@@ -1093,6 +1099,8 @@ impl AgentSocketState {
         cache: &mut crate::unlock_cache::UnlockCache,
         now: i128,
     ) -> Result<usize, StoreError> {
+        #[cfg(test)]
+        self.expiry_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (idle, hard): (Vec<_>, Vec<_>) = cache
             .drain_expired(tokio::time::Instant::now())
             .into_iter()
@@ -1129,6 +1137,11 @@ impl AgentSocketState {
                     result = Err(error);
                 }
             }
+        }
+        if count > 0 {
+            // Publish while the cache is still locked, even if recording the audit failed.
+            let snapshot = self.snapshot_from_cache(cache, now).await;
+            self.status_hub.publish(snapshot).await;
         }
         result
     }
@@ -1174,11 +1187,7 @@ impl AgentSocketState {
                     () = wait_for_expiry => {}
                 }
                 let now = state.expiry_now();
-                // Audit failures occur after keys/grants have been removed: status
-                // still needs to reflect the lock instead of retaining stale UI.
-                if !matches!(state.expire_unlocks(now).await, Ok(0)) {
-                    state.publish_status_snapshot(now).await;
-                }
+                let _ = state.expire_unlocks(now).await;
             }
         })
     }
@@ -1302,6 +1311,15 @@ struct LiveUnlockStatus {
     expires_at: i128,
 }
 
+fn live_unlock_status(cache: &crate::unlock_cache::UnlockCache) -> Option<LiveUnlockStatus> {
+    let now = tokio::time::Instant::now();
+    cache
+        .entries_for_status()
+        .filter(|entry| !entry.is_expired(now))
+        .min_by_key(|entry| entry.deadline())
+        .map(|entry| LiveUnlockStatus::new(entry, now))
+}
+
 impl LiveUnlockStatus {
     fn new(entry: &UnlockEntry, now: tokio::time::Instant) -> Self {
         let remaining = entry.deadline().saturating_duration_since(now);
@@ -1410,7 +1428,16 @@ async fn stream_status(
             event = subscriber.next_event_with_heartbeat(heartbeat) => {
                 let Some(mut event) = event else { return ConnectionOutcome::Errored; };
                 if event.is_heartbeat() || event.sequence == 1 {
-                    event.status = state.status_snapshot(current_unix_nanos()).await;
+                    let _ = state.expire_unlocks(current_unix_nanos()).await;
+                    if event.status.lock_state == LockState::Unlocked {
+                        let cache = state.unlock_cache.lock().await;
+                        let summary = live_unlock_status(&cache);
+                        drop(cache);
+                        event.status.unlock_ttl_seconds = summary.as_ref().map(|entry| entry.remaining_seconds);
+                        event.status.unlock_idle_seconds = summary.as_ref().and_then(|entry| entry.idle_seconds);
+                        event.status.unlock_max_seconds = summary.as_ref().map(|entry| entry.max_seconds);
+                        event.status.unlocked_until_unix = summary.map(|entry| unix_seconds(entry.expires_at));
+                    }
                 }
                 let Ok(payload) = serde_json::to_value(&event) else {
                     return ConnectionOutcome::Errored;

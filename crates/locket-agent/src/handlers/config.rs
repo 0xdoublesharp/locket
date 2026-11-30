@@ -61,7 +61,6 @@ const SUPPORTED_CONFIG_KEYS: &[&str] = &[
     RUNTIME_SESSION_SECRET_NAME_RETENTION,
     REVEAL_TTL,
     ROTATION_MAX_GRACE_TTL,
-    SHELL_INTEGRATION,
     UPDATES_CHANNEL,
     UPDATES_MANIFEST_URL,
     EXAMPLE_AUTO_REFRESH,
@@ -225,7 +224,7 @@ pub struct WriteConfigChanges {
     /// Set `rotation.max_grace_ttl` (duration string, 30d or less).
     #[serde(default)]
     pub rotation_max_grace_ttl: Option<String>,
-    /// Set `shell.integration` (`off`, `prompt-only`, or `hook`).
+    /// Legacy field. Non-null values are rejected.
     #[serde(default)]
     pub shell_integration: Option<String>,
     /// Set `updates.channel` (`off`, `stable`, or `beta`).
@@ -613,7 +612,10 @@ fn apply_enum_patches(
     changed_keys: &mut Vec<String>,
     changes: &WriteConfigChanges,
 ) -> Result<(), ConfigRpcError> {
-    let enum_fields: [(&str, Option<&str>, &[&str], &str); 5] = [
+    if changes.shell_integration.is_some() {
+        return Err(ConfigRpcError::MetadataInvalid("shell.integration is read-only".into()));
+    }
+    let enum_fields: [(&str, Option<&str>, &[&str], &str); 4] = [
         (
             UI_THEME,
             changes.ui_theme.as_deref(),
@@ -625,12 +627,6 @@ fn apply_enum_patches(
             changes.ui_density.as_deref(),
             UI_DENSITY_VALUES,
             "ui.density must be comfortable or compact",
-        ),
-        (
-            SHELL_INTEGRATION,
-            changes.shell_integration.as_deref(),
-            SHELL_INTEGRATION_VALUES,
-            "shell.integration must be off, prompt-only, or hook",
         ),
         (
             UPDATES_CHANNEL,
@@ -1300,6 +1296,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_config_accepts_legacy_shell_integration() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempdir()?;
+        let config_path = directory.path().join("config.toml");
+        fs::write(&config_path, "[shell]\nintegration = 'prompt-only'\n")?;
+        let request = ReadConfigRequest {
+            config_path,
+            store_path: None,
+            project_id: None,
+            profile_name: None,
+        };
+        let settings = read_settings(&request, &AgentSocketState::locked("test")).await?;
+        assert_eq!(settings.shell_integration, "prompt-only");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn read_config_defaults_missing_values() {
         let directory = tempdir().expect("tempdir");
         let request = ReadConfigRequest {
@@ -1652,7 +1665,6 @@ mod tests {
                     "runtime_session_secret_name_retention": "30d",
                     "reveal_ttl": "2m",
                     "rotation_max_grace_ttl": "14d",
-                    "shell_integration": "prompt-only",
                     "updates_channel": "stable",
                     "updates_manifest_url": "https://updates.example.test/manifest.json",
                     "example_auto_refresh": false,
@@ -1678,7 +1690,7 @@ mod tests {
         assert_eq!(response.settings.runtime_session_secret_name_retention.as_deref(), Some("30d"));
         assert_eq!(response.settings.reveal_ttl.as_deref(), Some("2m"));
         assert_eq!(response.settings.rotation_max_grace_ttl.as_deref(), Some("14d"));
-        assert_eq!(response.settings.shell_integration, "prompt-only");
+        assert_eq!(response.settings.shell_integration, "off");
         assert_eq!(response.settings.updates_channel, "stable");
         assert_eq!(
             response.settings.updates_manifest_url.as_deref(),
@@ -1736,6 +1748,8 @@ mod tests {
             json!({"editor_default": "~/bin/editor"}),
             json!({"editor_default": "ghp_1234567890abcdefghijklmnopqrstuvwxyz"}),
             json!({"ui_theme": "purple"}),
+            json!({"shell_integration": "prompt-only"}),
+            json!({"unset_keys": ["shell.integration"]}),
             json!({"unset_keys": ["unknown.key"]}),
         ] {
             let bad = RequestEnvelope::new(

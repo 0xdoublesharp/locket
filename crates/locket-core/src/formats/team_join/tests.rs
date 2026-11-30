@@ -145,6 +145,7 @@ fn delivery_hint_rejects_bidi_overrides() {
         path_style: false,
     };
     assert!(Code::new(code.ctx.clone(), &reveal.owner_nonce).is_err());
-    code.ctx.delivery_hint = DeliveryHint::WebDav { url: "https://example.com/\u{2066}share".into() };
+    code.ctx.delivery_hint =
+        DeliveryHint::WebDav { url: "https://example.com/\u{2066}share".into() };
     assert!(Code::new(code.ctx, &reveal.owner_nonce).is_err());
 }

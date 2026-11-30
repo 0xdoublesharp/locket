@@ -1190,7 +1190,8 @@ async fn joiner_cutoff_respected_closes_an_approved_attempt_even_with_a_valid_pa
 }
 
 #[tokio::test]
-async fn dangerous_folder_join_flushes_first_package_and_offline_folder_preserves_terminal_history() {
+async fn dangerous_folder_join_flushes_first_package_and_offline_folder_preserves_terminal_history()
+{
     let mut f = Exchange::with_grant(DeliveryHint::Folder, 41, 42, true);
     let attempt = f.begin();
     let request = f.request(&attempt);
@@ -1225,11 +1226,106 @@ async fn dangerous_folder_join_flushes_first_package_and_offline_folder_preserve
         .filter_map(Result::ok)
         .filter(|e| e.file_name().to_string_lossy().ends_with(".lkpkg"))
         .collect();
-    assert_eq!(packages.len(), 1, "first package must be flushed immediately for dangerous profile");
+    assert_eq!(
+        packages.len(),
+        1,
+        "first package must be flushed immediately for dangerous profile"
+    );
 
     // Re-polling after the shared folder goes offline must NOT mark historical used invites as errored.
     std::fs::remove_dir_all(&f.folder).unwrap();
     f.poll();
     assert_eq!(f.row().status, "used");
     assert_eq!(f.row().last_error, None);
+}
+
+#[tokio::test]
+async fn approving_dev_join_flushes_only_the_approved_first_package()
+-> Result<(), Box<dyn std::error::Error>> {
+    const DEV: &str = "lk_prof_trace_dev";
+    const PROD: &str = "lk_prof_trace_prod";
+    let mut f = Exchange::new(DeliveryHint::Folder);
+    for (id, name, dangerous) in [(DEV, "dev", false), (PROD, "prod", true)] {
+        f.owner.insert_profile_if_absent(id, A.id, name, dangerous, 1)?;
+        for (purpose, key) in
+            [(KeyPurpose::ProfileSecret, [51; 32]), (KeyPurpose::ProfileFingerprint, [52; 32])]
+        {
+            team_sync::store_key(&f.owner, A.id, Some(id), purpose, &MASTER, &key, 1)?;
+        }
+    }
+    f.code = service::create_invite(
+        &mut f.owner,
+        A.id,
+        &MASTER,
+        "Dev joiner",
+        "developer",
+        vec![GrantedProfile { id: DEV.into(), name: "dev".into(), dangerous: false }],
+        DeliveryHint::Folder,
+        false,
+        &f.key_root,
+        f.start + 180,
+        f.start,
+    )?;
+    let prod = team_device("prod-member", &SigningKey::from_bytes(&[53; 32]), &[54; 32]);
+    team_sync::add_recipient(
+        &mut f.owner,
+        A.id,
+        &prod,
+        "Prod member",
+        "developer",
+        &[PROD.into()],
+        f.start,
+    )?;
+    assert_eq!(team_sync::publish(&mut f.owner, A.id, &MASTER, &f.signer, f.start)?, 1);
+
+    let attempt = f.begin();
+    let request = f.request(&attempt);
+    assert!(f.deliver(&request));
+    let reveal = f.reveal();
+    let peer = f.peer(&attempt, &reveal);
+    let confirmation = f.confirm(&attempt, &reveal);
+    assert!(f.deliver(&confirmation));
+    f.approve(peer.transcript).await;
+    assert_eq!(f.row().status, "used");
+    let assert_delivery = |store: &Store| -> Result<(), Box<dyn std::error::Error>> {
+        let mut rows = store.connection().prepare(
+            "SELECT recipient, filename, delivered FROM team_sync_outbox WHERE project_id=?1",
+        )?;
+        let rows = rows.query_map([A.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+        })?;
+        let mut counts = (0, 0);
+        for row in rows {
+            let (recipient, filename, delivered) = row?;
+            let in_folder = f.folder.join(filename).is_file();
+            if recipient == prod.fingerprint {
+                counts.0 += 1;
+                assert!(!delivered && !in_folder);
+            } else {
+                counts.1 += 1;
+                assert_eq!(recipient, f.receiver_id.fingerprint);
+                assert!(delivered && in_folder);
+            }
+        }
+        assert_eq!(counts, (2, 1), "queued prod checkpoints and dev first package");
+        Ok(())
+    };
+    assert_delivery(&f.owner)?;
+
+    let list = RequestEnvelope::new(
+        "list-invites",
+        AgentMethod::ListJoinInvites,
+        json!({"project_id": A.id}),
+    );
+    success(
+        locket_agent::dispatch_with_peer(&list, &f.fixture.state, Some(f.fixture.peer())).await,
+    );
+    assert_delivery(&f.owner)?;
+    assert!(matches!(
+        team_sync::sync_folder(&mut f.owner, A.id, &MASTER, f.start),
+        Err(team_sync::SyncError::Rejected(message)) if message.contains("explicit folder consent")
+    ));
+    assert_delivery(&f.owner)?;
+    assert_eq!(team_sync::status(&f.owner, A.id)?.last_error, None);
+    Ok(())
 }

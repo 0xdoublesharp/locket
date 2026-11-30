@@ -1140,11 +1140,7 @@ fn approve_policies_in_store(
         }
         for (approval, raw, normalized) in &rows {
             let name = &approval.name;
-            let mut metadata_json = json!({"schema_version":1,"action":"POLICY_UPDATE","status":"SUCCESS","command":"policy","operation":operation,"policy":name,"policy_name":name,"change_kind":operation,"metadata_only":true});
-            request.operation.add_setup_audit_fields(
-                &mut metadata_json,
-                approval.script_sha256.as_deref(),
-            );
+            let metadata_json = json!({"schema_version":1,"action":"POLICY_UPDATE","status":"SUCCESS","command":"policy","operation":operation,"policy":name,"policy_name":name,"change_kind":operation,"metadata_only":true});
             let audit = AuditWrite {
                 project_id: &request.scope.project_id,
                 profile_id: None,

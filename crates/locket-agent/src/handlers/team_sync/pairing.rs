@@ -28,6 +28,12 @@ pub struct CreateJoinInvite {
     pub expires_in_minutes: i64,
     pub confirm_dangerous: bool,
     pub folder: Option<PathBuf>,
+    /// Exchange pairing messages manually even when a folder is configured.
+    #[serde(default)]
+    pub manual: bool,
+    /// Allow future automatic dangerous-profile delivery when configuring a folder.
+    #[serde(default)]
+    pub allow_automatic_dangerous: bool,
 }
 
 impl CreateJoinInvite {
@@ -61,6 +67,9 @@ impl CreateJoinInvite {
         if self.folder.as_ref().is_some_and(|folder| !folder.is_absolute()) {
             return Err("Choose an absolute shared folder path.");
         }
+        if self.allow_automatic_dangerous && !self.confirm_dangerous {
+            return Err("Confirm dangerous profiles before enabling automatic delivery.");
+        }
         Ok(())
     }
 
@@ -78,6 +87,8 @@ impl CreateJoinInvite {
             &self.profile_ids,
             self.confirm_dangerous,
             self.folder.as_deref(),
+            self.manual,
+            self.allow_automatic_dangerous,
         )
     }
 }
@@ -215,8 +226,8 @@ pub async fn handle_list_join_invites(
         // The ordinary background worker also advances this exchange. While the
         // owner is watching, process ready folder messages at the UI poll rate.
         pairing::poll_owner(store, &project, &key, sync_now, Some(&authorization))?;
-        let _ = crate::team_sync::flush_configured_outbox(store, &project, &key);
         let _guard = authorization()?;
+        let _ = crate::team_sync::flush_configured_pairing_outbox(store, &project, None);
         list(store, &project, &key)
     })
     .await
