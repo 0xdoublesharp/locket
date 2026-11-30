@@ -73,6 +73,7 @@ function panel() {
 afterEach(() => {
   for (const view of mounted.splice(0)) view.unmount();
   rpc.mockReset();
+  vi.useRealTimers();
 });
 
 it('requires separate dangerous-profile consent, focuses Cancel, shows project/team, and copies the agent code verbatim', async () => {
@@ -343,4 +344,45 @@ it('closes an open review or revoke dialog when polling sees the invite changed 
   expect(dialog.open).toBe(true);
   await click(button(root, 'Refresh pending joins'));
   expect(dialog.open).toBe(false);
+});
+
+it('preserves focus on Approve across polls with the same review transcript', async () => {
+  vi.useFakeTimers();
+  rpc
+    .mockResolvedValueOnce(load([ready]))
+    .mockResolvedValueOnce(load([structuredClone(ready)]))
+    .mockResolvedValueOnce(load([{ ...structuredClone(ready), label: 'Updated teammate' }]));
+  const { root } = panel();
+  await settle();
+  await click(button(root, 'Review phrase for <Alex>'));
+  const dialog = nodeBy(root, (node) => node.tag === 'dialog');
+  const approve = button(dialog, 'Approve');
+  approve.focus();
+
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(rpc).toHaveBeenCalledTimes(2);
+  expect(dialog.open).toBe(true);
+  expect(root.focused).toBe(approve);
+
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(nodeText(dialog)).toContain('Updated teammate');
+  expect(root.focused).toBe(approve);
+});
+
+it('closes an idle invite dialog and shows the error when a poll fails', async () => {
+  vi.useFakeTimers();
+  rpc.mockResolvedValueOnce(load()).mockRejectedValueOnce({
+    kind: 'rejected',
+    code: 'UnlockRequired',
+    message: 'Locked',
+  });
+  const { root } = panel();
+  await settle();
+  await click(button(root, 'Invite teammate'));
+  const dialog = nodeBy(root, (node) => node.tag === 'dialog');
+  expect(dialog.open).toBe(true);
+
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(dialog.open).toBe(false);
+  expect(nodeText(root)).toContain('Unlock this project to view and manage pending joins.');
 });

@@ -92,6 +92,7 @@ import { runtimeSessionRow } from './agent/runtimeSessions';
 import { secretRow, secretSourceWire } from './agent/secrets';
 import { versionHistoryRow } from './agent/versions';
 import { useAgent } from './composables/useAgent';
+import { useUnlockCountdown } from './composables/useUnlockCountdown';
 import { useTray } from './composables/useTray';
 import { unlinkAllConfirmation } from './secret/sharedLinks';
 import { secretRowsWithDeprecationWarnings } from './secret/deprecationWarnings';
@@ -265,6 +266,13 @@ useTray(status, error);
 const agentOnline = computed(
   () => connected.value && !error.value && !isAgentUnavailable(secretsLoadError.value),
 );
+const countdownStatus = computed(() => (agentOnline.value ? status.value : null));
+const {
+  remainingSeconds: unlockRemainingSeconds,
+  label: unlockCountdownLabel,
+  title: unlockCountdownTitle,
+  isoDuration: unlockCountdownIsoDuration,
+} = useUnlockCountdown(countdownStatus);
 const canImportEnv = computed(
   () => desktopAvailable && projectConnected.value && agentOnline.value,
 );
@@ -549,7 +557,6 @@ const settings = ref<SettingsState>({
   sessionSecretNameRetention: null,
   revealTtl: null,
   rotationMaxGraceTtl: null,
-  shellIntegration: 'off',
   updatesChannel: 'off',
   updatesManifestUrl: null,
   exampleAutoRefresh: true,
@@ -622,13 +629,14 @@ function applyAgentConfig(config: AgentConfigSettings): void {
     uiDensity: config.ui_density ?? 'comfortable',
     editorDefault: config.editor_default ?? null,
     agentAutostart: config.agent_autostart ?? false,
-    unlockTtlSeconds: unlockTtl(configuredDurationSeconds(config.agent_unlock_max ?? config.agent_unlock_ttl)),
+    unlockTtlSeconds: unlockTtl(
+      configuredDurationSeconds(config.agent_unlock_max ?? config.agent_unlock_ttl),
+    ),
     unlockTtl: config.agent_unlock_max ?? config.agent_unlock_ttl,
     unlockIdle: config.agent_unlock_idle ?? null,
     sessionSecretNameRetention: config.runtime_session_secret_name_retention ?? null,
     revealTtl: config.reveal_ttl ?? null,
     rotationMaxGraceTtl: config.rotation_max_grace_ttl ?? null,
-    shellIntegration: config.shell_integration ?? 'off',
     updatesChannel: config.updates_channel ?? 'off',
     updatesManifestUrl: config.updates_manifest_url ?? null,
     exampleAutoRefresh: config.example_auto_refresh ?? true,
@@ -714,9 +722,10 @@ async function handleSettingsPatch(changes: WriteConfigChanges): Promise<void> {
   if (!isCurrent()) return;
   if (result.ok) {
     applyAgentConfig(result.value.settings);
-    settingsNotice.value = changes.agent_unlock_max || changes.agent_unlock_idle || changes.agent_unlock_ttl
-      ? 'Vault session duration saved.'
-      : 'Settings saved.';
+    settingsNotice.value =
+      changes.agent_unlock_max || changes.agent_unlock_idle || changes.agent_unlock_ttl
+        ? 'Vault session duration saved.'
+        : 'Settings saved.';
   } else {
     settingsError.value = settingsErrorLabel(result.error);
   }
@@ -3145,6 +3154,15 @@ onUnmounted(() => {
         <span class="shell__vault" :data-unlocked="lockLabel === 'Unlocked'">
           <AppIcon :name="lockLabel === 'Unlocked' ? 'unlock' : 'lock'" />
           {{ lockLabel }}
+          <time
+            v-if="unlockCountdownLabel"
+            class="shell__vault-ttl"
+            data-testid="vault-unlock-countdown"
+            :datetime="unlockCountdownIsoDuration"
+            :title="unlockCountdownTitle"
+          >
+            · {{ unlockCountdownLabel }}
+          </time>
         </span>
         <span
           class="shell__connection"
@@ -3206,8 +3224,9 @@ onUnmounted(() => {
       >
         <AppIcon name="alert" />
         <span>
-          Running agent ({{ mismatchedAgentVersion }}) differs from Locket Desktop
-          ({{ desktopVersion }}). Run <code>locket agent restart</code> to update the agent.
+          Running agent ({{ mismatchedAgentVersion }}) differs from Locket Desktop ({{
+            desktopVersion
+          }}). Run <code>locket agent restart</code> to update the agent.
         </span>
       </p>
       <p
@@ -3466,6 +3485,7 @@ onUnmounted(() => {
         :project-id="activeContext?.project_id"
         :profile-id="activeContext?.profile_id"
         :lock-label="lockLabel"
+        :unlock-remaining-seconds="unlockRemainingSeconds"
         :project-label="projectLabel"
         :profile-label="profileLabel"
         :loading="loading"
@@ -4140,6 +4160,12 @@ html,
 
 .shell__vault .app-icon {
   width: 14px;
+}
+
+.shell__vault-ttl {
+  color: var(--text-secondary);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
 .shell__connection {

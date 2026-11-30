@@ -1,30 +1,43 @@
 import { expect, it, vi } from 'vitest';
 import ProjectDashboard from './ProjectDashboard.vue';
-import { button, byProp, click, mountComponent, nodeBy, nodeText, settle } from '../test/renderer';
+import {
+  button,
+  byProp,
+  click,
+  findNode,
+  mountComponent,
+  nodeBy,
+  nodeText,
+  settle,
+} from '../test/renderer';
+
+const initialProps = {
+  lockLabel: 'No project',
+  projectLabel: '—',
+  profileLabel: '—',
+  loading: false,
+  setupComplete: false,
+  projectConnected: false,
+  connected: false,
+  secretsLoaded: false,
+  policiesLoaded: false,
+  secrets: [],
+  versions: [],
+  sessions: [],
+  auditRows: [],
+  findings: [],
+  policies: [],
+  auditChainOk: null,
+  scanLocked: false,
+  settings: { unlockTtlSeconds: 0, agentVersion: 'fixture' },
+};
 
 it('routes setup actions and distinguishes unavailable metadata, empty counts, and failed checks', async () => {
   const onAction = vi.fn();
   const onNavigate = vi.fn();
   const onRefresh = vi.fn();
   const app = mountComponent(ProjectDashboard, {
-    lockLabel: 'No project',
-    projectLabel: '—',
-    profileLabel: '—',
-    loading: false,
-    setupComplete: false,
-    projectConnected: false,
-    connected: false,
-    secretsLoaded: false,
-    policiesLoaded: false,
-    secrets: [],
-    versions: [],
-    sessions: [],
-    auditRows: [],
-    findings: [],
-    policies: [],
-    auditChainOk: null,
-    scanLocked: false,
-    settings: { unlockTtlSeconds: 0, agentVersion: 'fixture' },
+    ...initialProps,
     onAction,
     onNavigate,
     onRefresh,
@@ -87,5 +100,39 @@ it('routes setup actions and distinguishes unavailable metadata, empty counts, a
     expect(nodeText(root)).toContain('Scan unavailable. Retry the scan.');
   } finally {
     app.unmount();
+  }
+});
+
+it('renders duration metadata in the Vault fact only while unlocked', async () => {
+  vi.useFakeTimers();
+  const app = mountComponent(ProjectDashboard, {
+    ...initialProps,
+    lockLabel: 'Unlocked',
+    projectLabel: 'private-project',
+    profileLabel: 'private-profile',
+    unlockRemainingSeconds: 252,
+    connected: true,
+    projectConnected: true,
+    privacyMode: true,
+  });
+  try {
+    const time = byProp(app.root, 'data-testid', 'dashboard-unlock-countdown');
+    expect(time.tag).toBe('time');
+    expect(time.parent?.tag).toBe('dd');
+    expect(nodeText(time.parent!)).toBe('Unlocked · 4m 12s');
+    expect(time.props).toMatchObject({ datetime: 'PT252S', title: 'Locks in 4 min 12 sec' });
+    expect(time.props).not.toHaveProperty('aria-live');
+    expect(vi.getTimerCount()).toBe(0);
+
+    app.setProps({ unlockRemainingSeconds: 0 });
+    await settle();
+    expect(nodeText(time)).toBe('· 0s');
+
+    app.setProps({ lockLabel: 'Locked' });
+    await settle();
+    expect(findNode(app.root, (node) => node === time)).toBeUndefined();
+  } finally {
+    app.unmount();
+    vi.useRealTimers();
   }
 });

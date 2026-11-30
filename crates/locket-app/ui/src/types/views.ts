@@ -2,7 +2,6 @@ import type {
   DangerousProfileSetting,
   EffectiveUserVerificationSettings,
   RunRedactOutputSetting,
-  ShellIntegrationSetting,
   UiDensitySetting,
   UiThemeSetting,
   UpdatesChannelSetting,
@@ -147,7 +146,6 @@ export interface SettingsState {
   sessionSecretNameRetention?: string | null;
   revealTtl?: string | null;
   rotationMaxGraceTtl?: string | null;
-  shellIntegration?: ShellIntegrationSetting;
   updatesChannel?: UpdatesChannelSetting;
   updatesManifestUrl?: string | null;
   exampleAutoRefresh?: boolean;

@@ -95,7 +95,6 @@ export function createMockRuntime(params: URLSearchParams) {
     runtime_session_secret_name_retention: string | null;
     reveal_ttl: string | null;
     rotation_max_grace_ttl: string | null;
-    shell_integration: 'off' | 'prompt-only' | 'hook';
     updates_channel: 'off' | 'stable' | 'beta';
     updates_manifest_url: string | null;
     example_auto_refresh: boolean;
@@ -112,7 +111,6 @@ export function createMockRuntime(params: URLSearchParams) {
     runtime_session_secret_name_retention: null,
     reveal_ttl: null,
     rotation_max_grace_ttl: null,
-    shell_integration: 'off',
     updates_channel: 'off',
     updates_manifest_url: null,
     example_auto_refresh: true,
@@ -329,6 +327,7 @@ export function createMockRuntime(params: URLSearchParams) {
       live_grant_count: ttl === null ? 0 : 1,
       agent_version: desktopVersion,
       unlock_ttl_seconds: ttl,
+      unlocked_until_unix: ttl === null ? null : Math.floor(Date.now() / 1000) + ttl,
       running_session_count: selected
         ? sessions.filter((session) => session.state === 'running').length
         : 0,
@@ -1046,14 +1045,14 @@ export function createMockRuntime(params: URLSearchParams) {
           config.agent_unlock_max = unlockMaximum;
           config.agent_unlock_ttl = unlockMaximum;
         }
-        if (typeof changes.agent_unlock_idle === 'string') config.agent_unlock_idle = changes.agent_unlock_idle;
+        if (typeof changes.agent_unlock_idle === 'string')
+          config.agent_unlock_idle = changes.agent_unlock_idle;
         if (changes.runtime_session_secret_name_retention)
           config.runtime_session_secret_name_retention =
             changes.runtime_session_secret_name_retention;
         if (changes.reveal_ttl) config.reveal_ttl = changes.reveal_ttl;
         if (changes.rotation_max_grace_ttl)
           config.rotation_max_grace_ttl = changes.rotation_max_grace_ttl;
-        if (changes.shell_integration) config.shell_integration = changes.shell_integration;
         if (changes.updates_channel) config.updates_channel = changes.updates_channel;
         if (changes.updates_manifest_url)
           config.updates_manifest_url = changes.updates_manifest_url;

@@ -45,7 +45,7 @@ describe('dotenvMigrationPrompt', () => {
       ),
     ]);
     expect(steps[1]).toContain('locket import <file> --keep');
-    expect(steps[2]).toContain('locket init');
+    expect(steps[2]).toContain('locket setup');
     expect(steps[2]).toContain('locket_import_env');
     expect(steps[2]).toContain('locket policy detect');
     expect(steps[2]).toContain('locket policy add');

@@ -221,6 +221,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const mount of mounts) mount.unmount();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -242,6 +243,77 @@ async function connectedApp() {
 function plaintext(app: ReturnType<typeof mountApp>): string | undefined {
   return findNode(app.root, (node) => node.props['data-testid'] === 'reveal-value')?.text;
 }
+
+it('ticks in both vault views and re-anchors on a heartbeat with the same scoped status', async () => {
+  vi.useFakeTimers();
+  const app = await connectedApp();
+  app.state.selectView('dashboard');
+  const snapshot = { ...app.state.status!, unlock_ttl_seconds: 4 };
+  overrides.set('agent_status', () => snapshot);
+  await app.state.refresh();
+  const receiveStatus = vi
+    .mocked(listen)
+    .mock.calls.find(([event]) => event === 'agent-status')![1];
+  const receiveDisconnect = vi
+    .mocked(listen)
+    .mock.calls.find(([event]) => event === 'agent-status-disconnected')![1];
+
+  function expectCountdown(seconds: number) {
+    for (const id of ['vault-unlock-countdown', 'dashboard-unlock-countdown']) {
+      const time = byProp(app.root, 'data-testid', id);
+      expect(time.tag).toBe('time');
+      expect(nodeText(time)).toBe(`· ${seconds}s`);
+      expect(time.props).toMatchObject({
+        datetime: `PT${seconds}S`,
+        title: `Locks in ${seconds} sec`,
+      });
+      expect(time.props).not.toHaveProperty('aria-live');
+    }
+  }
+
+  function expectStopped() {
+    expect(
+      findNode(app.root, (node) => String(node.props['data-testid']).endsWith('-unlock-countdown')),
+    ).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  }
+
+  await settle();
+  expectCountdown(4);
+  await vi.advanceTimersByTimeAsync(1000);
+  expectCountdown(3);
+
+  receiveStatus({ event: 'agent-status', id: 1, payload: { ...snapshot, kind: 'heartbeat' } });
+  await settle();
+  expectCountdown(4);
+  expect(vi.getTimerCount()).toBe(1);
+
+  await vi.advanceTimersByTimeAsync(4000);
+  expectCountdown(0);
+  expect(vi.getTimerCount()).toBe(0);
+
+  await app.state.refresh();
+  await settle();
+  expectCountdown(4);
+  overrides.set('agent_status', () => ({ ...snapshot, lock_state: 'locked' }));
+  await app.state.refresh();
+  await settle();
+  expectStopped();
+
+  overrides.set('agent_status', () => snapshot);
+  await app.state.refresh();
+  await settle();
+  expectCountdown(4);
+  receiveDisconnect({ event: 'agent-status-disconnected', id: 2, payload: null });
+  await settle();
+  expectStopped();
+
+  await app.state.refresh();
+  await settle();
+  expectCountdown(4);
+  app.unmount();
+  expectStopped();
+});
 
 describe('desktop environment, secret, and command actions', () => {
   type MountedApp = Awaited<ReturnType<typeof connectedApp>>;

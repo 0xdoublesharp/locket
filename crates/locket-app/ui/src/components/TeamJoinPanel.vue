@@ -17,6 +17,7 @@ import {
   type CreatedJoinInvite,
   type JoinInvite,
   type JoinInvites,
+  type JoinReview,
 } from '../team/join';
 import { formatTime } from '../utils/formatTime';
 import { createRequestLifetime } from '../utils/requestLifetime';
@@ -104,31 +105,56 @@ function sameBytes(a: number[] | null, b: number[] | null): boolean {
   return a.every((byte, index) => byte === b[index]);
 }
 
+function sameReview(a: JoinReview | null, b: JoinReview | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.phrase === b.phrase &&
+    a.project === b.project &&
+    a.team === b.team &&
+    a.role === b.role &&
+    a.profiles.length === b.profiles.length &&
+    a.profiles.every((profile, index) => {
+      const other = b.profiles[index];
+      return (
+        profile.id === other.id &&
+        profile.name === other.name &&
+        profile.dangerous === other.dangerous
+      );
+    })
+  );
+}
+
 function reconcileDialog(invites: JoinInvite[]): void {
   const current = dialog.value;
   if (busy.value || !current) return;
   if (current.kind !== 'review' && current.kind !== 'reject' && current.kind !== 'revoke') return;
-  const latest = invites.find((item) => item.id === current.invite.id);
-  if (current.kind === 'review') {
-    if (
-      !latest ||
-      latest.state !== 'bound' ||
-      latest.approved ||
-      !latest.review ||
-      !latest.transcript_hash ||
-      !sameBytes(latest.transcript_hash, current.invite.transcript_hash)
-    ) {
-      dialog.value = null;
-    } else {
-      dialog.value = { kind: 'review', invite: latest };
-    }
+  const { kind, invite } = current;
+  const latest = invites.find((item) => item.id === invite.id);
+  if (
+    !latest ||
+    latest.state !== (kind === 'revoke' ? 'open' : 'bound') ||
+    (kind === 'review' &&
+      (latest.approved ||
+        !latest.review ||
+        !latest.transcript_hash ||
+        !sameBytes(latest.transcript_hash, invite.transcript_hash)))
+  ) {
+    dialog.value = null;
     return;
   }
-  if (current.kind === 'reject') {
-    dialog.value = latest && latest.state === 'bound' ? { kind: 'reject', invite: latest } : null;
-    return;
+  if (
+    latest.state !== invite.state ||
+    latest.label !== invite.label ||
+    latest.expires !== invite.expires ||
+    latest.manual !== invite.manual ||
+    latest.approved !== invite.approved ||
+    latest.last_error !== invite.last_error ||
+    !sameReview(latest.review, invite.review) ||
+    !sameBytes(latest.transcript_hash, invite.transcript_hash)
+  ) {
+    dialog.value = { kind, invite: latest };
   }
-  dialog.value = latest && latest.state === 'open' ? { kind: 'revoke', invite: latest } : null;
 }
 
 async function refresh(force = false) {
@@ -147,7 +173,8 @@ async function refresh(force = false) {
     loadError.value = displayError(result.error);
     if (
       !busy.value &&
-      (dialog.value?.kind === 'review' ||
+      (dialog.value?.kind === 'invite' ||
+        dialog.value?.kind === 'review' ||
         dialog.value?.kind === 'reject' ||
         dialog.value?.kind === 'revoke')
     ) {
@@ -181,9 +208,18 @@ onUnmounted(() => {
   writes.dispose();
 });
 
-watch(dialog, async (next) => {
+const dialogIdentity = computed(() => {
+  const current = dialog.value;
+  if (!current) return null;
+  const { kind } = current;
+  return kind === 'review' || kind === 'reject' || kind === 'revoke'
+    ? `${kind}:${current.invite.id}`
+    : kind;
+});
+
+watch(dialogIdentity, async (next) => {
   await nextTick();
-  if (next !== dialog.value || !modal.value) return;
+  if (next !== dialogIdentity.value || !modal.value) return;
   if (next) {
     if (!modal.value.open) modal.value.showModal();
     cancelControl.value?.focus();

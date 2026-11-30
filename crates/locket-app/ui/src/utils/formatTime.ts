@@ -86,3 +86,14 @@ export function formatDuration(seconds: number): string {
   if (remainingSeconds > 0 || parts.length === 0) parts.push(`${remainingSeconds} sec`);
   return parts.join(' ');
 }
+
+export function formatCountdown(seconds: number): string {
+  const total = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainingSeconds = total % 60;
+
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  if (minutes > 0) return remainingSeconds > 0 ? `${minutes}m ${remainingSeconds}s` : `${minutes}m`;
+  return `${remainingSeconds}s`;
+}

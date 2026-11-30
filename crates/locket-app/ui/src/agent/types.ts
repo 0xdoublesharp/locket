@@ -17,6 +17,7 @@ export interface AgentStatus {
   live_grant_count: number;
   agent_version: string;
   unlock_ttl_seconds: number | null;
+  unlocked_until_unix?: number | null;
   unlock_idle_seconds?: number | null;
   unlock_max_seconds?: number | null;
   running_session_count: number;
@@ -497,7 +498,6 @@ export interface WriteConfigRequest {
 
 export type UiThemeSetting = 'system' | 'light' | 'dark';
 export type UiDensitySetting = 'comfortable' | 'compact';
-export type ShellIntegrationSetting = 'off' | 'prompt-only' | 'hook';
 export type UpdatesChannelSetting = 'off' | 'stable' | 'beta';
 export type RunRedactOutputSetting = 'auto' | 'always' | 'never';
 
@@ -513,7 +513,6 @@ export interface WriteConfigChanges {
   runtime_session_secret_name_retention?: string | null;
   reveal_ttl?: string | null;
   rotation_max_grace_ttl?: string | null;
-  shell_integration?: ShellIntegrationSetting | null;
   updates_channel?: UpdatesChannelSetting | null;
   updates_manifest_url?: string | null;
   example_auto_refresh?: boolean | null;
@@ -562,7 +561,6 @@ export interface AgentConfigSettings {
   runtime_session_secret_name_retention?: string | null;
   reveal_ttl?: string | null;
   rotation_max_grace_ttl?: string | null;
-  shell_integration?: ShellIntegrationSetting;
   updates_channel?: UpdatesChannelSetting;
   updates_manifest_url?: string | null;
   example_auto_refresh?: boolean;

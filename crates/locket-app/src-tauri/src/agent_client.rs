@@ -41,7 +41,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 // Remote Team Sync allows 10s to connect and 30s each for writing and reading.
 const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(75);
 
-/// Allows the local user to finish the OS verification prompt before a grant is issued.
+/// Allows the local user to finish an interactive OS verification prompt.
 const GRANT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(125);
 
 /// Windows exposes unary RPCs, so poll for metadata invalidation once a second.
@@ -430,7 +430,9 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
             | AgentMethod::TeamSyncReconcile
     );
     let timeout = match method {
-        AgentMethod::RequestGrant
+        AgentMethod::Unlock
+        | AgentMethod::UnlockBatch
+        | AgentMethod::RequestGrant
         | AgentMethod::RequestGrantBatch
         | AgentMethod::CreateJoinInvite
         | AgentMethod::ApproveJoin => GRANT_APPROVAL_TIMEOUT,
