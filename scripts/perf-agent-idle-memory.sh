@@ -70,7 +70,7 @@ rss_kib() {
   printf '%s\n' "${value}"
 }
 
-"${cargo_bin}" build -p locket-cli "${offline_args[@]}" "${cargo_profile_args[@]}" -j "${jobs}" >/dev/null
+"${cargo_bin}" build -p locket-cli ${offline_args[@]+"${offline_args[@]}"} ${cargo_profile_args[@]+"${cargo_profile_args[@]}"} -j "${jobs}" >/dev/null
 
 start_output="$(
   HOME="${home_dir}" XDG_DATA_HOME="${home_dir}/.local/share" XDG_CONFIG_HOME="${home_dir}/.config" \

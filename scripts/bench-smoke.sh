@@ -342,7 +342,7 @@ fi
 : > "${quality_dir}/agent_status.samples"
 : > "${quality_dir}/scan_staged.samples"
 
-"${cargo_bin}" build -p locket-cli "${offline_args[@]}" "${cargo_profile_args[@]}" -j "${jobs}" >/dev/null
+"${cargo_bin}" build -p locket-cli ${offline_args[@]+"${offline_args[@]}"} ${cargo_profile_args[@]+"${cargo_profile_args[@]}"} -j "${jobs}" >/dev/null
 prepare_staged_scan_fixture
 
 for _ in $(seq 1 "${min_warmups}"); do

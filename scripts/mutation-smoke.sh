@@ -114,7 +114,7 @@ path_without_cargo_proxies() {
     fi
     kept+=("${entry}")
   done
-  printf '%s\n' "${kept[*]}"
+  printf '%s\n' "${kept[*]-}"
 }
 
 select_areas() {
@@ -127,7 +127,7 @@ select_areas() {
     printf '%s\n' "${mutation_areas[@]}"
     return
   fi
-  for name in "${requested[@]}"; do
+  for name in ${requested[@]+"${requested[@]}"}; do
     found=""
     for entry in "${mutation_areas[@]}"; do
       if [[ "${entry%%:*}" == "${name}" ]]; then
@@ -140,7 +140,7 @@ select_areas() {
     fi
     selected+=("${found}")
   done
-  printf '%s\n' "${selected[@]}"
+  printf '%s\n' ${selected[@]+"${selected[@]}"}
 }
 
 # Prints one area's outcome counts and the names of mutants that need a
@@ -203,7 +203,7 @@ else
   mutants_cmd=("${real_cargo}" mutants)
 fi
 
-if ! "${mutants_cmd[@]}" --version >/dev/null 2>&1; then
+if [[ "${#mutants_cmd[@]}" -eq 0 ]] || ! "${mutants_cmd[@]}" --version >/dev/null 2>&1; then
   if [[ "${strict}" == "1" ]]; then
     echo "cargo-mutants is required for strict mutation gates" >&2
     exit 127
@@ -215,7 +215,7 @@ if ! "${mutants_cmd[@]}" --version >/dev/null 2>&1; then
   jobs="$(cargo_jobs)"
   echo "cargo-mutants is not installed; running focused package tests as a local smoke fallback" >&2
   for package in ${fallback_packages}; do
-    "${CARGO:-cargo}" test -p "${package}" "${offline_args[@]}" -j "${jobs}"
+    "${CARGO:-cargo}" test -p "${package}" ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}"
   done
   exit 0
 fi
