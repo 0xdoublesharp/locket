@@ -115,7 +115,7 @@ locket profile clear-dangerous prod
 
 `locket profile list` displays all profiles for the current project: name, profile id, dangerous flag, active/default indicator, creation date where available, and secret-name counts only. It does not require unlock and does not decrypt or display secret values.
 
-Switching the active profile to a dangerous profile requires typed confirmation of the profile name on every surface, including CLI, UI, tray, shell, and VS Code. `locket use <profile>` does not require unlock; it only updates the persistent default and emits a `PROFILE_CHANGE` audit row. Switching back from a dangerous profile to a non-dangerous profile is allowed without confirmation.
+Switching the active profile to a dangerous profile requires typed confirmation of the profile name on every surface, including CLI, UI, tray, and VS Code. `locket use <profile>` does not require unlock; it only updates the persistent default and emits a `PROFILE_CHANGE` audit row. Switching back from a dangerous profile to a non-dangerous profile is allowed without confirmation.
 
 `locket profile mark-dangerous <name>` requires Owner role in team projects and treats solo projects as Owner. It shows the profile name and requires typing that exact profile name before changing the flag. `locket profile clear-dangerous <name>` requires the same Owner role. It is stricter: it first shows a metadata-only summary of policies, command grants, and saved tray actions that will lose dangerous-profile gating, then requires typing `clear <profile-name>` exactly. Both commands write `PROFILE_CHANGE` audit rows with prior and new flag values.
 
@@ -230,7 +230,7 @@ locket config set <key> <value>
 locket config unset <key>
 ```
 
-`locket config` manages non-secret preferences stored in `config.toml`. It refuses to write values that match known secret fingerprints or provider-token patterns, rejects keys outside the documented config schema, and writes `CONFIG_UPDATE` audit rows for security-relevant settings such as agent autostart, reveal TTL, update channel, and shell integration.
+`locket config` manages non-secret preferences stored in `config.toml`. It refuses to write values that match known secret fingerprints or provider-token patterns, rejects keys outside the documented config schema, and writes `CONFIG_UPDATE` audit rows for security-relevant settings such as agent autostart, reveal TTL, and update channel.
 
 Execution:
 

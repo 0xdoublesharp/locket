@@ -60,7 +60,7 @@ Start with a personal Global Vault (`@shared`) in one click, or connect any repo
 - 🎯 **Capability-scoped delivery**: `locket run`, `locket exec`, Docker, and Compose helpers inject secrets into one child process.
 - 📋 **Explicit command policies**: Declare which secrets a command may receive, and Locket enforces the rule.
 - 🧭 **Project and profile workflows**: Keep `dev`, `staging`, and per-machine secrets cleanly separated.
-- 🛠️ **Shell, editor, desktop, and tray integrations**: Local status, approvals, metadata history, and `lk://` reference resolution.
+- 🛠️ **Editor, desktop, and tray integrations**: Local status, approvals, metadata history, and `lk://` reference resolution.
 - 🔄 **Rotation, history, and diffs**: Rotate values safely and compare profiles without revealing plaintext.
 - 🧹 **Scanner, pre-commit, redaction, and AI-safe tools**: Keep secrets out of code, logs, and prompts before sharing context with local AI agents.
 - 🪪 **Recovery and device trust**: Local verification, recovery rotation, and sealed export/import without a hosted service.
@@ -127,7 +127,7 @@ For keys you use across projects and AI agents, create a personal Global Vault (
 
 ```bash
 locket shared init
-locket ai mcp
+locket ai mcp config
 ```
 
 Import validates the whole file before writing any values. It supports quoted multiline values, empty strings, comments, and `export KEY=...`; duplicate names use the last assignment with a warning. Variable expansion is rejected by default. Use `locket import .env --literal` only when dollar expressions should remain literal text. Nothing in the file is executed. Review skipped entries before replacing values with `--overwrite`. Removal of the original requires a separate confirmation after a complete successful import; desktop imports keep it.
@@ -224,9 +224,8 @@ Run a saved policy or inject explicit secrets into one child process:
 ```bash
 locket run dev
 locket run npm dev
-locket run -- npm run dev
+locket run --secret DATABASE_URL -- npm run dev
 locket env inspect --policy dev
-locket exec --secret DATABASE_URL -- <command> [args...]
 locket env docker --policy dev -- docker run ...
 locket compose run --policy dev -- docker compose up
 ```
@@ -342,7 +341,7 @@ Set `agent.unlock_idle` to change the idle timeout or `off` to disable it. Set `
 
 **Keychain approvals on macOS.** Builds signed without an Apple Team ID are allowed into each Keychain item by their exact build hash (cdhash), so every new build asks once for `root:local-v1` and once for each legacy per-project `master:<project_id>` item it reads, even with the same certificate. Click **Always Allow**: the agent runs from the same binary as the CLI, so one approval lets both read silently for that build. Plain **Allow** approves a single read, so the CLI's silent reads keep failing and each run falls back to the agent and a Touch ID prompt. Only Team ID signing keeps rebuilds silent. Locket Desktop never reads vault keys itself; the agent does. `locket keychain migrate` wraps every legacy vault under `root:local-v1` so later builds ask once; `locket doctor` counts the legacy items left, and `locket doctor --prune-legacy-keychain --include-unrelated --dry-run` lists them, orphans included. To rebuild every vault in a fresh store instead, set `LOCKET_HOME` to a new folder: that store never reads legacy items, and `locket init` beside each existing `locket.toml` keeps its project id. Device identity is per project, so `init` in the new home creates new device keys for each project; Locket copies no device identity between homes, and `locket doctor` there summarises the projects whose device differs from the default home's in one line (a warning only when Team Sync is configured; per-project ids in `locket doctor --json`). From the new home, `locket doctor` counts the legacy items the default home still uses instead of calling them orphans, and refuses to delete any; clean up only from the default home, after the swap, with `--old-store <old dir>`. See [storage](docs/specs/storage.md#migrating-legacy-keychain-items).
 
-Use `locket backup --sealed --recipient <device> --output <file>` to create a sealed bundle. Run `locket restore --check <file>` to verify it or `locket restore <file>` to import it.
+Use `locket backup --sealed --recipient <device> --output <file>` (get your device descriptor with `locket device pubkey`) to create a sealed bundle. Run `locket restore --check <file>` to verify it or `locket restore <file> --accept-incoming` to import it.
 
 Recovery and verification flows are local-first. Keep each project's recovery code separately from its encrypted recovery files in `.locket/recovery` and back up both the recovery files and local vault. The encrypted files are excluded from Git; one project's recovery code does not recover other projects.
 

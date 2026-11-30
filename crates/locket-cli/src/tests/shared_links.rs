@@ -678,7 +678,7 @@ fn linked_cli_value_access_checks_the_live_agent_even_with_both_keys_available()
         &context,
         &["get", "RPC_URL", "--project", "linked-consumer", "--reveal", "--force"],
     );
-    let run = run_cli_args(&context, &["run", "check"]);
+    let run = crate::runtime::prompts::with_auto_unlock_gate(false, || run_cli_args(&context, &["run", "check"]));
     let effective = crate::load_effective_command_policy(&resolved, "check", &context.cwd)?;
     let docker = crate::commands::exec::docker::resolve_policy_locket_env(
         &context,

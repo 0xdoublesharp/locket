@@ -35,7 +35,6 @@ pub enum ConfigValueKind {
 
 const UI_THEME_VALUES: &[&str] = &["system", "light", "dark"];
 const UI_DENSITY_VALUES: &[&str] = &["comfortable", "compact"];
-const SHELL_INTEGRATION_VALUES: &[&str] = &["off", "prompt-only", "hook"];
 const UPDATES_CHANNEL_VALUES: &[&str] = &["off", "stable", "beta"];
 
 pub const UNLOCK_MAX_KEY: &str = "agent.unlock_max";
@@ -122,14 +121,6 @@ pub const CONFIG_KEY_SPECS: &[ConfigKeySpec] = &[
         audit: true,
     },
     ConfigKeySpec {
-        key: "shell.integration",
-        kind: ConfigValueKind::Enum {
-            values: SHELL_INTEGRATION_VALUES,
-            message: "shell.integration must be off, prompt-only, or hook",
-        },
-        audit: true,
-    },
-    ConfigKeySpec {
         key: "updates.channel",
         kind: ConfigValueKind::Enum {
             values: UPDATES_CHANNEL_VALUES,
@@ -185,6 +176,9 @@ pub const CONFIG_KEY_SPECS: &[ConfigKeySpec] = &[
 ];
 
 pub fn validate_config_key(key: &str) -> Result<&'static ConfigKeySpec, CliError> {
+    if key == "shell.integration" {
+        return Err(metadata_invalid_error("shell.integration was removed in 0.4"));
+    }
     CONFIG_KEY_SPECS
         .iter()
         .find(|spec| spec.key == key)

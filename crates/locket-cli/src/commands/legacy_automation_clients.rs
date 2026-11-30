@@ -32,16 +32,36 @@ pub(super) fn purge(
 pub(super) fn delete_key(
     store_path: &Path,
     reference: &LegacyAutomationClientKeyRef,
+    allow_keychain_delete: bool,
 ) -> Result<bool, CliError> {
     match reference.storage.as_str() {
-        "os-keychain" => Ok(locket_platform::delete_legacy_automation_client_key(
-            &reference.client_id,
-            reference.keychain_service.as_deref(),
-            reference.keychain_account.as_deref(),
-        )?),
+        "os-keychain" => {
+            if !allow_keychain_delete {
+                return Ok(false);
+            }
+            Ok(locket_platform::delete_legacy_automation_client_key(
+                &reference.client_id,
+                reference.keychain_service.as_deref(),
+                reference.keychain_account.as_deref(),
+            )?)
+        }
         "wrapped-local-file" => delete_wrapped_file(store_path, &reference.client_id),
         _ => Err(crate::corrupt_db_error("invalid legacy automation client key storage")),
     }
+}
+
+pub(super) fn store_allows_keychain_delete(store_path: &Path) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if locket_platform::side_by_side_locket_home(&cwd).is_some() {
+        return false;
+    }
+    let Some(default_dir) = locket_platform::default_data_dir() else {
+        return true;
+    };
+    let Some(store_dir) = store_path.parent() else {
+        return true;
+    };
+    locket_platform::same_directory(store_dir, &default_dir)
 }
 
 fn delete_wrapped_file(store_path: &Path, client_id: &str) -> Result<bool, CliError> {

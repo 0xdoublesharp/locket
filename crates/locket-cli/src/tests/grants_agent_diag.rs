@@ -924,7 +924,7 @@ fn doctor_reports_legacy_automation_client_records_once_from_any_directory()
     assert_eq!(notices.len(), 1);
     assert_eq!(
         notices[0]["detail"],
-        "2 automation client records remain from before 0.4; they no longer grant access"
+        "2 automation client records remain from before 0.4; they no longer grant access (run `locket doctor --fix` to remove them)"
     );
     assert_eq!(store.count_legacy_automation_clients()?, 2);
     output.clear();

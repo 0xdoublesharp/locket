@@ -9,9 +9,30 @@ use crate::runtime::error::{
 
 /// Whether the caller requested a non-interactive invocation via `LOCKET_NO_PROMPT`.
 pub fn prompts_disabled() -> bool {
+    #[cfg(test)]
+    if let Some(disabled) = TEST_PROMPTS_DISABLED.with(std::cell::Cell::get) {
+        return disabled;
+    }
     std::env::var("LOCKET_NO_PROMPT").is_ok_and(|value| {
         ["1", "true", "yes"].iter().any(|enabled| value.eq_ignore_ascii_case(enabled))
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PROMPTS_DISABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn with_prompts_disabled<T>(disabled: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PROMPTS_DISABLED.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_PROMPTS_DISABLED.replace(Some(disabled)));
+    run()
 }
 
 /// Automatic unlock requires a human-facing terminal and explicit verification.

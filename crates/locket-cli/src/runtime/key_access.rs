@@ -59,8 +59,8 @@ pub fn store_master_key_with_fallback(
     master_key: &locket_crypto::KeyBytes,
     timestamp: i64,
 ) -> Result<MasterKeySource, CliError> {
-    match context.key_store.store_master_key(project_id, master_key) {
-        Ok(()) => Ok(MasterKeySource::OsKeyStore),
+    let source = match context.key_store.store_master_key(project_id, master_key) {
+        Ok(()) => MasterKeySource::OsKeyStore,
         Err(_primary_error) => {
             explain_passphrase_prompt(PassphrasePromptReason::NewFallback);
             let passphrase = context.passphrase_reader.new_passphrase()?;
@@ -70,9 +70,11 @@ pub fn store_master_key_with_fallback(
                 passphrase.as_bytes(),
                 timestamp,
             )?;
-            Ok(MasterKeySource::PassphraseFallback)
+            MasterKeySource::PassphraseFallback
         }
-    }
+    };
+    context.master_key_cache.insert(project_id, zeroize::Zeroizing::new(*master_key), source);
+    Ok(source)
 }
 
 pub fn load_master_key(

@@ -672,8 +672,7 @@ pub(super) fn safety_words_from_fingerprint(fingerprint: &str) -> Vec<String> {
 }
 
 fn default_device_name() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
+    locket_platform::local_hostname()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "local-device".to_owned())
 }

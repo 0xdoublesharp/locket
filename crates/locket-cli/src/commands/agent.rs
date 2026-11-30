@@ -33,13 +33,9 @@ pub fn agent_command(
         AgentCommand::Status => agent_status_command(context, output),
         AgentCommand::Stop => agent_stop_command(context, output),
         AgentCommand::Logs(args) => agent_logs_command(context, output, &args),
-        AgentCommand::Invite { args: _ } => {
-            writeln!(
-                output,
-                "Ask the project owner to run `locket team invite <name>`. Join with `locket team join <code>`."
-            )?;
-            Ok(())
-        }
+        AgentCommand::Invite { args: _ } => Err(crate::invalid_reference_error(
+            "'agent invite' was removed in 0.4; ask the project owner to run `locket team invite <name>` and join with `locket team join <code>`",
+        )),
     }
 }
 
@@ -520,6 +516,15 @@ pub fn local_time_label(unix_seconds: i64) -> String {
 fn describe_last_lock(last_lock: &Value) -> Option<String> {
     let source = last_lock.get("source")?.as_str()?;
     let locked_at = last_lock.get("locked_at_unix")?.as_i64()?;
+    if source == "idle_expired" {
+        let suffix = last_lock
+            .get("unlocked_at_unix")
+            .and_then(Value::as_i64)
+            .map_or_else(String::new, |unlocked_at| {
+                format!(" (after inactivity; unlocked at {})", local_time_label(unlocked_at))
+            });
+        return Some(format!("{source} at {}{suffix}", local_time_label(locked_at)));
+    }
     Some(format!("{source} at {}{}", local_time_label(locked_at), ended_unlock(last_lock)))
 }
 
@@ -915,12 +920,31 @@ pub fn exchange_agent_request(
     use tokio::io::AsyncWriteExt;
     use zeroize::Zeroizing;
 
+    #[cfg(unix)]
+    if let Err(error) = fs::symlink_metadata(endpoint)
+        && error.kind() == io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let mut chunk = Zeroizing::new([0_u8; 16 * 1024]);
     let chunk = &mut chunk[..];
     let exchange = async move {
         #[cfg(unix)]
-        let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
+        let mut stream = tokio::net::UnixStream::connect(endpoint).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "agent socket path '{}' exceeds the OS Unix socket length limit; set LOCKET_HOME or XDG_RUNTIME_DIR to a shorter path",
+                        endpoint.display()
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
         #[cfg(unix)]
         locket_agent::validate_peer_stream(&stream, locket_agent::current_process_uid(), 0)
             .map_err(io::Error::other)?;
@@ -1144,25 +1168,33 @@ fn lock_log_fields(event: &locket_agent::LockEvent) -> Value {
 }
 
 #[cfg(any(unix, target_os = "windows"))]
-fn purge_legacy_automation_clients_at_startup(store_path: &Path, log_path: &Path) {
-    use super::legacy_automation_clients::{delete_key, purge};
+fn spawn_legacy_automation_client_purge_at_startup(store_path: &Path, log_path: &Path) {
+    let store_path = store_path.to_path_buf();
+    let log_path = log_path.to_path_buf();
+    let _handle = tokio::task::spawn_blocking(move || {
+        use super::legacy_automation_clients::{delete_key, purge, store_allows_keychain_delete};
 
-    let row = match purge(store_path, delete_key) {
-        Ok(counts) if counts.records == 0 && counts.keys == 0 => return,
-        Ok(counts) => serde_json::json!({
-            "action": "LEGACY_AUTOMATION_CLIENTS_PURGED",
-            "status": "success",
-            "records_removed": counts.records,
-            "stored_keys_removed": counts.keys,
-        }),
-        Err(_) => serde_json::json!({
-            "action": "LEGACY_AUTOMATION_CLIENTS_PURGE_FAILED",
-            "severity": "warn",
-            "status": "failed",
-            "message": "retry with locket doctor --fix",
-        }),
-    };
-    let _ignored = crate::append_agent_log_entry(log_path, row);
+        let allow_keychain = store_allows_keychain_delete(&store_path);
+        let result = locket_platform::without_keyring_user_interaction(|| {
+            purge(&store_path, |path, reference| delete_key(path, reference, allow_keychain))
+        });
+        let row = match result {
+            Ok(counts) if counts.records == 0 && counts.keys == 0 => return,
+            Ok(counts) => serde_json::json!({
+                "action": "LEGACY_AUTOMATION_CLIENTS_PURGED",
+                "status": "success",
+                "records_removed": counts.records,
+                "stored_keys_removed": counts.keys,
+            }),
+            Err(_) => serde_json::json!({
+                "action": "LEGACY_AUTOMATION_CLIENTS_PURGE_FAILED",
+                "severity": "warn",
+                "status": "failed",
+                "message": "retry with locket doctor --fix",
+            }),
+        };
+        let _ignored = crate::append_agent_log_entry(&log_path, row);
+    });
 }
 
 #[cfg(unix)]
@@ -1202,7 +1234,7 @@ fn run_internal_agent_worker(
         }
         remove_stale_unix_endpoint(&args.socket, &args.pid_file)?;
         let (listener, state) = bind_and_record(args, store_path, config_path, log_path)?;
-        purge_legacy_automation_clients_at_startup(store_path, log_path);
+        spawn_legacy_automation_client_purge_at_startup(store_path, log_path);
         let sync_task = locket_agent::team_sync::spawn_team_sync_poll(state.clone());
         let expiry_task = state.spawn_unlock_expiry();
         let mut owns_pid_file = false;
@@ -1444,7 +1476,7 @@ pub fn run_internal_agent_serve(
         let config = locket_agent::AgentPipeConfig::current_user(args.socket.clone())
             .map_err(|error| io::Error::other(error.to_string()))?;
         let mut listener = locket_agent::bind_named_pipe_listener(&config)?;
-        purge_legacy_automation_clients_at_startup(store_path, log_path);
+        spawn_legacy_automation_client_purge_at_startup(store_path, log_path);
         let state = locket_agent::AgentSocketState::for_canonical_store(
             env!("CARGO_PKG_VERSION"),
             store_path,

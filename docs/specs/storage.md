@@ -232,7 +232,6 @@ All duration strings in `config.toml`, `locket.toml`, and policy TOML use the ca
 - `runtime.session_secret_name_retention`: duration string or `off`, default `90d`. This controls how long `runtime_sessions.secret_names` are retained for local troubleshooting and audit correlation. It does not delete audit rows and does not affect whether execution audit metadata is written.
 - `reveal.ttl`: duration string, default 60 seconds, capped at 5 minutes.
 - `rotation.max_grace_ttl`: duration string, default 7 days, capped at 30 days by the binary. Project config may lower this cap but may not raise it above the binary maximum.
-- `shell.integration`: `off | prompt-only | hook`.
 - `updates.channel`: `off | stable | beta`.
 - `updates.manifest_url`: HTTPS URL for signed manifests; ignored unless update checks are enabled.
 - `example.auto_refresh`: boolean, default `true`. When `false`, `set`, `rotate`, `rm`, `purge`, `import`, `copy`, and `team accept` do not automatically refresh `.env.example`; use `locket emit-example` to regenerate on demand. Version-level deprecation created by `rotate --grace-ttl` does not change `.env.example` membership because the current version remains active. May be set in `config.toml` (user default) or `locket.toml` (project override); project-level wins.

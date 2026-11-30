@@ -2,7 +2,7 @@ Usage: locket [COMMAND]
 
 Everyday
   setup           Set up a local development vault or show the next step
-  run             Execute a named command policy, extended by any matching path scope
+  run             Run a saved command policy or inject secrets with `-- <command>`
   compose         Execute Docker Compose with scoped policy and path injection
   import          Import secrets from an env file
   set             Store a new secret
@@ -20,7 +20,7 @@ Shared
   unlink          Remove a project link to a Global Vault (@shared) secret
 
 Team
-  team            Manage team metadata
+  team            Invite teammates, join teams, and manage team sync
   device          Manage local/trusted devices
   ci              Use a standalone CI identity to read signed team secrets
 
@@ -41,7 +41,7 @@ AI
   redact          Redact a file or stdin
 
 Backup and recovery
-  backup          Create a sealed local backup
+  backup          Create a sealed local backup (restore with `locket restore`)
   restore         Restore or verify a sealed local backup
   export          Export a sealed local bundle
   import-bundle   Import a sealed local bundle
@@ -50,7 +50,7 @@ Backup and recovery
   recovery        Manage recovery codes
 
 Migration
-  migrate         Run the whole fleet migration as one guided session
+  migrate         Run the fleet migration workflow (pass `--fleet`)
   fleet           Fleet-wide migration batch commands
   archive         Archive plaintext env files that `status --fleet` marks ready
   keychain        Manage how project master keys are kept in the OS Keychain

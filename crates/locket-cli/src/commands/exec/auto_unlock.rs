@@ -44,18 +44,24 @@ impl ExecutionUnlock<'_> {
         let targets = self.unlock_targets()?;
         // The original failure may have raced with a separate unlock. Do not
         // request fresh verification unless a needed vault is still locked.
-        let Some((locked, profiles)) = targets else { return check(true) };
+        let Some((subject, profiles)) = targets else { return check(true) };
         if profiles.iter().any(|profile| profile.dangerous) {
             return Err(original);
         }
         let recipient = verification_recipient(self.policy, &self.context.cwd);
+        let verification_method = local_verification_label();
+        let pronoun = if profiles.len() == 1 { "it" } else { "them" };
         writeln!(
             diagnostics,
-            "Vault {locked} is locked; confirm with Touch ID to unlock it for {recipient}."
+            "{subject}; confirm with {verification_method} to unlock {pronoun} for {recipient}."
         )?;
         diagnostics.flush()?;
         unlock_for_execution(self.context, &profiles, &recipient).map_err(|error| {
-            crate::runtime::error::unlock_required_error(format!("{error}; {original}"))
+            if error.locket_kind() == Some(LocketError::AgentUnavailable) {
+                error
+            } else {
+                crate::runtime::error::unlock_required_error(format!("{error}; {original}"))
+            }
         })?;
         // A profile may have been marked dangerous while verification was open.
         for profile in profiles {
@@ -70,15 +76,31 @@ impl ExecutionUnlock<'_> {
     }
 
     fn unlock_targets(&self) -> Result<Option<(String, Vec<ProfileRecord>)>, CliError> {
-        let mut profiles = vec![self.profile.clone()];
-        let mut seen = BTreeSet::from([self.profile.project_id.as_str()]);
+        let mut profiles = Vec::new();
+        let mut seen = BTreeSet::new();
+        let project_is_global = self.profile.project_id.starts_with(SHARED_PROJECT_PREFIX);
+        let project_locked = self.vault_state(&self.profile.project_id)? == AgentVaultState::Locked;
+        let mut project_name = None;
+        if project_locked {
+            seen.insert(self.profile.project_id.as_str());
+            profiles.push(self.profile.clone());
+            if !project_is_global {
+                let project = self
+                    .store
+                    .get_project(&self.profile.project_id)?
+                    .ok_or_else(crate::runtime::error::project_not_found_error)?;
+                project_name = Some(display_text(&project.name, 48));
+            }
+        }
+
+        let mut shared_locked = project_locked && project_is_global;
         let shared_secrets = self
             .selections
             .iter()
             .filter(|selection| selection.shared)
             .filter_map(|selection| selection.selected.as_ref());
         for secret in shared_secrets {
-            if !seen.insert(&secret.project_id)
+            if !seen.insert(secret.project_id.as_str())
                 || self.vault_state(&secret.project_id)? != AgentVaultState::Locked
             {
                 continue;
@@ -90,28 +112,61 @@ impl ExecutionUnlock<'_> {
                 .find(|profile| profile.id == secret.profile_id)
                 .ok_or_else(|| profile_not_found_error("Global Vault profile not found"))?;
             profiles.push(profile);
+            shared_locked = true;
         }
 
-        let global = self.profile.project_id.starts_with(SHARED_PROJECT_PREFIX);
-        let label = if profiles.len() > 1 {
-            "Global Vault".to_owned()
-        } else if self.vault_state(&self.profile.project_id)? != AgentVaultState::Locked {
+        if profiles.is_empty() {
             return Ok(None);
-        } else if global {
-            "Global Vault".to_owned()
-        } else {
-            let project = self
-                .store
-                .get_project(&self.profile.project_id)?
-                .ok_or_else(crate::runtime::error::project_not_found_error)?;
-            display_text(&project.name, 48)
+        }
+
+        let subject = match (project_name, shared_locked) {
+            (Some(name), true) => format!("Vault {name} and Global Vault are locked"),
+            (Some(name), false) => format!("Vault {name} is locked"),
+            (None, _) => "Global Vault is locked".to_owned(),
         };
-        Ok(Some((label, profiles)))
+        Ok(Some((subject, profiles)))
     }
 
     fn vault_state(&self, project_id: &str) -> Result<AgentVaultState, CliError> {
         probe_matching_agent_vault(self.context, project_id, "unlock for execution")
     }
+}
+
+const fn local_verification_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Touch ID"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows Hello"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "local verification"
+    }
+}
+
+fn is_safe_subcommand(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 48
+        && !token.starts_with('-')
+        && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_:-/.".contains(&byte))
+}
+
+fn display_cwd(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    let shortened = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .and_then(|home| cwd.strip_prefix(&home).ok().map(|rel| {
+            if rel.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", rel.to_string_lossy())
+            }
+        }));
+    display_text(shortened.as_deref().unwrap_or_else(|| raw.as_ref()), 96)
 }
 
 /// Only display configured recipient metadata. Arbitrary arguments, shell
@@ -120,14 +175,17 @@ fn verification_recipient(policy: &CommandPolicy, cwd: &Path) -> String {
     let command = match &policy.command {
         CommandSpec::Argv(argv) => match argv.as_slice() {
             [runner, verb, target, ..]
-                if matches!(runner.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+                if matches!(runner.as_str(), "npm" | "pnpm" | "yarn" | "bun" | "uv" | "poetry")
                     && verb == "run"
-                    && target.len() <= 48
-                    && target
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_:-".contains(&byte)) =>
+                    && is_safe_subcommand(target) =>
             {
                 format!("{runner} run {target}")
+            }
+            [runner, target, ..]
+                if matches!(runner.as_str(), "cargo" | "make" | "just" | "task" | "uv" | "poetry")
+                    && is_safe_subcommand(target) =>
+            {
+                format!("{runner} {target}")
             }
             [docker, compose, ..] if docker == "docker" && compose == "compose" => {
                 "docker compose".to_owned()
@@ -137,7 +195,7 @@ fn verification_recipient(policy: &CommandPolicy, cwd: &Path) -> String {
         },
         CommandSpec::Shell(_) => "the shell command".to_owned(),
     };
-    let directory = display_text(&cwd.to_string_lossy(), 96);
+    let directory = display_cwd(cwd);
     let policy = display_text(&policy.name, 48);
     format!("\"{command}\" (policy {policy}) in {directory}")
 }

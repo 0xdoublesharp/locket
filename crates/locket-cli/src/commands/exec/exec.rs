@@ -38,7 +38,9 @@ pub fn exec_command(
     args: &ExecArgs,
 ) -> Result<(), CliError> {
     if !args.selection.all && args.selection.secrets.is_empty() {
-        return Err(invalid_reference_error("exec requires --all or at least one --secret"));
+        return Err(invalid_reference_error(
+            "specify --all or at least one --secret before -- <command>",
+        ));
     }
 
     let implicit =

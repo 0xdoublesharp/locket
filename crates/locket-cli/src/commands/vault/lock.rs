@@ -405,6 +405,17 @@ impl UnlockedUntil {
             (None, false) => None,
         };
         if let Some(until) = until {
+            if let Ok(now) = now_unix_nanos() {
+                let remaining = until.saturating_sub(now.div_euclid(1_000_000_000));
+                if remaining > 0 && u64::try_from(remaining).is_ok_and(|secs| secs + 60 < self.ttl)
+                {
+                    writeln!(
+                        output,
+                        "idle_renewal: yes (locks after inactivity; max {}s)",
+                        self.ttl
+                    )?;
+                }
+            }
             writeln!(
                 output,
                 "unlocked_until: {}",

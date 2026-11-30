@@ -852,7 +852,7 @@ fn status_reports_not_initialized_without_project() -> Result<(), Box<dyn std::e
 
     let output = String::from_utf8(output)?;
     assert!(output.contains("not initialized"));
-    assert!(output.contains("next_action: run locket init"));
+    assert!(output.contains("next_action: run locket setup"));
     Ok(())
 }
 
@@ -862,13 +862,16 @@ fn setup_guides_new_projects_without_writing_files() -> Result<(), Box<dyn std::
     let context = test_context(&directory);
     let mut output = Vec::new();
 
-    run_with_context(Cli::try_parse_from(["locket", "setup"])?, &context, &mut output)?;
+    let cli = Cli::try_parse_from(["locket", "setup"])?;
+    crate::runtime::prompts::with_prompts_disabled(true, || {
+        run_with_context(cli, &context, &mut output)
+    })?;
 
     let output = String::from_utf8(output)?;
-    assert!(output.contains("setup: new_project"));
-    assert!(output.contains("metadata_only: yes"));
-    assert!(output.contains("locket init --name <name> --profile dev"));
-    assert!(output.contains("locket import .env"));
+    assert!(output.contains("setup: new_project"), "{output}");
+    assert!(output.contains("metadata_only: yes"), "{output}");
+    assert!(output.contains("- locket setup"), "{output}");
+    assert!(output.contains("Run locket setup from a terminal"), "{output}");
     assert!(!directory.path().join("locket.toml").exists());
     Ok(())
 }
@@ -1264,5 +1267,39 @@ fn context_json_returns_real_metadata_and_never_creates_missing_stores()
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn shared_list_json_emits_valid_json() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let mut output = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "shared", "list", "--json"])?,
+        &context,
+        &mut output,
+    )?;
+    let parsed: serde_json::Value = serde_json::from_slice(&output)?;
+    assert!(parsed.is_object(), "expected JSON object, got {parsed}");
+    Ok(())
+}
+
+#[test]
+fn check_command_handles_untrusted_project_root_gracefully() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--no-device", "--no-passkey", "--name", "app"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    // Untrust the current root in the store so `locket check` hits ProjectRootUntrusted.
+    let store = crate::open_store(&context)?;
+    store.connection().execute("DELETE FROM project_roots", [])?;
+    let mut output = Vec::new();
+    run_with_context(Cli::try_parse_from(["locket", "check"])?, &context, &mut output)?;
+    let report = String::from_utf8(output)?;
+    assert!(report.contains("project trust-root"), "{report}");
     Ok(())
 }

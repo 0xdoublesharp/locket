@@ -177,11 +177,11 @@ pub(super) fn setup_is_initialized(
         return Ok(false);
     }
     let store = crate::commands::discovery::require_metadata_store(context)?;
-    let project_id = resolved.config.project_id.as_str();
-    Ok(store.get_project(project_id)?.is_some()
-        && store
-            .get_profile_by_name(project_id, resolved.config.default_profile.as_str())?
-            .is_some())
+    let state = inspect_init_state(&store, &resolved.config, &resolved.root)?;
+    Ok(state.project_present
+        && state.profile_present
+        && state.project_keys_complete
+        && state.profile_keys_complete)
 }
 
 /// Provisions a reviewed project before its policy file is published. The
@@ -194,59 +194,64 @@ pub(super) fn commit_setup(
     template: Option<&super::onboarding::ProjectTemplate>,
     publish: impl FnOnce(&mut Store) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
-    let mut store = open_store(context)?;
-    let config = &resolved.config;
-    let root = &resolved.root;
-    let timestamp = now_unix_nanos()?;
-    let state = inspect_init_state(&store, config, root)?;
-    let rollback = InitRollback::capture(
-        &store,
-        root,
-        config.project_id.as_str(),
-        !state.project_present,
-        !state.project_key_exists,
-    )?;
-    let result = (|| {
-        let keys = prepare_init(context, output, &store, config, root, timestamp)?;
-        if let Some(template) = template {
-            crate::ensure_template_profiles(context, &store, config, template, timestamp)?;
-        }
-        publish(&mut store)?;
-        Ok::<_, CliError>(keys)
-    })();
-    let keys = match result {
-        Ok(keys) => keys,
-        Err(error) => {
-            rollback.rollback(context, &store, false);
-            return Err(error);
-        }
-    };
-    // Device and passkey commands resolve the published project by walking from cwd.
-    let completion = finish_init(
-        context,
-        output,
-        &mut store,
-        config,
-        root,
-        timestamp,
-        &keys,
-        args.recovery_code,
-        args.no_device,
-        args.register_passkey,
-        !args.register_passkey,
-    )?;
-    if let Some(template) = template {
-        let mut names = crate::active_profile_secret_names(
+    locket_platform::with_cached_root_kek(|| {
+        let mut store = open_store(context)?;
+        let config = &resolved.config;
+        let root = &resolved.root;
+        let timestamp = now_unix_nanos()?;
+        let state = inspect_init_state(&store, config, root)?;
+        let rollback = InitRollback::capture(
             &store,
+            root,
             config.project_id.as_str(),
-            &default_profile(&store, config)?.id,
+            !state.project_present,
+            !state.project_key_exists,
         )?;
-        names.extend(template.expected_secrets.iter().cloned());
-        crate::write_example_block(root, &names)?;
-    } else {
-        crate::support::project_files::refresh_example_for_project_if_enabled(context);
-    }
-    write_init_summary(output, config, completion, state.project_present)
+        let mut published = false;
+        let result = (|| {
+            let keys = prepare_init(context, output, &store, config, root, timestamp)?;
+            if let Some(template) = template {
+                crate::ensure_template_profiles(context, &store, config, template, timestamp)?;
+            }
+            publish(&mut store)?;
+            published = true;
+            // Device and passkey commands resolve the published project by walking from cwd.
+            // Keep setup output concise by suppressing the verbose `device init` banner.
+            finish_init(
+                context,
+                output,
+                &mut store,
+                config,
+                root,
+                timestamp,
+                &keys,
+                args.recovery_code,
+                args.no_device,
+                args.register_passkey,
+                !args.register_passkey,
+                true,
+            )
+        })();
+        let completion = match result {
+            Ok(completion) => completion,
+            Err(error) => {
+                rollback.rollback(context, &store, published);
+                return Err(error);
+            }
+        };
+        if let Some(template) = template {
+            let mut names = crate::active_profile_secret_names(
+                &store,
+                config.project_id.as_str(),
+                &default_profile(&store, config)?.id,
+            )?;
+            names.extend(template.expected_secrets.iter().cloned());
+            crate::write_example_block(root, &names)?;
+        } else {
+            crate::support::project_files::refresh_example_for_project_if_enabled(context);
+        }
+        write_init_summary(output, config, completion, state.project_present)
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -314,10 +319,21 @@ struct StoreSnapshot {
     profile_ids: BTreeSet<String>,
     key_ids: BTreeSet<String>,
     root_hashes: BTreeSet<Vec<u8>>,
+    secret_ids: BTreeSet<String>,
+    policy_names: BTreeSet<String>,
+    max_audit_seq: Option<i64>,
 }
 
 impl StoreSnapshot {
     fn capture(store: &Store, project_id: &str) -> Result<Self, CliError> {
+        let max_audit_seq: Option<i64> = store
+            .connection()
+            .query_row(
+                "SELECT MAX(sequence) FROM audit_log WHERE project_id = ?1",
+                [project_id],
+                |row| row.get(0),
+            )
+            .map_err(locket_store::StoreError::from)?;
         Ok(Self {
             profile_ids: string_set(
                 store,
@@ -330,10 +346,50 @@ impl StoreSnapshot {
                 "SELECT root_hash FROM project_roots WHERE project_id = ?1",
                 project_id,
             )?,
+            secret_ids: string_set(
+                store,
+                "SELECT id FROM secrets WHERE project_id = ?1",
+                project_id,
+            )?,
+            policy_names: string_set(
+                store,
+                "SELECT name FROM command_policies WHERE project_id = ?1",
+                project_id,
+            )?,
+            max_audit_seq,
         })
     }
 
     fn rollback_new_rows(&self, store: &Store, project_id: &str) {
+        if let Ok(ids) =
+            string_set(store, "SELECT id FROM secrets WHERE project_id = ?1", project_id)
+        {
+            for id in ids.difference(&self.secret_ids) {
+                let _ignored = store
+                    .connection()
+                    .execute("DELETE FROM secrets WHERE id = ?1", [id]);
+            }
+        }
+        if let Ok(names) =
+            string_set(store, "SELECT name FROM command_policies WHERE project_id = ?1", project_id)
+        {
+            for name in names.difference(&self.policy_names) {
+                let _ignored = store.connection().execute(
+                    "DELETE FROM command_policies WHERE project_id = ?1 AND name = ?2",
+                    (project_id, name.as_str()),
+                );
+            }
+        }
+        if let Some(max_seq) = self.max_audit_seq {
+            let _ignored = store.connection().execute(
+                "DELETE FROM audit_log WHERE project_id = ?1 AND sequence > ?2",
+                (project_id, max_seq),
+            );
+        } else {
+            let _ignored = store
+                .connection()
+                .execute("DELETE FROM audit_log WHERE project_id = ?1", [project_id]);
+        }
         if let Ok(ids) = string_set(store, "SELECT id FROM keys WHERE project_id = ?1", project_id)
         {
             for id in ids.difference(&self.key_ids) {
@@ -414,6 +470,7 @@ impl InitRollback {
             self.store_snapshot.rollback_new_rows(store, &self.project_id);
         }
         if self.master_key_rollback.should_delete() {
+            context.master_key_cache.remove(&self.project_id);
             let _ignored = context.key_store.delete_master_key(&self.project_id);
             let _ignored = context.passphrase_store.delete_master_key(&self.project_id);
         }
@@ -532,6 +589,7 @@ fn complete_init(
         no_device,
         register_passkey,
         no_passkey,
+        false,
     )
 }
 
@@ -566,8 +624,13 @@ fn finish_init(
     no_device: bool,
     register_passkey: bool,
     no_passkey: bool,
+    quiet_device: bool,
 ) -> Result<InitCompletion, CliError> {
-    maybe_init_device(context, output, no_device);
+    if quiet_device {
+        maybe_init_device(context, &mut io::sink(), no_device);
+    } else {
+        maybe_init_device(context, output, no_device);
+    }
     let recovery_code_bytes = if recovery_code {
         ensure_initial_recovery_envelope(
             context,
@@ -656,8 +719,7 @@ fn maybe_register_passkey(
     if !should_register {
         return;
     }
-    let label = std::env::var("HOSTNAME")
-        .ok()
+    let label = locket_platform::local_hostname()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "primary".to_owned());
     let args = crate::PasskeyRegisterArgs {

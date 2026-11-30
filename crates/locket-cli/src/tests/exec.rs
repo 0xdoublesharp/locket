@@ -47,7 +47,19 @@ fn run_adhoc_dispatch_matches_hidden_exec() -> Result<(), Box<dyn std::error::Er
         assert!(result.is_err(), "ad-hoc runs must reject policy-only flags: {flags:?}");
     }
     let parsed = Cli::try_parse_from(["locket", "run", "dev"])?;
-    assert!(matches!(parsed.command, Some(crate::Command::Run(args)) if args.policy == "dev"));
+    assert!(
+        matches!(parsed.command, Some(crate::Command::Run(args)) if args.policy.as_deref() == Some("dev"))
+    );
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let error = run_with_context(
+        Cli::try_parse_from(["locket", "run", "--project", "@shared", "--secret", "TOKEN"])?,
+        &context,
+        &mut Vec::new(),
+    )
+    .err()
+    .ok_or("ad-hoc run without -- <cmd> must fail")?;
+    assert_eq!(error.locket_kind(), Some(locket_core::LocketError::InvalidPolicy));
     Ok(())
 }
 
@@ -191,7 +203,7 @@ fn exec_without_secrets_or_all_errors() -> Result<(), Box<dyn std::error::Error>
         &context,
         &mut output,
     );
-    assert_error_contains(result, "exec requires --all or at least one --secret");
+    assert_error_contains(result, "specify --all or at least one --secret before -- <command>");
     Ok(())
 }
 

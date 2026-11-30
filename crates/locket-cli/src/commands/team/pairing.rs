@@ -137,6 +137,11 @@ pub(super) fn invite(
     }
     interactive(context)?;
     members::validate_invitee_name(&args.name)?;
+    if !pairing::can_invite(&store, project).map_err(failure)? {
+        return Err(metadata_invalid_error("only the local team owner can invite teammates"));
+    }
+    pairing::check_invite_label_available(&store, project, &args.name, now().map_err(failure)?)
+        .map_err(failure)?;
     let role = members::role_label(args.role);
     if role == "owner" {
         return Err(metadata_invalid_error(
@@ -183,8 +188,8 @@ pub(super) fn invite(
         "team invite",
         format!(
             "Invite {} to project {} as {} with profiles {}",
-            args.name,
-            resolved.config.name,
+            locket_core::team_join::display_name(&args.name),
+            locket_core::team_join::display_name(&resolved.config.name),
             role,
             names.join(", ")
         ),
@@ -369,6 +374,7 @@ fn review(
 ) -> Result<(), CliError> {
     let signer = owner_signer(context, store, project)?;
     let mut info;
+    let mut printed_wait_request = false;
     loop {
         pairing::poll_owner(store, project, master, now, None).map_err(failure)?;
         info = pairing::inspect_invite(store, project, id, master, now().map_err(failure)?)
@@ -383,7 +389,18 @@ fn review(
                     return Err(metadata_invalid_error("request does not match this open invite"));
                 }
             }
-            "open" if wait && info.last_error.is_none() => std::thread::sleep(POLL),
+            "open" if wait && info.last_error.is_none() => {
+                if !printed_wait_request {
+                    writeln!(
+                        output,
+                        "Waiting for {}'s request (press Ctrl-C to stop; resume with `locket team pending {}`).",
+                        info.label, info.id
+                    )?;
+                    output.flush()?;
+                    printed_wait_request = true;
+                }
+                std::thread::sleep(POLL);
+            }
             "bound" => break,
             _ => return finish_owner(context, output, store, project, id, master, &info, package),
         }
@@ -415,6 +432,7 @@ fn review(
             "approve team join",
         )?;
     }
+    let mut printed_wait_confirm = false;
     loop {
         pairing::poll_owner(store, project, master, now, None).map_err(failure)?;
         info = pairing::inspect_invite(store, project, id, master, now().map_err(failure)?)
@@ -432,6 +450,15 @@ fn review(
                 return Err(metadata_invalid_error("decision does not match the bound transcript"));
             }
         } else if wait && info.last_error.is_none() {
+            if !printed_wait_confirm {
+                writeln!(
+                    output,
+                    "Waiting for {} to confirm the phrase (press Ctrl-C to stop; resume with `locket team pending {}`).",
+                    info.label, info.id
+                )?;
+                output.flush()?;
+                printed_wait_confirm = true;
+            }
             std::thread::sleep(POLL);
         } else {
             return finish_owner(context, output, store, project, id, master, &info, package);
@@ -770,7 +797,9 @@ fn wait_for_package(
     if newly_approved || attempt.folder.is_some() || args.package.is_none() {
         send_decision(output, attempt, decision)?;
     }
-    if attempt.folder.is_none() && args.package.is_none() {
+    let fetch_remote = args.remote
+        && matches!(ctx.delivery_hint, DeliveryHint::S3 { .. } | DeliveryHint::WebDav { .. });
+    if attempt.folder.is_none() && args.package.is_none() && !fetch_remote {
         if args.manual
             && !newly_approved
             && context.confirmation_reader.is_interactive()
@@ -802,12 +831,20 @@ fn wait_for_package(
                 ));
             }
         }
-        writeln!(
-            output,
-            "When the owner sends the encrypted first package, run `locket team join --package <file>`."
-        )?;
+        if matches!(ctx.delivery_hint, DeliveryHint::S3 { .. } | DeliveryHint::WebDav { .. }) {
+            writeln!(
+                output,
+                "When the owner finalizes, fetch the first package with `locket team join --remote` (with read credentials in the environment) or `locket team join --package <file>`."
+            )?;
+        } else {
+            writeln!(
+                output,
+                "When the owner sends the encrypted first package, run `locket team join --package <file>`."
+            )?;
+        }
         return Ok(());
     }
+    let mut printed_waiting_pkg = false;
     loop {
         check_deadline(store, attempt)?;
         if let Some(folder) = &attempt.folder {
@@ -851,6 +888,21 @@ fn wait_for_package(
                 at,
                 false,
             )
+        } else if fetch_remote {
+            let candidates = remote_hint_join_packages(
+                store,
+                &ctx.project_id,
+                master,
+                &ctx.delivery_hint,
+                &attempt.request.device.fingerprint,
+            )?;
+            pairing::select_package(
+                candidates.map(|row| row.map(|(_, bytes)| bytes)),
+                attempt,
+                sealing,
+                at,
+                false,
+            )
         } else {
             return Err(metadata_invalid_error("first package file required"));
         }
@@ -871,8 +923,75 @@ fn wait_for_package(
             show_remote_hint(output, &ctx.delivery_hint)?;
             return Ok(());
         }
+        if !printed_waiting_pkg {
+            writeln!(
+                output,
+                "Waiting for the owner's first package (press Ctrl-C to stop; resume with `locket team join{}`).",
+                if fetch_remote { " --remote" } else { "" }
+            )?;
+            output.flush()?;
+            printed_waiting_pkg = true;
+        }
         std::thread::sleep(POLL);
     }
+}
+
+fn remote_hint_join_packages(
+    store: &Store,
+    project: &str,
+    master: &KeyBytes,
+    hint: &DeliveryHint,
+    recipient_fingerprint: &str,
+) -> Result<team_sync::JoinPackages, CliError> {
+    if team_sync::has_configured_transport(store, project).map_err(failure)? {
+        return team_sync::list_and_read_configured_join_packages_for_recipient(
+            store,
+            project,
+            Some(master),
+            recipient_fingerprint,
+        )
+        .map_err(failure);
+    }
+    let config = match hint {
+        DeliveryHint::S3 { bucket, region, prefix, endpoint, path_style } => {
+            team_sync::TransportConfig::S3 {
+                bucket: bucket.clone(),
+                region: region.clone(),
+                prefix: prefix.clone(),
+                endpoint: endpoint.clone(),
+                path_style: *path_style,
+                credential_mode: team_sync::CredentialMode::Env,
+            }
+        }
+        DeliveryHint::WebDav { url } => {
+            let has_secret = std::env::var("LOCKET_WEBDAV_SECRET")
+                .or_else(|_| std::env::var("LOCKET_WEBDAV_TOKEN"))
+                .is_ok_and(|value| !value.trim().is_empty());
+            let username = std::env::var("LOCKET_WEBDAV_USERNAME")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            let (auth_kind, credential_mode) = if !has_secret {
+                (team_sync::WebDavAuthKind::None, team_sync::CredentialMode::None)
+            } else if username.is_some() {
+                (team_sync::WebDavAuthKind::Basic, team_sync::CredentialMode::Env)
+            } else {
+                (team_sync::WebDavAuthKind::Bearer, team_sync::CredentialMode::Env)
+            };
+            team_sync::TransportConfig::WebDav {
+                url: url.clone(),
+                auth_kind,
+                username,
+                credential_mode,
+            }
+        }
+        DeliveryHint::Manual | DeliveryHint::Folder => {
+            return Err(metadata_invalid_error(
+                "this invite does not specify an S3 or WebDAV remote backend",
+            ));
+        }
+    };
+    team_sync::list_and_read_join_packages_for_recipient(&config, None, recipient_fingerprint)
+        .map_err(failure)
 }
 
 fn show_remote_hint(output: &mut impl Write, hint: &DeliveryHint) -> Result<(), CliError> {
@@ -923,6 +1042,21 @@ mod tests {
         assert!(content.lines().all(|line| line.len() <= 76));
         assert_eq!(read_paste(first, || Ok(lines.next().unwrap_or_default().into()))?, message);
         assert!(read_paste(first, || Ok(String::new())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn team_join_accepts_remote_without_owner_for_two_step_resume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from(["locket", "team", "join", "--remote"])?;
+        let Some(crate::Command::Team { command: crate::TeamCommand::Join(args) }) = cli.command
+        else {
+            return Err("expected Team Join command".into());
+        };
+        assert!(args.remote);
+        assert!(args.owner.is_none());
+        assert!(args.target.is_none());
         Ok(())
     }
 }

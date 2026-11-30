@@ -86,12 +86,17 @@ pub fn status_json(context: &RuntimeContext, scan: bool) -> Result<Value, CliErr
         "policy_names": policy_names,
         "metadata_only": true,
     });
-    if let Some(until) = project_snapshot
-        .filter(|_| vault_unlocked == Some(true))
-        .and_then(|snapshot| snapshot["unlocked_until_unix"].as_i64())
-    {
-        status["unlocked_until_unix"] = json!(until);
-        status["unlocked_until"] = json!(crate::commands::agent::local_time_label(until));
+    if let Some(unlocked_snapshot) = project_snapshot.filter(|_| vault_unlocked == Some(true)) {
+        if let Some(until) = unlocked_snapshot["unlocked_until_unix"].as_i64() {
+            status["unlocked_until_unix"] = json!(until);
+            status["unlocked_until"] = json!(crate::commands::agent::local_time_label(until));
+        }
+        if let Some(idle) = unlocked_snapshot["unlock_idle_seconds"].as_u64() {
+            status["unlock_idle_seconds"] = json!(idle);
+        }
+        if let Some(max) = unlocked_snapshot["unlock_max_seconds"].as_u64() {
+            status["unlock_max_seconds"] = json!(max);
+        }
     }
     if scan {
         status["scan_warnings"] = json!(status_scan_warning_count(&resolved.root)?);
@@ -107,7 +112,14 @@ fn write_unlocked_until(
     output: &mut impl Write,
     snapshot: Option<&serde_json::Value>,
 ) -> Result<(), CliError> {
-    if let Some(until) = snapshot.and_then(|snapshot| snapshot["unlocked_until_unix"].as_i64()) {
+    let Some(snapshot) = snapshot else { return Ok(()) };
+    if let Some(idle) = snapshot["unlock_idle_seconds"].as_u64() {
+        writeln!(output, "unlock_idle_seconds: {idle}")?;
+    }
+    if let Some(max) = snapshot["unlock_max_seconds"].as_u64() {
+        writeln!(output, "unlock_max_seconds: {max}")?;
+    }
+    if let Some(until) = snapshot["unlocked_until_unix"].as_i64() {
         writeln!(output, "unlocked_until: {}", crate::commands::agent::local_time_label(until))?;
     }
     Ok(())
@@ -120,7 +132,7 @@ pub fn status_with_scan(
 ) -> Result<(), CliError> {
     let Some(resolved) = resolve_project(&context.cwd)? else {
         writeln!(output, "locket: not initialized")?;
-        writeln!(output, "next_action: run locket init")?;
+        writeln!(output, "next_action: run locket setup")?;
         return Ok(());
     };
 

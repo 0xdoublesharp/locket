@@ -4014,10 +4014,13 @@ fn removed_agent_invite_commands_direct_the_human_to_team_pairing()
         vec!["locket", "agent", "invite", "accept", "-"],
     ] {
         let mut output = Vec::new();
-        run_with_context(Cli::try_parse_from(args)?, &context, &mut output)?;
-        let text = String::from_utf8(output)?;
-        assert!(text.contains("locket team invite <name>"));
-        assert!(text.contains("locket team join <code>"));
+        let error = run_with_context(Cli::try_parse_from(args)?, &context, &mut output)
+            .err()
+            .ok_or("removed agent invite must exit non-zero")?;
+        let text = error.to_string();
+        assert!(text.contains("was removed in 0.4"), "{text}");
+        assert!(text.contains("locket team invite <name>"), "{text}");
+        assert!(text.contains("locket team join <code>"), "{text}");
         assert!(!context.store_path.exists());
     }
     Ok(())
@@ -5461,7 +5464,7 @@ fn setup_reports_import_detected_command_missing_input_and_ready_states()
         .open(&path)?
         .write_all(b"external_env_sources=[{file='missing-private.env'}]\n")?;
     let status = setup()?;
-    assert!(status.contains("next_action: locket env inspect dev"));
+    assert!(status.contains("next_action: locket env inspect --policy dev"), "{status}");
     assert!(status.contains("availability: unverified"));
     assert!(!context.cwd.join("never-run").exists());
     Ok(())
@@ -5514,7 +5517,7 @@ external_env_sources = [{file = 'missing.env'}]
         "run locket emit-example",
         "run locket install-hooks",
         "run locket set SERVICE_KEY",
-        "run locket env inspect broken",
+        "run locket env inspect --policy broken",
     ] {
         assert!(report.contains(text), "missing {text:?} in report");
     }

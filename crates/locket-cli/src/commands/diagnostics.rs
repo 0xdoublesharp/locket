@@ -1318,9 +1318,14 @@ fn runtime_session_secret_name_cutoff(
 fn check_legacy_automation_clients(context: &RuntimeContext, fix: bool) -> Option<DiagnosticCheck> {
     const NAME: &str = "legacy_automation_clients";
     if fix {
-        use super::legacy_automation_clients::{delete_key, purge};
+        use super::legacy_automation_clients::{delete_key, purge, store_allows_keychain_delete};
 
-        return match purge(&context.store_path, delete_key) {
+        let allow_keychain =
+            !crate::commands::default_home::is_side_by_side(context)
+                && store_allows_keychain_delete(&context.store_path);
+        return match purge(&context.store_path, |path, reference| {
+            delete_key(path, reference, allow_keychain)
+        }) {
             Ok(counts) if counts.records == 0 && counts.keys == 0 => None,
             Ok(counts) => Some(DiagnosticCheck::pass(
                 NAME,
@@ -1338,7 +1343,7 @@ fn check_legacy_automation_clients(context: &RuntimeContext, fix: bool) -> Optio
         Ok(count) => Some(DiagnosticCheck::info(
             NAME,
             format!(
-                "{count} automation client records remain from before 0.4; they no longer grant access"
+                "{count} automation client records remain from before 0.4; they no longer grant access (run `locket doctor --fix` to remove them)"
             ),
         )),
         Err(error) => Some(DiagnosticCheck::fail(NAME, false, error.to_string())),

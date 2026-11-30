@@ -90,6 +90,12 @@ impl MasterKeyCache {
         }
     }
 
+    pub fn remove(&self, project_id: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(project_id);
+        }
+    }
+
     pub fn clear(&self) {
         if let Ok(mut guard) = self.entries.lock() {
             guard.clear();

@@ -18,7 +18,19 @@ pub fn summary(context: &RuntimeContext, output: &mut impl Write) -> Result<(), 
     writeln!(output, "Indexed duplicate groups: {}", duplicates.len())?;
 
     if resolve_project(&context.cwd)?.is_some() {
-        let report = parity::parity_report(context, &parity::ParityArgs::default())?;
+        let report = match parity::parity_report(context, &parity::ParityArgs::default()) {
+            Ok(report) => report,
+            Err(error)
+                if error.locket_kind() == Some(locket_core::LocketError::ProjectRootUntrusted) =>
+            {
+                writeln!(
+                    output,
+                    "Current project root is not trusted; run `locket project trust-root` to inspect profile parity."
+                )?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         for profile in report["profiles"].as_array().into_iter().flatten() {
             let name = profile["profile"].as_str().unwrap_or_default();
             let count = |field: &str| profile[field].as_array().map_or(0, Vec::len);

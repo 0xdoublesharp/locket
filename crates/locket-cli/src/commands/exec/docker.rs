@@ -101,6 +101,50 @@ pub fn prepare_compose_policy_execution(
     )
 }
 
+fn preflight_docker_endpoint(
+    context: &RuntimeContext,
+    document: &locket_core::PolicyDocument,
+    policy: &locket_core::CommandPolicy,
+    argv: &[String],
+    parent_env: &locket_exec::EnvMap,
+) -> Result<String, CliError> {
+    let preflight_request = locket_exec::ExecutionRequest {
+        argv: argv.to_vec(),
+        parent_env: parent_env.clone(),
+        inherit_env: policy.inherit_env.clone(),
+        external_env: locket_exec::EnvMap::new(),
+        locket_env: locket_exec::EnvMap::new(),
+        env_mode: policy.env_mode,
+        override_mode: policy.override_behavior,
+    };
+    let mut preflight_execution = super::prepare_vault_execution(&preflight_request)?;
+    document.apply_variable_defaults(policy, &mut preflight_execution.env);
+    let endpoint = super::docker_context::resolve_endpoint(&preflight_execution.env, &context.cwd)?;
+    match locket_docker::classify_docker_endpoint(Some(&endpoint)) {
+        locket_docker::DockerContextClass::Unknown => {
+            return Err(docker_error(locket_docker::DockerError::UnknownEndpoint));
+        }
+        locket_docker::DockerContextClass::Remote if !policy.allow_remote_docker => {
+            return Err(docker_error(locket_docker::DockerError::RemoteContextDenied));
+        }
+        locket_docker::DockerContextClass::Remote => {
+            let expected = format!("remote {}", policy.name);
+            writeln!(
+                std::io::stderr(),
+                "Docker will receive local secrets on a remote daemon. Type '{expected}' to confirm."
+            )?;
+            let confirmation = context.confirmation_reader.read_confirmation("remote Docker")?;
+            if confirmation.trim_end_matches(['\r', '\n']) != expected {
+                return Err(crate::runtime::error::confirmation_failed_error(
+                    "confirmation did not match remote Docker scope",
+                ));
+            }
+        }
+        locket_docker::DockerContextClass::Local => {}
+    }
+    Ok(endpoint)
+}
+
 fn prepare_docker_helper_policy_execution(
     context: &RuntimeContext,
     policy_name: &str,
@@ -129,6 +173,11 @@ fn prepare_docker_helper_policy_execution(
         policy.allowed_secrets.iter().map(locket_core::SecretName::as_str),
     )
     .map_err(docker_error)?;
+    // Validate the Docker destination and obtain remote confirmation BEFORE unlocking or
+    // decrypting any secrets. `validate_injected_names` guarantees no secret can alter
+    // Docker routing variables, so endpoint resolution depends only on non-secret env.
+    let endpoint =
+        preflight_docker_endpoint(context, &source.document, &policy, argv, &parent_env)?;
     let (profile, locket_env) = if helper_kind == DockerHelperKind::Compose {
         resolve_compose_locket_env(context, &store, &resolved, &effective, &policy, &source)?
     } else {
@@ -147,7 +196,6 @@ fn prepare_docker_helper_policy_execution(
     };
     let mut execution = super::prepare_vault_execution(&request)?;
     super::run::finalize_configuration_environment(&source.document, &policy, &mut execution.env)?;
-    let endpoint = super::docker_context::resolve_endpoint(&execution.env, &context.cwd)?;
     let mut delivery_env = execution.env.clone();
     delivery_env
         .retain(|name, _| policy.allowed_secrets.iter().any(|allowed| allowed.as_str() == name));
@@ -172,18 +220,6 @@ fn prepare_docker_helper_policy_execution(
         // Pin the checked destination so a later context-file change cannot
         // redirect this prepared invocation to a different daemon.
         plan.argv.splice(1..1, ["--host".to_owned(), endpoint]);
-    } else {
-        let expected = format!("remote {}", policy.name);
-        writeln!(
-            std::io::stderr(),
-            "Docker will receive local secrets on a remote daemon. Type '{expected}' to confirm."
-        )?;
-        let confirmation = context.confirmation_reader.read_confirmation("remote Docker")?;
-        if confirmation.trim_end_matches(['\r', '\n']) != expected {
-            return Err(crate::runtime::error::confirmation_failed_error(
-                "confirmation did not match remote Docker scope",
-            ));
-        }
     }
     // Keep the exact environment whose destination was checked. Re-resolving
     // defaults after confirmation could change the prepared child environment.
@@ -248,29 +284,47 @@ fn resolve_compose_locket_env(
     source: &ApprovedPolicySource,
 ) -> Result<(ProfileRecord, locket_exec::EnvMap), CliError> {
     let (profile, selections) = select_policy_secrets(store, resolved, effective, policy)?;
-    let has_shared =
-        selections.iter().any(|selection| selection.shared && selection.selected.is_some());
-    if has_shared || !super::run::local_keys_load_silently(context, &profile, &selections) {
-        crate::commands::agent::ensure_agent_running_for_execution(context)?;
-        ExecutionUnlock { context, store, profile: &profile, policy, selections: &selections }
-            .retry_if_locked(&mut std::io::stderr(), |_| {
-                if has_shared {
-                    super::run::require_shared_policy_vaults_unlocked(
-                        context,
-                        store,
-                        &profile,
-                        &selections,
-                    )
-                } else {
-                    super::run::require_vault_unlocked(
-                        context,
-                        &profile.project_id,
-                        "the policy's project vault",
-                        "running Compose",
-                    )
-                }
-            })?;
-        source.require_current(store, resolved, &policy.name)?;
+    crate::commands::agent::ensure_agent_running_for_execution(context)?;
+    let unlock = ExecutionUnlock { context, store, profile: &profile, policy, selections: &selections };
+    let agent_values = unlock.retry_if_locked(&mut std::io::stderr(), |after_unlock| {
+        if after_unlock {
+            source.require_current(store, resolved, &policy.name)?;
+        }
+        let state = crate::commands::agent::probe_agent_vault(context, &profile.project_id);
+        super::run::agent_delivers_values(
+            context,
+            &profile,
+            policy,
+            &selections,
+            state,
+            // When the agent already holds the vault unlocked, route Compose secret delivery
+            // through ResolveReference so idle unlock renews and no local Keychain read occurs.
+            true,
+        )
+    })?;
+    if agent_values {
+        let agent_access = super::run::prepare_agent_policy_access(
+            context,
+            store,
+            resolved,
+            &profile,
+            policy,
+            source,
+            &selections,
+        )?;
+        let _reference_grant = super::run::ReferenceGrant::new(
+            context,
+            agent_access.resolve_grant_id.clone(),
+        );
+        let locket_env = super::run::policy_locket_env_via_agent(
+            context,
+            resolved,
+            &profile,
+            policy,
+            &selections,
+            &agent_access,
+        )?;
+        return Ok((profile, locket_env));
     }
     Ok((profile, decrypt_policy_selections(context, store, &selections)?))
 }

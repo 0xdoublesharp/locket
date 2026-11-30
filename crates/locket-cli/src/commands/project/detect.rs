@@ -298,12 +298,19 @@ fn make_commands(
 
 fn has_alternate_makefile(root: &Path) -> io::Result<bool> {
     // On a case-insensitive volume, probing "makefile" directly also finds
-    // "Makefile". Compare directory entries to distinguish actual alternatives.
+    // "Makefile". Compare directory entries to distinguish actual alternatives
+    // and GNU Make implicit remake sources (e.g., Makefile.sh, Makefile.c, RCS, SCCS).
     for entry in fs::read_dir(root)? {
         let name = entry?.file_name();
         if name.to_str().is_some_and(|name| {
-            name.eq_ignore_ascii_case("GNUmakefile")
-                || (name != "Makefile" && name.eq_ignore_ascii_case("makefile"))
+            let lower = name.to_ascii_lowercase();
+            lower == "gnumakefile"
+                || (name != "Makefile" && lower == "makefile")
+                || lower.starts_with("makefile.")
+                || lower.starts_with("makefile,")
+                || lower.starts_with("gnumakefile.")
+                || lower.starts_with("gnumakefile,")
+                || matches!(name, "RCS" | "SCCS")
         }) {
             return Ok(true);
         }
@@ -311,8 +318,9 @@ fn has_alternate_makefile(root: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-// Make can run included files, prerequisites, and directives before the recipe.
-// Only offer the shortcut when the complete recipe can be identified statically.
+// Make can run included files, prerequisites, directives, and Makefile remake
+// rules (GNU Make §3.5) before the recipe. Only offer the shortcut when the
+// complete recipe can be identified statically.
 fn standalone_make_recipe(makefile: &str, target: &str) -> Option<String> {
     let mut collecting = false;
     let mut seen = false;
@@ -327,6 +335,16 @@ fn standalone_make_recipe(makefile: &str, target: &str) -> Option<String> {
             }
         } else if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
             let (name, dependencies) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("makefile") || name.eq_ignore_ascii_case("gnumakefile") {
+                return None;
+            }
+            if name == ".PHONY"
+                && dependencies.split_whitespace().any(|dep| {
+                    dep.eq_ignore_ascii_case("makefile") || dep.eq_ignore_ascii_case("gnumakefile")
+                })
+            {
+                return None;
+            }
             if name != ".PHONY"
                 && (name.is_empty()
                     || !name
@@ -353,6 +371,8 @@ fn standalone_make_recipe(makefile: &str, target: &str) -> Option<String> {
     (!recipe.is_empty()).then(|| recipe.join("\n"))
 }
 
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
 fn manifest_metadata(path: &Path, follow_links: bool) -> io::Result<fs::Metadata> {
     if follow_links { fs::metadata(path) } else { fs::symlink_metadata(path) }
 }
@@ -363,10 +383,19 @@ fn manifest_is_file(path: &Path, follow_links: bool) -> bool {
 
 fn read_manifest(path: &Path, follow_links: bool) -> Result<Option<String>, CliError> {
     match manifest_metadata(path, follow_links) {
-        Ok(metadata) if metadata.is_file() && follow_links => Ok(Some(fs::read_to_string(path)?)),
         Ok(metadata) if metadata.is_file() => {
-            let mut text = String::new();
-            locket_platform::open_regular_file(path)?.read_to_string(&mut text)?;
+            let file = if follow_links {
+                fs::File::open(path)?
+            } else {
+                locket_platform::open_regular_file(path)?
+            };
+            let mut bytes = Vec::new();
+            file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
+                return Ok(None);
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             Ok(Some(text))
         }
         Ok(_) => Ok(None),

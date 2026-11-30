@@ -2475,9 +2475,13 @@ fn import_verification_unlock_required() -> CliError {
 pub fn read_env_file_values(
     path: &std::path::Path,
 ) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
-    let parsed = env_files::read_env_file(env_files::open_env_file(path)?, false)?;
-    if !parsed.errors.is_empty() {
-        return Err(metadata_invalid_error("the env file has syntax errors"));
+    let file = locket_platform::open_regular_file(path)?;
+    let parsed = env_files::read_env_file(file, false)?;
+    if let Some(first) = parsed.errors.first() {
+        return Err(metadata_invalid_error(format!(
+            "the env file has syntax errors (line {}: {}; if values contain unquoted `$`, run `locket import --literal` after setup)",
+            first.line, first.message
+        )));
     }
     Ok(parsed.entries)
 }

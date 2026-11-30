@@ -348,10 +348,14 @@ pub fn export_bundle_command(
     args: &ExportArgs,
 ) -> Result<(), CliError> {
     if !args.sealed {
-        return Err(invalid_reference_error("bundle export requires --sealed"));
+        return Err(invalid_reference_error(
+            "bundle export requires --sealed (pass --recipient <descriptor> from `locket device pubkey`; restore with `locket restore`)",
+        ));
     }
     if args.recipients.is_empty() {
-        return Err(invalid_reference_error("bundle export requires at least one --recipient"));
+        return Err(invalid_reference_error(
+            "bundle export requires at least one --recipient (get your recipient descriptor with `locket device pubkey`)",
+        ));
     }
 
     let resolved = require_project(context)?;
@@ -434,6 +438,14 @@ pub fn export_bundle_command(
         },
     )?;
 
+    write_bundle_export_summary(output, &output_path, &bundle)
+}
+
+fn write_bundle_export_summary(
+    output: &mut impl Write,
+    output_path: &Path,
+    bundle: &ExportedBundleV1,
+) -> Result<(), CliError> {
     writeln!(output, "bundle: exported")?;
     writeln!(output, "path: {}", output_path.display())?;
     writeln!(output, "profiles: {}", bundle.manifest.profile_count)?;

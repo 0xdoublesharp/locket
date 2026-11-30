@@ -27,11 +27,19 @@ pub fn config_command(
 }
 
 fn config_list_command(context: &RuntimeContext, output: &mut impl Write) -> Result<(), CliError> {
+    config_list_to(context, output, &mut std::io::stderr())
+}
+
+pub fn config_list_to(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    warnings: &mut impl Write,
+) -> Result<(), CliError> {
     let config = read_user_config(context)?;
     let mut listed = 0_u32;
     let conflict = unlock_max_conflict(&config);
     if conflict {
-        writeln!(output, "warning: {UNLOCK_CONFIG_CONFLICT}")?;
+        writeln!(warnings, "warning: {UNLOCK_CONFIG_CONFLICT}")?;
     }
     for spec in CONFIG_KEY_SPECS {
         if conflict && spec.key == UNLOCK_TTL_KEY {

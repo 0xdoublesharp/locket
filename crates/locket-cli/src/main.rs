@@ -195,7 +195,7 @@ enum Command {
     /// Archive plaintext env files that `status --fleet` marks ready.
     #[command(hide = true)]
     Archive(commands::fleet::archive::ArchiveArgs),
-    /// Run the whole fleet migration as one guided session.
+    /// Run the fleet migration workflow (pass `--fleet`).
     #[command(display_order = 14)]
     Migrate(commands::fleet::migrate::MigrateArgs),
     /// Create metadata-only debug artifacts.
@@ -271,7 +271,7 @@ enum Command {
     /// Execute a child process with scoped injection.
     #[command(hide = true)]
     Exec(ExecArgs),
-    /// Execute a named command policy, extended by any matching path scope.
+    /// Run a saved command policy or inject secrets with `-- <command>`.
     #[command(display_order = 2)]
     Run(RunArgs),
     /// Inspect runtime environment decisions, including matched path scopes.
@@ -409,7 +409,7 @@ enum Command {
         #[command(subcommand)]
         command: DeviceCommand,
     },
-    /// Manage team metadata.
+    /// Invite teammates, join teams, and manage team sync.
     #[command(display_order = 13)]
     Team {
         /// Team command.
@@ -422,8 +422,12 @@ enum Command {
         #[command(subcommand)]
         command: commands::ci::CiCommand,
     },
-    /// Create a sealed local backup.
-    #[command(display_order = 15)]
+    /// Create a sealed local backup (restore with `locket restore`).
+    #[command(
+        display_order = 15,
+        after_help = "Get a recipient descriptor with `locket device pubkey`.\n\
+                      Verify a backup with `locket restore --check <file>` or restore with `locket restore <file> --accept-incoming`."
+    )]
     Backup(ExportArgs),
     /// Restore or verify a sealed local backup.
     #[command(hide = true)]
@@ -486,7 +490,7 @@ impl Command {
     // Both spellings use the same dispatch path, including context-free commands.
     fn into_dispatch(self) -> Self {
         match self {
-            Self::Run(args) if args.policy.is_empty() && !args.argv.is_empty() => {
+            Self::Run(args) if args.policy.is_none() && !args.argv.is_empty() => {
                 Self::Exec(ExecArgs {
                     selection: args.exec_selection,
                     output_redaction: args.output_redaction,
@@ -997,8 +1001,8 @@ pub struct RunArgs {
     #[arg(long, requires = "named_run")]
     pub report_keychain: bool,
     /// Command policy name, or a runner adapter such as npm, pnpm, yarn, bun, cargo, make, just, task, poetry, uv, or python.
-    #[arg(default_value = "", group = "named_run", conflicts_with = "exec_selection")]
-    pub policy: String,
+    #[arg(group = "named_run", conflicts_with = "exec_selection")]
+    pub policy: Option<String>,
     /// Runner target and arguments. For example, `locket run npm dev` executes `npm run dev`.
     #[arg(allow_hyphen_values = true)]
     pub runner_args: Vec<String>,
@@ -1653,8 +1657,8 @@ pub(crate) struct TeamJoinArgs {
     /// Opt into automatic updates from this shared folder after joining.
     #[arg(long)]
     pub folder: Option<PathBuf>,
-    /// Find a join package on this machine's configured delivery backend.
-    #[arg(long, hide = true, requires = "owner", conflicts_with_all = ["target", "package", "folder", "remote_backend"])]
+    /// Fetch the first join package from the invite's S3/WebDAV delivery hint (or configured remote).
+    #[arg(long, conflicts_with_all = ["target", "package", "folder", "remote_backend"])]
     pub remote: bool,
     /// Download join packages from this S3-compatible bucket.
     #[arg(long, hide = true, requires = "owner", conflicts_with_all = ["target", "package", "folder"])]

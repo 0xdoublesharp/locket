@@ -18,13 +18,21 @@ fn unlock_max_alias_round_trips_and_explicit_max_takes_precedence()
     config(&["set", "agent.unlock_ttl", "8h"])?;
     assert_eq!(config(&["get", "agent.unlock_max"])?.trim(), "8h");
     fs::write(&context.config_path, "[agent]\nunlock_ttl='8h'\nunlock_max='4h'\n")?;
-    let list = config(&["list"])?;
-    assert_eq!(list.matches("warning:").count(), 1);
+    let mut list_out = Vec::new();
+    let mut list_err = Vec::new();
+    crate::commands::config::config_list_to(&context, &mut list_out, &mut list_err)?;
+    let list = String::from_utf8(list_out)?;
+    let warnings = String::from_utf8(list_err)?;
+    assert_eq!(list.matches("warning:").count(), 0, "warnings must go to stderr: {list}");
+    assert_eq!(warnings.matches("warning:").count(), 1, "expected conflict warning on stderr: {warnings}");
     assert!(list.contains("agent.unlock_max=4h"));
     assert_eq!(config(&["get", "agent.unlock_ttl"])?.trim(), "4h");
     config(&["set", "agent.unlock_ttl", "6h"])?;
     assert_eq!(config(&["get", "agent.unlock_max"])?.trim(), "6h");
-    assert!(!config(&["list"])?.contains("warning:"));
+    let mut clean_out = Vec::new();
+    let mut clean_err = Vec::new();
+    crate::commands::config::config_list_to(&context, &mut clean_out, &mut clean_err)?;
+    assert!(!String::from_utf8(clean_err)?.contains("warning:"));
     config(&["set", "agent.unlock_idle", "off"])?;
     assert_eq!(config(&["get", "agent.unlock_idle"])?.trim(), "off");
     assert!(config(&["set", "agent.unlock_max", "25h"]).is_err());
@@ -146,7 +154,6 @@ fn config_commands_manage_documented_non_secret_preferences()
         ("editor.default", "vim"),
         ("agent.unlock_ttl", "15m"),
         ("rotation.max_grace_ttl", "30d"),
-        ("shell.integration", "prompt-only"),
         ("updates.channel", "stable"),
         ("updates.manifest_url", "https://updates.example.test/manifest.json"),
         ("user_verification_required_for.unlock", "true"),
@@ -251,7 +258,7 @@ fn config_set_rejects_unknown_keys_invalid_values_and_secret_like_values()
         &context,
         &mut output,
     );
-    assert_error_contains(invalid_shell, "off, prompt-only, or hook");
+    assert_error_contains(invalid_shell, "shell.integration was removed in 0.4");
 
     let mut output = Vec::new();
     let invalid_manifest = run_with_context(

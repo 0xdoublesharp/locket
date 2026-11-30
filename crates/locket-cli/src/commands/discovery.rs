@@ -353,6 +353,9 @@ pub fn shared_command(
         }
         SharedCommand::List(mut args) => {
             select_global_vault(&mut args.project)?;
+            if args.json {
+                return write_json_result(output, secrets::lifecycle::list_json(context, &args));
+            }
             return secrets::lifecycle::list_command(context, output, &args).map(|()| 0);
         }
         SharedCommand::Set(mut args) => {

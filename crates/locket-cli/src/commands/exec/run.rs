@@ -572,14 +572,20 @@ struct ExpandedRunnerCommand {
 
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) struct AgentPolicyAccess {
-    resolve_grant_id: Option<String>,
+    pub(super) resolve_grant_id: Option<String>,
     binding: locket_agent::GrantBinding,
 }
 
 /// Revokes a run's `ResolveReference` grant once its values are prepared.
-struct ReferenceGrant<'a> {
+pub(super) struct ReferenceGrant<'a> {
     context: &'a RuntimeContext,
     grant_id: Option<String>,
+}
+
+impl<'a> ReferenceGrant<'a> {
+    pub(super) const fn new(context: &'a RuntimeContext, grant_id: Option<String>) -> Self {
+        Self { context, grant_id }
+    }
 }
 
 impl Drop for ReferenceGrant<'_> {
@@ -626,6 +632,11 @@ fn run_and_score(
     diagnostics: &mut impl Write,
     run_args: &RunArgs,
 ) -> Result<(), CliError> {
+    if run_args.policy.is_none() && run_args.argv.is_empty() {
+        return Err(invalid_policy_error(
+            "provide a saved command or -- <command> (for example: `locket run dev` or `locket run --secret API_KEY -- env`)",
+        ));
+    }
     let resolved = require_project(context)?;
     let mode = RunMode {
         verification: false,
@@ -805,7 +816,7 @@ fn run_verification(
     env_probe: Option<&super::env_probe::EnvProbeExpectation>,
 ) -> Result<VerificationRun, VerificationPolicyError> {
     let args = RunArgs {
-        policy: policy_name.to_owned(),
+        policy: Some(policy_name.to_owned()),
         output_redaction: crate::OutputRedactionArgs { redact_output: true, ..Default::default() },
         ..Default::default()
     };
@@ -869,8 +880,9 @@ fn run_policy_status(
             "run a policy",
         )?)
     };
-    let approved = if mode.verification {
-        load_command_policy_or_audit_denial(context, &mut store, resolved, &run_args.policy)?
+    let (approved, freshly_created) = if mode.verification {
+        let policy_name = run_args.policy.as_deref().unwrap_or_default();
+        (load_command_policy_or_audit_denial(context, &mut store, resolved, policy_name)?, false)
     } else {
         resolve_run_policy(context, output, &mut store, resolved, run_args)?
     };
@@ -889,6 +901,14 @@ fn run_policy_status(
     };
     let insecure_argv = argv_reference_access(&policy.command, run_args.allow_insecure_argv)
         .inspect_err(|_| audit_denial(&mut store, "insecure_argv_denied"))?;
+
+    // Dangerous profiles never auto-unlock; fail fast if a required vault is locked
+    // instead of asking the user to type a confirmation that will immediately fail.
+    if profile.dangerous && !mode.verification {
+        let selections = policy_secret_selections(&store, resolved, &profile, policy)?;
+        let state = agent_probe.vault_state(context, resolved, &profile);
+        agent_delivers_values(context, &profile, policy, &selections, state, false)?;
+    }
 
     let (confirmation_source, user_verification) =
         authorize_run_invocation(context, output, policy, &profile)?;
@@ -909,9 +929,7 @@ fn run_policy_status(
     } else {
         Ok(())
     };
-    let auto_unlock = !mode.verification
-        && run_args.policy == policy.name
-        && (!is_builtin_runner(&run_args.policy) || run_args.runner_args.is_empty());
+    let auto_unlock = !mode.verification && !freshly_created;
     let mut prepared_policy = vault_access
         .and_then(|()| {
             prepare_policy_execution(
@@ -1258,6 +1276,7 @@ fn resolve_named_policy_with_extra_args(
     context: &RuntimeContext,
     store: &mut Store,
     resolved: &ResolvedProject,
+    policy_name: &str,
     run_args: &RunArgs,
 ) -> Result<ApprovedRunPolicy, CliError> {
     let mut extra = run_args.runner_args.clone();
@@ -1266,7 +1285,7 @@ fn resolve_named_policy_with_extra_args(
         context,
         store,
         resolved,
-        &run_args.policy,
+        policy_name,
         &extra,
     )?;
     argv_reference_access(&approved.effective.policy.command, run_args.allow_insecure_argv)?;
@@ -1305,32 +1324,62 @@ fn resolve_run_policy(
     store: &mut Store,
     resolved: &ResolvedProject,
     run_args: &RunArgs,
-) -> Result<ApprovedRunPolicy, CliError> {
-    let explicit_argv = run_args.policy.is_empty();
-    if !explicit_argv && run_args.runner_args.is_empty() && run_args.argv.is_empty() {
-        return load_command_policy_or_audit_denial(context, store, resolved, &run_args.policy);
+) -> Result<(ApprovedRunPolicy, bool), CliError> {
+    let policy_name = run_args.policy.as_deref().filter(|value| !value.is_empty());
+    if let Some(policy_name) = policy_name
+        && run_args.runner_args.is_empty()
+        && run_args.argv.is_empty()
+    {
+        return Ok((load_command_policy_or_audit_denial(context, store, resolved, policy_name)?, false));
     }
     let source = read_locket_toml(&resolved.root.join(crate::LOCKET_TOML))?;
     let document = PolicyDocument::from_toml_value(&source)
         .map_err(|error| invalid_policy_error(error.to_string()))?;
-    if !explicit_argv
-        && document.commands.contains_key(&run_args.policy)
-        && (run_args.runner_args.is_empty() || !is_builtin_runner(&run_args.policy))
+    if let Some(policy_name) = policy_name
+        && document.commands.contains_key(policy_name)
+        && (run_args.runner_args.is_empty() || !is_builtin_runner(policy_name))
     {
-        return resolve_named_policy_with_extra_args(context, store, resolved, run_args);
+        return Ok((
+            resolve_named_policy_with_extra_args(context, store, resolved, policy_name, run_args)?,
+            false,
+        ));
     }
     let argv = requested_run_argv(run_args, &resolved.root)?;
     argv_reference_access(&CommandSpec::Argv(argv.clone()), run_args.allow_insecure_argv)?;
     if let Some(policy) = find_matching_argv_policy(&document, &argv) {
-        return resolve_matched_argv_policy(
-            context,
-            store,
-            resolved,
-            policy,
-            &argv,
-            run_args.allow_insecure_argv,
-        );
+        return Ok((
+            resolve_matched_argv_policy(
+                context,
+                store,
+                resolved,
+                policy,
+                &argv,
+                run_args.allow_insecure_argv,
+            )?,
+            false,
+        ));
     }
+    let approved = propose_and_persist_run_policy(
+        context,
+        output,
+        store,
+        resolved,
+        source,
+        document,
+        argv,
+    )?;
+    Ok((approved, true))
+}
+
+fn propose_and_persist_run_policy(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    store: &mut Store,
+    resolved: &ResolvedProject,
+    source: locket_platform::PolicyFileDocument,
+    document: PolicyDocument,
+    argv: Vec<String>,
+) -> Result<ApprovedRunPolicy, CliError> {
     let policy_name = next_command_name(&document);
     // Match and persist authorization using the same resolved directory. In
     // particular, Windows canonical paths include a verbatim prefix that the
@@ -1413,15 +1462,18 @@ fn resolve_run_policy(
 }
 
 fn requested_run_argv(run_args: &RunArgs, project_root: &Path) -> Result<Vec<String>, CliError> {
-    let argv = if run_args.policy.is_empty() {
-        if run_args.argv.is_empty() {
-            return Err(invalid_policy_error("provide a saved command or -- <command>"));
+    let argv = match run_args.policy.as_deref().filter(|value| !value.is_empty()) {
+        None => {
+            if run_args.argv.is_empty() {
+                return Err(invalid_policy_error("provide a saved command or -- <command>"));
+            }
+            run_args.argv.clone()
         }
-        run_args.argv.clone()
-    } else {
-        let mut args = run_args.runner_args.clone();
-        args.extend(run_args.argv.iter().cloned());
-        expand_runner_command(&run_args.policy, &args, project_root)?.argv
+        Some(policy_name) => {
+            let mut args = run_args.runner_args.clone();
+            args.extend(run_args.argv.iter().cloned());
+            expand_runner_command(policy_name, &args, project_root)?.argv
+        }
     };
     Ok(argv)
 }
@@ -1862,7 +1914,7 @@ fn prepare_policy_sources(
 
 /// Checks shared vaults before any grant request or value read, then chooses
 /// agent delivery when the policy requires it or a needed local key is locked.
-fn agent_delivers_values(
+pub(super) fn agent_delivers_values(
     context: &RuntimeContext,
     profile: &ProfileRecord,
     policy: &CommandPolicy,
@@ -2553,7 +2605,7 @@ fn policy_locket_env(
     Ok(locket_env)
 }
 
-fn policy_locket_env_via_agent(
+pub(super) fn policy_locket_env_via_agent(
     context: &RuntimeContext,
     resolved: &ResolvedProject,
     profile: &ProfileRecord,
@@ -2582,7 +2634,7 @@ fn policy_locket_env_via_agent(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_agent_policy_access(
+pub(super) fn prepare_agent_policy_access(
     context: &RuntimeContext,
     store: &Store,
     resolved: &ResolvedProject,
@@ -2957,7 +3009,9 @@ fn agent_exchange_error(
     }
     if matches!(
         method,
-        locket_agent::AgentMethod::RequestGrant | locket_agent::AgentMethod::RequestGrantBatch
+        locket_agent::AgentMethod::RequestGrant
+            | locket_agent::AgentMethod::RequestGrantBatch
+            | locket_agent::AgentMethod::ApproveJoin
     ) && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     {
         return user_verification_failed_error(
@@ -4055,19 +4109,19 @@ mod approval_tests {
         context.confirmation_reader =
             Arc::new(Confirmations(Mutex::new(VecDeque::from(["approve dev".into()]))));
         let resolved = crate::require_project(&context)?;
-        let effective = super::resolve_run_policy(
+        let (approved, _) = super::resolve_run_policy(
             &context,
             &mut Vec::new(),
             &mut crate::open_store(&context)?,
             &resolved,
             &crate::RunArgs {
-                policy: String::new(),
+                policy: None,
                 runner_args: Vec::new(),
                 argv: vec!["true".into()],
                 ..crate::RunArgs::default()
             },
-        )?
-        .effective;
+        )?;
+        let effective = approved.effective;
         assert!(
             effective.policy.required_secrets.iter().any(|name| name.as_str() == "PACKAGE_ONLY")
         );
@@ -4122,7 +4176,7 @@ mod approval_tests {
         let result = super::run_command(
             &context,
             &mut Vec::new(),
-            &crate::RunArgs { policy: "dev".into(), ..crate::RunArgs::default() },
+            &crate::RunArgs { policy: Some("dev".into()), ..crate::RunArgs::default() },
         );
         assert!(matches!(result,Err(error) if error.exit_code()==68));
         Ok(())
@@ -4148,19 +4202,19 @@ mod approval_tests {
             "approve dev".to_owned(),
             "dev".to_owned(),
         ]))));
-        let effective = super::resolve_run_policy(
+        let (approved, _) = super::resolve_run_policy(
             &context,
             &mut Vec::new(),
             &mut crate::open_store(&context)?,
             &resolved,
             &crate::RunArgs {
-                policy: String::new(),
+                policy: None,
                 runner_args: Vec::new(),
                 argv: vec!["/usr/bin/true".to_owned()],
                 ..crate::RunArgs::default()
             },
-        )?
-        .effective;
+        )?;
+        let effective = approved.effective;
         assert!(effective.policy.confirm);
         Ok(())
     }
@@ -4184,19 +4238,20 @@ mod approval_tests {
         std::fs::write(path, text)?;
         crate::tests::approve_test_policy(&context, "dev")?;
         let resolved = crate::require_project(&context)?;
-        let effective = super::resolve_run_policy(
+        let (approved, freshly_created) = super::resolve_run_policy(
             &context,
             &mut Vec::new(),
             &mut crate::open_store(&context)?,
             &resolved,
             &crate::RunArgs {
-                policy: "npm".to_owned(),
+                policy: Some("npm".to_owned()),
                 runner_args: vec!["dev".to_owned()],
                 argv: Vec::new(),
                 ..crate::RunArgs::default()
             },
-        )?
-        .effective;
+        )?;
+        assert!(!freshly_created);
+        let effective = approved.effective;
         assert_eq!(effective.policy.name, "dev");
         assert!(effective.policy.confirm);
         assert!(effective.policy.require_user_verification);

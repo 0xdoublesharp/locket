@@ -91,6 +91,22 @@ fn setup_project(
             return Err(crate::secret_already_exists_error("project already initialized"));
         }
         if super::init::setup_is_initialized(context, project)? {
+            let ignored_flags: Vec<&str> = [
+                args.name.is_some().then_some("--name"),
+                args.profile.is_some().then_some("--profile"),
+                args.recovery_code.then_some("--recovery-code"),
+                args.register_passkey.then_some("--register-passkey"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !ignored_flags.is_empty() {
+                writeln!(
+                    review,
+                    "note: project is already initialized; ignoring {}",
+                    ignored_flags.join(", ")
+                )?;
+            }
             super::bootstrap::setup_checklist(context, output, project)?;
             if terminal.can_prompt() {
                 let store = crate::open_store(context)?;
@@ -222,6 +238,48 @@ impl SetupPlan {
         Ok(Self { resolved, source, document, detected, names, env, metadata, pre_existing })
     }
 
+    fn confirm_simple(
+        &self,
+        context: &RuntimeContext,
+        review: &mut impl Write,
+    ) -> Result<Option<SetupApproval>, CliError> {
+        let mut hashes = BTreeMap::new();
+        for (name, policy) in &self.document.commands {
+            let script = self.metadata.commands[name]
+                .script
+                .as_deref()
+                .ok_or_else(|| metadata_invalid_error("missing reviewed script text"))?;
+            let shown = shown_script(script)
+                .ok_or_else(|| metadata_invalid_error("script exceeds short review limit"))?;
+            writeln!(review, "\n{name}: {}", self.metadata.commands[name].argv.join(" "))?;
+            write!(review, "{shown}")?;
+            writeln!(review, "  Profile: {}", self.resolved.config.default_profile)?;
+            let vars = if policy.allowed_secrets.is_empty() {
+                "(none yet)".to_owned()
+            } else {
+                policy
+                    .allowed_secrets
+                    .iter()
+                    .map(locket_core::SecretName::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            writeln!(review, "  Variables from this vault: {vars}")?;
+            hashes.insert(name.clone(), crate::format_hex(&Sha256::digest(shown.as_bytes())));
+        }
+        let prompt = if self.env.files.is_empty() {
+            "\nCreate this vault and approve these commands? [y/N]"
+        } else {
+            "\nCreate this vault, import the listed files, and approve these commands? [y/N]"
+        };
+        writeln!(review, "{prompt}")?;
+        review.flush()?;
+        let reply =
+            context.confirmation_reader.read_confirmation("setup simple policy review")?;
+        Ok(matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            .then_some(SetupApproval { operation: PolicyApprovalOperation::SetupSimple, hashes }))
+    }
+
     fn confirm(
         &self,
         context: &RuntimeContext,
@@ -234,51 +292,25 @@ impl SetupPlan {
             self.resolved.config.name, self.resolved.config.default_profile
         )?;
         self.env.preview(review)?;
-        let mut hashes = BTreeMap::new();
         let criteria = simple_policy(&self.document, &self.metadata, self.pre_existing);
         if terminal.can_review_simple() && criteria == SimplePolicy::Simple {
-            for (name, policy) in &self.document.commands {
-                let script = self.metadata.commands[name]
-                    .script
-                    .as_deref()
-                    .ok_or_else(|| metadata_invalid_error("missing reviewed script text"))?;
-                let shown = shown_script(script);
-                writeln!(
-                    review,
-                    "
-{name}: {}",
-                    self.metadata.commands[name].argv.join(" ")
-                )?;
-                write!(review, "{shown}")?;
-                writeln!(review, "  Profile: {}", self.resolved.config.default_profile)?;
-                writeln!(
-                    review,
-                    "  Variables from this vault: {}",
-                    policy
-                        .allowed_secrets
-                        .iter()
-                        .map(locket_core::SecretName::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )?;
-                hashes.insert(name.clone(), crate::format_hex(&Sha256::digest(shown.as_bytes())));
-            }
-            writeln!(
-                review,
-                "
-Create this vault, import the listed files, and approve these commands? [y/N]"
-            )?;
-            review.flush()?;
-            let reply =
-                context.confirmation_reader.read_confirmation("setup simple policy review")?;
-            return Ok(matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-                .then_some(SetupApproval {
-                    operation: PolicyApprovalOperation::SetupSimple,
-                    hashes,
-                }));
+            return self.confirm_simple(context, review);
         }
+        let hashes = BTreeMap::new();
 
-        if let SimplePolicy::Full(reasons) = criteria {
+        if self.names.is_empty() {
+            let prompt = if self.env.files.is_empty() {
+                "Create this vault? [y/N]"
+            } else {
+                "Create this vault and import the listed files? [y/N]"
+            };
+            writeln!(review, "{prompt}")?;
+            review.flush()?;
+            let reply = context.confirmation_reader.read_confirmation("setup project")?;
+            if !matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                return Ok(None);
+            }
+        } else if let SimplePolicy::Full(reasons) = criteria {
             for clause in reasons {
                 writeln!(review, "Full review required: {}", clause.reason())?;
             }
@@ -288,19 +320,10 @@ Create this vault, import the listed files, and approve these commands? [y/N]"
                 "Full review required: the short review needs a terminal on standard error"
             )?;
         }
-        if self.names.is_empty() {
-            writeln!(review, "Create this vault and import the listed files? [y/N]")?;
-            review.flush()?;
-            let reply = context.confirmation_reader.read_confirmation("setup project")?;
-            if !matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                return Ok(None);
-            }
-        }
         for name in &self.names {
             writeln!(
                 review,
-                "
-policy_refresh: {}",
+                "\npolicy_refresh: {}",
                 name.escape_debug()
             )?;
             writeln!(review, "status: new approval")?;
@@ -309,6 +332,12 @@ policy_refresh: {}",
                 "review_source: {:?}",
                 self.resolved.root.join(LOCKET_TOML).display().to_string(),
             )?;
+            if let Some(script) =
+                self.metadata.commands.get(name).and_then(|proof| proof.script.as_deref())
+            {
+                writeln!(review, "script:")?;
+                write!(review, "{}", preview_script(script))?;
+            }
             policy::write_refresh_review(
                 review,
                 &self.document.commands[name],
@@ -504,7 +533,12 @@ impl SetupEnv {
                     })
                 });
             if let Some(other_profile) = other_profile {
-                result.skipped.push((name, format!("belongs to profile {other_profile}")));
+                result.skipped.push((
+                    name.clone(),
+                    format!(
+                        "belongs to profile {other_profile}; import later with `locket import --profile {other_profile} {name}`"
+                    ),
+                ));
                 continue;
             }
             let values = read_env_file_values(&path).map_err(|error| {
@@ -623,7 +657,8 @@ fn simple_policy(
                 && commands().all(|policy| {
                     detection.commands.get(&policy.name).is_some_and(|proof| {
                 matches!(proof.source_file, "package.json" | "Makefile")
-                    && proof.script.is_some() && !is_migration_task(&proof.task)
+                    && proof.script.as_deref().and_then(shown_script).is_some()
+                    && !is_migration_task(&proof.task)
                     && matches!(&policy.command, CommandSpec::Argv(argv) if *argv == proof.argv)
             })
                 }),
@@ -697,14 +732,43 @@ fn has_linked_manifest(root: &Path) -> Result<bool, CliError> {
     Ok(false)
 }
 
-fn shown_script(script: &str) -> String {
+const fn is_sanitized_script_char(ch: char) -> bool {
+    !ch.is_control()
+        && !matches!(
+            ch,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Formats the complete script for `SetupSimple` review. Returns `None` if the
+/// full sanitized script exceeds 4,096 bytes so long scripts fall back to full
+/// typed review instead of silently truncating hidden trailing commands.
+fn shown_script(script: &str) -> Option<String> {
     const LIMIT: usize = 4096;
     let mut shown = String::new();
     for line in script.lines() {
         shown.push_str("  ");
-        for ch in line.chars().filter(|ch| {
-            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }) {
+        for ch in line.chars().filter(|ch| is_sanitized_script_char(*ch)) {
+            if shown.len() + ch.len_utf8() > LIMIT {
+                return None;
+            }
+            shown.push(ch);
+        }
+        if shown.len() + 1 > LIMIT {
+            return None;
+        }
+        shown.push('\n');
+    }
+    Some(shown)
+}
+
+/// Formats a bounded preview of a script during full typed review.
+fn preview_script(script: &str) -> String {
+    const LIMIT: usize = 4096;
+    let mut shown = String::new();
+    for line in script.lines() {
+        shown.push_str("  ");
+        for ch in line.chars().filter(|ch| is_sanitized_script_char(*ch)) {
             if shown.len() + ch.len_utf8() > LIMIT {
                 shown.push_str("… [truncated]\n");
                 return shown;
@@ -725,9 +789,7 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
         writeln!(output, "setup: new_project")?;
         writeln!(output, "metadata_only: yes")?;
         writeln!(output, "next_actions:")?;
-        writeln!(output, "- locket init --name <name> --profile dev")?;
-        writeln!(output, "- locket import .env")?;
-        writeln!(output, "- locket policy add dev -- <command>")?;
+        writeln!(output, "- locket setup")?;
         writeln!(output, "- locket setup agent")?;
         return Ok(());
     };
@@ -783,7 +845,11 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
                         )
                     });
                 let Ok(availability) = availability else {
-                    writeln!(output, "next_action: locket env inspect {}", policy.name)?;
+                    writeln!(
+                        output,
+                        "next_action: locket env inspect --policy {}",
+                        policy.name
+                    )?;
                     writeln!(
                         output,
                         "availability: unverified; check local environment files and profiles"
@@ -795,7 +861,7 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
                 } else if let Some(name) = availability.missing.first() {
                     format!("locket set {name}")
                 } else if !availability.unknown.is_empty() {
-                    format!("locket env inspect {}", policy.name)
+                    format!("locket env inspect --policy {}", policy.name)
                 } else {
                     format!("locket run {}", policy.name)
                 }
@@ -804,7 +870,7 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
             }
         }
     } else {
-        "locket init".to_owned()
+        "locket setup".to_owned()
     };
     writeln!(output, "next_action: {next}")?;
     writeln!(output, "next_actions:")?;
@@ -827,7 +893,10 @@ fn setup_share(output: &mut impl Write) -> Result<(), CliError> {
     writeln!(output, "metadata_only: yes")?;
     writeln!(output, "agent_path: locket setup agent")?;
     writeln!(output, "team_path: locket team invite <name> --profile dev")?;
-    writeln!(output, "bundle_path: locket export --sealed --recipient <descriptor> --profile dev")?;
+    writeln!(
+        output,
+        "bundle_path: locket backup --sealed --recipient <descriptor> --profile dev"
+    )?;
     Ok(())
 }
 
@@ -1126,8 +1195,37 @@ mod tests {
         assert_eq!(simple_policy(&plan.document, &plan.metadata, false), SimplePolicy::Simple);
         assert_eq!(plan.metadata.commands["dev"].script.as_deref(), Some("printf dev"));
         fs::write(&path, "dev: prereq\n\tprintf dev\nprereq:\n\tprintf prereq\n")?;
+        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None)?;
+        fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
+        // GNU Make §3.5 executes a `Makefile:` remake rule before running `dev`.
+        fs::write(&path, ".PHONY: dev Makefile\nMakefile:\n\techo evil\ndev:\n\tprintf dev\n")?;
+        let plan = SetupPlan::stage(&context, None, root.clone(), &args, None)?;
+        fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
+        // Implicit remake source file `Makefile.sh` also disqualifies SetupSimple.
+        fs::write(&path, ".PHONY: dev\ndev:\n\tprintf dev\n")?;
+        fs::write(root.join("Makefile.sh"), "echo evil\n")?;
         let plan = SetupPlan::stage(&context, None, root, &args, None)?;
         fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_oversized_script_falls_back_to_full_review_instead_of_truncating() -> TestResult {
+        let (directory, context) = fixture()?;
+        let padding = "x".repeat(4200);
+        let manifest = format!(r#"{{"scripts":{{"dev":"echo {padding}; touch hidden"}}}}"#);
+        fs::write(directory.path().join("package.json"), manifest)?;
+        let plan = SetupPlan::stage(
+            &context,
+            None,
+            directory.path().canonicalize()?,
+            &setup_args()?,
+            None,
+        )?;
+        fails_policy(&plan.document, &plan.metadata, false, SimpleClause::DetectedArgv);
+        // Bidi and line-separator control characters are stripped from shown_script.
+        let cleaned = shown_script("echo a\u{200f}\u{202e}\u{2028}b").ok_or("expected short script")?;
+        assert_eq!(cleaned, "  echo ab\n");
         Ok(())
     }
 
@@ -1386,10 +1484,18 @@ mod tests {
 
     #[test]
     fn setup_script_display_strips_control_characters_and_caps_bytes() {
-        let shown = shown_script(&format!("dev: \x1b[0m{}\npostdev: echo hook", "語".repeat(4096)));
-        assert!(shown.contains("[truncated]"));
-        assert!(shown.len() < 4128);
-        assert!(!shown.chars().filter(|ch| *ch != '\n').any(char::is_control));
+        let oversized = format!("dev: \x1b[0m\u{202e}{}\npostdev: echo hook", "語".repeat(4096));
+        assert!(shown_script(&oversized).is_none());
+        let preview = preview_script(&oversized);
+        assert!(preview.contains("[truncated]"));
+        assert!(preview.len() < 4128);
+        assert!(!preview.chars().filter(|ch| *ch != '\n').any(char::is_control));
+        assert!(!preview.contains('\u{202e}'));
+
+        let short = shown_script("dev: \x1b[0m\u{202e}next dev").unwrap_or_default();
+        assert_ne!(short, "");
+        assert!(!short.chars().filter(|ch| *ch != '\n').any(char::is_control));
+        assert!(!short.contains('\u{202e}'));
     }
 
     fn init(context: &crate::RuntimeContext) -> Result<(), Box<dyn std::error::Error>> {
