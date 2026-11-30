@@ -118,5 +118,7 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 
 ### Branch gates (2026-11-29)
 
+- `scripts/formal-check.sh`: all nineteen TLC configurations, twenty expected violations and all sixteen Lean modules pass.
+
 - `make ci-local`: fmt, Tauri security, clippy, all tests, leak canary and bench policy pass. `supply-chain-local` fails on RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3 and 5.0.0, AVX-512 backend), published 2026-11-29. The lockfile entries are unchanged from `main`, so `main` fails the same check; no Locket build enables AVX-512. Follow-up: bump to `curve25519-dalek >= 5.1.0` and find the 4.1.3 dependent, in its own change.
 - Environment follow-up: `compute run` resolves `bash` to `/bin/bash` 3.2, which breaks `set -u` scripts with empty arrays (`bench-smoke.sh`); run gates with Bash 5 first on `PATH`.
