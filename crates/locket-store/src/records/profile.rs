@@ -55,6 +55,24 @@ pub fn profile_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Prof
 }
 
 impl Store {
+    /// Reports whether the local device may change a project's dangerous-profile markers.
+    ///
+    /// Solo projects permit the change. A team project requires an active local
+    /// device belonging to a current owner.
+    /// # Errors
+    /// Returns a storage error if project or membership metadata cannot be read.
+    pub fn can_change_dangerous_profile(&self, project_id: &str) -> Result<bool, StoreError> {
+        let Some(team) = self.get_team_by_project(project_id)? else {
+            return Ok(self.get_project(project_id)?.is_some());
+        };
+        let Some(device) = self.get_active_local_device(project_id)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .get_active_team_member_by_device(&team.id, &device.id)?
+            .is_some_and(|member| member.role == "owner"))
+    }
+
     /// Inserts a profile metadata row when `id` and `(project_id, name)` are absent.
     ///
     /// Returns `true` when the profile was inserted and `false` when either the

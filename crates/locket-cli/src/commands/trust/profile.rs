@@ -1,9 +1,10 @@
 //! Profile command implementations.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use locket_core::{ProfileId, ProfileName};
 use locket_crypto::KeyPurpose;
+use locket_platform::PolicyFileDocument;
 use locket_store::{AuditWrite, ProfileRecord, Store};
 use serde_json::{Value, json};
 
@@ -13,8 +14,8 @@ use crate::{
     CliError, LOCKET_TOML, ProfileCommand, ProfileCreateArgs, ProfileNameArgs, RuntimeContext,
     confirmation_failed_error, format_hex, initialize_profile_keys_with_master,
     invalid_profile_name_error, load_master_key_verified_by_project_key, load_project_key,
-    now_unix_nanos, open_store, profile_not_found_error, require_project, root_hash,
-    secret_already_exists_error, write_project_config,
+    metadata_invalid_error, now_unix_nanos, open_store, profile_not_found_error, require_project,
+    root_hash, secret_already_exists_error, team_role_denied_error,
 };
 
 pub fn profile_command(
@@ -311,6 +312,7 @@ fn set_profile_dangerous(
     let Some(profile) = store.get_profile_by_name(project_id, profile_name.as_str())? else {
         return Err(profile_not_found_error("profile not found"));
     };
+    require_dangerous_profile_owner(&store, project_id)?;
 
     let prior_dangerous = profile.dangerous;
     let new_state = dangerous_state_label(dangerous);
@@ -335,8 +337,6 @@ fn set_profile_dangerous(
         format!("change dangerous flag for profile {}", profile.name),
     )?;
 
-    store.set_profile_dangerous(project_id, profile_name.as_str(), dangerous)?;
-
     let timestamp = now_unix_nanos()?;
     let metadata =
         profile_dangerous_audit_metadata(&profile, prior_dangerous, dangerous, user_verification);
@@ -351,7 +351,18 @@ fn set_profile_dangerous(
         metadata_json: &metadata,
         timestamp,
     };
-    store.append_audit(audit_key.as_ref(), &audit)?;
+    store.with_atomic_write(|store| {
+        require_dangerous_profile_owner(store, project_id)?;
+        let current = store
+            .get_profile_by_name(project_id, profile_name.as_str())?
+            .ok_or_else(|| profile_not_found_error("profile not found"))?;
+        if current.id != profile.id || current.dangerous != prior_dangerous {
+            return Err(metadata_invalid_error("profile changed; review it before retrying"));
+        }
+        store.set_profile_dangerous(project_id, profile_name.as_str(), dangerous)?;
+        store.append_audit(audit_key.as_ref(), &audit)?;
+        Ok(())
+    })?;
 
     writeln!(
         output,
@@ -359,6 +370,14 @@ fn set_profile_dangerous(
         profile.name, profile.id
     )?;
     Ok(())
+}
+
+fn require_dangerous_profile_owner(store: &Store, project_id: &str) -> Result<(), CliError> {
+    if store.can_change_dangerous_profile(project_id)? {
+        Ok(())
+    } else {
+        Err(team_role_denied_error("changing a dangerous-profile marker requires a team owner"))
+    }
 }
 
 fn print_profile_dangerous_summary(
@@ -444,7 +463,7 @@ pub fn use_profile_command(
 ) -> Result<(), CliError> {
     let profile_name = ProfileName::new(args.profile)
         .map_err(|_| invalid_profile_name_error("invalid profile name"))?;
-    let mut resolved = require_project(context)?;
+    let resolved = require_project(context)?;
     let mut store = open_store(context)?;
     let project_id = resolved.config.project_id.as_str().to_owned();
     let new_profile = store
@@ -493,8 +512,20 @@ pub fn use_profile_command(
         root_hash.as_str(),
         user_verification,
     );
-    resolved.config.default_profile = profile_name;
-    write_project_config(&resolved.root.join(LOCKET_TOML), &resolved.config)?;
+    let config_path = resolved.root.join(LOCKET_TOML);
+    let mut document = PolicyFileDocument::read(&config_path)
+        .map_err(|error| metadata_invalid_error(error.to_string()))?;
+    let fields = document
+        .as_table_mut()
+        .ok_or_else(|| metadata_invalid_error("invalid project configuration"))?;
+    if fields.get("project_id").and_then(toml::Value::as_str) != Some(project_id.as_str())
+        || fields.get("default_profile").and_then(toml::Value::as_str) != Some(&prior_profile_name)
+    {
+        return Err(metadata_invalid_error("project profile changed; review it before retrying"));
+    }
+    fields.insert("default_profile".to_owned(), toml::Value::String(profile_name.to_string()));
+    let candidate =
+        document.rendered_source().map_err(|error| metadata_invalid_error(error.to_string()))?;
 
     let audit = AuditWrite {
         project_id: &project_id,
@@ -506,7 +537,30 @@ pub fn use_profile_command(
         metadata_json: &metadata,
         timestamp,
     };
-    store.append_audit(audit_key.as_ref(), &audit)?;
+    let mut published = false;
+    let result = store.with_atomic_write(|store| {
+        if store.get_profile_by_name(&project_id, profile_name.as_str())?.as_ref()
+            != Some(&new_profile)
+        {
+            return Err(metadata_invalid_error("profile changed; review it before retrying"));
+        }
+        store.append_audit(audit_key.as_ref(), &audit)?;
+        let saved = document.save();
+        published = saved.is_ok()
+            || locket_platform::open_regular_file(&config_path)
+                .and_then(io::read_to_string)
+                .is_ok_and(|text| text == candidate);
+        saved.map_err(|error| metadata_invalid_error(error.to_string()))?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        if published && document.restore_if_current(&candidate).is_err() {
+            return Err(metadata_invalid_error(
+                "profile switch has a partial outcome; reload the project before retrying",
+            ));
+        }
+        return Err(error);
+    }
 
     writeln!(output, "active profile: {} ({})", new_profile.name, new_profile.id)?;
     Ok(())

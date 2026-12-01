@@ -1497,6 +1497,115 @@ fn profile_dangerous_marking_updates_metadata_only() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn dangerous_profile_cli_rejects_a_non_owner_team_member_before_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--name", "app", "--no-device", "--no-passkey"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let project_id = crate::require_project(&context)?.config.project_id;
+    let store = crate::open_store(&context)?;
+    store.insert_team(&locket_store::TeamRecord {
+        id: "lk_team_test".to_owned(),
+        project_id: project_id.to_string(),
+        name: "Fixture team".to_owned(),
+        created_at: 1,
+        updated_at: 1,
+    })?;
+    store.connection().execute(
+        "INSERT INTO devices(id, project_id, name, signing_public_key, sealing_public_key,
+                             fingerprint, local, created_at)
+         VALUES ('lk_dev_test', ?1, 'fixture-device', zeroblob(32), zeroblob(32),
+                 'fixture-fingerprint', 1, 1)",
+        [project_id.as_str()],
+    )?;
+    store.insert_team_member(
+        "lk_member_test",
+        "lk_team_test",
+        Some("lk_dev_test"),
+        "Fixture developer",
+        "developer",
+        1,
+    )?;
+
+    for (command, original) in [("mark-dangerous", false), ("clear-dangerous", true)] {
+        store.set_profile_dangerous(project_id.as_str(), "dev", original)?;
+        let mut output = Vec::new();
+        let result = run_with_context(
+            Cli::try_parse_from(["locket", "profile", command, "dev"])?,
+            &context,
+            &mut output,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::CliError::Typed { kind: locket_core::LocketError::TeamRoleDenied, .. })
+        ));
+        assert!(output.is_empty());
+        assert_eq!(
+            store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("missing dev")?.dangerous,
+            original
+        );
+    }
+    let count: i64 = store.connection().query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action='PROFILE_CHANGE'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[test]
+fn profile_changes_leave_the_vault_and_config_intact_when_auditing_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    for failure in [
+        "CREATE TRIGGER reject_profile_change BEFORE INSERT ON audit_log
+         WHEN NEW.action='PROFILE_CHANGE' BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;",
+        "CREATE TABLE deferred_profile_change
+         (project_id TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_profile_commit AFTER INSERT ON audit_log
+         WHEN NEW.action='PROFILE_CHANGE'
+         BEGIN INSERT INTO deferred_profile_change VALUES ('fixture missing project'); END;",
+    ] {
+        let directory = tempdir()?;
+        let key_store: Arc<dyn MasterKeyStore + Send + Sync> =
+            Arc::new(MemoryMasterKeyStore::default());
+        let context =
+            test_context_with_key_store_and_confirmation(&directory, Arc::clone(&key_store), "dev");
+        for args in
+            [vec!["locket", "init", "--name", "app"], vec!["locket", "profile", "create", "qa"]]
+        {
+            run_with_context(Cli::try_parse_from(args)?, &context, &mut Vec::new())?;
+        }
+        let config = directory.path().join(crate::LOCKET_TOML);
+        let previous = std::fs::read_to_string(&config)? + "\n# fixture comment\n";
+        std::fs::write(&config, &previous)?;
+        let project = crate::require_project(&context)?.config.project_id;
+        let store = crate::open_store(&context)?;
+        store.connection().execute_batch(failure)?;
+
+        let mark = Cli::try_parse_from(["locket", "profile", "mark-dangerous", "dev"])?;
+        assert!(run_with_context(mark, &context, &mut Vec::new()).is_err());
+        assert!(
+            !store.get_profile_by_name(project.as_str(), "dev")?.ok_or("missing dev")?.dangerous
+        );
+        let switch = Cli::try_parse_from(["locket", "use", "qa"])?;
+        assert!(run_with_context(switch, &context, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&config)?, previous);
+        let count: i64 = store.connection().query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action='PROFILE_CHANGE'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn project_root_commands_manage_trusted_roots() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let context = test_context(&directory);
