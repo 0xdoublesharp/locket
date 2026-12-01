@@ -121,6 +121,10 @@ const ENV_REFERENCE_PATTERNS_BY_LANGUAGE_ID: Readonly<Record<string, readonly En
 
 const PINNED_REFERENCE_PATTERN = /\blk:\/\/[a-z][a-z0-9_-]*\/([A-Z][A-Z0-9_]*)@v([1-9][0-9]*)\b/gu;
 
+export function hasLocketEnvironmentReferences(text: string, languageId: string): boolean {
+  return envReferencePatternsForLanguage(languageId).some(({ pattern }) => text.search(pattern) >= 0);
+}
+
 export function locketDiagnosticPlans(
   text: string,
   context: LocketDiagnosticContext,
@@ -155,6 +159,8 @@ export function locketDiagnosticPlans(
       });
     }
   }
+
+  if (context.versions.length === 0) return plans;
 
   for (const match of text.matchAll(PINNED_REFERENCE_PATTERN)) {
     const name = match[1];

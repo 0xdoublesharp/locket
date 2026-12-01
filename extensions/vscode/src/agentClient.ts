@@ -23,6 +23,7 @@ export type AgentMethod =
   | 'PrepareExec'
   | 'ScanKnownValues'
   | 'ListPolicies'
+  | 'ListSecrets'
   | 'ListAudit'
   | 'SetActiveProfile'
   | 'Reveal'
@@ -474,6 +475,7 @@ function responseTimeoutFor(method: AgentMethod): number {
       return STATUS_RESPONSE_TIMEOUT_MS;
     case 'Unlock':
     case 'RequestGrant':
+    case 'SetActiveProfile':
       // Leave enough time for the agent's local verification prompt.
       return VERIFICATION_RESPONSE_TIMEOUT_MS;
     default:

@@ -6,7 +6,6 @@ import type * as vscode from 'vscode';
 
 import { AgentClient, AgentClientError, AgentMethod, StatusEvent, StatusPayload } from './agentClient';
 import { LOCKET_EDITOR_COMMAND_IDS } from './commandsModel';
-import type { LocketDiagnosticsController } from './diagnostics';
 import { LOCKET_IDE_ENV_SESSION_VARIABLE } from './ideEnvSession';
 import * as projectContext from './projectContext';
 
@@ -81,10 +80,13 @@ test('activated extension drives VS Code features and tears down its registratio
   };
   const commands = new Map<string, () => Promise<void>>();
   const editorDocument = document('const key = process.env.API_KEY;');
+  const openDocuments = [editorDocument];
   const openDocument = event<vscode.TextDocument>();
   const changeDocument = event<{ document: vscode.TextDocument }>();
   const closeDocument = event<vscode.TextDocument>();
   const changeFolders = event<void>();
+  const grantTrust = event<void>();
+  const changeEditor = event<{ document: vscode.TextDocument } | undefined>();
   const openTerminal = event<{ creationOptions: { cwd?: string } }>();
   const diagnostics = new Map<vscode.Uri, Diagnostic[]>();
   const terminalCalls: Array<{ options: vscode.TerminalOptions; shown: boolean }> = [];
@@ -134,14 +136,16 @@ test('activated extension drives VS Code features and tears down its registratio
     workspace: {
       get isTrusted() { return trusted; },
       get workspaceFolders() { return folders; },
-      textDocuments: [editorDocument],
+      textDocuments: openDocuments,
       onDidOpenTextDocument: openDocument.subscribe,
       onDidChangeTextDocument: changeDocument.subscribe,
       onDidCloseTextDocument: closeDocument.subscribe,
       onDidChangeWorkspaceFolders: changeFolders.subscribe,
+      onDidGrantWorkspaceTrust: grantTrust.subscribe,
     },
     window: {
       get activeTextEditor() { return editor; },
+      onDidChangeActiveTextEditor: changeEditor.subscribe,
       onDidOpenTerminal: openTerminal.subscribe,
       createStatusBarItem(id: string, align: number, priority: number) {
         assert.deepEqual([id, align, priority], ['locket.status', 1, 100]);
@@ -173,6 +177,8 @@ test('activated extension drives VS Code features and tears down its registratio
   let onStatus: ((value: StatusEvent) => void) | undefined;
   let onStatusError: ((value: AgentClientError) => void) | undefined;
   let policies = [{ allowed_secrets: ['API_KEY'] }];
+  let listedSecrets: string[] | undefined = [];
+  let listingBarrier: Promise<void> | undefined;
   const disposeStream = t.mock.fn();
   const disposeClient = t.mock.method(AgentClient.prototype, 'dispose');
   const status = t.mock.method(AgentClient.prototype, 'status', async () => ({ ...snapshot, profile_name: 'staging' }));
@@ -184,6 +190,14 @@ test('activated extension drives VS Code features and tears down its registratio
     return { dispose: disposeStream };
   });
   const invoke = t.mock.method(AgentClient.prototype, 'invoke', async (method: AgentMethod, payload: unknown) => {
+    if (method === 'ListSecrets') {
+      assert.deepEqual(payload, {
+        store_path: project.storePath, project_id: project.projectId, profile_id: project.defaultProfileId,
+      });
+      await listingBarrier;
+      if (listedSecrets === undefined) throw AgentClientError.unavailable('agent offline');
+      return { rows: listedSecrets.map((name) => ({ name, profile_id: project.defaultProfileId })) };
+    }
     if (method === 'ListPolicies') {
       assert.deepEqual(payload, { project_id: project.projectId, privacy_redact_names: false });
       return { rows: policies };
@@ -253,36 +267,51 @@ test('activated extension drives VS Code features and tears down its registratio
     assert.equal(offline[0]?.label, 'lk://profile/KEY');
   });
 
-  await t.test('diagnostics follow context and document lifecycle events', () => {
-    const controller = subscriptions.find((item): item is LocketDiagnosticsController => 'updateContext' in item);
-    assert.ok(controller);
-    assert.equal(diagnostics.size, 0);
-    controller.updateContext({
-      activeSecrets: [],
-      versions: [{ name: 'API_KEY', version: 1, versionState: 'deprecated', pinnedReferenceEligible: false }],
-      nowUnixNanos: 100,
-    });
+  await t.test('diagnostics show missing names from the document project and refresh when the workspace changes', async () => {
+    await setImmediate();
     const [missing] = diagnostics.get(editorDocument.uri) ?? [];
     assert.equal(missing?.source, 'Locket');
     assert.equal(missing?.code, 'locket.missingEnvSecret');
     assert.equal(missing?.severity, severity.Warning);
     assert.deepEqual(missing?.range.coordinates, [{ line: 0, character: 12 }, { line: 0, character: 31 }]);
 
-    const other = document('lk://staging/API_KEY@v1', 'typescript');
-    openDocument.fire(other);
-    const [expired] = diagnostics.get(other.uri) ?? [];
-    assert.equal(expired?.code, 'locket.pinnedVersionExpired');
-    assert.equal(expired?.severity, severity.Error);
-    const changed = { ...other, getText: () => '' };
+    const metadataRequests = () => invoke.mock.calls.filter(({ arguments: args }) => args[0] === 'ListSecrets').length;
+    assert.equal(metadataRequests(), 1);
+    const changed = { ...editorDocument, getText: () => 'process.env.OTHER_KEY' };
     changeDocument.fire({ document: changed });
-    assert.deepEqual(diagnostics.get(other.uri), []);
-    closeDocument.fire(other);
-    assert.equal(diagnostics.has(other.uri), false);
+    await setImmediate();
+    assert.match(diagnostics.get(editorDocument.uri)?.[0]?.message ?? '', /OTHER_KEY/u);
+    assert.equal(metadataRequests(), 1);
 
-    openDocument.fire(document('process.env.API_KEY', 'typescript', 'untitled'));
-    assert.equal(diagnostics.size, 1);
-    controller.updateContext(undefined);
+    listedSecrets = ['API_KEY'];
+    changeFolders.fire();
+    await setImmediate();
+    assert.deepEqual(diagnostics.get(editorDocument.uri), []);
+    assert.equal(metadataRequests(), 2);
+
+    listedSecrets = undefined;
+    changeFolders.fire();
+    await setImmediate();
+    assert.equal(diagnostics.has(editorDocument.uri), false);
+    assert.equal(metadataRequests(), 3);
+
+    let finishListing: () => void = () => assert.fail('expected a pending metadata request');
+    listingBarrier = new Promise((resolve) => { finishListing = resolve; });
+    listedSecrets = [];
+    changeFolders.fire();
+    await setImmediate();
+    assert.equal(metadataRequests(), 4);
+    closeDocument.fire(editorDocument);
+    openDocuments.length = 0;
+    finishListing();
+    listingBarrier = undefined;
+    openDocument.fire(document('process.env.OTHER_KEY', 'typescript', 'untitled'));
+    trusted = false;
+    openDocument.fire(editorDocument);
+    await setImmediate();
+    trusted = true;
     assert.equal(diagnostics.size, 0);
+    assert.equal(metadataRequests(), 4);
   });
 
   await t.test('terminal sessions are scoped to explicitly created terminals and workspace events clear stale state', async () => {
