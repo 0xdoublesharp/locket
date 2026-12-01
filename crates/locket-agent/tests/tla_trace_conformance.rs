@@ -140,6 +140,8 @@ impl Fixture {
                 "project_id": project.id, "profile_id": project.profile,
                 "store_path": self.path, "action": action, "ttl_seconds": 120,
                 "confirm_dangerous": confirmed, "binding": self.binding,
+                "policy_name": matches!(action, GrantAction::PrepareExec | GrantAction::ResolveReference)
+                    .then_some(POLICY),
             }),
         )
         .await

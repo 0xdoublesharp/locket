@@ -148,11 +148,13 @@ async fn a_peer_can_revoke_only_its_own_grant_or_a_prepare_exec_handoff()
 #[tokio::test]
 async fn prepare_exec_selects_both_the_project_and_named_policy()
 -> Result<(), Box<dyn std::error::Error>> {
-    let state = AgentSocketState::locked("test");
-    unlock_project(&state, "app").await?;
-    let document = PolicyDocument::from_toml_str(
-        r#"
-        schema_version = 1
+    use sha2::{Digest as _, Sha256};
+
+    let directory = tempfile::tempdir()?;
+    let store_path = directory.path().join("store.db");
+    let mut store = locket_store::Store::open(&store_path)?;
+    store.initialize_schema()?;
+    let app_commands = r#"
         [commands.deploy]
         argv = ["tool", "deploy"]
         required_secrets = ["DEPLOY_TOKEN"]
@@ -161,19 +163,62 @@ async fn prepare_exec_selects_both_the_project_and_named_policy()
         shell = "tool preview"
         optional_secrets = ["PREVIEW_TOKEN"]
         ttl = "10m"
-        "#,
-    )?;
-    *state.command_policies.lock().await = vec![
-        CommandPolicySnapshot::from_policy("other", &document.commands["deploy"], 1),
-        CommandPolicySnapshot::from_policy("app", &document.commands["preview"], 2),
-        CommandPolicySnapshot::from_policy("app", &document.commands["deploy"], 3),
-    ];
+        "#;
+    let other_commands = r#"
+        [commands.deploy]
+        shell = "other-tool deploy"
+        required_secrets = ["OTHER_DEPLOY_TOKEN"]
+        ttl = "5m"
+        "#;
+    for (project, commands) in [("other", other_commands), ("app", app_commands)] {
+        store.insert_project_if_absent(project, project, 1)?;
+        store.insert_profile_if_absent(
+            &format!("profile-{project}-dev"),
+            project,
+            "dev",
+            false,
+            1,
+        )?;
+        let root = directory.path().join(project);
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let root_hash = Sha256::digest(root.to_string_lossy().as_bytes()).into();
+        store.trust_project_root(project, &root_hash, root.to_str(), 1)?;
+        let config = root.join("locket.toml");
+        let source = format!(
+            "schema_version = 1\nproject_id = '{project}'\ndefault_profile = 'dev'\n{commands}"
+        );
+        std::fs::write(&config, &source)?;
+        let document: toml::Value = toml::from_str(&source)?;
+        let policies = document["commands"].as_table().ok_or("fixture command policies")?;
+        for (name, policy) in policies {
+            store.upsert_command_policy_index(
+                project,
+                name,
+                &serde_json::to_value(policy)?,
+                &json!({
+                    "source_path": config,
+                    "source_digest": locket_core::policy::policy_source_digest(&document, name)?,
+                }),
+                1,
+                None,
+            )?;
+        }
+    }
+    drop(store);
+    let state = AgentSocketState::locked("test").with_canonical_store_path(store_path);
+    unlock_project(&state, "app").await?;
+    unlock_project(&state, "other").await?;
 
     let request = |project, policy| {
         RequestEnvelope::new(
             "prepare",
             AgentMethod::PrepareExec,
-            json!({"project_id": project, "policy_name": policy, "profile_id": "dev"}),
+            json!({
+                "project_id": project,
+                "policy_name": policy,
+                "profile_id": format!("profile-{project}-dev"),
+            }),
         )
     };
     let peer = locket_agent::PeerIdentity::new(state.daemon_uid, Some(std::process::id()), 1);
@@ -192,9 +237,11 @@ async fn prepare_exec_selects_both_the_project_and_named_policy()
     drop(table);
 
     for (project, policy) in [("app", "unknown"), ("other", "preview")] {
-        let response = dispatch(&request(project, policy), &state).await;
+        let response =
+            locket_agent::dispatch_with_peer(&request(project, policy), &state, Some(peer)).await;
         assert!(
-            matches!(response, ResponseEnvelope::Error(error) if error.error == "PolicyNotFound")
+            matches!(&response, ResponseEnvelope::Error(error) if error.error == "PolicyNotFound"),
+            "{project}/{policy}: {response:?}"
         );
     }
     assert_eq!(state.grants.lock().await.len(), 1);
