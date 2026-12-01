@@ -265,6 +265,42 @@ test('controller schedules a reconnect with backoff after the stream errors', as
   }
 });
 
+test('backoff grows until a connected agent sends a status event', async (t) => {
+  const { LocketStatusBarController } = await loadStatusBarModule();
+  const client = new AgentClient({ socketPath: 'fixture' });
+  let receiveStatus: ((event: StatusEvent) => void) | undefined;
+  let closeStream: ((error: AgentClientError) => void) | undefined;
+  t.mock.method(client, 'subscribeStatus', async (
+    onEvent: (event: StatusEvent) => void, onError: (error: AgentClientError) => void,
+  ) => {
+    receiveStatus = onEvent;
+    closeStream = onError;
+    return { dispose: () => undefined };
+  });
+  t.mock.method(client, 'invoke', async () => undefined);
+  const host = recordingHost();
+  const controller = new LocketStatusBarController(client, host);
+  t.after(() => controller.dispose());
+  controller.start();
+
+  for (const delay of [500, 1000, 2000]) {
+    await setImmediate();
+    assert.ok(closeStream);
+    closeStream(AgentClientError.unavailable('closed before status'));
+    assert.equal(host.timers[0]?.delay, delay);
+    host.fireNextTimer();
+  }
+
+  await setImmediate();
+  assert.ok(receiveStatus);
+  receiveStatus({
+    kind: 'status', sequence: 1, lock_state: 'locked', live_grant_count: 0, agent_version: 'fixture',
+  });
+  assert.ok(closeStream);
+  closeStream(AgentClientError.unavailable('closed after status'));
+  assert.equal(host.timers[0]?.delay, 500);
+});
+
 test('dispose sends CancelSubscription and tears down the stream', async () => {
   const { LocketStatusBarController } = await loadStatusBarModule();
   const { socketPath, cleanup } = await temporarySocketPath();

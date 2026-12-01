@@ -103,7 +103,6 @@ export class LocketStatusBarController implements vscode.Disposable {
           return;
         }
         this.stream = stream;
-        this.reconnectAttempts = 0;
       })
       .catch((error: unknown) => {
         this.onStreamError(toAgentClientError(error));
@@ -111,6 +110,7 @@ export class LocketStatusBarController implements vscode.Disposable {
   }
 
   private onEvent(event: StatusEvent): void {
+    // A connected socket can close before the agent sends any status.
     this.reconnectAttempts = 0;
     const next = statusEventBarPlan(event);
     if (
