@@ -918,7 +918,13 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
                 } else if !availability.unknown.is_empty() {
                     format!("locket env inspect --policy {}", policy.name)
                 } else {
-                    format!("locket run {}", policy.name)
+                    match policy::require_approved_policy_source(&store, &resolved, &policy.name) {
+                        Ok(_) => format!("locket run {}", policy.name),
+                        Err(error) if error.locket_kind() == Some(LocketError::AccessDenied) => {
+                            format!("locket policy refresh {}", policy.name)
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             } else {
                 "locket policy add dev -- <command>".to_owned()

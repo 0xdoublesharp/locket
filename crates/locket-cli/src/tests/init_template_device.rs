@@ -5464,7 +5464,17 @@ fn setup_reports_import_detected_command_missing_input_and_ready_states()
             "{config}\n[commands.dev]\nargv=['npm', 'run', 'dev']\nrequired_secrets=['SERVICE_KEY']\n"
         ),
     )?;
+    assert!(setup()?.contains("next_action: locket policy refresh dev"));
+    let approving = context_with_confirmation(&context, "dev\n");
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "refresh", "dev"])?,
+        &approving,
+        &mut Vec::new(),
+    )?;
     assert!(setup()?.contains("next_action: locket run dev"));
+
+    fs::OpenOptions::new().append(true).open(&path)?.write_all(b"confirm=true\n")?;
+    assert!(setup()?.contains("next_action: locket policy refresh dev"));
 
     fs::OpenOptions::new()
         .append(true)
@@ -5496,14 +5506,14 @@ fn setup_status_suggests_adding_a_missing_secret_to_the_path_scoped_profile()
     let api = context.cwd.join("api");
     fs::create_dir(&api)?;
     fs::OpenOptions::new().append(true).open(context.cwd.join("locket.toml"))?.write_all(
-        br#"
+        br"
 [commands.dev]
 argv = ['npm', 'run', 'dev']
 
 [paths.api]
 profile = 'staging'
 required_secrets = ['SERVICE_KEY']
-"#,
+",
     )?;
 
     let scoped = RuntimeContext { cwd: api, ..context.clone() };
@@ -5515,6 +5525,12 @@ required_secrets = ['SERVICE_KEY']
     run_with_context(
         Cli::try_parse_from(hint.ok_or("missing next action")?.split_whitespace())?,
         &scoped,
+        &mut Vec::new(),
+    )?;
+    let approving = context_with_confirmation(&scoped, "dev\n");
+    run_with_context(
+        Cli::try_parse_from(["locket", "policy", "refresh", "dev"])?,
+        &approving,
         &mut Vec::new(),
     )?;
 
