@@ -38,7 +38,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Prepare disposable paths
@@ -51,10 +51,10 @@ jobs:
             echo "CARGO_TARGET_DIR=$task_temp/locket/cargo"
             echo "LOCKET_BUILD_ROOT=$task_temp/locket/build"
           } >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Ensure package inspection commands
@@ -81,12 +81,12 @@ jobs:
 
             esac
           fi
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: '11.21.0'
       - name: Restore unsigned build cache
         id: unsigned-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -104,7 +104,7 @@ jobs:
           echo "RUSTC_WRAPPER=cargo-steward" >> "$GITHUB_ENV"
       - name: Track Cargo build cache
         if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.2
+        uses: 0xdoublesharp/cargo-steward@d26739c0576b37581d23891566991e288b038cfb # v0.2.2
         with:
           mode: start
           target-dir: ${{ runner.temp }}/locket/cargo
@@ -156,7 +156,7 @@ jobs:
           cargo test -p locket-desktop --release --all-targets --locked
       - name: Trim Cargo build cache
         if: runner.os != 'Windows'
-        uses: 0xdoublesharp/cargo-steward@v0.2.2
+        uses: 0xdoublesharp/cargo-steward@d26739c0576b37581d23891566991e288b038cfb # v0.2.2
         with:
           mode: trim
           target-dir: ${{ runner.temp }}/locket/cargo
@@ -164,7 +164,7 @@ jobs:
           keep-workspace: true
       - name: Preserve unsigned build cache
         if: always() && !cancelled() && steps.unsigned-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -172,7 +172,7 @@ jobs:
             ${{ runner.temp }}/locket/cargo
             ${{ runner.temp }}/locket/build/tools
           key: unsigned-${{ matrix.os }}-tauri-2.10.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && !cancelled()
         with:
           name: locket-unsigned-${{ matrix.os }}-${{ github.sha }}
@@ -200,13 +200,13 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Prepare isolated acceptance paths
@@ -224,7 +224,7 @@ jobs:
             chmod +x "$task_temp/locket/tools/python3"
             echo "$task_temp/locket/tools" >> "$GITHUB_PATH"
           fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: locket-unsigned-${{ matrix.os }}-${{ github.sha }}
           path: ${{ runner.temp }}/locket/artifact
@@ -238,7 +238,7 @@ jobs:
       - name: Install and verify downloaded native package
         run: |
           python3 scripts/validate-installed-native.py --target host --installer-root "$LOCKET_ACCEPTANCE_ARTIFACT/installers" --scratch-root "$TMPDIR" --version "$(node scripts/distribution.mjs versions)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && !cancelled()
         with:
           name: locket-install-logs-${{ matrix.os }}-${{ github.sha }}
