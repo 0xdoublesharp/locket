@@ -1431,7 +1431,7 @@ fn same_fleet_path_volume(left: &Path, right: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn same_fleet_path_volume(_left: &Path, _right: &Path) -> bool {
+const fn same_fleet_path_volume(_left: &Path, _right: &Path) -> bool {
     true
 }
 
