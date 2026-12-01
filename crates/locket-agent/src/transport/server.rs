@@ -33,6 +33,7 @@ use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessE
 use crate::error::ProtocolError;
 use crate::framing::decode_request_frame;
 use crate::framing::encode_frame;
+use crate::grant::PolicyRevision;
 use crate::handlers::team_sync;
 use crate::keys::{
     KeyError, StoreFileIdentity, StoreIdentityError, cached_master_key, master_key_array,
@@ -1202,6 +1203,15 @@ impl AgentSocketState {
 /// The authorizing vault sessions for a response built by a delivery RPC.
 pub struct SecretDelivery {
     projects: Vec<(String, u64)>,
+    reference: Option<ReferenceDeliveryAuthorization>,
+}
+
+/// Durable policy and store that authorized a prepared reference response.
+pub struct ReferenceDeliveryAuthorization {
+    pub project_id: String,
+    pub revision: PolicyRevision,
+    pub store_path: PathBuf,
+    pub store_identity: StoreFileIdentity,
 }
 
 impl SecretDelivery {
@@ -1212,17 +1222,31 @@ impl SecretDelivery {
         project: &str,
         shared: Option<&str>,
     ) -> Option<Self> {
-        if !matches!(
-            request.method(),
-            Ok(AgentMethod::ResolveReference | AgentMethod::Reveal | AgentMethod::Copy)
-        ) {
+        if !matches!(request.method(), Ok(AgentMethod::Reveal | AgentMethod::Copy)) {
             return None;
         }
-        let projects = std::iter::once(project)
+        let projects = Self::capture_projects(cache, project, shared)?;
+        Some(Self { projects, reference: None })
+    }
+
+    pub(crate) fn authorize_reference(
+        cache: &crate::unlock_cache::UnlockCache,
+        shared: Option<&str>,
+        reference: ReferenceDeliveryAuthorization,
+    ) -> Option<Self> {
+        let projects = Self::capture_projects(cache, &reference.project_id, shared)?;
+        Some(Self { projects, reference: Some(reference) })
+    }
+
+    fn capture_projects(
+        cache: &crate::unlock_cache::UnlockCache,
+        project: &str,
+        shared: Option<&str>,
+    ) -> Option<Vec<(String, u64)>> {
+        std::iter::once(project)
             .chain(shared.filter(|shared| *shared != project))
             .map(|id| cache.lookup(id).map(|entry| (id.to_owned(), entry.unlock_generation())))
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self { projects })
+            .collect()
     }
 
     fn projects(&self) -> impl Iterator<Item = &str> + Clone {
@@ -1240,6 +1264,37 @@ impl SecretDelivery {
             );
         }
         deadline
+    }
+
+    fn checked_deadline(
+        &self,
+        envelope: &RequestEnvelope,
+        state: &AgentSocketState,
+        cache: &crate::unlock_cache::UnlockCache,
+    ) -> Result<tokio::time::Instant, ResponseEnvelope> {
+        let deadline =
+            self.deadline(cache).ok_or_else(|| unlock_required_for_delivery(envelope))?;
+        if let Some(reference) = &self.reference {
+            let (store, _) = state
+                .open_store(&reference.store_path, Some(&reference.store_identity), true)
+                .map_err(|error| store_open_error(envelope, &error))?;
+            let current = crate::resolve::approved_policy_document(
+                &store,
+                &reference.project_id,
+                &reference.revision.name,
+            );
+            if !current.is_ok_and(|policy| policy.revision == reference.revision) {
+                return Err(error_response(
+                    envelope,
+                    "GrantRequired",
+                    "policy approval changed before reference delivery. Request a new grant.",
+                ));
+            }
+        }
+        if deadline <= tokio::time::Instant::now() {
+            return Err(unlock_required_for_delivery(envelope));
+        }
+        Ok(deadline)
     }
 }
 
@@ -1662,12 +1717,10 @@ pub async fn dispatch_with_peer(
     let response = dispatch_prepared(envelope, state, peer, &mut delivery).await;
     if let Some(delivery) = delivery {
         let mut cache = state.unlock_cache.lock().await;
-        let deadline = delivery.deadline(&cache);
-        let delivered_at = tokio::time::Instant::now();
-        if deadline.is_none_or(|deadline| deadline <= delivered_at) {
-            return unlock_required_for_delivery(envelope);
+        if let Err(error) = delivery.checked_deadline(envelope, state, &cache) {
+            return error;
         }
-        state.renew_after_delivery(&mut cache, &delivery, delivered_at);
+        state.renew_after_delivery(&mut cache, &delivery, tokio::time::Instant::now());
         drop(cache);
     }
     response
@@ -1682,14 +1735,33 @@ pub async fn dispatch_and_write(
     let mut delivery = None;
     let response = dispatch_prepared(envelope, state, Some(peer), &mut delivery).await;
     let Some(delivery) = delivery else { return write_rpc_response(stream, &response).await };
-    // Serialize before taking the cache lock. A stalled peer gets a short
-    // window to accept the frame so it cannot hold up a concurrent lock.
-    let frame = response_frame(&response)?;
+    write_prepared_delivery(envelope, state, &response, &delivery, stream).await
+}
+
+async fn write_prepared_delivery(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+    response: &ResponseEnvelope,
+    delivery: &SecretDelivery,
+    stream: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    // Reveal and copy can serialize before taking the cache lock. A reference
+    // success is only framed once its approval has been checked again.
+    let frame = if delivery.reference.is_none() { Some(response_frame(response)?) } else { None };
     let mut cache = state.unlock_cache.lock().await;
-    let Some(deadline) = delivery.deadline(&cache) else {
-        drop(cache);
-        return write_rpc_response(stream, &unlock_required_for_delivery(envelope)).await;
+    let deadline = match delivery.checked_deadline(envelope, state, &cache) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            drop(cache);
+            return write_rpc_response(stream, &error).await;
+        }
     };
+    let frame = match frame {
+        Some(frame) => frame,
+        None => response_frame(response)?,
+    };
+    // A stalled peer gets a short window to accept the frame so it cannot
+    // hold up a concurrent lock.
     let now = tokio::time::Instant::now();
     let deadline = deadline.min(now + Duration::from_millis(100));
     if deadline <= now {
@@ -1697,7 +1769,7 @@ pub async fn dispatch_and_write(
         return write_rpc_response(stream, &unlock_required_for_delivery(envelope)).await;
     }
     tokio::time::timeout_at(deadline, write_frame(stream, &frame)).await??;
-    state.renew_after_delivery(&mut cache, &delivery, tokio::time::Instant::now());
+    state.renew_after_delivery(&mut cache, delivery, tokio::time::Instant::now());
     drop(cache);
     Ok(())
 }
@@ -3987,7 +4059,8 @@ mod delivery_authorization_tests {
     use super::*;
 
     #[test]
-    fn renewal_is_reserved_for_the_three_plaintext_rpcs() -> Result<(), crate::UnknownMethod> {
+    fn delivery_without_policy_is_reserved_for_reveal_and_copy() -> Result<(), crate::UnknownMethod>
+    {
         let mut cache = crate::UnlockCache::default();
         cache.insert(
             "vault".into(),
@@ -4061,9 +4134,77 @@ mod delivery_authorization_tests {
             let request = RequestEnvelope::new("delivery", method, serde_json::Value::Null);
             assert_eq!(
                 SecretDelivery::authorize(&request, &cache, "vault", None).is_some(),
-                matches!(name, "ResolveReference" | "Reveal" | "Copy"),
+                matches!(name, "Reveal" | "Copy"),
                 "{name}",
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepared_reference_delivery_refuses_a_reapproved_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let store_path = directory.path().join("store.db");
+        let mut store = Store::open(&store_path)?;
+        store.initialize_schema()?;
+        store.insert_project_if_absent("vault", "Fixture vault", 1)?;
+        let policy = "schema_version=1\nproject_id='vault'\ndefault_profile='dev'\n\
+                      [commands.fixture]\nargv=['fixture']\n";
+        crate::prepare_exec::install_approved_policy_fixture(&mut store, directory.path(), policy)?;
+        let revision = crate::resolve::approved_policy_document(&store, "vault", "fixture")
+            .map_err(|_| "fixture policy has no approval")?
+            .revision;
+        let (store_path, store_identity) = StoreFileIdentity::capture(&store_path)?;
+        let state = AgentSocketState::locked("test").with_canonical_store_path(store_path.clone());
+        let mut cache = state.unlock_cache.lock().await;
+        cache.insert(
+            "vault".into(),
+            UnlockEntry::new(vec![1; 32], 0, Duration::from_secs(60), UnlockMethod::Passphrase),
+        );
+        let delivery = SecretDelivery::authorize_reference(
+            &cache,
+            None,
+            ReferenceDeliveryAuthorization {
+                project_id: "vault".into(),
+                revision,
+                store_path,
+                store_identity,
+            },
+        )
+        .ok_or("fixture unlock unavailable")?;
+        drop(cache);
+        let request =
+            RequestEnvelope::new("fixture", AgentMethod::ResolveReference, serde_json::Value::Null);
+        let prepared = ResponseEnvelope::Success(SuccessEnvelope::new(
+            request.id.clone(),
+            serde_json::json!({"value": "fixture value"}),
+        ));
+        for still_approved in [true, false] {
+            if !still_approved {
+                let revised = format!("{policy}ttl='60s'\n");
+                crate::prepare_exec::install_approved_policy_fixture(
+                    &mut store,
+                    directory.path(),
+                    &revised,
+                )?;
+            }
+            let (mut writer, mut reader) = tokio::io::duplex(4096);
+            write_prepared_delivery(&request, &state, &prepared, &delivery, &mut writer).await?;
+            drop(writer);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await?;
+            let (response, consumed) =
+                crate::decode_response_frame(&bytes, DEFAULT_MAX_MESSAGE_SIZE)?;
+            assert_eq!(consumed, bytes.len());
+            if still_approved {
+                assert_eq!(response, prepared);
+            } else {
+                assert!(matches!(response, ResponseEnvelope::Error(error)
+                    if error.error == "GrantRequired" && error.id == request.id));
+            }
         }
         Ok(())
     }

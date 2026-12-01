@@ -11,7 +11,7 @@
 //! never includes secret values in error metadata.
 
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use locket_core::{LkReferenceUri, LocketError, SecretVersion};
 use locket_crypto::{
@@ -203,6 +203,9 @@ pub async fn prepare_resolve(
             Ok(opened) => opened,
             Err(error) => return crate::server::store_open_error(request, &error),
         };
+    let Some(delivery_store_path) = store.connection().path().map(PathBuf::from) else {
+        return corrupt_db().into_response(request);
+    };
 
     // An unqualified reference may decrypt from the Global Vault: through a
     // project link, or as one of the policy's `shared_secrets`. Only the
@@ -246,11 +249,15 @@ pub async fn prepare_resolve(
             let Ok(payload) = serde_json::to_value(resolved.response) else {
                 return protocol_error(request, "failed to serialize ResolveReference response");
             };
-            *delivery = crate::server::SecretDelivery::authorize(
-                request,
+            *delivery = crate::server::SecretDelivery::authorize_reference(
                 &cache,
-                project_id,
                 resolved.shared_project_id.as_deref(),
+                crate::server::ReferenceDeliveryAuthorization {
+                    project_id: project_id.to_owned(),
+                    revision: grant.revision,
+                    store_path: delivery_store_path,
+                    store_identity,
+                },
             );
             if delivery.is_none() {
                 return typed_error(
