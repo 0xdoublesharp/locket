@@ -9,6 +9,8 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 2_000;
 const STATUS_RESPONSE_TIMEOUT_MS = 3_000;
 const DEFAULT_RESPONSE_TIMEOUT_MS = 30_000;
 const VERIFICATION_RESPONSE_TIMEOUT_MS = 125_000;
+// The agent sends a status event or heartbeat every 30 seconds.
+const STATUS_STREAM_TIMEOUT_MS = 65_000;
 
 export type AgentMethod =
   | 'Status'
@@ -379,11 +381,32 @@ export class AgentClient {
     const socket = await this.openSocket();
     let buffer = Buffer.alloc(0);
     let disposed = false;
+    let timeout: ReturnType<typeof setTimeout>;
+
+    const stop = (error?: AgentClientError): void => {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      clearTimeout(timeout);
+      socket.destroy();
+      if (error !== undefined) {
+        onError(error);
+      }
+    };
+
+    const armTimeout = (): void => {
+      clearTimeout(timeout);
+      timeout = setTimeout(() => {
+        stop(AgentClientError.unavailable('agent status stream timed out'));
+      }, STATUS_STREAM_TIMEOUT_MS);
+    };
+    armTimeout();
 
     socket.on('data', (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk]);
       try {
-        while (buffer.length >= 4) {
+        while (!disposed && buffer.length >= 4) {
           const decoded = tryDecodeFrame(buffer, this.maxMessageSize);
           if (decoded === undefined) {
             return;
@@ -392,40 +415,31 @@ export class AgentClient {
           if (decoded.response.id !== request.id) {
             throw AgentClientError.protocol('agent stream response id did not match request id');
           }
-          onEvent(unwrapResponse<StatusEvent>(decoded.response));
+          const event = unwrapResponse<StatusEvent>(decoded.response);
+          armTimeout();
+          onEvent(event);
         }
       } catch (error) {
-        if (!disposed) {
-          disposed = true;
-          onError(toClientError(error));
-        }
-        socket.destroy();
+        stop(toClientError(error));
       }
     });
     socket.on('error', (error: Error) => {
-      if (!disposed) {
-        disposed = true;
-        onError(AgentClientError.unavailable(error.message));
-      }
+      stop(AgentClientError.unavailable(error.message));
     });
     socket.on('close', () => {
       // Surface a typed unavailable error when the agent closes the
       // stream socket without first sending an error envelope so the
       // status-bar controller can reconnect with backoff.
-      if (!disposed) {
-        disposed = true;
-        onError(AgentClientError.unavailable('agent status stream closed'));
-      }
+      stop(AgentClientError.unavailable('agent status stream closed'));
     });
-    socket.write(encodeFrame(request, this.maxMessageSize));
+    try {
+      socket.write(encodeFrame(request, this.maxMessageSize));
+    } catch (error) {
+      stop();
+      throw error;
+    }
 
-    return {
-      dispose: () => {
-        disposed = true;
-        socket.end();
-        socket.destroy();
-      },
-    };
+    return { dispose: () => stop() };
   }
 
   private requestEnvelope(method: AgentMethod, payload: unknown): RequestEnvelope {

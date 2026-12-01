@@ -343,6 +343,34 @@ test('status subscription reassembles partial frames and dispatches consecutive 
   assert.deepEqual(errors, []);
 });
 
+test('status subscription times out when the agent stops sending status events', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const events: unknown[] = [];
+  const errors: AgentClientError[] = [];
+  let requestId = '';
+  const { client, socket } = scriptedSocket(t, (_connection, request) => {
+    requestId = request.id;
+  });
+  const subscription = await client.subscribeStatus((event) => events.push(event), (error) => errors.push(error));
+
+  t.mock.timers.tick(30_000);
+  socket.emit('data', encodeResponse({
+    v: 1, id: requestId, ok: true, payload: { kind: 'heartbeat', sequence: 1 },
+  }));
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(events, [{ kind: 'heartbeat', sequence: 1 }]);
+  assert.deepEqual(errors, []);
+
+  const closed = new Promise<void>((resolve) => socket.once('close', resolve));
+  t.mock.timers.tick(5_000);
+  assert.equal(socket.destroyed, true);
+  await closed;
+  assert.deepEqual(errors.map(({ code, message }) => ({ code, message })), [
+    { code: 'AgentUnavailable', message: 'agent status stream timed out' },
+  ]);
+  subscription.dispose();
+});
+
 test('status subscription rejects a response for a different request without duplicate close error', async (t) => {
   const errors: AgentClientError[] = [];
   const { client, socket } = scriptedSocket(t, (connection) => {
