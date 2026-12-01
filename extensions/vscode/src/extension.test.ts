@@ -53,9 +53,14 @@ class ThemeColor {
   public constructor(public readonly id: string) {}
 }
 
-function document(text: string, languageId = 'typescript', scheme = 'file'): vscode.TextDocument {
+function document(
+  text: string,
+  languageId = 'typescript',
+  scheme = 'file',
+  fsPath = '/workspace/demo/src/settings.ts',
+): vscode.TextDocument {
   return {
-    uri: { scheme, fsPath: '/workspace/demo/src/settings.ts' },
+    uri: { scheme, fsPath },
     languageId,
     lineAt: () => ({ text }),
     getText: () => text,
@@ -69,7 +74,7 @@ test('activated extension drives VS Code features and tears down its registratio
     projectId: 'fixture-project',
     projectName: 'demo',
     defaultProfileId: 'fixture-profile',
-    profileName: 'staging',
+    profileName: 'dev',
     storePath: '/local/store.db',
     cliPath: '/trusted/locket',
   };
@@ -181,7 +186,10 @@ test('activated extension drives VS Code features and tears down its registratio
   };
   const load = moduleLoader._load;
   let activeProfileId = project.defaultProfileId;
-  const resolveProject = t.mock.fn(async () => ({ ...project, defaultProfileId: activeProfileId }));
+  let activeProfileName = project.profileName;
+  const resolveProject = t.mock.fn<typeof projectContext.resolveProjectContext>(async () => ({
+    ...project, defaultProfileId: activeProfileId, profileName: activeProfileName,
+  }));
   t.mock.method(moduleLoader, '_load', (request: string, parent: NodeJS.Module | null, isMain: boolean) => {
     if (request === 'vscode') { return vscodeApi; }
     if (request === './projectContext') { return { ...projectContext, resolveProjectContext: resolveProject }; }
@@ -265,42 +273,58 @@ test('activated extension drives VS Code features and tears down its registratio
     assert.equal(metadataRequests(), 2);
   });
 
-  await t.test('completion registers triggers and replaces the fragment with typed snippets', async () => {
+  await t.test('completion suggests the trusted document profile and preserves typed source and version variants', async (subtest) => {
+    subtest.after(() => {
+      trusted = true;
+      activeProfileName = project.profileName;
+    });
     assert.ok(completion);
     assert.deepEqual(completion.triggers, ['l', 'k', ':', '/', '?', '@']);
     assert.ok(Array.isArray(completion.selector));
     assert.ok(completion.selector.some((filter) => filter.language === 'typescript' && filter.scheme === 'file'));
-    async function complete(prefix: string) {
+    async function complete(prefix: string, isCancellationRequested = false) {
       assert.ok(completion);
-      const token = { isCancellationRequested: false, onCancellationRequested: event<void>().subscribe };
+      const token = { isCancellationRequested, onCancellationRequested: event<void>().subscribe };
       const context = { triggerKind: 0, triggerCharacter: undefined };
       const position = { line: 0, character: prefix.length } as vscode.Position;
-      return completion.provider.provideCompletionItems(document(prefix + '"'), position, token, context);
+      const requestingDocument = document(prefix + '"', 'typescript', 'file', '/workspace/demo/other/example.ts');
+      return completion.provider.provideCompletionItems(requestingDocument, position, token, context);
     }
+    const startingResolutions = resolveProject.mock.callCount();
     assert.equal(await complete('const plain = '), undefined);
-    assert.equal(status.mock.callCount(), 0);
+    assert.equal(resolveProject.mock.callCount(), startingResolutions);
 
-    const prefix = 'const ref = "lk://dev/API_KEY';
-    const items = await complete(prefix);
+    const prefix = 'const ref = "lk://preview/API_KEY';
+    const [items, repeated] = await Promise.all([complete(prefix), complete('lk')]);
     assert.ok(Array.isArray(items));
     assert.deepEqual(items.map(({ label, kind }) => [label, kind]), [
-      ['lk://staging/KEY', completionKind.Reference],
-      ['lk://dev/API_KEY@v1', completionKind.Value],
-      ['lk://dev/API_KEY?source=user-local', completionKind.EnumMember],
-      ['lk://dev/API_KEY?source=machine-local', completionKind.EnumMember],
-      ['lk://dev/API_KEY?source=team-managed', completionKind.EnumMember],
+      ['lk://dev/KEY', completionKind.Reference],
+      ['lk://preview/API_KEY@v1', completionKind.Value],
+      ['lk://preview/API_KEY?source=user-local', completionKind.EnumMember],
+      ['lk://preview/API_KEY?source=machine-local', completionKind.EnumMember],
+      ['lk://preview/API_KEY?source=team-managed', completionKind.EnumMember],
     ]);
-    assert.deepEqual(items[0]?.insertText, new SnippetString('lk://staging/${1:KEY}'));
+    assert.deepEqual(items[0]?.insertText, new SnippetString('lk://dev/${1:KEY}'));
     assert.deepEqual(items[0]?.range, new Range(0, prefix.indexOf('lk://'), 0, prefix.length));
+    assert.ok(Array.isArray(repeated));
+    assert.equal(repeated[0]?.label, 'lk://dev/KEY');
+    assert.equal(await complete('lk', true), undefined);
+    assert.equal(resolveProject.mock.callCount(), startingResolutions + 1);
+    assert.equal(resolveProject.mock.calls.at(-1)?.arguments[0].cwd, '/workspace/demo/other');
 
-    status.mock.mockImplementationOnce(async () => snapshot);
-    const noProfile = await complete('lk');
-    assert.ok(Array.isArray(noProfile));
-    assert.equal(noProfile[0]?.label, 'lk://profile/KEY');
-    status.mock.mockImplementationOnce(async () => { throw new Error('offline'); });
-    const offline = await complete('lk');
-    assert.ok(Array.isArray(offline));
-    assert.equal(offline[0]?.label, 'lk://profile/KEY');
+    trusted = false;
+    const neutral = await complete('lk');
+    assert.ok(Array.isArray(neutral));
+    assert.equal(neutral[0]?.label, 'lk://profile/KEY');
+    assert.equal(resolveProject.mock.callCount(), startingResolutions + 1);
+    trusted = true;
+
+    activeProfileName = 'testing';
+    changeProjectConfig.fire({ scheme: 'file', fsPath: `${project.root}/locket.toml` } as vscode.Uri);
+    const refreshed = await complete('lk');
+    assert.ok(Array.isArray(refreshed));
+    assert.equal(refreshed[0]?.label, 'lk://testing/KEY');
+    assert.equal(status.mock.callCount(), 0);
   });
 
   await t.test('diagnostics follow the document project and refresh on config and workspace changes', async (subtest) => {
