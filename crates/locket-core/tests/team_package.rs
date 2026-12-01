@@ -136,6 +136,7 @@ fn v2_team_container_rejects_an_inconsistent_declared_length() {
 }
 
 #[test]
+#[allow(deprecated, reason = "Team package fixtures use the existing X25519 device key format")]
 fn sealed_team_package_binds_recipient_and_checks_snapshot_shape()
 -> Result<(), Box<dyn std::error::Error>> {
     use age::secrecy::ExposeSecret as _;

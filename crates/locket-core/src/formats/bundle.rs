@@ -452,6 +452,7 @@ fn serialize_manifest(manifest: &BundleManifest) -> Vec<u8> {
     crate::canonical_json(&Value::Object(object)).into_bytes()
 }
 
+#[allow(deprecated, reason = "Existing device descriptors carry X25519 recipient keys")]
 fn age_recipient_from_x25519_public_key(
     index: usize,
     public_key: &[u8; 32],
@@ -586,6 +587,7 @@ fn read_slice<'data>(
 #[allow(clippy::expect_used)]
 #[allow(clippy::panic)]
 #[allow(clippy::cast_possible_truncation)]
+#[allow(deprecated, reason = "These fixtures exercise the existing X25519 bundle format")]
 mod tests {
     use super::*;
 
