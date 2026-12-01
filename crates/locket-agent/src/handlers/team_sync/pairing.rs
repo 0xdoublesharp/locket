@@ -4,6 +4,7 @@ use locket_core::{
     ProfileId, ProjectId,
     team_join::{DeliveryHint, GrantedProfile, InviteId, display_name},
 };
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::{AgentSocketState, RequestEnvelope, ResponseEnvelope, team_sync::pairing};
@@ -227,7 +228,11 @@ pub async fn handle_list_join_invites(
         // owner is watching, process ready folder messages at the UI poll rate.
         pairing::poll_owner(store, &project, &key, sync_now, Some(&authorization))?;
         let _guard = authorization()?;
-        let _ = crate::team_sync::flush_configured_pairing_outbox(store, &project, None);
+        for row in store.join_invites(&project)? {
+            if row.status == "used" && !row.manual {
+                flush_join_invite_delivery(store, &project, &row.id)?;
+            }
+        }
         list(store, &project, &key)
     })
     .await
@@ -235,6 +240,46 @@ pub async fn handle_list_join_invites(
         Ok(invites) => response(envelope, invites),
         Err(err) => error(envelope, "TeamJoinRejected", &err.to_string()),
     }
+}
+
+pub(super) const JOIN_DELIVERY_ERROR: &str =
+    "delivery pending: could not write first package to shared folder; retry sync";
+
+/// Reports whether the first package was delivered. A pending invite or a
+/// backend other than the shared folder leaves delivery for a later sync.
+pub(super) fn flush_join_invite_delivery(
+    store: &locket_store::Store,
+    project: &str,
+    invite: &InviteId,
+) -> crate::team_sync::Result<Option<bool>> {
+    let first_package_delivered = || {
+        store
+            .connection()
+            .query_row(
+                "SELECT o.delivered FROM team_sync_outbox o
+             JOIN team_join_provenance p ON p.project_id=o.project_id AND p.recipient=o.recipient
+             JOIN team_join_invites i ON i.project_id=o.project_id AND i.invite_id=?3
+             WHERE o.project_id=?1 AND json_extract(p.provenance_json,'$.invite_id')=?2
+               AND i.status='used' AND i.manual=0
+               AND o.filename GLOB 'r-' || lower(substr(o.recipient,1,16)) || '-00000001-*.lkpkg'",
+                (project, serde_json::to_string(invite)?, invite),
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(crate::team_sync::SyncError::from)
+    };
+    let Some(delivered) = first_package_delivered()? else { return Ok(None) };
+    if !delivered
+        && crate::team_sync::flush_configured_pairing_outbox(store, project, Some(invite)).is_err()
+    {
+        store.set_join_invite_error(project, invite, Some(JOIN_DELIVERY_ERROR))?;
+        return Ok(Some(false));
+    }
+    if delivered || first_package_delivered()? == Some(true) {
+        store.set_join_invite_error(project, invite, None)?;
+        return Ok(Some(true));
+    }
+    Ok(None)
 }
 
 fn list(

@@ -23,6 +23,10 @@ use super::{audit, delivery, exchange, id_text};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InviteReview {
     pub phrase: String,
+    #[serde(default)]
+    pub teammate: String,
+    #[serde(default)]
+    pub device_fingerprint: String,
     pub project: String,
     pub team: String,
     pub role: String,
@@ -291,8 +295,14 @@ pub fn inspect_invite(
     if info.state == "bound" {
         let reveal = reveal(store, &row, &code, master)?;
         let transcript = reveal.transcript(&code, &reveal.request)?;
-        let review = invite_review(store, &code.ctx, &transcript)?;
-        info.reason = Some(review.prompt_reason(&code.ctx.project_id));
+        let review = invite_review(
+            store,
+            &code.ctx,
+            &transcript,
+            &row.label,
+            &reveal.request.device.fingerprint,
+        )?;
+        info.reason = Some(review.prompt_reason());
         info.review = Some(review);
         info.transcript_hash = Some(transcript);
         info.fingerprint = Some(reveal.request.device.fingerprint);
@@ -327,11 +337,19 @@ pub fn other_requests(store: &Store, project: &str, id: &InviteId) -> Result<Vec
         .collect())
 }
 
-fn invite_review(store: &Store, ctx: &Context, transcript: &Hash) -> Result<InviteReview> {
+fn invite_review(
+    store: &Store,
+    ctx: &Context,
+    transcript: &Hash,
+    teammate: &str,
+    fingerprint: &str,
+) -> Result<InviteReview> {
     let project = store.get_project(&ctx.project_id)?.ok_or_else(|| reject("project missing"))?;
     let team = store.get_team_by_project(&ctx.project_id)?.ok_or_else(|| reject("team missing"))?;
     Ok(InviteReview {
         phrase: phrase(transcript)?,
+        teammate: display_name(teammate),
+        device_fingerprint: fingerprint.to_owned(),
         project: display_name(&project.name),
         team: display_name(&team.name),
         role: ctx.role.clone(),
@@ -340,17 +358,13 @@ fn invite_review(store: &Store, ctx: &Context, transcript: &Hash) -> Result<Invi
 }
 
 impl InviteReview {
-    fn prompt_reason(&self, project_id: &str) -> String {
+    fn prompt_reason(&self) -> String {
         let profiles =
             self.profiles.iter().map(GrantedProfile::prompt_label).collect::<Vec<_>>().join(", ");
+        let fingerprint = self.device_fingerprint.get(..12).unwrap_or(&self.device_fingerprint);
         format!(
-            "Compare {} with your teammate on a trusted call. Project {} ({}), team {}, role {}, profiles {}.",
-            self.phrase,
-            self.project,
-            display_name(project_id),
-            self.team,
-            self.role,
-            profiles
+            "approve {} (device {fingerprint}) joining Locket project {} (team {}) as {} with profiles {profiles}; phrase {}",
+            self.teammate, self.project, self.team, self.role, self.phrase
         )
     }
 }
@@ -676,6 +690,10 @@ pub fn poll_owner(
             authorization,
         );
         let current = invite(store, project, &row.id)?;
+        if current.status == "used" {
+            // The folder delivery retry owns the error for a finalized invite.
+            continue;
+        }
         let error = result.err().filter(|_| matches!(current.status.as_str(), "open" | "bound"));
         let error = error.map(|error| error.to_string());
         if error != current.last_error {

@@ -72,8 +72,9 @@ pub use memory_lock::{
 };
 pub use passkey::{
     DefaultPlatformPasskeyRegistrar, MemoryPlatformPasskeyOutcome, MemoryPlatformPasskeyRegistrar,
-    PasskeyAssertionContext, PasskeyRegistration, PlatformPasskeyRegistrar,
-    UnavailablePlatformPasskeyRegistrar, default_platform_passkey_registrar,
+    PasskeyAssertionContext, PasskeyCeremonyContext, PasskeyCeremonyPurpose, PasskeyRegistration,
+    PlatformPasskeyRegistrar, UnavailablePlatformPasskeyRegistrar,
+    default_platform_passkey_registrar,
 };
 pub use passphrase::PassphraseFallbackMasterKeyStore;
 pub use process::{

@@ -399,14 +399,26 @@ pub async fn handle_approve_join(
             sync_now,
             Some(&authorization),
         )?;
-        // Deliver this invite's finalized first package right away.
-        let _guard = authorization()?;
-        let _ = team_sync::flush_configured_pairing_outbox(store, &project, Some(&invite));
-        Ok(())
+        // If the unlock ended after approval committed, leave delivery to a later sync.
+        authorization().map_or_else(
+            |_| Ok(None),
+            |_guard| pairing::flush_join_invite_delivery(store, &project, &invite),
+        )
     })
     .await
     {
-        Ok(()) => response(envelope, serde_json::json!({"approved": true})),
+        Ok(Some(false)) => response(
+            envelope,
+            serde_json::json!({
+                "approved": true,
+                "delivered": false,
+                "delivery_error": pairing::JOIN_DELIVERY_ERROR,
+            }),
+        ),
+        Ok(Some(true)) => {
+            response(envelope, serde_json::json!({"approved": true, "delivered": true}))
+        }
+        Ok(None) => response(envelope, serde_json::json!({"approved": true})),
         Err(err) => error(envelope, "AccessDenied", &err.to_string()),
     }
 }

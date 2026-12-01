@@ -5607,7 +5607,7 @@ mod unlock_batch_tests {
             *fixture.verifier.requests.lock().unwrap(),
             [LocalUserVerificationRequest::new(
                 "unlock_batch",
-                "Unlock 3 Locket vaults (Alpha, Beta, Gamma)"
+                "unlock 3 Locket vaults (Alpha (default), Beta (default), Gamma (default))"
             )],
         );
         assert_eq!(success.payload["batch_size"], 3);
@@ -5663,10 +5663,20 @@ mod unlock_batch_tests {
     #[tokio::test]
     async fn verification_denial_or_cancellation_leaves_no_keys_or_audits()
     -> Result<(), Box<dyn std::error::Error>> {
-        for verifier in [MemoryLocalUserVerifier::denying(), MemoryLocalUserVerifier::cancelled()] {
+        let failed = "fresh local user verification failed or timed out";
+        for (verifier, message) in [
+            (MemoryLocalUserVerifier::denying(), failed),
+            (MemoryLocalUserVerifier::cancelled(), failed),
+            (
+                MemoryLocalUserVerifier::unavailable(),
+                "local user verification is unavailable on this machine (configure Touch ID, Windows Hello, or polkit)",
+            ),
+        ] {
             let fixture = Fixture::new(verifier)?;
             let projects = vec![fixture.item("one", 30), fixture.item("two", 120)];
-            assert_error(fixture.unlock(projects, true).await, "UnlockRequired");
+            let response = fixture.unlock(projects, true).await;
+            assert!(matches!(response, ResponseEnvelope::Error(error)
+                if error.error == "UnlockRequired" && error.message == message));
             assert_eq!(fixture.verifier.requests.lock().unwrap().len(), 1);
             assert!(fixture.state.unlock_cache.lock().await.is_empty());
             assert_eq!(fixture.audit_count(), 0);
@@ -5749,7 +5759,7 @@ mod unlock_batch_tests {
         assert!(matches!(fixture.unlock(projects, false).await, ResponseEnvelope::Success(_)));
         assert_eq!(
             *fixture.verifier.requests.lock().unwrap(),
-            [LocalUserVerificationRequest::new("unlock_batch", "Unlock 1 Locket vault (Alpha)")],
+            [LocalUserVerificationRequest::new("unlock_batch", "unlock 1 Locket vault (Alpha)")],
         );
         Ok(())
     }
@@ -5971,6 +5981,127 @@ mod unlock_batch_tests {
             );
             assert_error(crate::dispatch(&batch, &fixture.state).await, "MetadataInvalid");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_unlock_verifies_dangerous_profiles_with_store_labels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
+        fixture.store.insert_profile_if_absent("prod", "one", "prod", true, 1)?;
+        fixture.store.connection().execute(
+            "UPDATE projects SET name=?1 WHERE id='one'",
+            ["Alpha\t\u{202e}\u{1b}Vault"],
+        )?;
+        let mut item = fixture.item("one", 30);
+        item["audit"]["profile_id"] = json!("prod");
+        item["reuse_cached"] = json!(true);
+        item["vault_label"] = json!("Caller-chosen name");
+        let mut execution = item.clone();
+        execution["reason_detail"] = json!("run deployment");
+        let request = RequestEnvelope::new("execution", AgentMethod::Unlock, execution);
+        assert_error(crate::dispatch(&request, &fixture.state).await, "UnlockRequired");
+
+        // Cache the key before the explicit single unlock to exercise the reuse path.
+        assert!(matches!(
+            fixture.unlock(vec![item.clone()], false).await,
+            ResponseEnvelope::Success(_)
+        ));
+        let detail = "  deploy\nnow\u{2067}  ";
+        let batch = RequestEnvelope::new(
+            "explicit-batch",
+            AgentMethod::UnlockBatch,
+            json!({"unlock_reason": detail, "projects": [item.clone(), fixture.item("two", 30)]}),
+        );
+        item["unlock_reason"] = json!(detail);
+        let single = RequestEnvelope::new("explicit-single", AgentMethod::Unlock, item);
+        for request in [single, batch] {
+            let response = crate::dispatch(&request, &fixture.state).await;
+            assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+        }
+        assert_eq!(
+            *fixture.verifier.requests.lock().unwrap(),
+            [
+                LocalUserVerificationRequest::new(
+                    "unlock",
+                    "unlock the Locket vault Alpha Vault (DANGEROUS profile prod) — deploy now"
+                ),
+                LocalUserVerificationRequest::new(
+                    "unlock_batch",
+                    "unlock 2 Locket vaults (Alpha Vault (DANGEROUS profile prod), Beta (default)) — deploy now"
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_unlock_verifies_before_loading_a_missing_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new(MemoryLocalUserVerifier::unavailable())?;
+        let project = json!({"project_id": "missing"});
+        let single = RequestEnvelope::new(
+            "single",
+            AgentMethod::Unlock,
+            json!({
+                "project_id": "missing", "unlock_reason": "work on the project",
+            }),
+        );
+        let batch = RequestEnvelope::new(
+            "batch",
+            AgentMethod::UnlockBatch,
+            json!({
+                "projects": [project], "unlock_reason": "work on the project",
+            }),
+        );
+        for request in [single, batch] {
+            let response = crate::dispatch(&request, &fixture.state).await;
+            assert!(matches!(response, ResponseEnvelope::Error(error)
+                if error.error == "UserVerificationFailed" && error.message.starts_with("local user verification is unavailable")));
+        }
+        assert_eq!(fixture.verifier.requests.lock().unwrap().len(), 2);
+        assert_eq!(fixture.audit_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_unlock_rejects_blank_and_conflicting_reasons()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new(MemoryLocalUserVerifier::allowing())?;
+        let project = json!({"project_id": "one"});
+        let blank = "\t\u{61c}\u{2028}\u{2029}\u{7}";
+        for (method, payload) in [
+            (AgentMethod::Unlock, json!({"project_id": "one", "unlock_reason": blank})),
+            (
+                AgentMethod::Unlock,
+                json!({
+                    "project_id": "one", "unlock_reason": "edit", "reason_detail": "run",
+                }),
+            ),
+            (AgentMethod::UnlockBatch, json!({"projects": [project], "unlock_reason": blank})),
+            (
+                AgentMethod::UnlockBatch,
+                json!({
+                    "projects": [project], "unlock_reason": "edit", "reason_detail": "run",
+                }),
+            ),
+            (
+                AgentMethod::UnlockBatch,
+                json!({
+                    "projects": [project], "unlock_reason": "edit", "all": true,
+                }),
+            ),
+            (
+                AgentMethod::UnlockBatch,
+                json!({
+                    "projects": [{"project_id": "one", "unlock_reason": "edit"}],
+                }),
+            ),
+        ] {
+            let request = RequestEnvelope::new("invalid", method, payload);
+            assert_error(crate::dispatch(&request, &fixture.state).await, "MetadataInvalid");
+        }
+        assert!(fixture.verifier.requests.lock().unwrap().is_empty());
         Ok(())
     }
 }

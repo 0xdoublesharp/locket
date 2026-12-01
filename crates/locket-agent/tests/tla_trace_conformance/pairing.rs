@@ -498,10 +498,30 @@ async fn owner_can_approve_from_sqlite_when_exchange_folder_is_missing() {
     let confirmation = f.confirm(&attempt, &reveal);
     assert!(f.deliver(&confirmation));
     fs::remove_dir(&f.folder).unwrap();
-    f.approve(peer.transcript).await;
+    success(f.fixture.unlock(A, 120).await);
+    let approval = success(f.approve_response(peer.transcript, true).await);
+    let message = "delivery pending: could not write first package to shared folder; retry sync";
+    assert_eq!(approval, json!({"approved": true, "delivered": false, "delivery_error": message}));
     assert_eq!(f.row().status, "used");
+    assert_eq!(f.row().last_error.as_deref(), Some(message));
     assert!(f.enrolled() && f.queued());
     assert_eq!(f.verifier.0.lock().unwrap().len(), 1);
+
+    let list = RequestEnvelope::new(
+        "list-invites",
+        AgentMethod::ListJoinInvites,
+        json!({"project_id": A.id}),
+    );
+    let pending = || async {
+        success(
+            locket_agent::dispatch_with_peer(&list, &f.fixture.state, Some(f.fixture.peer())).await,
+        )
+    };
+    assert_eq!(pending().await["invites"][0]["last_error"], message);
+    fs::create_dir(&f.folder).unwrap();
+    assert_eq!(pending().await["invites"][0]["last_error"], serde_json::Value::Null);
+    assert_eq!(f.row().last_error, None);
+    assert!(f.delivered());
 }
 
 #[test]
@@ -674,18 +694,20 @@ async fn honest_completion_persisted_request_and_first_package_queued_atomically
     assert_eq!(denial(f.approve_response(peer.transcript, false).await), "AccessDenied");
     assert_eq!(denial(f.approve_response([0; 32], true).await), "AccessDenied");
     assert!(f.verifier.0.lock().unwrap().is_empty());
-    success(f.approve_response(peer.transcript, true).await);
+    let approval = success(f.approve_response(peer.transcript, true).await);
+    assert_eq!(approval, json!({"approved": true}));
     let approvals = f.verifier.0.lock().unwrap().clone();
     assert_eq!(approvals.len(), 1);
-    for expected in [
-        phrase(&peer.transcript).unwrap().as_str(),
-        A.label,
-        "Trace Team",
-        "developer",
-        &f.code.ctx.profiles[0].name,
-    ] {
-        assert!(approvals[0].reason.contains(expected));
-    }
+    assert_eq!(
+        approvals[0].reason,
+        format!(
+            "approve developerA (device {}) joining Locket project {} (team Trace Team) as developer with profiles {}; phrase {}",
+            &f.receiver_id.fingerprint[..12],
+            A.label,
+            f.code.ctx.profiles[0].name,
+            phrase(&peer.transcript).unwrap(),
+        ),
+    );
     assert!(!f.enrolled());
     assert!(!f.queued());
     f.trace_row(&mut trace, "ownerApprove", true, true);
@@ -1219,7 +1241,9 @@ async fn dangerous_folder_join_flushes_first_package_and_offline_folder_preserve
     f.poll();
     // ApproveJoin over the agent RPC finalizes AND immediately flushes the first .lkpkg
     // even though the folder was configured with allow_dangerous = false.
-    f.approve(peer.transcript).await;
+    success(f.fixture.unlock(A, 120).await);
+    let approval = success(f.approve_response(peer.transcript, true).await);
+    assert_eq!(approval, json!({"approved": true, "delivered": true}));
     assert_eq!(f.row().status, "used");
     let packages: Vec<_> = std::fs::read_dir(&f.folder)
         .unwrap()

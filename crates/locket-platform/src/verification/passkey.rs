@@ -39,6 +39,30 @@ pub struct PasskeyAssertionContext<'a> {
     pub public_key: &'a [u8],
 }
 
+/// Operation described to the user before a security-key ceremony.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PasskeyCeremonyPurpose {
+    /// Enrolling a new security-key credential.
+    Register,
+    /// Wrapping the project's vault master key with the credential's PRF output.
+    WrapVaultKey,
+    /// Recovering the project's vault master key via PRF evaluation.
+    UnlockVault,
+}
+
+/// Trusted metadata identifying the vault, credential, and step for a passkey prompt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PasskeyCeremonyContext<'a> {
+    /// Which ceremony the security key is performing.
+    pub purpose: PasskeyCeremonyPurpose,
+    /// Store-derived vault or project name being enrolled or unlocked.
+    pub vault_label: &'a str,
+    /// Label of the security-key credential.
+    pub credential_label: &'a str,
+    /// Optional `(current, total)` step indicator for multi-touch flows.
+    pub step: Option<(u8, u8)>,
+}
+
 /// Interface for registering and using platform passkeys.
 ///
 /// Implementations must never expose passkey/biometric private key material
@@ -87,6 +111,34 @@ pub trait PlatformPasskeyRegistrar {
         credential: PasskeyAssertionContext<'_>,
         salt: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, PlatformError>;
+
+    /// Performs a registration ceremony with vault and step context for user prompts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::register_passkey`].
+    fn register_passkey_with_context(
+        &self,
+        ceremony: PasskeyCeremonyContext<'_>,
+        relying_party_id: &str,
+    ) -> Result<PasskeyRegistration, PlatformError> {
+        self.register_passkey(ceremony.credential_label, relying_party_id)
+    }
+
+    /// Evaluates the PRF extension with vault and step context for user prompts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::evaluate_prf`].
+    fn evaluate_prf_with_context(
+        &self,
+        credential: PasskeyAssertionContext<'_>,
+        ceremony: PasskeyCeremonyContext<'_>,
+        salt: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
+        let _ = ceremony;
+        self.evaluate_prf(credential, salt)
+    }
 }
 
 /// Default registrar for builds where platform passkey APIs are not yet wired.
@@ -277,6 +329,39 @@ impl PlatformPasskeyRegistrar for DefaultPlatformPasskeyRegistrar {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (credential, salt);
+            Err(PlatformError::PasskeyUnsupported)
+        }
+    }
+
+    fn register_passkey_with_context(
+        &self,
+        ceremony: PasskeyCeremonyContext<'_>,
+        relying_party_id: &str,
+    ) -> Result<PasskeyRegistration, PlatformError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            super::external_fido2::register_with_context(ceremony, relying_party_id)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (ceremony, relying_party_id);
+            Err(PlatformError::PasskeyUnsupported)
+        }
+    }
+
+    fn evaluate_prf_with_context(
+        &self,
+        credential: PasskeyAssertionContext<'_>,
+        ceremony: PasskeyCeremonyContext<'_>,
+        salt: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            super::external_fido2::evaluate_with_context(credential, ceremony, salt)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (credential, ceremony, salt);
             Err(PlatformError::PasskeyUnsupported)
         }
     }

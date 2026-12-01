@@ -3069,6 +3069,7 @@ async fn a_failed_run_audit_append_keeps_the_reservation_for_a_retry()
     Ok(())
 }
 
+#[cfg(unix)]
 impl RunAuditCalls {
     async fn observe(
         &self,

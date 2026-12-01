@@ -131,16 +131,43 @@ pub fn prepare_desktop_invite(
     })
 }
 
+fn format_expiry_minutes(expiry: i64) -> String {
+    let hours = expiry / 60;
+    let minutes = expiry % 60;
+    let hour_unit = if hours == 1 { "hour" } else { "hours" };
+    let minute_unit = if minutes == 1 { "minute" } else { "minutes" };
+    match (hours, minutes) {
+        (0, _) => format!("{minutes} {minute_unit}"),
+        (_, 0) => format!("{hours} {hour_unit}"),
+        _ => format!("{hours} {hour_unit} {minutes} {minute_unit}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invite_expiry_uses_hours_and_remaining_minutes() {
+    for (minutes, expected) in [
+        (30, "30 minutes"),
+        (60, "1 hour"),
+        (61, "1 hour 1 minute"),
+        (90, "1 hour 30 minutes"),
+        (1440, "24 hours"),
+    ] {
+        assert_eq!(format_expiry_minutes(minutes), expected);
+    }
+}
+
 impl DesktopInviteContext {
     pub fn verification_reason(&self, expiry: i64) -> String {
         let profiles = self.profiles.iter().map(GrantedProfile::prompt_label).collect::<Vec<_>>();
         let automatic = if self.configure_folder && self.allow_automatic_dangerous {
-            " Allow future automatic delivery of dangerous profiles through this folder."
+            ", and allow future automatic delivery of dangerous profiles through this folder"
         } else {
             ""
         };
+        let expiry = format_expiry_minutes(expiry);
         format!(
-            "Invite {} to project {}, team {}, as {} with profiles {}. Code expires in {expiry} minutes.{automatic}",
+            "invite {} to Locket project {} (team {}) as {} with profiles {} (code expires in {expiry}){automatic}",
             self.label,
             display_name(&self.project_name),
             display_name(&self.team_name),
