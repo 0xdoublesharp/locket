@@ -2925,6 +2925,33 @@ describe('desktop activity while opening and using a project', () => {
     expect(app.state.activeContext?.root).toBe(folder);
   });
 
+  it('keeps initialization available after a failed attempt in Welcome', async () => {
+    usePreviewFixtures(new URLSearchParams({ state: 'welcome' }));
+    const { root, state } = mountApp();
+    await settle();
+
+    const folder = '/fixture/new-project';
+    overrides.set('desktop_pick_directory', () => folder);
+    await clickRendered(renderedButton(root, 'Choose a project folder'));
+    overrides.set('desktop_initialize_project', () =>
+      Promise.reject('Could not initialize fixture folder'),
+    );
+    await clickRendered(renderedButton(root, 'Initialize & open'));
+
+    expect(nodeText(root)).toContain('Could not initialize fixture folder.');
+    expect(state.activeContext).toBeNull();
+    expect(calls).not.toContain('agent_unlock');
+
+    overrides.delete('desktop_initialize_project');
+    await clickRendered(renderedButton(root, 'Initialize & open'));
+    expect(calls.filter((call) => call === 'desktop_initialize_project')).toHaveLength(2);
+    expect(invoke).toHaveBeenCalledWith('desktop_initialize_project', {
+      request: { path: folder },
+    });
+    expect(state.activeContext?.root).toBe(folder);
+    expect(nodeText(root)).not.toContain('Could not initialize fixture folder.');
+  });
+
   it('applies tray view actions and guides copy, reveal, and unlock when no target is selected', async () => {
     const app = mountApp();
     await settle();

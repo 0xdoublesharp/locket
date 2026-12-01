@@ -2572,7 +2572,6 @@ async function handleWelcomePickFolder(path: string): Promise<void> {
 async function confirmInitializeFolder(): Promise<void> {
   const folder = pendingInitFolder.value;
   if (!folder) return;
-  pendingInitFolder.value = null;
   await connectProject(true, folder.path);
 }
 
@@ -2617,7 +2616,7 @@ async function connectProject(initialize = false, path = projectPath.value): Pro
   selectionGeneration.value++;
   profileSwitchInProgress.value = false;
   profileSwitchError.value = null;
-  pendingInitFolder.value = null;
+  if (!initialize) pendingInitFolder.value = null;
   dismissVaultSwitcher();
   desktopBusy.value = true;
   desktopError.value = null;
@@ -2630,6 +2629,7 @@ async function connectProject(initialize = false, path = projectPath.value): Pro
     desktopBusy.value = false;
     return false;
   }
+  pendingInitFolder.value = null;
   const showPreviewUnlock = !selectedProject.value && previewParams?.get('modal') === 'unlock';
   selectedProject.value = result.value;
   const generation = selectionGeneration.value;
