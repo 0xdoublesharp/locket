@@ -1,4 +1,4 @@
-//! Deterministic endpoint and polling regressions, without environment mutation.
+//! Deterministic endpoint, polling, and streaming regressions without environment mutation.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -449,6 +449,34 @@ async fn cancelled_unix_subscription_does_not_attempt_to_connect()
 }
 
 #[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn unix_status_reader_reports_a_stalled_stream_after_delivering_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    use locket_agent::{DEFAULT_MAX_MESSAGE_SIZE, ResponseEnvelope, SuccessEnvelope, encode_frame};
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut peer, mut client) = tokio::net::UnixStream::pair()?;
+    let initial = StatusEvent::status(1, StatusPayload::locked("stream fixture"));
+    let frame =
+        ResponseEnvelope::Success(SuccessEnvelope::new("status", serde_json::to_value(&initial)?));
+    let bytes = encode_frame(&frame, DEFAULT_MAX_MESSAGE_SIZE)?;
+    peer.write_all(&bytes).await?;
+    peer.write_all(&bytes[..4]).await?;
+
+    let (sender, mut receiver) = mpsc::channel(1);
+    let socket_path = Path::new("fixture.sock");
+    let result = tokio::time::timeout(
+        Duration::from_secs(70),
+        super::read_status_stream(&mut client, sender, &CancelToken::new(), socket_path),
+    )
+    .await;
+    assert_eq!(receiver.try_recv()?.sequence, initial.sequence);
+    assert!(matches!(result, Ok(Err(AgentClientError::Unavailable { reason, socket_path, .. }))
+        if reason == "agent status stream timed out" && socket_path == "fixture.sock"));
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn cancellation_releases_a_unix_status_reader_with_a_full_consumer_channel()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -469,13 +497,69 @@ async fn cancellation_releases_a_unix_status_reader_with_a_full_consumer_channel
     let (sender, mut receiver) = mpsc::channel(1);
     sender.send(StatusEvent::status(1, StatusPayload::locked("initial fixture"))).await?;
     let cancel = CancelToken::new();
-    let mut forwarding = std::pin::pin!(super::read_status_stream(&mut client, sender, &cancel));
+    let mut forwarding = std::pin::pin!(super::read_status_stream(
+        &mut client,
+        sender,
+        &cancel,
+        Path::new("fixture.sock"),
+    ));
     assert!(poll_fn(|cx| Poll::Ready(forwarding.as_mut().poll(cx))).await.is_pending());
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(1), forwarding).await??;
     assert_eq!(receiver.try_recv()?.sequence, 1);
     assert!(receiver.try_recv().is_err(), "cancelled status must not replace the queued event");
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn unix_status_reconnect_backoff_resets_after_status_delivery()
+-> Result<(), Box<dyn std::error::Error>> {
+    use locket_agent::{DEFAULT_MAX_MESSAGE_SIZE, ResponseEnvelope, SuccessEnvelope, encode_frame};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::time::{Instant, timeout};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("s");
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    let (disconnect, mut disconnects) = mpsc::unbounded_channel();
+    let cancel = CancelToken::new();
+    let client = super::maintain_status_stream(
+        &path,
+        &cancel,
+        |_| {},
+        |_| {
+            let _ = disconnect.send(Instant::now());
+        },
+    );
+    let server = async {
+        let mut previous = None;
+        for (delay, delivers_status) in [(0, false), (1, false), (2, true), (1, false)] {
+            let (mut peer, _) = listener.accept().await?;
+            let len = peer.read_u32_le().await? as usize;
+            let mut request = vec![0; len];
+            peer.read_exact(&mut request).await?;
+            if delivers_status {
+                let status = StatusEvent::status(1, StatusPayload::locked("reconnect fixture"));
+                let response = ResponseEnvelope::Success(SuccessEnvelope::new(
+                    "status",
+                    serde_json::to_value(&status)?,
+                ));
+                peer.write_all(&encode_frame(&response, DEFAULT_MAX_MESSAGE_SIZE)?).await?;
+            }
+            drop(peer);
+            let now = disconnects.recv().await.ok_or("missing disconnect")?;
+            if let Some(previous) = previous {
+                assert_eq!(now.duration_since(previous), Duration::from_secs(delay));
+            }
+            previous = Some(now);
+        }
+        cancel.cancel();
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let ((), result) =
+        timeout(Duration::from_secs(15), async { tokio::join!(client, server) }).await?;
+    result
 }
 
 #[cfg(unix)]

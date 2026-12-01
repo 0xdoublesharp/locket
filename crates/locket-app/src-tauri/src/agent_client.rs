@@ -48,6 +48,11 @@ const GRANT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(125);
 #[cfg(target_os = "windows")]
 const WINDOWS_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+// Allow two heartbeat intervals and a grace period for scheduling delays.
+#[cfg(unix)]
+const STATUS_STREAM_TIMEOUT: Duration =
+    Duration::from_secs(2 * locket_agent::STATUS_HEARTBEAT_INTERVAL_SECS + 5);
+
 /// Initial reconnect backoff after the status stream drops.
 pub const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -81,17 +86,20 @@ pub(crate) async fn maintain_status_stream(
         let (sender, mut receiver) = mpsc::channel(16);
         let on_event = on_event.clone();
         let forwarder = tokio::spawn(async move {
+            let mut delivered_status = false;
             while let Some(event) = receiver.recv().await {
                 on_event(event);
+                delivered_status = true;
             }
+            delivered_status
         });
         let result = stream_status_events_with_cancel(path, sender, cancel).await;
-        let _ = forwarder.await;
+        let delivered_status = forwarder.await.unwrap_or_default();
         if cancel.is_cancelled() {
             break;
         }
         on_disconnect(result.err());
-        let delay = next_reconnect_delay(last_delay);
+        let delay = next_reconnect_delay(if delivered_status { None } else { last_delay });
         last_delay = Some(delay);
         tokio::select! {
             biased;
@@ -337,7 +345,7 @@ async fn stream_unix_status_events_with_cancel(
         } => result?,
     };
     drop(frame);
-    let result = read_status_stream(&mut stream, sender, cancel).await;
+    let result = read_status_stream(&mut stream, sender, cancel, socket_path).await;
     if cancel.is_cancelled() {
         // Send the cancellation frame if the peer can take it. Dropping the
         // socket also ends the subscription, even after a partial write.
@@ -573,13 +581,16 @@ async fn read_status_stream(
     stream: &mut AgentStream,
     sender: mpsc::Sender<StatusEvent>,
     cancel: &CancelToken,
+    socket_path: &Path,
 ) -> Result<(), AgentClientError> {
     let mut buffer = Zeroizing::new(Vec::with_capacity(FRAME_READ_CHUNK_SIZE));
     loop {
         let response = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
-            result = read_response_frame(stream, &mut buffer) => result?,
+            result = tokio::time::timeout(STATUS_STREAM_TIMEOUT, read_response_frame(stream, &mut buffer)) => {
+                result.map_err(|_| AgentClientError::unavailable("agent status stream timed out", socket_path))??
+            },
         };
         let Some(response) = response else {
             return Err(AgentClientError::Protocol {
