@@ -135,9 +135,8 @@ impl DesktopListDeviceMembersRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DesktopReadConfigRequest {
-    config_path: Option<PathBuf>,
-    store_path: Option<PathBuf>,
     project_id: Option<String>,
     profile_name: Option<String>,
 }
@@ -145,8 +144,8 @@ struct DesktopReadConfigRequest {
 impl DesktopReadConfigRequest {
     fn into_agent_request(self) -> Result<locket_agent::ReadConfigRequest, AgentClientError> {
         Ok(locket_agent::ReadConfigRequest {
-            config_path: resolve_path(self.config_path, default_config_path)?,
-            store_path: self.store_path,
+            config_path: default_config_path()?,
+            store_path: self.project_id.as_ref().map(|_| default_store_path()).transpose()?,
             project_id: self.project_id,
             profile_name: self.profile_name,
         })
@@ -154,9 +153,8 @@ impl DesktopReadConfigRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DesktopWriteConfigRequest {
-    config_path: Option<PathBuf>,
-    store_path: Option<PathBuf>,
     project_id: String,
     profile_name: Option<String>,
     #[serde(default)]
@@ -166,8 +164,8 @@ struct DesktopWriteConfigRequest {
 impl DesktopWriteConfigRequest {
     fn into_agent_request(self) -> Result<locket_agent::WriteConfigRequest, AgentClientError> {
         Ok(locket_agent::WriteConfigRequest {
-            config_path: resolve_path(self.config_path, default_config_path)?,
-            store_path: resolve_path(self.store_path, default_store_path)?,
+            config_path: default_config_path()?,
+            store_path: default_store_path()?,
             project_id: self.project_id,
             profile_name: self.profile_name,
             changes: self.changes,
@@ -382,8 +380,17 @@ async fn run_status_subscription_loop<R: Runtime>(
 /// Tauri command exposing the agent's `Lock` RPC to the webview and tray.
 #[tauri::command]
 async fn agent_lock() -> Result<(), AgentClientError> {
-    let path = agent_client::resolve_socket_path();
-    agent_client::invoke_method(&path, locket_agent::AgentMethod::Lock, &()).await
+    lock_selected_vault().await
+}
+
+fn lock_selected_vault() -> impl std::future::Future<Output = Result<(), AgentClientError>> {
+    // Capture the native selection before handing the request to a worker.
+    let payload =
+        serde_json::json!({ "project_id": desktop_actions::selected_project_id_if_open() });
+    async move {
+        let path = agent_client::resolve_socket_path();
+        agent_client::invoke_method(&path, locket_agent::AgentMethod::Lock, &payload).await
+    }
 }
 
 /// Source describing how the agent should derive the unwrapped key.
@@ -469,15 +476,13 @@ async fn agent_unlock(request: DesktopUnlockRequest) -> Result<(), AgentClientEr
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DesktopSetActiveProfileRequest {
-    config_path: Option<PathBuf>,
-    store_path: Option<PathBuf>,
     project_id: String,
     profile_name: String,
     confirmation: Option<String>,
     #[serde(default)]
     privacy_redact_names: bool,
-    root_hash: Option<String>,
 }
 
 impl DesktopSetActiveProfileRequest {
@@ -487,12 +492,10 @@ impl DesktopSetActiveProfileRequest {
                 reason: "Environments require a connected project folder with locket.toml.".into(),
             });
         }
-        let store_path = resolve_path(self.store_path, default_store_path)?;
-        let config_path = match self.config_path {
-            Some(path) => path,
-            None => desktop_actions::project_config_path(&store_path, &self.project_id)
-                .map_err(|reason| AgentClientError::Protocol { reason })?,
-        };
+        let store_path = default_store_path()?;
+        desktop_actions::require_selected_settings_context(&store_path, &self.project_id, None)?;
+        let config_path = desktop_actions::project_config_path(&store_path, &self.project_id)
+            .map_err(|reason| AgentClientError::Protocol { reason })?;
         Ok(locket_agent::SetActiveProfileRequest {
             config_path,
             store_path,
@@ -500,7 +503,7 @@ impl DesktopSetActiveProfileRequest {
             profile_name: self.profile_name,
             confirmation: self.confirmation,
             privacy_redact_names: self.privacy_redact_names,
-            root_hash: self.root_hash,
+            root_hash: None,
         })
     }
 }
@@ -574,46 +577,6 @@ async fn agent_scan(
 ) -> Result<locket_agent::ScanResponse, AgentClientError> {
     let path = agent_client::resolve_socket_path();
     agent_client::invoke_method(&path, locket_agent::AgentMethod::ScanKnownValues, &request).await
-}
-
-/// Tauri command exposing the agent's `ResolveReference` RPC.
-#[tauri::command]
-async fn agent_resolve(
-    request: locket_agent::ResolveRequest,
-) -> Result<locket_agent::ResolveResponse, AgentClientError> {
-    let path = agent_client::resolve_socket_path();
-    agent_client::invoke_method(&path, locket_agent::AgentMethod::ResolveReference, &request).await
-}
-
-#[derive(Deserialize)]
-struct DesktopPrepareExecRequest {
-    policy_name: String,
-    profile_id: String,
-    project_id: String,
-    confirm_dangerous_profile: Option<String>,
-    binding: Option<locket_agent::GrantBinding>,
-}
-
-/// Tauri command exposing the agent's `PrepareExec` RPC.
-#[tauri::command]
-async fn agent_prepare_exec(
-    request: DesktopPrepareExecRequest,
-) -> Result<locket_agent::PrepareExecResponse, AgentClientError> {
-    let path = agent_client::resolve_socket_path();
-    let confirmed = desktop_actions::confirm_prepare_exec(
-        &default_store_path()?,
-        &request.project_id,
-        &request.profile_id,
-        request.confirm_dangerous_profile.as_deref(),
-    )?;
-    let payload = locket_agent::PrepareExecRequest {
-        policy_name: request.policy_name,
-        profile_id: request.profile_id,
-        project_id: request.project_id,
-        confirm_dangerous: confirmed,
-        binding: request.binding,
-    };
-    agent_client::invoke_method(&path, locket_agent::AgentMethod::PrepareExec, &payload).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -762,56 +725,6 @@ async fn agent_list_policies(
 ) -> Result<locket_agent::ListPoliciesResponse, AgentClientError> {
     let path = agent_client::resolve_socket_path();
     agent_client::invoke_method(&path, locket_agent::AgentMethod::ListPolicies, &request).await
-}
-
-/// Desktop wrapper for `agent_register_command_policies`. Lets the
-/// webview replace the in-agent snapshot for the active project after
-/// a create / edit / delete in the UI policy editor.
-///
-/// `store_path` defaults to the user-default `store.db` so the
-/// metadata-only `POLICY_UPDATE` audit row is appended to the same
-/// chain the CLI writes.
-#[derive(Debug, Deserialize)]
-struct DesktopRegisterCommandPoliciesRequest {
-    project_id: String,
-    policies: Vec<locket_agent::CommandPolicySnapshot>,
-    store_path: Option<PathBuf>,
-    #[serde(default)]
-    audit_profile_id: Option<String>,
-}
-
-impl DesktopRegisterCommandPoliciesRequest {
-    fn into_agent_request(
-        self,
-    ) -> Result<locket_agent::RegisterCommandPoliciesRequest, AgentClientError> {
-        Ok(locket_agent::RegisterCommandPoliciesRequest {
-            project_id: self.project_id,
-            policies: self.policies,
-            store_path: resolve_path(self.store_path, default_store_path)?,
-            audit_profile_id: self.audit_profile_id,
-        })
-    }
-}
-
-/// Tauri command bridging the desktop policy editor to the agent's
-/// `RegisterCommandPolicies` RPC.
-///
-/// The desktop never writes audit rows directly: the agent appends the
-/// `POLICY_UPDATE` row server-side. Returning `()` mirrors the CLI
-/// pump path so the UI can refresh the metadata list independently
-/// once the call lands.
-#[tauri::command]
-async fn agent_register_command_policies(
-    request: DesktopRegisterCommandPoliciesRequest,
-) -> Result<(), AgentClientError> {
-    let agent_request = request.into_agent_request()?;
-    let path = agent_client::resolve_socket_path();
-    agent_client::invoke_method(
-        &path,
-        locket_agent::AgentMethod::RegisterCommandPolicies,
-        &agent_request,
-    )
-    .await
 }
 
 /// Tauri command exposing the agent's metadata-only device/member directory.
@@ -975,6 +888,11 @@ async fn agent_write_config(
     request: DesktopWriteConfigRequest,
 ) -> Result<locket_agent::WriteConfigResponse, AgentClientError> {
     let request = request.into_agent_request()?;
+    desktop_actions::require_selected_settings_context(
+        &request.store_path,
+        &request.project_id,
+        request.profile_name.as_deref(),
+    )?;
     let path = agent_client::resolve_socket_path();
     agent_client::invoke_method(&path, locket_agent::AgentMethod::WriteConfig, &request).await
 }
@@ -1184,8 +1102,6 @@ fn register_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R
         agent_set_active_profile,
         agent_reveal,
         agent_scan,
-        agent_resolve,
-        agent_prepare_exec,
         agent_policy_doctor,
         agent_export_bundle,
         agent_import_bundle,
@@ -1193,7 +1109,6 @@ fn register_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R
         agent_recovery_rotate,
         agent_list_runtime_sessions,
         agent_list_policies,
-        agent_register_command_policies,
         agent_list_device_members,
         agent_list_secrets,
         agent_discover_secrets,
@@ -1318,8 +1233,7 @@ mod tests {
 
     use super::{
         DesktopListAuditRequest, DesktopListDeviceMembersRequest, DesktopListSecretsRequest,
-        DesktopListVersionsRequest, DesktopPolicyDoctorRequest,
-        DesktopRegisterCommandPoliciesRequest, DesktopSetActiveProfileRequest,
+        DesktopListVersionsRequest, DesktopPolicyDoctorRequest, DesktopSetActiveProfileRequest,
         DesktopSetSecretRequest, DesktopUnlockRequest, DesktopVerifyAuditRequest,
         DesktopWriteConfigRequest, UnlockSource, default_true,
     };
@@ -1337,15 +1251,12 @@ mod tests {
     }
 
     #[test]
-    fn shared_vault_cannot_switch_environments_even_with_an_explicit_config_path() {
+    fn shared_vault_cannot_switch_environments() {
         let request = DesktopSetActiveProfileRequest {
-            config_path: Some(PathBuf::from("locket.toml")),
-            store_path: Some(PathBuf::from("store.db")),
             project_id: "lk_proj_shared_test".into(),
             profile_name: "other".into(),
             confirmation: None,
             privacy_redact_names: false,
-            root_hash: None,
         };
         assert!(
             matches!(request.into_agent_request(), Err(AgentClientError::Protocol { reason }) if reason.contains("connected project folder"))
@@ -1494,45 +1405,34 @@ mod tests {
 
     #[test]
     fn desktop_agent_request_conversions_preserve_metadata() -> Result<(), Box<dyn Error>> {
-        let store_path = PathBuf::from("/tmp/store.db");
-        let config_path = PathBuf::from("/tmp/config.toml");
-
         let read_config = super::DesktopReadConfigRequest {
-            config_path: Some(config_path.clone()),
-            store_path: Some(store_path.clone()),
             project_id: Some("lk_proj_test".to_owned()),
             profile_name: Some("dev".to_owned()),
         }
         .into_agent_request()?;
-        assert_eq!(read_config.config_path, config_path);
-        assert_eq!(read_config.store_path, Some(store_path.clone()));
+        assert_eq!(read_config.config_path, super::default_config_path()?);
+        assert_eq!(read_config.store_path, Some(super::default_store_path()?));
         assert_eq!(read_config.project_id.as_deref(), Some("lk_proj_test"));
 
         let write_config = DesktopWriteConfigRequest {
-            config_path: Some(PathBuf::from("/tmp/write.toml")),
-            store_path: Some(store_path.clone()),
             project_id: "lk_proj_test".to_owned(),
             profile_name: Some("dev".to_owned()),
             changes: locket_agent::WriteConfigChanges::default(),
         }
         .into_agent_request()?;
-        assert_eq!(write_config.store_path, store_path);
+        assert_eq!(write_config.config_path, super::default_config_path()?);
+        assert_eq!(write_config.store_path, super::default_store_path()?);
         assert_eq!(write_config.profile_name.as_deref(), Some("dev"));
-
-        let active_profile = DesktopSetActiveProfileRequest {
-            config_path: Some(PathBuf::from("/tmp/active.toml")),
-            store_path: Some(PathBuf::from("/tmp/active.db")),
-            project_id: "lk_proj_test".to_owned(),
-            profile_name: "prod".to_owned(),
-            confirmation: Some("prod".to_owned()),
-            privacy_redact_names: true,
-            root_hash: Some("abc123".to_owned()),
+        for field in ["store_path", "config_path", "root_hash"] {
+            let mut request =
+                serde_json::json!({"project_id": "lk_proj_test", "profile_name": "dev"});
+            request[field] = serde_json::json!("fixture.toml");
+            assert!(
+                serde_json::from_value::<super::DesktopReadConfigRequest>(request.clone()).is_err()
+            );
+            assert!(serde_json::from_value::<DesktopWriteConfigRequest>(request.clone()).is_err());
+            assert!(serde_json::from_value::<DesktopSetActiveProfileRequest>(request).is_err());
         }
-        .into_agent_request()?;
-        assert_eq!(active_profile.profile_name, "prod");
-        assert_eq!(active_profile.confirmation.as_deref(), Some("prod"));
-        assert!(active_profile.privacy_redact_names);
-        assert_eq!(active_profile.root_hash.as_deref(), Some("abc123"));
 
         Ok(())
     }
@@ -1602,18 +1502,8 @@ mod tests {
             binding: None,
         }
         .into_agent_request()?;
-        assert_eq!(doctor.policy, policy.clone());
+        assert_eq!(doctor.policy, policy);
         assert_eq!(doctor.references, ["lk://dev/DATABASE_URL"]);
-
-        let register = DesktopRegisterCommandPoliciesRequest {
-            project_id: "lk_proj_test".to_owned(),
-            policies: vec![policy],
-            store_path: Some(PathBuf::from("/tmp/register.db")),
-            audit_profile_id: Some("lk_prof_test".to_owned()),
-        }
-        .into_agent_request()?;
-        assert_eq!(register.policies.len(), 1);
-        assert_eq!(register.audit_profile_id.as_deref(), Some("lk_prof_test"));
 
         Ok(())
     }

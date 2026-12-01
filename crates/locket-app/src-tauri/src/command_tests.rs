@@ -344,8 +344,19 @@ fn exercise_desktop_ipc(home: &Path) {
             json!({"kind":"protocol","reason":"Open a trusted project before requesting secret access."})
         ),
     );
+    for command in ["agent_resolve", "agent_prepare_exec", "agent_register_command_policies"] {
+        assert_eq!(
+            ipc.invoke(command, json!({})),
+            Err(json!(format!("Command {command} not found"))),
+        );
+    }
     malformed_requests(&ipc);
     let vault = Vault::new(home, store);
+    with_exchanges(
+        &socket,
+        vec![Exchange::success(AgentMethod::Lock, json!({"project_id": null}), Value::Null)],
+        || assert_eq!(ipc.invoke("agent_lock", json!({})), Ok(Value::Null)),
+    );
     local_actions(&ipc, &vault, home);
     let status = subscribe_while_offline(&ipc);
     tray::start_tray_status_subscription(ipc.app.handle().clone());
@@ -515,12 +526,17 @@ fn tray_menu_events(ipc: &Ipc, vault: &Vault) {
             "project_id":vault.id,"ttl_seconds":90,"source":{"kind":"os-keychain"},
         }),
     );
+    assert_vault_locked(ipc, &vault.id, false);
+    assert_vault_locked(ipc, SHARED, false);
     click(TrayMenuAction::LockVault.id());
     assert_eq!(receive.recv_timeout(Duration::from_secs(5)), Ok(TrayMenuAction::LockVault));
-    assert_eq!(
-        ipc.invoke("agent_status", json!({})).expect("locked via tray")["lock_state"],
-        "locked"
-    );
+    assert_vault_locked(ipc, &vault.id, true);
+    assert_vault_locked(ipc, SHARED, false);
+}
+
+fn assert_vault_locked(ipc: &Ipc, project_id: &str, expected: bool) {
+    let audit = ipc.ok("agent_verify_audit", json!({ "project_id": project_id }));
+    assert_eq!(audit["locked"], expected, "vault {project_id}");
 }
 
 fn malformed_requests(ipc: &Ipc) {
@@ -549,8 +565,6 @@ fn malformed_requests(ipc: &Ipc) {
         "agent_set_active_profile",
         "agent_reveal",
         "agent_scan",
-        "agent_resolve",
-        "agent_prepare_exec",
         "agent_policy_doctor",
         "agent_export_bundle",
         "agent_import_bundle",
@@ -558,7 +572,6 @@ fn malformed_requests(ipc: &Ipc) {
         "agent_recovery_rotate",
         "agent_list_runtime_sessions",
         "agent_list_policies",
-        "agent_register_command_policies",
         "agent_list_device_members",
         "agent_list_secrets",
         "agent_discover_secrets",
@@ -838,11 +851,11 @@ fn live_agent_commands(ipc: &Ipc, vault: &Vault) {
 
     live_crud(ipc, vault, &create, &delete, &copy);
 
+    assert_vault_locked(ipc, &vault.id, false);
+    assert_vault_locked(ipc, SHARED, false);
     ipc.invoke("agent_lock", json!({})).expect("lock");
-    assert_eq!(
-        ipc.invoke("agent_status", json!({})).expect("locked via IPC")["lock_state"],
-        "locked"
-    );
+    assert_vault_locked(ipc, &vault.id, true);
+    assert_vault_locked(ipc, SHARED, false);
 
     assert_eq!(ipc.invoke("tray_set_state", json!({"state":"agent-locked"})), Ok(Value::Null));
     for _ in 0..2 {
@@ -1284,19 +1297,9 @@ fn wire_command_contracts(ipc: &Ipc, vault: &Vault, socket: &Path) {
         socket,
         vec![
             Exchange::reject(
-                AgentMethod::ResolveReference,
-                json!({"reference":"lk://dev/TOKEN"}),
-                "GrantRequired",
-            ),
-            Exchange::reject(
                 AgentMethod::ScanKnownValues,
                 json!({"require_known":true}),
                 "UnlockRequired",
-            ),
-            Exchange::reject(
-                AgentMethod::PrepareExec,
-                json!({"policy_name":"test","confirm_dangerous":false}),
-                "GrantRequired",
             ),
             Exchange::reject(
                 AgentMethod::WriteConfig,
@@ -1313,11 +1316,6 @@ fn wire_command_contracts(ipc: &Ipc, vault: &Vault, socket: &Path) {
                 json!({"policy":policy,"store_path":vault.store}),
                 "AccessDenied",
             ),
-            Exchange::success(
-                AgentMethod::RegisterCommandPolicies,
-                json!({"policies":[],"store_path":vault.store}),
-                Value::Null,
-            ),
             Exchange::reject(
                 AgentMethod::VerifyBundle,
                 json!({"bundle_path":vault.root.join("absent.locket")}),
@@ -1331,15 +1329,7 @@ fn wire_command_contracts(ipc: &Ipc, vault: &Vault, socket: &Path) {
             Exchange::success(AgentMethod::TeamSyncStatus, scope, json!({"state":"waiting"})),
         ],
         || {
-            ipc.rejected("agent_resolve", json!({"reference":"lk://dev/TOKEN"}), "GrantRequired");
             ipc.rejected("agent_scan", json!({"require_known":true}), "UnlockRequired");
-            ipc.rejected(
-                "agent_prepare_exec",
-                json!({
-                    "project_id":vault.id,"profile_id":PROFILE,"policy_name":"test",
-                }),
-                "GrantRequired",
-            );
             ipc.rejected("agent_write_config", json!({"project_id":vault.id}), "UnlockRequired");
             assert_eq!(
                 ipc.ok("agent_verify_audit", json!({"project_id":vault.id}))["locked"],
@@ -1351,13 +1341,6 @@ fn wire_command_contracts(ipc: &Ipc, vault: &Vault, socket: &Path) {
                     "project_id":vault.id,"profile_id":PROFILE,"policy":policy,
                 }),
                 "AccessDenied",
-            );
-            assert_eq!(
-                ipc.ok(
-                    "agent_register_command_policies",
-                    json!({"project_id":vault.id,"policies":[]})
-                ),
-                Value::Null
             );
             ipc.rejected(
                 "agent_verify_bundle",
@@ -1689,12 +1672,6 @@ fn dangerous_actions_require_typed_name(ipc: &Ipc, vault: &Vault) {
         ("agent_copy_secret", access),
         ("agent_set_secret", set.clone()),
         ("agent_rotate_secret", set),
-        (
-            "agent_prepare_exec",
-            json!({
-                "project_id":vault.id,"profile_id":PROFILE,"policy_name":"test",
-            }),
-        ),
         ("desktop_team_sync_now", json!({"project_id":vault.id})),
         ("desktop_team_sync_test_remote", json!({"project_id":vault.id})),
         ("desktop_team_sync_clear", json!({"project_id":vault.id})),

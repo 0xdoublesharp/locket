@@ -56,13 +56,8 @@ import type {
   ListSecretsResponse,
   PolicyDoctorRequest,
   PolicyDoctorResponse,
-  PrepareExecRequest,
-  PrepareExecResponse,
   ReadConfigRequest,
   RecoveryRotateRequest,
-  RegisterCommandPoliciesRequest,
-  ResolveRequest,
-  ResolveResponse,
   SetActiveProfileRequest,
   SetActiveProfileResponse,
   RevealRequest,
@@ -278,18 +273,6 @@ export async function scan(request: ScanRequest): Promise<AgentResult<ScanRespon
   return callTyped<ScanResponse>('agent_scan', { request });
 }
 
-export async function resolveReference(
-  request: ResolveRequest,
-): Promise<AgentResult<ResolveResponse>> {
-  return callTyped<ResolveResponse>('agent_resolve', { request });
-}
-
-export async function prepareExec(
-  request: PrepareExecRequest,
-): Promise<AgentResult<PrepareExecResponse>> {
-  return callTyped<PrepareExecResponse>('agent_prepare_exec', { request });
-}
-
 export async function policyDoctor(
   request: PolicyDoctorRequest,
 ): Promise<AgentResult<PolicyDoctorResponse>> {
@@ -330,17 +313,6 @@ export async function listPolicies(
   request: ListPoliciesRequest,
 ): Promise<AgentResult<ListPoliciesResponse>> {
   return callTyped<ListPoliciesResponse>('agent_list_policies', { request });
-}
-
-/**
- * Replace the agent's in-memory snapshot for a project. The desktop
- * policy editor calls this for create / edit / delete operations; the
- * agent appends the metadata-only `POLICY_UPDATE` audit row server-side.
- */
-export async function registerCommandPolicies(
-  request: RegisterCommandPoliciesRequest,
-): Promise<AgentResult<void>> {
-  return callTyped<void>('agent_register_command_policies', { request });
 }
 
 /**

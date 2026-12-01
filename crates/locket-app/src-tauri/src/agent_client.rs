@@ -442,6 +442,8 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
         | AgentMethod::UnlockBatch
         | AgentMethod::RequestGrant
         | AgentMethod::RequestGrantBatch
+        | AgentMethod::SetActiveProfile
+        | AgentMethod::WriteConfig
         | AgentMethod::CreateJoinInvite
         | AgentMethod::ApproveJoin => GRANT_APPROVAL_TIMEOUT,
         AgentMethod::ListJoinInvites

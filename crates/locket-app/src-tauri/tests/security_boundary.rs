@@ -55,8 +55,6 @@ agent_unlock
 agent_set_active_profile
 agent_reveal
 agent_scan
-agent_resolve
-agent_prepare_exec
 agent_policy_doctor
 agent_export_bundle
 agent_import_bundle
@@ -64,7 +62,6 @@ agent_verify_bundle
 agent_recovery_rotate
 agent_list_runtime_sessions
 agent_list_policies
-agent_register_command_policies
 agent_list_device_members
 agent_list_secrets
 agent_discover_secrets

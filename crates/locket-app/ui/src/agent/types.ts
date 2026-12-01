@@ -122,41 +122,6 @@ export interface ScanResponse {
   locked: boolean;
 }
 
-export interface ResolveRequest {
-  reference: string;
-  project_id?: string;
-  profile_id?: string;
-  store_path?: string;
-  grant_id?: string;
-  binding?: GrantBinding;
-}
-
-export interface ResolveResponse {
-  value: string;
-  version: number;
-  profile_id: string;
-}
-
-export interface PrepareExecRequest {
-  policy_name: string;
-  profile_id: string;
-  project_id?: string;
-  binding?: GrantBinding;
-  confirm_dangerous_profile?: string;
-}
-
-export interface GrantBinding {
-  pid: number;
-  process_start_time: string;
-}
-
-export interface PrepareExecResponse {
-  allowed_env_names: string[];
-  command_kind: string;
-  grant_id: string;
-  ttl_seconds: number;
-}
-
 export type RuntimeSessionState = 'running' | 'completed' | 'failed' | 'stale';
 
 export interface ListRuntimeSessionsRequest {
@@ -219,10 +184,8 @@ export interface ListPoliciesResponse {
 }
 
 /**
- * Wire shape mirroring `locket_agent::CommandPolicySnapshot`. Used by
- * the desktop policy editor when calling `agent_register_command_policies`
- * to replace the agent's in-memory project snapshot. Field set is
- * metadata-only — never includes a secret value.
+ * Metadata for desktop policy validation and saving, mirroring
+ * `locket_agent::CommandPolicySnapshot`.
  */
 export interface CommandPolicySnapshotWire {
   project_id: string;
@@ -240,13 +203,6 @@ export interface CommandPolicySnapshotWire {
   env_mode: CommandEnvModeWire;
   override_mode: CommandOverrideModeWire;
   updated_at_unix_nanos: number;
-}
-
-export interface RegisterCommandPoliciesRequest {
-  project_id: string;
-  policies: CommandPolicySnapshotWire[];
-  store_path?: string;
-  audit_profile_id?: string;
 }
 
 export interface PolicyDoctorRequest {
@@ -329,13 +285,10 @@ export interface VerifyBundleResponse {
  * the rest.
  */
 export interface SetActiveProfileRequest {
-  config_path?: string;
-  store_path?: string;
   project_id: string;
   profile_name: string;
   confirmation?: string;
   privacy_redact_names?: boolean;
-  root_hash?: string;
 }
 
 export interface SetActiveProfileResponse {
@@ -482,15 +435,11 @@ export interface ListSecretsResponse {
 }
 
 export interface ReadConfigRequest {
-  config_path?: string | null;
-  store_path?: string | null;
   project_id?: string | null;
   profile_name?: string | null;
 }
 
 export interface WriteConfigRequest {
-  config_path?: string | null;
-  store_path?: string | null;
   project_id: string;
   profile_name?: string | null;
   changes: WriteConfigChanges;

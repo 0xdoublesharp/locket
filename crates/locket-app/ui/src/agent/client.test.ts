@@ -19,9 +19,6 @@ import {
   fetchStatus,
   handleStatusEvent,
   policyDoctor,
-  prepareExec,
-  registerCommandPolicies,
-  resolveReference,
   scan,
   subscribeStatus,
 } from './client';
@@ -227,8 +224,6 @@ it('forwards diagnostic and policy requests to their typed Tauri commands', asyn
     inputs: [],
     require_known: true,
   };
-  const resolveRequest = { ...scope, reference: 'lk://dev/TOKEN' };
-  const prepareRequest = { ...scope, policy_name: 'check' };
   const policy = policyFormToSnapshot(
     {
       ...defaultPolicyForm(),
@@ -239,18 +234,11 @@ it('forwards diagnostic and policy requests to their typed Tauri commands', asyn
     0,
   );
   const doctorRequest = { ...scope, policy };
-  const registerRequest = { project_id: scope.project_id, policies: [policy] };
   await scan(scanRequest);
-  await resolveReference(resolveRequest);
-  await prepareExec(prepareRequest);
   await policyDoctor(doctorRequest);
-  await registerCommandPolicies(registerRequest);
   for (const [command, request] of [
     ['agent_scan', scanRequest],
-    ['agent_resolve', resolveRequest],
-    ['agent_prepare_exec', prepareRequest],
     ['agent_policy_doctor', doctorRequest],
-    ['agent_register_command_policies', registerRequest],
   ]) {
     expect(invoke).toHaveBeenCalledWith(command, { request });
   }

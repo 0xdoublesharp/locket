@@ -704,13 +704,9 @@ pub(crate) fn handle_tray_menu_event<R: Runtime>(app: &AppHandle<R>, event: &Men
         }
         TrayMenuSideEffect::LockVault => {
             let app = app.clone();
+            let lock = crate::lock_selected_vault();
             tauri::async_runtime::spawn(async move {
-                let _ = crate::agent_client::invoke_method::<(), ()>(
-                    &crate::agent_client::resolve_socket_path(),
-                    locket_agent::AgentMethod::Lock,
-                    &(),
-                )
-                .await;
+                let _ = lock.await;
                 let _ = app.emit(TRAY_MENU_ACTION_EVENT, action);
             });
         }

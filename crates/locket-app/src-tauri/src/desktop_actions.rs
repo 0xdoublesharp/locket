@@ -1794,6 +1794,25 @@ fn granted_project_context(
     Ok(context)
 }
 
+pub(crate) fn require_selected_settings_context(
+    store: &Path,
+    project_id: &str,
+    profile_name: Option<&str>,
+) -> Result<(), AgentClientError> {
+    if selected_project_id()? != project_id {
+        return Err(AgentClientError::Protocol {
+            reason: "The selected project changed. Refresh before retrying.".into(),
+        });
+    }
+    let context = granted_project_context(store, project_id, None)?;
+    if profile_name.is_some_and(|name| context.profile_name != name) {
+        return Err(AgentClientError::Protocol {
+            reason: "The active profile changed. Refresh before retrying.".into(),
+        });
+    }
+    Ok(())
+}
+
 /// A privacy alias is a display label, so resolve it against the exact
 /// metadata row in the selected vault before sending a value request.
 pub(crate) fn resolve_value_name(
@@ -1932,20 +1951,6 @@ fn confirmation_required() -> super::AgentClientError {
     }
 }
 
-pub(crate) fn confirm_prepare_exec(
-    store: &Path,
-    project_id: &str,
-    profile_id: &str,
-    confirmation: Option<&str>,
-) -> Result<bool, super::AgentClientError> {
-    let context = granted_project_context(store, project_id, Some(profile_id))?;
-    let confirmed = matches_profile_confirmation(confirmation, &context.profile_name);
-    if context.profile_dangerous && !confirmed {
-        return Err(confirmation_required());
-    }
-    Ok(confirmed)
-}
-
 impl GrantPayload for serde_json::Value {
     fn confirms_dangerous(&self, profile_name: &str) -> bool {
         let confirmation = self
@@ -2054,15 +2059,18 @@ async fn revoke_mutation_grant_at(socket: &Path, grant: &locket_agent::GrantIdPa
         super::invoke_method(socket, AgentMethod::RevokeGrant, grant).await;
 }
 
-pub(crate) fn selected_project_id() -> Result<String, super::AgentClientError> {
+pub(crate) fn selected_project_id_if_open() -> Option<String> {
     SELECTED_PROJECT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .map(|context| context.project_id.clone())
-        .ok_or_else(|| super::AgentClientError::Protocol {
-            reason: "Open a trusted project before requesting secret access.".into(),
-        })
+}
+
+pub(crate) fn selected_project_id() -> Result<String, super::AgentClientError> {
+    selected_project_id_if_open().ok_or_else(|| super::AgentClientError::Protocol {
+        reason: "Open a trusted project before requesting secret access.".into(),
+    })
 }
 
 #[derive(Deserialize)]
