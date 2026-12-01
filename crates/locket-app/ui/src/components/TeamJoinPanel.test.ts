@@ -39,6 +39,7 @@ const ready: JoinInvite = {
   ...base,
   state: 'bound',
   label: '<Alex>\u009f',
+  fingerprint: '0123456789abcdef'.repeat(4),
   transcript_hash: hash,
   review: {
     phrase: 'tiger-maple-seven-harbor',
@@ -185,8 +186,9 @@ it('focuses Cancel, renders the agent phrase and names as text, and approves onl
   expect(nodeText(dialog)).toContain('Project <script>');
   expect(nodeText(dialog)).toContain('Team Ops' + 'z'.repeat(117) + ' Teammate');
   expect(nodeText(dialog)).toContain(
-    'Teammate <Alex> Role <developer> Profiles dev <prod> (dangerous)',
+    'Teammate <Alex> Device fingerprint 0123456789ab Role <developer> Profiles dev <prod> (dangerous)',
   );
+  expect(nodeText(dialog)).not.toContain(ready.fingerprint!);
   expect(nodeText(dialog)).not.toMatch(/[\p{Cc}\p{Bidi_Control}]/u);
   expect(findNode(dialog, (node) => node.tag === 'script' || node.tag === 'prod')).toBeUndefined();
   expect(
@@ -300,11 +302,17 @@ it('rejects a pending manual join from the list and offers its signed cancellati
   expect(nodeText(dialog)).toContain(cancellation);
 });
 
-it('preserves terminal status and Review phrase access when last_error is present', async () => {
+it('offers delivery retry for an approved invite and preserves review access for a bound invite with an error', async () => {
   rpc.mockResolvedValue(
     load([
       { ...ready, id: '1', label: 'ReadyWithErr', last_error: 'Shared folder temporarily offline' },
-      { ...base, id: '2', label: 'DoneWithErr', state: 'used', last_error: 'Stale error' },
+      {
+        ...base,
+        id: '2',
+        label: 'DoneWithErr',
+        state: 'used',
+        last_error: 'Shared folder could not be written.\u001b',
+      },
       { ...base, id: '3', label: 'RevokedWithErr', state: 'revoked', last_error: 'Stale error' },
     ]),
   );
@@ -322,14 +330,47 @@ it('preserves terminal status and Review phrase access when last_error is presen
     root,
     (node) => node.tag === 'li' && nodeText(node).startsWith('DoneWithErr'),
   );
+  expect(nodeText(doneRow)).toContain('Approved — delivery pending');
+  expect(nodeText(doneRow)).toContain('Shared folder could not be written.');
+  expect(nodeText(doneRow)).not.toContain('\u001b');
+  expect(nodeText(doneRow)).not.toContain('Review phrase');
+  expect(nodeText(root)).toContain('RevokedWithErr Revoked');
+  rpc.mockResolvedValueOnce(load([{ ...base, id: '2', label: 'DoneWithErr', state: 'used' }]));
+  await click(button(doneRow, 'Retry delivery for DoneWithErr'));
+  expect(rpc).toHaveBeenNthCalledWith(2, 'desktop_team_join_list', {
+    request: { project_id: project },
+  });
+  expect(rpc).toHaveBeenCalledTimes(2);
   expect(nodeText(doneRow)).toContain('Finalized');
-  expect(nodeText(doneRow)).not.toContain('Error');
+  expect(nodeText(doneRow)).not.toContain('Retry delivery');
+});
 
-  const revokedRow = nodeBy(
-    root,
-    (node) => node.tag === 'li' && nodeText(node).startsWith('RevokedWithErr'),
-  );
-  expect(nodeText(revokedRow)).toContain('Revoked');
+it('shows a partial approval immediately while the list is refreshing', async () => {
+  const listed = deferred<JoinInvites>();
+  rpc
+    .mockResolvedValueOnce(load([ready]))
+    .mockResolvedValueOnce({
+      approved: true,
+      delivered: false,
+      delivery_error: 'Could not write to the shared folder.\u001b',
+    })
+    .mockReturnValueOnce(listed.promise);
+  const { root } = panel();
+  await settle();
+  await click(button(root, 'Review phrase for <Alex>'));
+  await click(button(root, 'Approve'));
+  expect(nodeText(root)).toContain('Approved — delivery pending');
+  expect(nodeText(root)).toContain('Could not write to the shared folder.');
+  expect(nodeText(root)).not.toContain('\u001b');
+  expect(
+    findNode(root, (node) => node.props['aria-label'] === 'Review phrase for <Alex>'),
+  ).toBeUndefined();
+  expect(button(root, 'Retry delivery for <Alex>')).toBeDefined();
+
+  listed.resolve(load([{ ...ready, state: 'used', approved: true }]));
+  await settle();
+  expect(nodeText(root)).toContain('Finalized');
+  expect(nodeText(root)).not.toContain('Approved — delivery pending');
 });
 
 it('closes an open review or revoke dialog when polling sees the invite changed or vanished', async () => {

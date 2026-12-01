@@ -1,6 +1,7 @@
 import Module from 'node:module';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { InputBoxOptions } from 'vscode';
 import type { AgentClient, AgentMethod } from './agentClient';
 import { AgentClientError } from './agentClient';
 import type { ProjectContext } from './projectContext';
@@ -11,6 +12,7 @@ const registered = new Map<string, RegisteredCommand>();
 const project: ProjectContext = { root:'/workspace/demo/nested', projectId:'lk_proj_actual', defaultProfileId:'lk_prof_actual', profileName:'staging', storePath:'/local/store.db', cliPath:'/trusted/bin/locket', projectName:'demo' };
 const inputs: string[]=[];
 const prompts: string[]=[];
+const inputOptions: InputBoxOptions[] = [];
 const maskedInputs: boolean[]=[];
 const errors: string[]=[];
 const infos: string[]=[];
@@ -27,7 +29,8 @@ const vscodeStub={
   commands:{registerCommand:(id:string,callback:RegisteredCommand)=>{registered.set(id,callback);return new Disposable(()=>registered.delete(id));}},
   workspace:{get isTrusted(){return trusted;},workspaceFolders:[{name:'demo',uri:{fsPath:'/workspace/demo'}}]},
   window:{
-    showInputBox:async (options:{prompt?:string;password?:boolean})=>{
+    showInputBox:async (options:InputBoxOptions)=>{
+      inputOptions.push(options);
       prompts.push(options.prompt??'');
       maskedInputs.push(options.password === true);
       return inputs.shift();
@@ -54,7 +57,7 @@ test.before(async()=>{register=(await import('./commands.js')).registerLocketCom
 test.after(()=>{loader._load=originalLoad;});
 test.beforeEach(()=>{
   registered.clear();
-  for (const entries of [inputs, prompts, maskedInputs, errors, infos, terminals]) { entries.length = 0; }
+  for (const entries of [inputs, prompts, inputOptions, maskedInputs, errors, infos, terminals]) { entries.length = 0; }
   trusted = true;
   pick = 'deploy';
   terminalShown = false;
@@ -91,6 +94,7 @@ test('unlock infers project/store/profile IDs and only prompts for passphrase if
   await command('locket.unlock',client(async(method,payload)=>{calls.push({method,payload});return {};}));
   assert.deepEqual(calls,[{method:'Unlock',payload:{project_id:project.projectId,passphrase:null,audit:{store_path:project.storePath,profile_id:project.defaultProfileId}}}]);
   assert.deepEqual(prompts,[]);
+  assert.deepEqual(infos, ['Vault demo unlocked']);
 });
 
 test('reveal opens fixed CLI terminal without requesting or capturing plaintext through the extension',async()=>{
@@ -198,8 +202,34 @@ test('unlock uses a masked prompt and surfaces a failed retry', async () => {
     throw AgentClientError.agent({ error: 'UnlockRequired', message: 'unlock required', retryable: true });
   }));
   assert.deepEqual(maskedInputs, [true]);
+  assert.deepEqual(inputOptions, [{
+    title: 'Unlock Locket: demo',
+    prompt: 'Passphrase for demo',
+    password: true,
+    ignoreFocusOut: true,
+  }]);
   assert.deepEqual(passphrases, [null, 'fixture passphrase']);
-  assert.deepEqual(errors, ['passphrase did not authenticate']);
+  assert.deepEqual(errors, [
+    'Passphrase did not authenticate for demo. Check the project passphrase or unlock in Locket Desktop.',
+  ]);
+});
+
+test('unlock names the Global Vault and falls back to the project ID when unnamed', async () => {
+  for (const [projectName, projectId, label] of [
+    ['@shared', 'lk_proj_shared_global', 'Global Vault (@shared)'],
+    ['', '@shared', 'Global Vault (@shared)'],
+    ['', project.projectId, project.projectId],
+  ]) {
+    await command('locket.unlock', client(async () => {
+      throw AgentClientError.agent({ error: 'UnlockRequired', message: 'unlock required', retryable: true });
+    }), async () => ({ ...project, projectName, projectId }));
+    assert.deepEqual(inputOptions.at(-1), {
+      title: `Unlock Locket: ${label}`,
+      prompt: `Passphrase for ${label}`,
+      password: true,
+      ignoreFocusOut: true,
+    });
+  }
 });
 
 test('open project commands stop when selection is cancelled', async () => {

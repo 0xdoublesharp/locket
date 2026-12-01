@@ -202,7 +202,7 @@ function statusBadge(status: TeamInviteRow['status']): string {
     <details v-if="!privacyMode" class="view__disclosure">
       <summary>
         <AppIcon name="chevron-down" class="view__chevron" />
-        <span>Invite history and advanced commands</span>
+        <span>Legacy signed invites and history</span>
       </summary>
       <div class="view__disclosure-body">
         <p class="view__notice">
@@ -386,10 +386,20 @@ function statusBadge(status: TeamInviteRow['status']): string {
         </section>
 
         <section aria-labelledby="team-invite-accept-heading" class="view__panel">
-          <h3 id="team-invite-accept-heading" class="view__panel-heading">Accept invite</h3>
+          <h3 id="team-invite-accept-heading" class="view__panel-heading">
+            Accept a legacy invite
+          </h3>
+          <p class="view__notice">
+            Use this form for legacy signed invite blocks accepted with
+            <code>locket team accept -</code>.
+            <template v-if="projectId && !isSharedVault">
+              New teammates use the two-step code flow in <strong>Pending joins</strong> above. They
+              run <code>locket team join &lt;code&gt;</code> in the project folder.
+            </template>
+          </p>
           <form @submit.prevent>
             <label class="view__field">
-              <span>Paste invite text</span>
+              <span>Paste signed invite block</span>
               <textarea
                 v-model="acceptForm.inviteText"
                 rows="6"

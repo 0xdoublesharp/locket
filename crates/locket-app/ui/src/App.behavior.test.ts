@@ -248,7 +248,12 @@ it('ticks in both vault views and re-anchors on a heartbeat with the same scoped
   vi.useFakeTimers();
   const app = await connectedApp();
   app.state.selectView('dashboard');
-  const snapshot = { ...app.state.status!, unlock_ttl_seconds: 4 };
+  const snapshot = {
+    ...app.state.status!,
+    unlock_ttl_seconds: 4,
+    unlock_idle_seconds: null,
+    unlock_max_seconds: 43200,
+  };
   overrides.set('agent_status', () => snapshot);
   await app.state.refresh();
   const receiveStatus = vi
@@ -265,7 +270,7 @@ it('ticks in both vault views and re-anchors on a heartbeat with the same scoped
       expect(nodeText(time)).toBe(`· ${seconds}s`);
       expect(time.props).toMatchObject({
         datetime: `PT${seconds}S`,
-        title: `Locks in ${seconds} sec`,
+        title: `Locks in ${seconds} sec (max unlock limit)`,
       });
       expect(time.props).not.toHaveProperty('aria-live');
     }
@@ -939,6 +944,13 @@ describe('vault unlock in the mounted app', () => {
           expect(app.state.status?.lock_state).toBe('locked');
           expect(unlockBar(app)).toBeDefined();
           expect(calls).not.toContain('agent_verify_audit');
+          if (target === shared) {
+            await app.state.handleTrayMenuAction('unlock-vault');
+            await settle();
+            const dialog = unlockDialog(app)!;
+            expect(nodeText(dialog)).toContain('Global Vault (@shared)');
+            expect(nodeText(dialog)).toContain('renews on secret use');
+          }
         }
       },
     );
@@ -975,7 +987,7 @@ describe('vault unlock in the mounted app', () => {
     expect(calls.filter((call) => call === 'agent_status')).toHaveLength(statusCalls);
     expect(calls).not.toContain('agent_verify_audit');
     expect(unlockDialog(app)).toBeUndefined();
-    expect(button(app, 'Unlock with keychain')?.props.disabled).toBe(false);
+    expect(button(app, 'Unlock with Touch ID / keychain')?.props.disabled).toBe(false);
   });
 
   it('unlocks with one keychain click without opening the modal', async () => {
@@ -983,11 +995,11 @@ describe('vault unlock in the mounted app', () => {
     const pending = deferred<void>();
     overrides.set('agent_unlock', () => pending.promise);
     const app = await connectedApp();
-    click(app, 'Unlock with keychain');
+    click(app, 'Unlock with Touch ID / keychain');
     await settle();
     expectKeychainRequest(a);
     expect(unlockDialog(app)).toBeUndefined();
-    expect(button(app, 'Unlock with keychain')?.props.disabled).toBe(true);
+    expect(button(app, 'Unlock with Touch ID / keychain')?.props.disabled).toBe(true);
     expect(button(app, 'Use passphrase')?.props.disabled).toBe(true);
     allowKeychainUnlock();
     pending.resolve();
@@ -1001,7 +1013,7 @@ describe('vault unlock in the mounted app', () => {
     lockState = 'locked';
     overrides.set('agent_unlock', keychainDenied);
     const app = await connectedApp();
-    click(app, 'Unlock with keychain');
+    click(app, 'Unlock with Touch ID / keychain');
     await settle();
     expectKeychainRequest(a);
     const dialog = unlockDialog(app);
@@ -2934,7 +2946,8 @@ describe('desktop activity while opening and using a project', () => {
     expect(nodeText(app.root)).toContain('No commands yet.');
     await app.state.handleTrayMenuAction('unlock-vault');
     await settle();
-    expect(nodeText(app.root)).toContain('Use system keychain');
+    const dialog = byProp(app.root, 'aria-labelledby', 'unlock-title');
+    expect(nodeText(dialog)).toContain('Unlock with Touch ID / keychain');
   });
 
   it('keeps the previous settings after a rejected write and re-enables editing', async () => {

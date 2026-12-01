@@ -41,6 +41,8 @@ export interface UnlockHandlerUi {
   /// audit block). The command resolves its actual stored ID through
   /// CLI project metadata; independent tests can pass `null`.
   readonly profileId?: string | null;
+  /// Optional vault name for unlock notifications.
+  readonly projectLabel?: string;
 }
 
 /// Outcome of one full pass of the unlock flow. Surfacing the verdict
@@ -72,6 +74,7 @@ export async function runUnlockFlow(
     return { status: 'cancelled' };
   }
   const profileId = ui.profileId ?? null;
+  const unlockedMessage = ui.projectLabel ? `Vault ${ui.projectLabel} unlocked` : 'Vault unlocked';
 
   let firstRequest;
   try {
@@ -88,7 +91,7 @@ export async function runUnlockFlow(
   // platform refused unwrap; only then do we prompt for a passphrase.
   try {
     await agentClient.invoke('Unlock', firstRequest);
-    ui.showInfo('vault unlocked');
+    ui.showInfo(unlockedMessage);
     return { status: 'unlocked' };
   } catch (error) {
     if (!(error instanceof AgentClientError) || error.code !== 'UnlockRequired') {
@@ -117,11 +120,14 @@ export async function runUnlockFlow(
 
   try {
     await agentClient.invoke('Unlock', retryRequest);
-    ui.showInfo('vault unlocked');
+    ui.showInfo(unlockedMessage);
     return { status: 'unlocked' };
   } catch (error) {
     if (error instanceof AgentClientError && error.code === 'UnlockRequired') {
-      ui.showError('passphrase did not authenticate');
+      const label = ui.projectLabel || projectId;
+      ui.showError(
+        `Passphrase did not authenticate for ${label}. Check the project passphrase or unlock in Locket Desktop.`,
+      );
       return { status: 'auth_failed' };
     }
     ui.showError(agentErrorMessage(error));

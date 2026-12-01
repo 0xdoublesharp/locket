@@ -316,7 +316,9 @@ it('exposes and validates all user config.toml sections in Settings', async () =
     await click(button(idlePresets, 'off'));
     expect(onUpdate).toHaveBeenLastCalledWith({ agent_unlock_idle: 'off' });
     await click(byProp(session, 'aria-label', 'Reset maximum unlock duration'));
-    expect(onUpdate).toHaveBeenLastCalledWith({ unset_keys: ['agent.unlock_max'] });
+    expect(onUpdate).toHaveBeenLastCalledWith({
+      unset_keys: ['agent.unlock_max', 'agent.unlock_ttl'],
+    });
     await click(byProp(session, 'aria-label', 'Reset idle timeout'));
     expect(onUpdate).toHaveBeenLastCalledWith({ unset_keys: ['agent.unlock_idle'] });
 

@@ -91,7 +91,7 @@ test('first unlock attempt sends passphrase: null and announces vault unlocked o
     assert.equal('ttl_seconds' in payload, false);
     assert.deepEqual(payload.audit, { store_path: STORE_PATH, profile_id: null });
     assert.equal(ui.passphrasePrompts.count, 0);
-    assert.deepEqual(ui.info, ['vault unlocked']);
+    assert.deepEqual(ui.info, ['Vault unlocked']);
     assert.deepEqual(ui.errors, []);
     assert.deepEqual(ui.warnings, []);
   } finally {
@@ -138,7 +138,7 @@ test('UnlockRequired triggers a passphrase prompt and a retry that includes the 
     const client = new AgentClient({ socketPath, connectTimeoutMs: 500 });
     const ui = recordedUi();
 
-    const outcome = await runUnlockFlow(client, ui);
+    const outcome = await runUnlockFlow(client, { ...ui, projectLabel: 'Acme API' });
 
     assert.equal(outcome.status, 'unlocked');
     assert.equal(observed.length, 2);
@@ -150,7 +150,7 @@ test('UnlockRequired triggers a passphrase prompt and a retry that includes the 
     assert.equal(second.project_id, PROJECT_ID);
     assert.deepEqual(second.audit, { store_path: STORE_PATH, profile_id: null });
     assert.equal(ui.passphrasePrompts.count, 1);
-    assert.deepEqual(ui.info, ['vault unlocked']);
+    assert.deepEqual(ui.info, ['Vault Acme API unlocked']);
     assert.deepEqual(ui.errors, []);
   } finally {
     server.close();
@@ -181,11 +181,13 @@ test('a second UnlockRequired surfaces the failed-passphrase notice', async () =
     const client = new AgentClient({ socketPath, connectTimeoutMs: 500 });
     const ui = recordedUi('bogus-passphrase');
 
-    const outcome = await runUnlockFlow(client, ui);
+    const outcome = await runUnlockFlow(client, { ...ui, projectLabel: 'Acme API' });
 
     assert.equal(outcome.status, 'auth_failed');
     assert.equal(ui.passphrasePrompts.count, 1);
-    assert.deepEqual(ui.errors, ['passphrase did not authenticate']);
+    assert.deepEqual(ui.errors, [
+      'Passphrase did not authenticate for Acme API. Check the project passphrase or unlock in Locket Desktop.',
+    ]);
     assert.deepEqual(ui.info, []);
   } finally {
     server.close();

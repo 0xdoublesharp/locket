@@ -3265,7 +3265,7 @@ onUnmounted(() => {
             @click="handleUnlock({ kind: 'os-keychain' }, 'open-modal')"
           >
             <AppIcon name="unlock" />
-            Unlock with keychain
+            Unlock with Touch ID / keychain
           </button>
           <button
             type="button"

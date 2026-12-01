@@ -1175,10 +1175,22 @@ fn pairing_wire_contracts(ipc: &Ipc, socket: &Path) {
                 wire_approval.clone(),
                 json!({"approved":true}),
             ),
+            Exchange::success(
+                AgentMethod::ApproveJoin,
+                wire_approval.clone(),
+                json!({"approved":true,"delivered":false,"delivery_error":"delivery pending"}),
+            ),
             Exchange::reject(AgentMethod::ApproveJoin, wire_approval, "UserVerificationFailed"),
         ],
         || {
-            assert_eq!(ipc.ok("desktop_team_join_approve", approval.clone()), Value::Null);
+            assert_eq!(
+                ipc.ok("desktop_team_join_approve", approval.clone()),
+                json!({"approved": true}),
+            );
+            assert_eq!(
+                ipc.ok("desktop_team_join_approve", approval.clone()),
+                json!({"approved": true, "delivered": false, "delivery_error": "delivery pending"}),
+            );
             assert_eq!(
                 ipc.rejected("desktop_team_join_approve", approval, "UserVerificationFailed")["message"],
                 "fixture request rejected",

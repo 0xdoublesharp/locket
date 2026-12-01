@@ -27,6 +27,15 @@ struct ApproveJoin {
     transcript_hash: Hash,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ApprovedJoin {
+    approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_error: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesktopCancelJoinInvite {
@@ -67,16 +76,13 @@ pub(crate) async fn desktop_team_join_list(
 #[tauri::command]
 pub(crate) async fn desktop_team_join_approve(
     request: DesktopApproveJoin,
-) -> Result<(), AgentClientError> {
+) -> Result<ApprovedJoin, AgentClientError> {
     let payload = ApproveJoin {
         project_id: request.project_id,
         invite_id: parse_invite_id(&request.invite_id)?,
         transcript_hash: request.transcript_hash,
     };
-    // The RPC returns an acknowledgment. The next list response owns the displayed state.
-    let _: serde_json::Value =
-        invoke_method(&resolve_socket_path(), AgentMethod::ApproveJoin, &payload).await?;
-    Ok(())
+    invoke_method(&resolve_socket_path(), AgentMethod::ApproveJoin, &payload).await
 }
 
 #[tauri::command]

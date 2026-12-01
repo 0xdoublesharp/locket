@@ -422,7 +422,7 @@ async function copyAgentPrompt(): Promise<void> {
               type="button"
               aria-label="Reset maximum unlock duration"
               :disabled="loading || !canEditVault"
-              @click="emit('update', { unset_keys: ['agent.unlock_max'] })"
+              @click="emit('update', { unset_keys: ['agent.unlock_max', 'agent.unlock_ttl'] })"
             >
               Reset
             </button>

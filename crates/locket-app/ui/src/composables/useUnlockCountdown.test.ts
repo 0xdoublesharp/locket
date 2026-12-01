@@ -66,6 +66,25 @@ it('clamps elapsed time when the wall clock moves backward', () => {
   expect(remainingSeconds.value).toBe(5);
 });
 
+it.each([
+  [7200, 43200, 'renews on secret use up to the max unlock limit'],
+  [7200, null, 'renews on secret use'],
+  [null, 43200, 'max unlock limit'],
+  [7200, 7200, 'max unlock limit'],
+] as const)(
+  'describes renewal and max limits in the title for idle %s and max %s',
+  (idle, max, hint) => {
+    const status = ref<AgentStatus | null>({
+      ...snapshot,
+      unlock_idle_seconds: idle,
+      unlock_max_seconds: max,
+    });
+    const { label, title } = scope.run(() => useUnlockCountdown(status))!;
+    expect(label.value).toBe('3s');
+    expect(title.value).toBe(`Locks in 3 sec (${hint})`);
+  },
+);
+
 it('uses the absolute expiry when the TTL is missing and skips timers for missing or expired durations', () => {
   const status = ref<AgentStatus | null>({
     ...snapshot,

@@ -122,8 +122,14 @@ it('gates issue commands on validation and exact dangerous environment confirmat
 });
 
 it('requires fingerprint and user verification before accept, and matching invite IDs before revoke', async () => {
-  const { root } = teamInvites();
+  const { root } = teamInvites({ projectId: 'fixture-vault' });
   const field = (suffix: string) => byProp(root, 'data-testid', `team-invite-${suffix}`);
+  expect(nodeText(byProp(root, 'class', 'view__disclosure'))).toContain('Legacy signed invites');
+  const accept = byProp(root, 'aria-labelledby', 'team-invite-accept-heading');
+  expect(nodeText(accept)).toContain('legacy signed invite blocks');
+  expect(nodeText(accept)).toContain('locket team accept -');
+  expect(nodeText(accept)).toContain('Pending joins');
+  expect(nodeText(accept)).toContain('locket team join <code>');
   await input(field('accept-text'), 'opaque-fixture-invite-'.repeat(5));
   await input(field('accept-fingerprint'), 'invalid');
   expect(nodeText(root)).toContain('Fingerprint must be 64 hexadecimal characters');

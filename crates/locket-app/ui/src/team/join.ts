@@ -19,6 +19,7 @@ export interface JoinInvite {
   expires: number;
   manual: boolean;
   approved: boolean;
+  fingerprint?: string | null;
   transcript_hash: number[] | null;
   review: JoinReview | null;
   last_error: string | null;
@@ -50,6 +51,16 @@ export interface CreatedJoinInvite {
   manual: boolean;
 }
 
+export interface ApprovedJoin {
+  approved: true;
+  delivered?: boolean;
+  delivery_error?: string;
+}
+
+export function joinDeliveryPending(invite: JoinInvite): boolean {
+  return invite.state === 'used' && !!invite.last_error?.trim();
+}
+
 export function joinInviteStatus(invite: JoinInvite): string {
   switch (invite.state) {
     case 'open':
@@ -58,7 +69,7 @@ export function joinInviteStatus(invite: JoinInvite): string {
       if (invite.approved) return 'Waiting for teammate';
       return invite.review && invite.transcript_hash ? 'Phrase ready' : 'Waiting for phrase';
     case 'used':
-      return 'Finalized';
+      return joinDeliveryPending(invite) ? 'Approved — delivery pending' : 'Finalized';
     case 'rejected':
       return 'Rejected';
     case 'revoked':

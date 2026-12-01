@@ -22,7 +22,7 @@ describe('desktop component action wiring without a DOM runner', () => {
     expect(app).toContain('@submit="handleUnlock"');
     expect(app).toMatch(/case 'unlock-vault':[\s\S]*?openUnlock\(\)/);
     const modal = source('../components/UnlockModal.vue');
-    expect(modal).toContain('Use system keychain');
+    expect(modal).toContain('Unlock with Touch ID / keychain');
     expect(modal).toContain('props.busy');
     expect(modal).toContain("passphrase.value = ''");
     expect(modal).toContain('props.errorMessage');

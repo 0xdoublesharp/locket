@@ -12,8 +12,10 @@ import {
 } from '../agent/client';
 import type { AgentClientError } from '../agent/types';
 import {
+  joinDeliveryPending,
   joinDisplayText,
   joinInviteStatus,
+  type ApprovedJoin,
   type CreatedJoinInvite,
   type JoinInvite,
   type JoinInvites,
@@ -149,6 +151,7 @@ function reconcileDialog(invites: JoinInvite[]): void {
     latest.expires !== invite.expires ||
     latest.manual !== invite.manual ||
     latest.approved !== invite.approved ||
+    latest.fingerprint !== invite.fingerprint ||
     latest.last_error !== invite.last_error ||
     !sameReview(latest.review, invite.review) ||
     !sameBytes(latest.transcript_hash, invite.transcript_hash)
@@ -310,9 +313,22 @@ function approve() {
     invite_id: current.invite.id,
     transcript_hash: [...current.invite.transcript_hash],
   };
-  void perform(
+  void perform<ApprovedJoin | void>(
     () => desktopTeamJoinApprove(request),
-    () => {
+    (result) => {
+      if (result?.delivered === false && data.value) {
+        const pending: JoinInvite = {
+          ...current.invite,
+          state: 'used',
+          approved: true,
+          last_error:
+            result.delivery_error?.trim() ||
+            'Could not deliver the first package to the shared folder.',
+        };
+        data.value.invites = data.value.invites.map((invite) =>
+          invite.id === request.invite_id ? pending : invite,
+        );
+      }
       dialog.value = null;
       void refresh(true);
     },
@@ -379,6 +395,16 @@ function cancelInvite() {
           </p>
         </div>
         <div class="join-panel__actions">
+          <button
+            v-if="joinDeliveryPending(invite)"
+            type="button"
+            class="companion-button"
+            :aria-label="`Retry delivery for ${joinDisplayText(invite.label)}`"
+            :disabled="loading || busy"
+            @click="refresh()"
+          >
+            Retry delivery
+          </button>
           <button
             v-if="
               invite.state === 'bound' &&
@@ -552,6 +578,12 @@ function cancelInvite() {
           <dd>{{ joinDisplayText(dialog.invite.review.team) }}</dd>
           <dt>Teammate</dt>
           <dd>{{ joinDisplayText(dialog.invite.label) }}</dd>
+          <template v-if="dialog.invite.fingerprint">
+            <dt>Device fingerprint</dt>
+            <dd>
+              <code>{{ joinDisplayText(dialog.invite.fingerprint, 12) }}</code>
+            </dd>
+          </template>
           <dt>Role</dt>
           <dd>{{ joinDisplayText(dialog.invite.review.role) }}</dd>
           <dt>Profiles</dt>
