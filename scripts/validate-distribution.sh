@@ -105,9 +105,9 @@ else
   echo "skip: cargo not on PATH"
 fi
 
-if command -v pnpm >/dev/null 2>&1; then
-  if [[ -d extensions/vscode/node_modules ]]; then
-    (cd extensions/vscode && check node_modules/.bin/vsce ls --no-dependencies)
+if command -v "${PNPM:-pnpm}" >/dev/null 2>&1; then
+  if [[ -x extensions/vscode/node_modules/.bin/vsce ]]; then
+    check scripts/package-vscode-extension.sh
   else
     echo "skip: extensions/vscode/node_modules missing; run pnpm --dir extensions/vscode install --frozen-lockfile for VSIX packaging checks"
   fi

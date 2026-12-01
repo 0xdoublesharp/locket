@@ -103,13 +103,13 @@
     }
   },
   "scripts": {
-    "build": "tsc -p .",
+    "build": "node -e \"require('node:fs').rmSync('out', { recursive: true, force: true })\" && tsc -p .",
     "watch": "tsc -p . --watch",
     "lint": "eslint src --ext .ts",
     "test": "pnpm run build && node --test out/*.test.js",
     "test:coverage": "pnpm run build && node --test --experimental-test-coverage out/*.test.js",
     "test:smoke": "pnpm run build && node --test out/*.smoke.test.js",
-    "package": "vsce package --no-dependencies"
+    "package": "pnpm run build && vsce package --no-dependencies"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
