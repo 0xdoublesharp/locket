@@ -976,15 +976,19 @@ watch(
   { flush: 'sync' },
 );
 
+const discoveryOpenRequests = createRequestLifetime();
+watch(currentView, discoveryOpenRequests.invalidate, { flush: 'sync' });
+
 async function openDiscoveredProject(row: DiscoveredSecretWire): Promise<void> {
+  if (desktopBusy.value) return;
   const known = knownProjects.value.find((project) => project.project_id === row.project_id);
-  if (known?.is_shared) {
-    if (await openSharedVault({ projectId: known.project_id })) selectView('secrets');
-    return;
-  }
   const root =
     known?.root ?? (settings.value.privacyRedactNames ? undefined : row.trusted_roots[0]);
-  if (root && (await connectProject(false, root))) selectView('secrets');
+  const isCurrent = discoveryOpenRequests.begin();
+  const opened = known?.is_shared
+    ? await openSharedVault({ projectId: known.project_id })
+    : root && (await connectProject(false, root));
+  if (opened && isCurrent()) selectView('secrets');
 }
 
 function switchDiscoveredEnvironment(row: DiscoveredSecretWire): void {
@@ -2509,6 +2513,7 @@ async function openSharedVault({
   autoUnlock = false,
 }: { projectId?: string; autoUnlock?: boolean } = {}): Promise<boolean> {
   if (desktopBusy.value) return false;
+  const startingView = currentView.value;
   selectionGeneration.value++;
   profileSwitchInProgress.value = false;
   profileSwitchError.value = null;
@@ -2530,7 +2535,10 @@ async function openSharedVault({
   selectedSecret.value = null;
   unlockOpen.value = showPreviewUnlock;
   projectPath.value = '';
-  if (autoUnlock || currentView.value === 'dashboard' || currentView.value === 'profiles') {
+  if (
+    currentView.value === startingView &&
+    (autoUnlock || startingView === 'dashboard' || startingView === 'profiles')
+  ) {
     currentView.value = 'secrets';
   }
   await refreshProjectConnections();
@@ -2960,6 +2968,7 @@ onBeforeUnmount(() => {
   secretMutationRequests.dispose();
   policyFormRequests.dispose();
   detectionRequests.dispose();
+  discoveryOpenRequests.dispose();
   scanRequests.dispose();
   unlockRequests.dispose();
   envPickerRequests.dispose();

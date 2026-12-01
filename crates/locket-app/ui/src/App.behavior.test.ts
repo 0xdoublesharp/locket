@@ -2124,7 +2124,7 @@ describe('connected desktop journeys through the preview fixture agent', () => {
     );
     await settle();
     expect(app.state.activeContext?.project_id).toBe('acme-api');
-    return app;
+    return { ...app, fixtureInvoke };
   }
 
   it('checks .env duplicates without importing, then sends per-key link and promote choices', async () => {
@@ -2686,6 +2686,38 @@ describe('connected desktop journeys through the preview fixture agent', () => {
     await settle();
     expect(app.state.activeContext?.project_id).toBe('web-app');
   });
+
+  it.each([
+    ['web-app', 'web-app', 'desktop_open_project', 'settings', 'settings-privacy'],
+    ['@shared', 'lk_proj_shared_preview', 'desktop_open_shared_vault', 'profiles', null],
+  ] as const)(
+    'keeps the latest view when opening %s from Discover finishes',
+    async (query, projectId, command, view, heading) => {
+      const { root, state, fixtureInvoke } = await openFixtureProject();
+      const pending = deferred<void>();
+      overrides.set(command, async (args) => {
+        await pending.promise;
+        return fixtureInvoke(command, (args ?? {}) as Record<string, unknown>);
+      });
+      state.selectView('discover');
+      await settle();
+      const discover = byProp(root, 'aria-labelledby', 'discovery-title');
+      await input(control(discover, 'Search'), query);
+      await submit(discover);
+      await clickRendered(renderedButton(discover, 'Open project'));
+      expect(state.desktopBusy).toBe(true);
+
+      state.selectView(view);
+      await settle();
+      pending.resolve();
+      await vi.waitFor(() => expect(state.desktopBusy).toBe(false));
+      await settle();
+
+      expect(state.activeContext?.project_id).toBe(projectId);
+      if (heading) expect(byProp(root, 'aria-labelledby', heading)).toBeDefined();
+      else expect(byProp(root, 'data-testid', 'profile-switcher-form')).toBeDefined();
+    },
+  );
 
   it('updates and deletes the selected command, preserving the draft when a save fails', async () => {
     const { root, state } = await openFixtureProject();
