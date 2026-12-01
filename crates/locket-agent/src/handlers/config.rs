@@ -385,6 +385,8 @@ pub enum ConfigRpcError {
     ProfileNotFound,
     #[error("changing a dangerous-profile marker requires a team owner")]
     TeamRoleDenied,
+    #[error("settings caller is no longer running")]
+    PeerUnavailable,
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -413,7 +415,7 @@ impl ConfigRpcError {
             Self::ProfileNotFound => "ProfileNotFound",
             Self::TeamRoleDenied => "TeamRoleDenied",
             Self::Key(_) => "AuditIntegrityFailed",
-            Self::StoreIdentity(_) => "AccessDenied",
+            Self::PeerUnavailable | Self::StoreIdentity(_) => "AccessDenied",
             Self::Store(error) => match error.locket_error() {
                 locket_core::LocketError::StorageBusy => "StorageBusy",
                 locket_core::LocketError::SchemaNewerThanBinary => "SchemaNewerThanBinary",
@@ -510,6 +512,7 @@ pub async fn handle_write_config(
         entry,
         crate::server::current_unix_nanos(),
         verification.as_ref(),
+        || binding.matches_live_process(),
     );
     drop(cache);
     drop(session);
@@ -525,10 +528,13 @@ async fn verify_settings_change(
     payload: &WriteConfigRequest,
 ) -> Result<Option<UserVerificationAudit>, ResponseEnvelope> {
     let changes = &payload.changes;
-    let modifies_verification = changes.user_verification_required_for.is_some()
-        || changes.unset_keys.iter().any(|key| key.starts_with("user_verification_required_for."));
-    let modifies_redaction = changes.run_redact_output.is_some()
-        || changes.unset_keys.iter().any(|key| key == RUN_REDACT_OUTPUT);
+    // Validate the request before asking for verification. Apply it again to
+    // the actual settings under the file lock before making any changes.
+    let changed_keys = apply_settings_patch(&mut toml::Table::new(), changes)
+        .map_err(|error| error_response(request, error.error_name(), error.to_string()))?;
+    let modifies_verification =
+        changed_keys.iter().any(|key| key.starts_with("user_verification_required_for."));
+    let modifies_redaction = changed_keys.iter().any(|key| key == RUN_REDACT_OUTPUT);
     if changes.dangerous_profile.is_none() && !modifies_verification && !modifies_redaction {
         return Ok(None);
     }
@@ -628,6 +634,7 @@ fn write_settings(
     entry: &UnlockEntry,
     now_unix_nanos: i128,
     verification: Option<&UserVerificationAudit>,
+    peer_is_live: impl Fn() -> bool,
 ) -> Result<WriteConfigResponse, ConfigRpcError> {
     let timestamp = i64::try_from(now_unix_nanos).unwrap_or(i64::MAX);
     let master_key = master_key_array(entry.key_bytes())?;
@@ -639,6 +646,9 @@ fn write_settings(
     // `config set`/`unset`. Hold its cross-process lock across the read,
     // publication, audit commit, and any rollback.
     let file = LockedTextFile::lock(&request.config_path)?;
+    if !peer_is_live() {
+        return Err(ConfigRpcError::PeerUnavailable);
+    }
     let previous = file.read()?;
     let mut config = toml::from_str(previous.as_deref().unwrap_or_default())?;
     let mut changed_keys = apply_settings_patch(&mut config, &request.changes)?;
@@ -691,8 +701,15 @@ fn write_settings(
         )?;
         if settings_changed {
             let text = toml::to_string_pretty(&config)?;
-            file.write(&text)?;
-            written = Some(text);
+            let saved = file.write(&text);
+            // A failed directory sync can follow a successful replacement.
+            if previous.as_deref() != Some(text.as_str()) {
+                written = Some(text);
+            }
+            saved?;
+        }
+        if !peer_is_live() {
+            return Err(ConfigRpcError::PeerUnavailable);
         }
         Ok(WriteConfigResponse { settings, changed_keys })
     });
@@ -1780,6 +1797,118 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn settings_verification_prompts_only_for_valid_sensitive_patches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let config_path = directory.path().join("config.toml");
+        let store_path = directory.path().join("store.db");
+        let store = initialized_store(&store_path);
+        let original = "[user_verification_required_for]\nreveal = true\n";
+        fs::write(&config_path, original)?;
+        let state = AgentSocketState::locked("test-version")
+            .with_user_config_path(config_path.clone())
+            .with_user_verifier(std::sync::Arc::new(
+                locket_platform::MemoryLocalUserVerifier::denying(),
+            ));
+        state.unlock_cache.lock().await.insert(
+            "lk_proj_test".to_owned(),
+            UnlockEntry::new(
+                vec![42; 32],
+                current_unix_nanos(),
+                Duration::from_secs(60),
+                UnlockMethod::Passphrase,
+            ),
+        );
+        let mut request = RequestEnvelope::new(
+            "fixture-validation",
+            AgentMethod::WriteConfig,
+            json!({
+                "config_path": config_path,
+                "store_path": store_path,
+                "project_id": "lk_proj_test",
+            }),
+        );
+        let peer = Some(crate::tests::test_peer(&state));
+        for (changes, expected) in [
+            (json!({"run_redact_output": "sometimes"}), "MetadataInvalid"),
+            (json!({"unset_keys": ["user_verification_required_for.unknown"]}), "ProtocolError"),
+        ] {
+            request.payload["changes"] = changes;
+            let response = dispatch_with_peer(&request, &state, peer).await;
+            let ResponseEnvelope::Error(error) = response else {
+                panic!("expected validation error");
+            };
+            assert_eq!(error.error, expected);
+        }
+        request.payload["changes"] =
+            json!({"unset_keys": ["user_verification_required_for.reveal"]});
+        let response = dispatch_with_peer(&request, &state, peer).await;
+        assert!(matches!(response, ResponseEnvelope::Error(error)
+            if error.error == "UserVerificationFailed"));
+        request.payload["changes"] = json!({"user_verification_required_for": {}});
+        let response = dispatch_with_peer(&request, &state, peer).await;
+        assert!(matches!(response, ResponseEnvelope::Success(success)
+            if success.payload["changed_keys"] == json!([])));
+        assert_eq!(fs::read_to_string(&config_path)?, original);
+        assert!(store.list_recent_audit_actions("lk_proj_test", 10)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_config_requires_a_live_peer_after_lock_and_before_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let config_path = directory.path().join("config.toml");
+        let store_path = directory.path().join("store.db");
+        let store = initialized_store(&store_path);
+        let original = "# preserve this comment\n[privacy]\nredact_names = false\n";
+        fs::write(&config_path, original)?;
+        let state = AgentSocketState::locked("test-version");
+        let now = current_unix_nanos();
+        let entry =
+            UnlockEntry::new(vec![42; 32], now, Duration::from_secs(60), UnlockMethod::Passphrase);
+        let request = WriteConfigRequest {
+            config_path: config_path.clone(),
+            store_path,
+            project_id: "lk_proj_test".to_owned(),
+            profile_name: Some("default".to_owned()),
+            changes: WriteConfigChanges {
+                privacy_redact_names: Some(true),
+                dangerous_profile: Some(true),
+                ..WriteConfigChanges::default()
+            },
+        };
+
+        // Model the authorized peer disappearing while waiting for the file
+        // lock or during publication, without relying on process timing.
+        for denial_check in [1, 2] {
+            let checks = std::cell::Cell::new(0);
+            let result = write_settings(&request, &state, &entry, now, None, || {
+                let check = checks.get() + 1;
+                checks.set(check);
+                if check == 2 {
+                    assert_ne!(
+                        fs::read_to_string(&config_path).expect("published config"),
+                        original
+                    );
+                }
+                check < denial_check
+            });
+            let Err(error) = result else {
+                panic!("expected settings write to refuse a departed peer");
+            };
+            assert_eq!(error.error_name(), "AccessDenied");
+            assert_eq!(checks.get(), denial_check);
+            assert_eq!(fs::read_to_string(&config_path)?, original);
+            assert!(
+                !store.get_profile_by_name("lk_proj_test", "default")?.ok_or("profile")?.dangerous
+            );
+            assert!(store.list_recent_audit_actions("lk_proj_test", 10)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn write_config_rolls_back_when_profile_audit_fails()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempdir()?;
@@ -1819,7 +1948,7 @@ mod tests {
             store.connection().execute_batch(trigger)?;
             let cache = state.unlock_cache.lock().await;
             let entry = cache.lookup("lk_proj_test").ok_or("fixture unlock")?;
-            let result = write_settings(&request, &state, entry, now, None);
+            let result = write_settings(&request, &state, entry, now, None, || true);
             drop(cache);
             let Err(error) = result else {
                 panic!("expected {expected_error}");
