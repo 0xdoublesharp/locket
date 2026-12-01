@@ -3673,6 +3673,7 @@ fn wait_for_timed_child(
 
 /// Reports whether the child has exited without reaping it, so its process
 /// group ID stays reserved.
+#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn))]
 fn child_has_exited(child: &Child) -> bool {
     #[cfg(unix)]
     {

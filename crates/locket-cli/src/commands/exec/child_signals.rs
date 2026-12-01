@@ -82,6 +82,7 @@ pub struct SignalTarget {
 
 /// Sends `signal` to `target`. On Windows only [`ChildSignal::Kill`] has an
 /// equivalent, and callers terminate the child handle directly instead.
+#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn))]
 pub fn send_signal(target: SignalTarget, signal: ChildSignal) -> bool {
     #[cfg(unix)]
     {
@@ -210,6 +211,7 @@ impl ChildSignalWatch {
     /// terminal does not deliver it: stdin is not a terminal, or the child
     /// leads its own process group.
     #[must_use]
+    #[cfg_attr(not(unix), allow(clippy::missing_const_for_fn))]
     pub fn begin(forward_interrupt: bool) -> Self {
         #[cfg(unix)]
         {
@@ -1036,6 +1038,7 @@ pub mod test_seams {
 
     /// Delays the listener's dispatch of each signal, so a child can exit and
     /// be reaped before the listener records the interrupt.
+    #[cfg(unix)]
     pub const DISPATCH_DELAY_MS: &str = "LOCKET_TEST_SIGNAL_DISPATCH_DELAY_MS";
     /// Creates this file between the pre-spawn interrupt check and the spawn,
     /// then pauses there.

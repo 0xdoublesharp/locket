@@ -1042,7 +1042,7 @@ fn world_or_group_readable_mode(path: &Path) -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-fn world_or_group_readable_mode(_path: &Path) -> Option<u32> {
+const fn world_or_group_readable_mode(_path: &Path) -> Option<u32> {
     None
 }
 

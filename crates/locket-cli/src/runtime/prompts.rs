@@ -82,7 +82,7 @@ thread_local! {
     static TEST_AUTO_UNLOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn with_auto_unlock_gate<T>(allowed: bool, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<bool>);
     impl Drop for Restore {

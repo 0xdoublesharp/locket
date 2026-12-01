@@ -3089,6 +3089,7 @@ impl RunAuditCalls {
 }
 
 /// A `dev` run reserved under a live grant; returns the reservation id.
+#[cfg(unix)]
 async fn reserved_dev_run(
     fixture: &Fixture,
     calls: &RunAuditCalls,
@@ -3103,6 +3104,7 @@ async fn reserved_dev_run(
 }
 
 /// A SUCCESS row that passed by uptime: interrupted after `uptime_ms`.
+#[cfg(unix)]
 fn interrupted_success(uptime_ms: u64, ready_after_ms: u64) -> RunPolicyAudit {
     let mut audit = run_audit_fields("dev");
     audit.child_exit = Some(130);
@@ -3114,6 +3116,7 @@ fn interrupted_success(uptime_ms: u64, ready_after_ms: u64) -> RunPolicyAudit {
     audit
 }
 
+#[cfg(unix)]
 fn last_run_policy_metadata(fixture: &Fixture) -> Result<Value, Box<dyn std::error::Error>> {
     let metadata: String = fixture.store().connection().query_row(
         "SELECT metadata_json FROM audit_log WHERE action = 'RUN_POLICY'
@@ -3124,8 +3127,10 @@ fn last_run_policy_metadata(fixture: &Fixture) -> Result<Value, Box<dyn std::err
     Ok(serde_json::from_str(&metadata)?)
 }
 
+#[cfg(unix)]
 struct ReapOnDrop(std::process::Child);
 
+#[cfg(unix)]
 impl Drop for ReapOnDrop {
     fn drop(&mut self) {
         let _killed = self.0.kill();

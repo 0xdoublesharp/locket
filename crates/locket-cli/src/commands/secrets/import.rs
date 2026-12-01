@@ -1347,6 +1347,7 @@ pub mod archive_test_seam {
 
     /// Names this thread's archive timestamp directories `stamp` instead of
     /// the current time.
+    #[cfg(unix)]
     pub fn set_stamp(stamp: &str) {
         STAMP.with(|slot| *slot.borrow_mut() = Some(stamp.to_owned()));
     }
@@ -1357,6 +1358,7 @@ pub mod archive_test_seam {
 
     /// Turns the next committed `SUCCESS` row's reply into an error, as a
     /// reply lost after the commit would.
+    #[cfg(unix)]
     pub fn set_lose_terminal_reply() {
         LOSE_TERMINAL_REPLY.with(|lose| lose.set(true));
     }
@@ -1366,6 +1368,7 @@ pub mod archive_test_seam {
     }
 
     /// Fails the next restore of an archived source after its copy.
+    #[cfg(unix)]
     pub fn set_fail_restore() {
         FAIL_RESTORE.with(|fail| fail.set(true));
     }
@@ -1376,11 +1379,13 @@ pub mod archive_test_seam {
 
     /// Runs `hook` with the source path after the next archive copy, before
     /// the source is removed.
+    #[cfg(unix)]
     pub fn set_after_row(hook: impl FnOnce(&Path) + 'static) {
         AFTER_ROW.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
     /// Stops the next archive right after its `PENDING` row.
+    #[cfg(unix)]
     pub fn set_stop_after_pending() {
         STOP_AFTER_PENDING.with(|stop| stop.set(true));
     }

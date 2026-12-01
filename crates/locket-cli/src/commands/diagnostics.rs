@@ -1409,9 +1409,7 @@ fn check_agent_placeholder(context: &RuntimeContext) -> DiagnosticCheck {
 
 fn diagnostic_agent_snapshot(context: &RuntimeContext) -> Option<Value> {
     #[cfg(all(test, windows))]
-    if context.agent_data_dir.is_none() {
-        return None;
-    }
+    context.agent_data_dir.as_ref()?;
     request_status_snapshot(&agent_socket_path(context)).ok()
 }
 

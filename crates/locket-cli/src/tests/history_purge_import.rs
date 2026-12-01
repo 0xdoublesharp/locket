@@ -1068,7 +1068,8 @@ fn import_archive_dry_run_leaves_source_and_destination_untouched()
     let (code, report) = run_env_json(&context, &json_args, &["dry-run-archive-fixture"])?;
     assert_eq!(code, 0);
     assert_eq!(report["delete_env"], "would-archive");
-    assert_eq!(report["archive_directory"], context.cwd.join("new/backups").display().to_string());
+    let archive_directory = context.cwd.join("new").join("backups");
+    assert_eq!(report["archive_directory"], archive_directory.display().to_string());
     assert!(report.get("archived_to").is_none());
     assert_eq!(fs::read_to_string(source)?, contents);
     assert!(!project.path().join("new").exists());
@@ -2581,7 +2582,7 @@ fn import_archive_checks_git_destinations_outside_the_monorepo_subpackage()
 
     let args = ["import", ".env", "--archive", "../backups", "--json"];
     let preview = [args.as_slice(), &["--dry-run"]].concat();
-    let destination = root.join("apps/backups");
+    let destination = root.join("apps").join("backups");
     let (code, report) = run_env_json(&context, &preview, &[canary])?;
     assert_eq!(code, 0);
     assert_eq!(report["delete_env"], "kept");

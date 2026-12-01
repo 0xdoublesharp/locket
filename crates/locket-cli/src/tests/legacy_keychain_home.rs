@@ -970,6 +970,7 @@ fn seed_devices(
 
 /// Seeds the device fixture both device-identity tests share: one project
 /// unchanged, one rebuilt, one only in the default home, one only here.
+#[cfg(unix)]
 fn seed_differing_devices(sandbox: &Sandbox) -> Result<(), Box<dyn std::error::Error>> {
     seed_devices(
         &sandbox.default_home,
@@ -992,6 +993,7 @@ fn seed_differing_devices(sandbox: &Sandbox) -> Result<(), Box<dyn std::error::E
 }
 
 /// The one `device_identity` check from a `doctor --json` report.
+#[cfg(unix)]
 fn device_identity_check(json: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let report: serde_json::Value = serde_json::from_str(json)?;
     let checks: Vec<&serde_json::Value> = report["checks"]
