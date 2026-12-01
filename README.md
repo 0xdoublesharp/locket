@@ -55,9 +55,9 @@ Start with a personal Global Vault (`@shared`) in one click, or connect any repo
 
 ## Why Locket
 
-- 🔐 **Encrypted local vault**: Your secrets stay sealed at rest and unlock only when you ask.
+- 🔐 **Encrypted local vault**: Your secrets stay sealed at rest. `locket lock` clears the keys the agent holds; approved local policies can still read a key from the OS Keychain unless the policy sets `require_agent = true` or the vault uses passphrase-only mode.
 - 🌐 **Global Vault (`@shared`) and MCP**: Store personal API keys once, link them under each project’s variable names, and use them from terminals and AI tools via `locket ai mcp`.
-- 🎯 **Capability-scoped delivery**: `locket run`, `locket exec`, Docker, and Compose helpers inject secrets into one child process.
+- 🎯 **Capability-scoped delivery**: `locket run <policy>`, `locket run -- <cmd>` (the `exec` spelling still works), Docker, and Compose helpers inject secrets into one child process.
 - 📋 **Explicit command policies**: Declare which secrets a command may receive, and Locket enforces the rule.
 - 🧭 **Project and profile workflows**: Keep `dev`, `staging`, and per-machine secrets cleanly separated.
 - 🛠️ **Editor, desktop, and tray integrations**: Local status, approvals, metadata history, and `lk://` reference resolution.
@@ -130,7 +130,7 @@ locket shared init
 locket ai mcp config
 ```
 
-Import validates the whole file before writing any values. It supports quoted multiline values, empty strings, comments, and `export KEY=...`; duplicate names use the last assignment with a warning. Variable expansion is rejected by default. Use `locket import .env --literal` only when dollar expressions should remain literal text. Nothing in the file is executed. Review skipped entries before replacing values with `--overwrite`. Removal of the original requires a separate confirmation after a complete successful import; desktop imports keep it.
+Import validates the whole file before writing any values. It supports quoted multiline values, empty strings, comments, and `export KEY=...`; duplicate names use the last assignment with a warning. Variable expansion is rejected by default. Use `locket setup --literal` or `locket import .env --literal` only when dollar expressions should remain literal text. Nothing in the file is executed. Review skipped entries before replacing values with `--overwrite`. Removal of the original requires a separate confirmation after a complete successful import; desktop imports keep it.
 
 To approve only specific variables instead:
 
@@ -325,13 +325,18 @@ locket ai run -- <command> [args...]
 ### Access And Recovery
 
 ```bash
-locket unlock [--project <PROJECT>...] [--shared] [--ttl <seconds>] [--verify-user]
+locket unlock [--project <PROJECT>...] [--shared] [--ttl <seconds>] [--verify-user [--reason <why>]]
+locket unlock --all [--ttl <seconds>] [--verify-user]
 locket lock [--project <PROJECT>...] [--shared]
 locket recover
 locket recovery rotate
 ```
 
-`locket unlock` and `locket lock` accept repeated `--project` selectors for up to eight distinct vaults. On macOS, one Touch ID prompt names the selected vaults. `locket unlock --all` unlocks every vault in one batch.
+`locket unlock` and `locket lock` accept repeated `--project` selectors for up to eight distinct vaults. On macOS, one Touch ID prompt names the selected vaults. `locket unlock --all` unlocks every vault whose key is in the OS Keychain in one batch and skips the others, such as passphrase-only vaults; its verification prompt names up to eight vaults directly and summarizes the rest.
+
+Without `--verify-user`, a vault whose key is in the OS Keychain can unlock without any prompt. `locket unlock --verify-user --reason "<why>"` always asks for fresh local verification (Touch ID, password, or Windows Hello) before the agent reads the key, and the prompt shows the vault names from Locket's store, such as `Global Vault (@shared)` or `(DANGEROUS profile <name>)`, followed by the reason. A foreground AI agent can run it after `UnlockRequired` so you approve the exact vaults it named without switching terminals. `--reason` requires `--verify-user` and cannot be combined with `--all`. Background jobs and unattended agents should keep `LOCKET_NO_PROMPT=1` so they fail fast instead.
+
+In an interactive terminal, `locket run <policy>` and `locket compose` on a locked, non-dangerous profile offer the same verified unlock automatically, then continue. Set `LOCKET_NO_AUTO_UNLOCK=1` to turn this off; the check only looks at whether the variable is set. Automatic unlock is also off when `LOCKET_NO_PROMPT` or `CI` is set, or when stdin or stderr is not a terminal.
 
 By default, a vault locks after two hours without an agent-delivered secret or twelve hours from unlock, whichever comes first. This replaces the previous 15-minute default. Successful agent-backed execution, reference resolution, reveal, and copy restart the idle timer for the vaults that supplied the value. Screen lock and sleep still lock the vault immediately.
 
@@ -349,7 +354,7 @@ Fresh user verification uses macOS LocalAuthentication, Windows Hello, or Linux 
 
 Use `locket agent start --require-session-monitoring` to require an available native session observer. Linux uses logind; Windows uses session and power notifications. Lock and suspend events clear cached keys and live grants. See [OS host validation](docs/operations/os-host-validation.md) for installation and native acceptance checks.
 
-External FIDO2 keys with PIN verification and hmac-secret support can wrap the project master key from an interactive macOS or Linux terminal. Install libfido2 1.17 or newer (`brew install libfido2` on macOS), connect one key, then run `locket passkey register --label security-key`. Use `locket passkey unlock security-key` for subsequent recovery. Desktop and Windows external-key ceremonies are not yet supported. See [hardware acceptance checks](docs/operations/os-host-validation.md#external-fido2-key) before relying on this recovery path.
+External FIDO2 keys with PIN verification and hmac-secret support can wrap the project master key from an interactive macOS or Linux terminal. Install libfido2 1.17 or newer (`brew install libfido2` on macOS), connect one key, then run `locket passkey register --label security-key`. Use `locket passkey unlock security-key` for subsequent recovery of the local vault key, then `locket unlock` to unlock the running agent. Desktop and Windows external-key ceremonies are not yet supported. See [hardware acceptance checks](docs/operations/os-host-validation.md#external-fido2-key) before relying on this recovery path.
 
 Keep your recovery code available independently of any passkey.
 

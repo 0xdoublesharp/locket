@@ -66,7 +66,7 @@ locket rm <KEY> [--source user-local|machine-local|team-managed]
 locket purge <KEY> [--source user-local|machine-local|team-managed] [--version N | --all-versions]
 locket list [--all] [--project <PROJECT>] [--profile <name>] [--json]
 locket lock
-locket unlock [--project <PROJECT>] [--shared] [--ttl <SECONDS>] [--verify-user]
+locket unlock [--project <PROJECT>] [--shared] [--ttl <SECONDS>] [--verify-user [--reason <REASON>]]
 locket unlock --all [--ttl <SECONDS>] [--verify-user]
 locket keychain migrate [--json]
 locket shared unlock [--ttl <SECONDS>]
@@ -89,13 +89,13 @@ locket passkey remove <passkey>
 
 The vault locks at the idle deadline or the maximum deadline, whichever comes first. Successful agent delivery restarts the idle timer. `locket unlock` prints the earliest current `unlocked_until` across the selected vaults. `locket status` shows the project’s deadline and `status --json` includes `unlocked_until_unix` and `unlocked_until`. The agent audits expiry as `idle_expired` or `ttl_expired`.
 
-`locket unlock` unlocks the current project in the running agent. Use `--project` to select a registered vault by ID or name, including `@shared`. Inside a project, `--shared` unlocks the project and the Global Vault through independent requests. Outside a project, it unlocks only the Global Vault, as does `locket shared unlock`. Each vault has a separate session. `--ttl` sets its maximum in seconds. The configured `agent.unlock_max` defaults to 12 hours, and `agent.unlock_idle` defaults to two hours. `--verify-user` requires fresh local user verification before unlocking. `--all` unlocks every vault in the store through the agent with one OS Keychain root read and skips vaults that have no OS Keychain key. Each successful unlock ends with `keychain: reads=N (root=R legacy=L) migrated=M cli=C agent=A`, which counts the OS Keychain reads each process made (see [agent.md](agent.md)).
+`locket unlock` unlocks the current project in the running agent. Use `--project` to select a registered vault by ID or name, including `@shared`. Inside a project, `--shared` unlocks the project and the Global Vault through independent requests. Outside a project, it unlocks only the Global Vault, as does `locket shared unlock`. Each vault has a separate session. `--ttl` sets its maximum in seconds. The configured `agent.unlock_max` defaults to 12 hours, and `agent.unlock_idle` defaults to two hours. `--verify-user` requires fresh local user verification before unlocking; without it, a vault whose key is in the OS Keychain can unlock with no prompt. `--reason <REASON>` requires `--verify-user` and conflicts with `--all`. It sends the reason to the agent as `unlock_reason` on `Unlock` or `UnlockBatch`, and the agent always asks for fresh local user verification, even when policy would not, with a prompt naming each store-derived vault label followed by the sanitized reason, before it loads any key from the OS Keychain (see [agent.md](agent.md)). Interactive coding agents use it to answer `UnlockRequired` with one OS prompt for the exact vaults they need; unattended agents keep `LOCKET_NO_PROMPT=1` and fail instead. `--all` unlocks every vault in the store through the agent with one OS Keychain root read and skips vaults that have no OS Keychain key, such as passphrase-only vaults. Its verification prompt names up to eight vaults directly and summarizes the rest. Each successful unlock ends with `keychain: reads=N (root=R legacy=L) migrated=M cli=C agent=A`, which counts the OS Keychain reads each process made (see [agent.md](agent.md)).
 
 `locket keychain migrate` wraps every vault's legacy per-project OS Keychain key under `root:local-v1` once, without unlocking any vault, so later unlocks need one Keychain dialog. See [storage.md](storage.md#migrating-legacy-keychain-items).
 
 Without a running agent, project unlock uses the OS keychain or passphrase fallback for the current CLI invocation. Start the agent with `locket agent start` to cache keys and unlock the Global Vault. Setting `LOCKET_NO_PROMPT=1` makes CLI passphrase and confirmation prompts fail with `TtyRequired`, including when stdin is a terminal. The values `true` and `yes` also work, case-insensitively.
 
-`locket passkey register` registers a platform authenticator or hardware authenticator only for optional CTAP2/WebAuthn PRF key-wrapping or explicit authenticator identity flows. It requires fresh local user verification before registration, verifies the platform supports the requested PRF/hmac-secret or identity capability, stores only public credential metadata in `passkey_credentials`, records backup eligibility/state when the platform exposes it, and writes a `PASSKEY_REGISTER` audit row. If the platform cannot provide the required PRF/hmac-secret capability, registration fails with `ConfigError`; if the verification ceremony fails, registration fails with `LocalUserVerificationFailed`. Locket must not silently register a weaker approval-only credential for a key-wrapping request.
+`locket passkey register` registers a platform authenticator or hardware authenticator only for optional CTAP2/WebAuthn PRF key-wrapping or explicit authenticator identity flows. It requires fresh local user verification before registration, verifies the platform supports the requested PRF/hmac-secret or identity capability, stores only public credential metadata in `passkey_credentials`, records backup eligibility/state when the platform exposes it, and writes a `PASSKEY_REGISTER` audit row. If the platform cannot provide the required PRF/hmac-secret capability, registration fails with `ConfigError`; if the verification ceremony fails, registration fails with `LocalUserVerificationFailed`. Locket must not silently register a weaker approval-only credential for a key-wrapping request. Before each security-key touch, the terminal names the step when the ceremony needs more than one touch (`Step 1 of 2` creates the credential and `Step 2 of 2` wraps the vault key with its PRF output), the store-derived vault name, the credential label, and the relying party ID. `locket passkey unlock <passkey>` shows the same vault, label, and relying party before its PRF evaluation. It recovers the local vault key; run `locket unlock` afterward to unlock the running agent.
 
 `locket passkey list` displays active registered authenticators: label, credential id prefix, transports, PRF/key-wrapping capability, backup eligibility, backup state, creation date, and last-used date. `locket passkey list --all` also includes revoked credentials with `revoked_at`. Listing never displays private key material, biometric data, raw credential payloads, or full credential ids by default.
 
@@ -394,6 +394,7 @@ locket device remove <device>
 locket team init
 locket setup share
 locket team invite <name> --device <device-descriptor> --profile dev --role developer [--expires-in <duration>] [--output <path>]
+locket team join <code> [--manual]
 locket team accept <invite.locket>
 locket team revoke-invite <invite-id>
 locket team members
@@ -409,10 +410,13 @@ locket doctor
 
 `locket team invite` sets `TeamInvite.expires_at` from `--expires-in` when provided, otherwise from the default 7-day TTL. The accepted range is 5 minutes through 30 days; project policy may lower the maximum but may not raise it above 30 days. Invite creation fails with `ConfigError` if the requested expiry is outside the effective range. The default invite output path is `locket-invite-<utc-timestamp>.locket-invite`; it intentionally omits the teammate name and invite id. `--output <path>` overrides the destination but Locket must warn before writing a filename that contains obvious email addresses, access tokens, or provider-token-shaped strings.
 
+`locket team join <code>` joins from the cloned project through the [pairing ceremony](team-sync-recovery.md#team-local-development-bootstrap). `locket team join --manual <code>` exchanges signed pairing messages without a writable shared folder and accepts only invites the owner created for manual pairing. It rejects a folder-issued invite; join that invite without `--manual`.
+
 Local user-verification behavior:
 
 - Passkey CLI behavior is defined in the core command section. Ordinary approval gates use platform local user-verification APIs; passkey registration is only for optional CTAP2/WebAuthn PRF key-wrapping or explicit authenticator identity flows.
 - `locket unlock --verify-user` requires local user verification through the configured platform prompt, hardware key, or passphrase fallback before unwrapping local keys.
+- `locket unlock --verify-user --reason <REASON>` always requires fresh local user verification before any OS Keychain key is loaded. The prompt names each vault from the store (`Global Vault (@shared)` for the Global Vault, with `(DANGEROUS profile <name>)` for a dangerous profile) followed by the sanitized reason, so a caller-supplied reason can describe the purpose but cannot choose the vault label.
 - Dangerous-profile actions, team invite acceptance, recovery, reveal/copy, and device registration can require local user verification by policy.
 - If local user verification fails or is unavailable, Locket falls back only to explicitly configured recovery or passphrase flows; it must not silently downgrade protected actions.
 
