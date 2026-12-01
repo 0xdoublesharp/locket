@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 
 import {
   AgentClient,
+  type AgentClientOptions,
   AgentClientError,
   RequestEnvelope,
   displayCopyForAgentCode,
@@ -310,6 +311,18 @@ test('request reports socket errors or premature close after connecting', async 
   assert.equal(closed.socket.destroyed, true);
 });
 
+test('request times out and closes a connection that never replies', async (t) => {
+  const { client, socket } = scriptedSocket(t, () => undefined, { responseTimeoutMs: 20 });
+  const watchdog = setTimeout(() => socket.destroy(), 500);
+  t.after(() => clearTimeout(watchdog));
+
+  await assert.rejects(client.status(), {
+    code: 'AgentUnavailable',
+    message: 'agent response timed out',
+  });
+  assert.equal(socket.destroyed, true);
+});
+
 test('status subscription reassembles partial frames and dispatches consecutive events', async (t) => {
   const events: unknown[] = [];
   const errors: AgentClientError[] = [];
@@ -382,14 +395,18 @@ for (const [failure, expected] of [
   });
 }
 
-function scriptedSocket(t: TestContext, onRequest: (socket: net.Socket, request: RequestEnvelope) => void) {
+function scriptedSocket(
+  t: TestContext,
+  onRequest: (socket: net.Socket, request: RequestEnvelope) => void,
+  options: AgentClientOptions = {},
+) {
   const socket = new net.Socket();
   t.after(() => { socket.destroy(); });
   t.mock.method(socket, 'write', (frame: Buffer) => {
     queueMicrotask(() => onRequest(socket, decodeRequest(frame)));
     return true;
   });
-  const client = new AgentClient({ socketPath: 'fixture', maxMessageSize: 256 }, () => {
+  const client = new AgentClient({ socketPath: 'fixture', maxMessageSize: 256, ...options }, () => {
     queueMicrotask(() => socket.emit('connect'));
     return socket;
   });

@@ -6,6 +6,9 @@ import { execFileSync } from 'node:child_process';
 const PROTOCOL_VERSION = 1;
 const DEFAULT_MAX_MESSAGE_SIZE = 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_MS = 2_000;
+const STATUS_RESPONSE_TIMEOUT_MS = 3_000;
+const DEFAULT_RESPONSE_TIMEOUT_MS = 30_000;
+const VERIFICATION_RESPONSE_TIMEOUT_MS = 125_000;
 
 export type AgentMethod =
   | 'Status'
@@ -54,6 +57,7 @@ export interface StatusEvent extends StatusPayload {
 export interface AgentClientOptions {
   readonly socketPath?: string;
   readonly connectTimeoutMs?: number;
+  readonly responseTimeoutMs?: number;
   readonly maxMessageSize?: number;
 }
 
@@ -325,6 +329,7 @@ export function displayCopyForAgentCode(code: string): ErrorDisplayCopy | undefi
 export class AgentClient {
   private readonly socketPath: string;
   private readonly connectTimeoutMs: number;
+  private readonly responseTimeoutMs: number | undefined;
   private readonly maxMessageSize: number;
   private readonly socketFactory: SocketFactory;
   private nextRequestId = 1;
@@ -332,6 +337,7 @@ export class AgentClient {
   public constructor(options: AgentClientOptions = {}, socketFactory: SocketFactory = connectSocket) {
     this.socketPath = options.socketPath ?? resolveAgentSocketPath();
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.responseTimeoutMs = options.responseTimeoutMs;
     this.maxMessageSize = options.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE;
     this.socketFactory = socketFactory;
   }
@@ -347,6 +353,9 @@ export class AgentClient {
   public async invoke<TPayload>(method: AgentMethod, payload: unknown): Promise<TPayload> {
     const request = this.requestEnvelope(method, payload);
     const socket = await this.openSocket();
+    const timeout = setTimeout(() => {
+      socket.destroy(new Error('agent response timed out'));
+    }, this.responseTimeoutMs ?? responseTimeoutFor(method));
 
     try {
       socket.write(encodeFrame(request, this.maxMessageSize));
@@ -356,6 +365,7 @@ export class AgentClient {
       }
       return unwrapResponse<TPayload>(response);
     } finally {
+      clearTimeout(timeout);
       socket.end();
       socket.destroy();
     }
@@ -441,6 +451,19 @@ export class AgentClient {
         reject(AgentClientError.unavailable(error.message));
       });
     });
+  }
+}
+
+function responseTimeoutFor(method: AgentMethod): number {
+  switch (method) {
+    case 'Status':
+      return STATUS_RESPONSE_TIMEOUT_MS;
+    case 'Unlock':
+    case 'RequestGrant':
+      // Leave enough time for the agent's local verification prompt.
+      return VERIFICATION_RESPONSE_TIMEOUT_MS;
+    default:
+      return DEFAULT_RESPONSE_TIMEOUT_MS;
   }
 }
 
