@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).with_name('validate-installed-native.py')
 
@@ -119,6 +120,33 @@ Write-Output $values[0]
                 module.debian_cli(set(paths))
             with self.assertRaisesRegex(ValueError, 'exactly one'):
                 module.debian_cli(set())
+
+    def test_debian_install_retains_diagnostics_when_apt_times_out(self):
+        module = self.load()
+        with self.temporary() as root:
+            scratch = pathlib.Path(root)
+            package = scratch / 'locket_0.4.0_x86_64.deb'
+
+            diagnostics = 'WebKitGTK download in progress\n'
+
+            def run_command(command, **kwargs):
+                if command[0] == 'dpkg-deb':
+                    value = {'Package': 'locket', 'Version': '0.4.0'}[command[-1]]
+                    return subprocess.CompletedProcess(command, 0, stdout=value)
+                self.assertEqual(command[0], 'sudo')
+                self.assertEqual(command[-1], str(package))
+                if 'stdout' in kwargs:
+                    kwargs['stdout'].write(diagnostics)
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'], output=diagnostics)
+
+            with mock.patch.object(module.subprocess, 'run', side_effect=run_command):
+                with self.assertRaises(subprocess.TimeoutExpired) as error:
+                    module.install_linux(package, '0.4.0', scratch)
+            log = scratch / 'apt-install.log'
+            self.assertTrue(log.is_file(), 'APT log is missing after timeout')
+            self.assertEqual(log.read_text(), diagnostics)
+            self.assertIn('Acquire::Retries=2', error.exception.cmd)
+            self.assertGreater(error.exception.timeout, 300)
 
 
 if __name__ == '__main__':

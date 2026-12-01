@@ -156,8 +156,15 @@ def install_linux(package, version, scratch):
     actual = run(['dpkg-deb', '--field', str(package), 'Version'])
     if not re.fullmatch(r'[a-z0-9][a-z0-9+.-]+', name) or actual != version:
         raise ValueError('Debian package name/version mismatch')
-    output = run(['sudo', 'apt-get', 'install', '-y', '--no-install-recommends', str(package)], timeout=300)
-    (scratch / 'apt-install.log').write_text(output + '\n')
+    # Fresh runners download the desktop runtime dependencies during this step.
+    # Keep APT's output available to the workflow even if the install times out.
+    with (scratch / 'apt-install.log').open('w', encoding='utf-8') as log:
+        subprocess.run(
+            ['sudo', '-n', 'apt-get', '-o', 'Acquire::Retries=2',
+             '-o', 'Acquire::http::Timeout=45', '-o', 'Acquire::https::Timeout=45',
+             'install', '-y', '--no-install-recommends', str(package)],
+            check=True, stdout=log, stderr=subprocess.STDOUT, timeout=900,
+        )
     installed = run(['dpkg-query', '-W', '-f=${Status}\n${Version}', name])
     if installed != f'install ok installed\n{version}':
         raise ValueError('installed Debian package status/version mismatch')
