@@ -82,6 +82,17 @@ impl Fixture {
                 .unwrap();
             keys.store_master_key(id, &[byte; 32]).unwrap();
             insert_wrapped_audit_key(&store, id, &[byte; 32], &[byte + 10; 32]).unwrap();
+            let root = directory.path().join(id);
+            std::fs::create_dir(&root).unwrap();
+            crate::prepare_exec::install_approved_policy_fixture(
+                &mut store,
+                &root,
+                &format!(
+                    "schema_version=1\nproject_id='{id}'\ndefault_profile='default'\n\
+                     [commands.fixture]\nargv=['fixture']\nttl='600s'\n",
+                ),
+            )
+            .unwrap();
         }
         store.insert_profile_if_absent("one-prod", "one", "prod", true, 1).unwrap();
         let verifier = Arc::new(CountingVerifier { verifier, requests: Mutex::default() });
@@ -157,14 +168,18 @@ impl Fixture {
 }
 
 fn item(project: &str, action: &str) -> Value {
-    json!({
+    let mut payload = json!({
         "project_id": project,
         "profile_id": format!("{project}-profile"),
         "action": action,
         "confirm_dangerous": false,
         "ttl_seconds": 600,
         "binding": test_process_binding(),
-    })
+    });
+    if action == "ResolveReference" {
+        payload["policy_name"] = json!("fixture");
+    }
+    payload
 }
 
 fn error_of(response: ResponseEnvelope) -> (String, String) {
@@ -172,6 +187,44 @@ fn error_of(response: ResponseEnvelope) -> (String, String) {
         panic!("expected an error, received {response:?}");
     };
     (error.error, error.message)
+}
+
+#[tokio::test]
+async fn batch_refuses_every_grant_when_an_approval_changes_during_verification() {
+    struct ReapprovingVerifier {
+        store_path: std::path::PathBuf,
+    }
+
+    impl LocalUserVerifier for ReapprovingVerifier {
+        fn verify_user(
+            &self,
+            request: &LocalUserVerificationRequest,
+        ) -> Result<LocalUserVerification, PlatformError> {
+            let root = self.store_path.parent().unwrap().join("two");
+            let mut store = Store::open(&self.store_path).unwrap();
+            crate::prepare_exec::install_approved_policy_fixture(
+                &mut store,
+                &root,
+                "schema_version=1\nproject_id='two'\ndefault_profile='default'\n\
+                 [commands.fixture]\nargv=['fixture']\nttl='300s'\n",
+            )
+            .unwrap();
+            MemoryLocalUserVerifier::allowing().verify_user(request)
+        }
+    }
+
+    let mut fixture = Fixture::new(MemoryLocalUserVerifier::allowing()).await;
+    fixture.state = fixture
+        .state
+        .clone()
+        .with_user_verifier(Arc::new(ReapprovingVerifier { store_path: fixture.path.clone() }));
+    let (code, reason) = error_of(
+        fixture.batch(vec![item("one", "ImportDotenv"), item("two", "ResolveReference")]).await,
+    );
+    assert_eq!(code, "AccessDenied");
+    assert!(reason.contains("grant 2 of 2"), "{reason}");
+    assert!(fixture.state.grants.lock().await.is_empty());
+    assert_eq!(fixture.grant_rows(), Vec::<Value>::new());
 }
 
 #[tokio::test]

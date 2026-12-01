@@ -127,7 +127,7 @@ impl Fixture {
     }
 }
 async fn grant_scope(state: &crate::AgentSocketState, scope: &MutationScope, action: GrantAction) {
-    state.grants.lock().await.insert(GrantRecord::new(GrantRecordFields {
+    let record = GrantRecord::new(GrantRecordFields {
         grant_id: scope.grant_id.clone().unwrap(),
         project_id: scope.project_id.clone(),
         profile_id: scope.profile_id.clone(),
@@ -136,7 +136,15 @@ async fn grant_scope(state: &crate::AgentSocketState, scope: &MutationScope, act
         issued_at_unix_nanos: 0,
         ttl_seconds: 30,
         expires_at_unix_nanos: 30_000_000_000,
-    }));
+    });
+    if action == GrantAction::ResolveReference {
+        let store = Store::open(&scope.store_path).unwrap();
+        let approved = crate::resolve::approved_policy_document(&store, &scope.project_id, "dev")
+            .unwrap_or_else(|_| panic!("approve the fixture policy before issuing its grant"));
+        state.grants.lock().await.insert_policy_grant_for_tests(record, approved.revision);
+    } else {
+        state.grants.lock().await.insert(record);
+    }
 }
 
 fn insert_wrapped_keys(
@@ -1526,7 +1534,10 @@ async fn resolve_reference_obeys_shared_link_precedence_and_global_vault_lock()
 
     let fixture = Fixture::new()?;
     apply_policy_with_master(&fixture.policy(), &MASTER, 1)?;
-    let state = fixture.state(GrantAction::SetSecret).await;
+    let state = fixture
+        .state(GrantAction::SetSecret)
+        .await
+        .with_canonical_store_path(fixture.scope.store_path.clone());
     let shared = seed_shared_vault(&fixture, &state).await?;
     set_link_fixture_value(&state, &shared, "GLOBAL_TOKEN", "user-local", CANARY).await;
     link_fixture_token(&state, &fixture).await;
@@ -1574,7 +1585,7 @@ async fn resolve_reference_obeys_shared_link_precedence_and_global_vault_lock()
         AgentMethod::RequestGrant,
         json!({
             "project_id": PROJECT, "profile_id": PROFILE, "action": "ResolveReference",
-            "ttl_seconds": 45, "binding": binding,
+            "ttl_seconds": 45, "binding": binding, "policy_name": "dev",
         }),
     );
     tokio::time::advance(Duration::from_secs(6)).await;

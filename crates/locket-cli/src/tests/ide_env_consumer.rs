@@ -33,12 +33,12 @@ impl IdeTestAgent {
             locket_agent::current_process_uid(),
             context.key_store.clone(),
             passphrase_store,
-        );
+        )
+        .with_canonical_store_path(context.store_path.clone());
         // Tests that opt into real launch grants use the daemon's durable
         // approval check, including after a restart with an empty policy cache.
         let state = if context.agent_data_dir.is_some() {
             state
-                .with_canonical_store_path(context.store_path.clone())
                 .with_user_verifier(context.user_verifier.clone())
                 .with_daemon_user_verification(true)
         } else {

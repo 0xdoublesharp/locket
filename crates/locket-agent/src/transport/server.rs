@@ -3460,7 +3460,14 @@ async fn handle_request_grant(
         {
             return response;
         }
-        match grants.issue_with_peer(payload, now, now.saturating_add(ttl_nanos), peer, None) {
+        match grants.issue_with_peer(
+            payload,
+            now,
+            now.saturating_add(ttl_nanos),
+            peer,
+            None,
+            prepared_policy.map(|approved| approved.revision),
+        ) {
             Ok(record) => {
                 if let Some(mut audit) = grant_audit
                     && append_grant_verification_audit(&mut audit, &record, now).is_err()
@@ -3554,13 +3561,18 @@ pub async fn authorize_grant_request(
     {
         return Err(unlock_required_for_grant(envelope));
     }
-    let prepared_policy = if payload.action == crate::GrantAction::PrepareExec {
+    let prepared_policy = if payload.action.binds_policy_revision() {
         Some(crate::prepare_exec::authorize_preparation(envelope, state, &payload).await?)
     } else {
         None
     };
     if let Some(approved) = &prepared_policy {
-        payload.ttl_seconds = approved.policy.ttl.as_secs();
+        let approved_ttl = approved.policy.ttl.as_secs();
+        payload.ttl_seconds = if payload.action == crate::GrantAction::ResolveReference {
+            payload.ttl_seconds.min(approved_ttl)
+        } else {
+            approved_ttl
+        };
     } else if state.enforce_daemon_user_verification
         && payload.action == crate::GrantAction::RunPolicy
     {
@@ -3739,7 +3751,7 @@ pub async fn check_secret_grant(
         let cache = state.unlock_cache.lock().await;
         let entry = cache.lookup(&payload.project_id).ok_or_else(locked)?;
         let cached_path = entry.audit_context().map(|context| context.store_path.as_path());
-        let path = if payload.action == GrantAction::PrepareExec {
+        let path = if payload.action.binds_policy_revision() {
             state.canonical_store_path.as_deref().or(cached_path)
         } else {
             envelope

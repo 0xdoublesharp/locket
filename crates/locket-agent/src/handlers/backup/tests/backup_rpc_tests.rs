@@ -63,6 +63,7 @@ impl BackupVault {
             now + 60_000_000_000,
             crate::tests::test_peer(&self.state),
             None,
+            None,
         )?;
         Ok((grant.grant_id, binding))
     }

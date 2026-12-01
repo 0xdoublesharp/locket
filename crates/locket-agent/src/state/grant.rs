@@ -1,6 +1,7 @@
 //! In-memory live grant records for the local agent.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +132,10 @@ impl GrantAction {
                 | Self::LinkSecret
                 | Self::UnlinkSecret
         )
+    }
+
+    pub(crate) const fn binds_policy_revision(self) -> bool {
+        matches!(self, Self::PrepareExec | Self::ResolveReference)
     }
 }
 
@@ -288,11 +293,20 @@ pub struct GrantTable {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LiveGrant {
     record: GrantRecord,
+    policy_revision: Option<PolicyRevision>,
     // A PrepareExec handoff permits the issuing parent to revoke the child's grant.
     delegated_by: Option<GrantBinding>,
     // Set once the grant has recorded an archive's `ENV_ARCHIVE` PENDING row:
     // from then on it authorizes only that archive's one terminal row.
     archive_rollback: Option<ArchiveRowFields>,
+}
+
+/// The trusted policy source accepted when a reference grant was issued.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyRevision {
+    pub name: String,
+    pub root: PathBuf,
+    pub digest: String,
 }
 
 /// Typed fields of an archive's `ENV_ARCHIVE` PENDING row, kept on the grant
@@ -317,10 +331,32 @@ pub struct ArchiveRowFields {
 impl GrantTable {
     /// Insert or replace a live grant.
     pub fn insert(&mut self, grant: GrantRecord) {
+        self.insert_live(grant, None, None);
+    }
+
+    fn insert_live(
+        &mut self,
+        grant: GrantRecord,
+        delegated_by: Option<GrantBinding>,
+        policy_revision: Option<PolicyRevision>,
+    ) {
         self.grants.insert(
             grant.grant_id.clone(),
-            LiveGrant { record: grant, delegated_by: None, archive_rollback: None },
+            LiveGrant { record: grant, policy_revision, delegated_by, archive_rollback: None },
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_policy_grant_for_tests(
+        &mut self,
+        grant: GrantRecord,
+        revision: PolicyRevision,
+    ) {
+        self.insert_live(grant, None, Some(revision));
+    }
+
+    pub(crate) fn policy_revision(&self, grant_id: &str) -> Option<&PolicyRevision> {
+        self.grants.get(grant_id)?.policy_revision.as_ref()
     }
 
     /// Remove a live grant.
@@ -520,14 +556,12 @@ impl GrantTable {
         expires_at_unix_nanos: i128,
         peer: PeerIdentity,
         delegated_by: Option<GrantBinding>,
+        policy_revision: Option<PolicyRevision>,
     ) -> Result<GrantRecord, locket_core::id::IdGenerationError> {
         let mut record = Self::allocate(payload, issued_at_unix_nanos, expires_at_unix_nanos)?;
         record.observed_peer_pid = peer.pid;
         record.observed_connection_id = Some(peer.connection_id);
-        self.grants.insert(
-            record.grant_id.clone(),
-            LiveGrant { record: record.clone(), delegated_by, archive_rollback: None },
-        );
+        self.insert_live(record.clone(), delegated_by, policy_revision);
         Ok(record)
     }
 

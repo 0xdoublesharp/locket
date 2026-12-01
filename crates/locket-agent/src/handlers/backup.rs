@@ -2544,6 +2544,7 @@ mod tests {
             now + 30_000_000_000,
             crate::tests::test_peer(&state),
             None,
+            None,
         )?;
         import.payload["grant_id"] = json!(grant.grant_id);
         import.payload["binding"] = json!(binding);

@@ -123,7 +123,7 @@ async fn issue_batch(
     let mut writers: BTreeMap<String, GrantVerificationAudit> = BTreeMap::new();
     let mut pending = Vec::with_capacity(total);
     for (index, grant) in authorized.into_iter().enumerate() {
-        let AuthorizedGrant { payload, peer, secret, .. } = grant;
+        let AuthorizedGrant { payload, peer, secret, prepared_policy } = grant;
         required.push(secret.as_ref().is_some_and(|check| check.required));
         if let Some(check) = secret {
             secret_projects.insert(payload.project_id.clone());
@@ -138,7 +138,7 @@ async fn issue_batch(
                 writers.insert(payload.project_id.clone(), writer);
             }
         }
-        pending.push((payload, peer));
+        pending.push((payload, peer, prepared_policy));
     }
 
     // Re-check every vault and publish all grants under the cache and grant locks.
@@ -155,13 +155,32 @@ async fn issue_batch(
             "unlock every project in the batch before requesting grants",
         ));
     }
+    // A verification covers the revisions selected before prompting.
+    // Refuse the entire batch if any of those approvals changed.
+    for (index, (payload, _, approved)) in pending.iter().enumerate() {
+        if let Some(approved) = approved {
+            crate::prepare_exec::recheck_preparation(
+                envelope,
+                state,
+                payload,
+                cache.as_ref().and_then(|cache| cache.lookup(&payload.project_id)),
+                approved,
+            )
+            .map_err(|response| item_error(envelope, index, total, &items[index], response))?;
+        }
+    }
     let mut issued: Vec<crate::grant::GrantRecord> = Vec::with_capacity(total);
-    for ((payload, peer), required) in pending.into_iter().zip(required) {
+    for ((payload, peer, approved), required) in pending.into_iter().zip(required) {
         let ttl_nanos = i128::from(payload.ttl_seconds).saturating_mul(1_000_000_000);
         let project_id = payload.project_id.clone();
-        let Ok(record) =
-            grants.issue_with_peer(payload, now, now.saturating_add(ttl_nanos), peer, None)
-        else {
+        let Ok(record) = grants.issue_with_peer(
+            payload,
+            now,
+            now.saturating_add(ttl_nanos),
+            peer,
+            None,
+            approved.map(|approved| approved.revision),
+        ) else {
             for record in &issued {
                 let _ = grants.revoke(&record.grant_id);
             }

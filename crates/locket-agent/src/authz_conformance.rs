@@ -478,7 +478,7 @@ impl Model {
                 self.unlocked
                     && allow
                     && binding == Binding::Owner
-                    && (action != GrantAction::PrepareExec || !scope.dangerous)
+                    && (!action.binds_policy_revision() || !scope.dangerous)
                     && (!scope.dangerous || confirmed),
             ),
             Step::Prepare(scope, confirmed, credential) => {

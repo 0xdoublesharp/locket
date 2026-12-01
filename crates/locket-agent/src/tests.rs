@@ -1597,6 +1597,19 @@ async fn expired_unlock_revokes_its_grants() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_session_gate_rejects_unlock_and_grants_until_resume() {
+    let directory = tempfile::tempdir().unwrap();
+    let store_path = directory.path().join("store.db");
+    let mut store = locket_store::Store::open(&store_path).unwrap();
+    store.initialize_schema().unwrap();
+    store.insert_project_if_absent("project", "Session fixture", 1).unwrap();
+    store.insert_profile_if_absent("profile", "project", "dev", false, 1).unwrap();
+    crate::prepare_exec::install_approved_policy_fixture(
+        &mut store,
+        directory.path(),
+        "schema_version=1\nproject_id='project'\ndefault_profile='dev'\n\
+         [commands.fixture]\nargv=['fixture']\n",
+    )
+    .unwrap();
     let state = crate::AgentSocketState::with_stores(
         "test",
         0,
@@ -1604,7 +1617,8 @@ async fn native_session_gate_rejects_unlock_and_grants_until_resume() {
         std::sync::Arc::new(locket_platform::PassphraseFallbackMasterKeyStore::new(
             std::path::PathBuf::new(),
         )),
-    );
+    )
+    .with_canonical_store_path(store_path);
     state.seed_master_key("project", &[3; 32]).unwrap();
     let unlock = crate::RequestEnvelope::new(
         "unlock",
@@ -1614,7 +1628,7 @@ async fn native_session_gate_rejects_unlock_and_grants_until_resume() {
     let grant = crate::RequestEnvelope::new(
         "grant",
         crate::AgentMethod::RequestGrant,
-        serde_json::json!({"project_id":"project", "profile_id":"profile", "action":"ResolveReference", "ttl_seconds":60,
+        serde_json::json!({"project_id":"project", "profile_id":"profile", "action":"ResolveReference", "ttl_seconds":60, "policy_name": "fixture",
             "binding":test_process_binding()}),
     );
     state

@@ -1543,7 +1543,7 @@ fn dangerous_profile_cli_rejects_a_non_owner_team_member_before_confirmation()
             result,
             Err(crate::CliError::Typed { kind: locket_core::LocketError::TeamRoleDenied, .. })
         ));
-        assert!(output.is_empty());
+        assert_eq!(output, Vec::<u8>::new());
         assert_eq!(
             store.get_profile_by_name(project_id.as_str(), "dev")?.ok_or("missing dev")?.dangerous,
             original

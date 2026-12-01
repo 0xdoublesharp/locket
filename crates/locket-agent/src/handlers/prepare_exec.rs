@@ -21,21 +21,19 @@
 //! at the eventual `RUN`/`EXEC` step. The audit ledger therefore
 //! intentionally remains untouched here.
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 
 use locket_core::{CommandPolicy, CommandSpec, LocketError};
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
-use crate::grant::{GrantAction, GrantBinding, RequestGrantPayload};
-use crate::policies::{TrustedPolicySource, indexed_policy_source_path};
+use crate::grant::{GrantAction, GrantBinding, PolicyRevision, RequestGrantPayload};
 use crate::server::AgentSocketState;
 use crate::unlock_cache::UnlockEntry;
 
 /// Wire `error` value used when the vault is locked.
 const ERROR_UNLOCK_REQUIRED: &str = "UnlockRequired";
-/// Wire `error` value used when the named policy cannot be resolved.
-const ERROR_POLICY_NOT_FOUND: &str = "PolicyNotFound";
 /// Wire `error` value used for transient grant id generation failures.
 const ERROR_PROTOCOL: &str = "ProtocolError";
 
@@ -43,9 +41,6 @@ const ERROR_PROTOCOL: &str = "ProtocolError";
 /// locked.
 const UNLOCK_REQUIRED_MESSAGE: &str =
     "vault is locked; unlock required before preparing a command policy";
-/// Redacted denial message returned to clients when the policy is
-/// missing.
-const POLICY_NOT_FOUND_MESSAGE: &str = "command policy not found";
 
 /// Request payload for `PrepareExec`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -209,6 +204,7 @@ pub async fn handle_prepare_exec_with_peer(
             issue_now.saturating_add(ttl_nanos),
             peer,
             delegated_by,
+            Some(approved.revision.clone()),
         ) {
             if let Some(mut audit) = grant_audit
                 && crate::server::append_grant_verification_audit(&mut audit, &record, issue_now)
@@ -265,8 +261,8 @@ fn prepare_binding(observed_pid: Option<u32>) -> Option<GrantBinding> {
 #[derive(Eq, PartialEq)]
 pub struct ApprovedPreparation {
     pub policy: CommandPolicy,
-    digest: String,
-    root: PathBuf,
+    pub revision: PolicyRevision,
+    profile_dangerous: bool,
     unlock_generation: u64,
 }
 
@@ -307,7 +303,12 @@ fn load_preparation(
             LocketError::UnlockRequired,
         )
     })?;
-    let policy_name = payload.policy_name.as_deref().ok_or_else(|| policy_scope_denied(request))?;
+    let execution = payload.binding.execution.as_ref();
+    let policy_name = payload
+        .policy_name
+        .as_deref()
+        .or_else(|| execution.map(|scope| scope.policy_name.as_str()))
+        .ok_or_else(|| policy_scope_denied(request))?;
     let path = state
         .canonical_store_path()
         .or_else(|| entry.audit_context().map(|context| context.store_path.as_path()))
@@ -315,28 +316,16 @@ fn load_preparation(
     let (store, _) = state
         .open_store(path, entry.store_identity.as_ref(), true)
         .map_err(|_| policy_scope_denied(request))?;
-    let index = store
-        .get_command_policy_index(&payload.project_id, policy_name)
-        .map_err(|_| policy_scope_denied(request))?
-        .ok_or_else(|| {
-            typed_error(
-                request,
-                ERROR_POLICY_NOT_FOUND,
-                POLICY_NOT_FOUND_MESSAGE,
-                LocketError::PolicyNotFound,
-            )
-        })?;
-    let source = indexed_policy_source_path(&index)
-        .and_then(|path| TrustedPolicySource::read(&store, &payload.project_id, path))
-        .ok_or_else(|| policy_scope_denied(request))?;
-    let digest = source.approved_digest(&index).ok_or_else(|| policy_scope_denied(request))?;
-    let cwd = preparation_directory(payload, policy_name, &source.root)
-        .ok_or_else(|| policy_scope_denied(request))?;
+    let approved =
+        crate::resolve::approved_policy_document(&store, &payload.project_id, policy_name)
+            .map_err(|failure| failure.into_response(request))?;
+    let cwd =
+        approved.execution_directory(execution).ok_or_else(|| policy_scope_denied(request))?;
     let expected = crate::resolve::effective_policy_profile_name(
-        &source.document,
-        &source.root,
+        &approved.document,
+        &approved.revision.root,
         cwd,
-        source.default_profile(),
+        approved.default_profile.as_deref(),
     )
     .ok_or_else(|| policy_scope_denied(request))?;
     let profile = store
@@ -352,29 +341,16 @@ fn load_preparation(
             LocketError::ConfirmationFailed,
         ));
     }
-    let policy = source
+    let policy = approved
         .document
-        .effective_command(policy_name, &source.root, cwd)
+        .effective_command(policy_name, &approved.revision.root, cwd)
         .ok_or_else(|| policy_scope_denied(request))?;
     Ok(ApprovedPreparation {
         policy,
-        digest: digest.to_owned(),
-        root: source.root,
+        revision: approved.revision,
+        profile_dangerous: profile.dangerous,
         unlock_generation: entry.unlock_generation(),
     })
-}
-
-fn preparation_directory<'a>(
-    payload: &'a RequestGrantPayload,
-    policy_name: &str,
-    root: &'a Path,
-) -> Option<&'a Path> {
-    let Some(scope) = &payload.binding.execution else { return Some(root) };
-    (scope.policy_name == policy_name
-        && scope.cwd.starts_with(root)
-        && scope.cwd.canonicalize().ok().as_ref() == Some(&scope.cwd)
-        && scope.cwd.is_dir())
-    .then_some(scope.cwd.as_path())
 }
 
 fn policy_scope_denied(request: &RequestEnvelope) -> ResponseEnvelope {

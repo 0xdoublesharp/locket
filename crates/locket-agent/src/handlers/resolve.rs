@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope};
-use crate::grant::{GrantAction, GrantBinding, GrantValidation};
+use crate::grant::{ExecutionScope, GrantAction, GrantBinding, GrantValidation, PolicyRevision};
 use crate::keys::{master_key_array, unwrap_audit_key_with_master, unwrap_profile_key_with_master};
 
 /// Wire `error` value used when the caller lacks a grant.
@@ -130,13 +130,13 @@ pub async fn prepare_resolve(
 
     let cache = state.unlock_cache.lock().await;
     let entry = cache.lookup(project_id);
-    let grant_validation = if let Some(grant_id) = typed.grant_id.as_deref() {
+    let revision = if let Some(grant_id) = typed.grant_id.as_deref() {
         let grants = state.grants.lock().await;
         // Accept a live `PrepareExec` grant in addition to the narrower
         // `ResolveReference` grant: `PrepareExec` is the umbrella the
         // trusted CLI execution path acquires up front, and reissuing a
         // narrower grant for each `lk://` resolution is redundant.
-        grants.validate_any_for_policy(
+        let validation = grants.validate_any_for_policy(
             grant_id,
             project_id,
             profile_id,
@@ -144,11 +144,16 @@ pub async fn prepare_resolve(
             policy_name,
             now_unix_nanos,
             typed.binding.as_ref(),
-        )
+        );
+        if validation == GrantValidation::Valid {
+            grants.policy_revision(grant_id).cloned()
+        } else {
+            None
+        }
     } else {
-        GrantValidation::Unknown
+        None
     };
-    if !matches!(grant_validation, GrantValidation::Valid) {
+    let Some(revision) = revision else {
         let key = entry.map(|entry| Zeroizing::new(entry.key_bytes().to_vec()));
         drop(cache);
         crate::audit_deny::try_append_grant_denial(
@@ -164,7 +169,7 @@ pub async fn prepare_resolve(
         )
         .await;
         return grant_required(request);
-    }
+    };
 
     let Some(entry) = entry else {
         drop(cache);
@@ -224,6 +229,7 @@ pub async fn prepare_resolve(
         &shared_unlocks,
         now_unix_nanos,
         typed.binding.as_ref(),
+        &revision,
     );
     match result {
         Ok(resolved) => {
@@ -282,6 +288,10 @@ impl ResolveFailure {
     const fn new(error: &'static str, message: &'static str, kind: LocketError) -> Self {
         Self { error, message, kind }
     }
+
+    pub fn into_response(self, request: &RequestEnvelope) -> ResponseEnvelope {
+        typed_error(request, self.error, self.message, self.kind)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -295,6 +305,7 @@ fn resolve_reference(
     shared_unlocks: &[(&str, &[u8])],
     now_unix_nanos: i128,
     binding: Option<&GrantBinding>,
+    revision: &PolicyRevision,
 ) -> Result<ResolvedReference, ResolveFailure> {
     let master_key = master_key_array(master_key).map_err(|_| corrupt_db())?;
     match resolve_reference_inner(
@@ -307,6 +318,7 @@ fn resolve_reference(
         shared_unlocks,
         now_unix_nanos,
         binding,
+        revision,
     ) {
         Ok(resolved) => {
             append_resolve_reference_audit(
@@ -348,15 +360,10 @@ fn resolve_reference_inner(
     shared_unlocks: &[(&str, &[u8])],
     now_unix_nanos: i128,
     binding: Option<&GrantBinding>,
+    revision: &PolicyRevision,
 ) -> Result<ResolvedReference, ResolveFailure> {
-    let policy_shared = authorize_policy_reference_context(
-        store,
-        project_id,
-        policy_name,
-        parsed.key().as_str(),
-        binding,
-        parsed.profile().as_str(),
-    )?;
+    let policy_shared =
+        authorize_reference_revision(store, project_id, policy_name, parsed, binding, revision)?;
     // The URI now names the policy's effective profile. The grant must
     // authorize that same stored profile before a secret is selected.
     let profile = store
@@ -535,32 +542,51 @@ fn append_resolve_reference_audit(
     Ok(())
 }
 
-fn authorize_policy_reference_context(
+fn authorize_reference_revision(
     store: &Store,
     project_id: &str,
     policy_name: &str,
+    reference: &LkReferenceUri,
+    binding: Option<&GrantBinding>,
+    revision: &PolicyRevision,
+) -> Result<bool, ResolveFailure> {
+    let approved = approved_policy_document(store, project_id, policy_name)?;
+    if &approved.revision != revision {
+        return Err(ResolveFailure::new(
+            ERROR_GRANT_REQUIRED,
+            "policy approval changed; request a new grant",
+            LocketError::GrantRequired,
+        ));
+    }
+    authorize_policy_reference_context(
+        &approved,
+        reference.key().as_str(),
+        binding,
+        reference.profile().as_str(),
+    )
+}
+
+fn authorize_policy_reference_context(
+    approved: &ApprovedPolicyDocument,
     secret_name: &str,
     binding: Option<&GrantBinding>,
     profile_name: &str,
 ) -> Result<bool, ResolveFailure> {
-    let execution = binding.and_then(|binding| binding.execution.as_ref());
-    if execution.is_some_and(|scope| scope.policy_name != policy_name) {
-        return Err(reference_access_denied());
-    }
-    let (parsed, root, default_profile) = approved_policy_document(store, project_id, policy_name)?;
-    let cwd = match execution {
-        Some(scope) => scope.cwd.canonicalize().map_err(|_| reference_access_denied())?,
-        None => root.clone(),
-    };
-    let relative = cwd.strip_prefix(&root).map_err(|_| reference_access_denied())?;
+    let policy_name = approved.revision.name.as_str();
+    let root = &approved.revision.root;
+    let parsed = &approved.document;
+    let cwd = approved
+        .execution_directory(binding.and_then(|binding| binding.execution.as_ref()))
+        .ok_or_else(reference_access_denied)?;
+    let relative = cwd.strip_prefix(root).map_err(|_| reference_access_denied())?;
     let relative = if relative.as_os_str().is_empty() { Path::new(".") } else { relative };
-    if effective_policy_profile_name(&parsed, &root, &cwd, default_profile.as_deref())
+    if effective_policy_profile_name(parsed, root, cwd, approved.default_profile.as_deref())
         != Some(profile_name)
     {
         return Err(reference_access_denied());
     }
     let effective =
-        parsed.effective_command(policy_name, &root, &cwd).ok_or_else(reference_access_denied)?;
+        parsed.effective_command(policy_name, root, cwd).ok_or_else(reference_access_denied)?;
     let argv = match &effective.command {
         locket_core::CommandSpec::Argv(argv) => Some(argv.as_slice()),
         locket_core::CommandSpec::Shell(_) => None,
@@ -579,11 +605,31 @@ fn authorize_policy_reference_context(
     Err(reference_access_denied())
 }
 
+pub struct ApprovedPolicyDocument {
+    pub document: locket_core::PolicyDocument,
+    pub revision: PolicyRevision,
+    pub default_profile: Option<String>,
+}
+
+impl ApprovedPolicyDocument {
+    pub fn execution_directory<'a>(
+        &'a self,
+        scope: Option<&'a ExecutionScope>,
+    ) -> Option<&'a Path> {
+        let Some(scope) = scope else { return Some(&self.revision.root) };
+        (scope.policy_name == self.revision.name
+            && scope.cwd.starts_with(&self.revision.root)
+            && scope.cwd.canonicalize().ok().as_ref() == Some(&scope.cwd)
+            && scope.cwd.is_dir())
+        .then_some(scope.cwd.as_path())
+    }
+}
+
 pub fn approved_policy_document(
     store: &Store,
     project_id: &str,
     policy_name: &str,
-) -> Result<(locket_core::PolicyDocument, std::path::PathBuf, Option<String>), ResolveFailure> {
+) -> Result<ApprovedPolicyDocument, ResolveFailure> {
     let Some(policy) =
         store.get_command_policy_index(project_id, policy_name).map_err(|_| corrupt_db())?
     else {
@@ -608,7 +654,15 @@ pub fn approved_policy_document(
         return Err(policy_configuration_changed());
     }
     let default_profile = source.default_profile().map(str::to_owned);
-    Ok((source.document, source.root, default_profile))
+    Ok(ApprovedPolicyDocument {
+        document: source.document,
+        revision: PolicyRevision {
+            name: policy.name,
+            root: source.root,
+            digest: expected_digest.to_owned(),
+        },
+        default_profile,
+    })
 }
 
 pub fn read_policy_source(path: &Path) -> Option<toml::Value> {
@@ -677,12 +731,12 @@ pub fn approved_run_scope(
     scope: &crate::grant::ExecutionScope,
     confirm_dangerous: bool,
 ) -> Result<ApprovedRunScope, ()> {
-    let (document, root, default_profile) =
+    let approved =
         approved_policy_document(store, project_id, &scope.policy_name).map_err(|_| ())?;
-    if !scope.cwd.starts_with(&root) || scope.cwd.canonicalize().ok().as_ref() != Some(&scope.cwd) {
-        return Err(());
-    }
-    let policy = document.effective_command(&scope.policy_name, &root, &scope.cwd).ok_or(())?;
+    let cwd = approved.execution_directory(Some(scope)).ok_or(())?;
+    let root = &approved.revision.root;
+    let document = &approved.document;
+    let policy = document.effective_command(&scope.policy_name, root, cwd).ok_or(())?;
     let profile = store
         .list_profiles(project_id)
         .map_err(|_| ())?
@@ -690,19 +744,15 @@ pub fn approved_run_scope(
         .find(|profile| profile.id == profile_id)
         .ok_or(())?;
     let expected_profile =
-        effective_policy_profile_name(&document, &root, &scope.cwd, default_profile.as_deref())
+        effective_policy_profile_name(document, root, cwd, approved.default_profile.as_deref())
             .ok_or(())?;
     if profile.name != expected_profile || (profile.dangerous && !confirm_dangerous) {
         return Err(());
     }
-    let policy_digest = store
-        .get_command_policy_index(project_id, &scope.policy_name)
-        .map_err(|_| ())?
-        .and_then(|index| {
-            index.normalized_json.get("source_digest").and_then(Value::as_str).map(str::to_owned)
-        })
-        .ok_or(())?;
-    Ok(ApprovedRunScope { ttl_seconds: policy.ttl.as_secs(), policy_digest })
+    Ok(ApprovedRunScope {
+        ttl_seconds: policy.ttl.as_secs(),
+        policy_digest: approved.revision.digest,
+    })
 }
 
 const fn reference_access_denied() -> ResolveFailure {
@@ -894,7 +944,7 @@ mod tests {
     use super::{ERROR_GRANT_REQUIRED, ResolveRequest, ResolveResponse, handle_resolve};
     use crate::PROTOCOL_VERSION;
     use crate::envelope::{RequestEnvelope, ResponseEnvelope};
-    use crate::grant::{GrantAction, GrantBinding, GrantRecord, GrantRecordFields};
+    use crate::grant::{GrantAction, GrantBinding, GrantRecord, GrantRecordFields, PolicyRevision};
     use crate::method::AgentMethod;
     use crate::server::AgentSocketState;
     use crate::unlock_cache::{UnlockEntry, UnlockMethod};
@@ -955,21 +1005,30 @@ mod tests {
         })
     }
 
+    fn fixture_policy_revision(
+        fixture: &ResolveFixture,
+        policy_name: &str,
+    ) -> Result<PolicyRevision, Box<dyn std::error::Error>> {
+        let store = Store::open(&fixture.store_path)?;
+        let index = store
+            .get_command_policy_index(PROJECT_ID, policy_name)?
+            .ok_or("fixture policy is missing")?;
+        Ok(PolicyRevision {
+            name: index.name,
+            root: fixture.directory.path().canonicalize()?,
+            digest: index.normalized_json["source_digest"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+
     fn authorize_policy_reference(
         store: &Store,
         project_id: &str,
         policy_name: &str,
         secret_name: &str,
     ) -> Result<(), super::ResolveFailure> {
-        super::authorize_policy_reference_context(
-            store,
-            project_id,
-            policy_name,
-            secret_name,
-            None,
-            PROFILE_NAME,
-        )
-        .map(|_| ())
+        let approved = super::approved_policy_document(store, project_id, policy_name)?;
+        super::authorize_policy_reference_context(&approved, secret_name, None, PROFILE_NAME)
+            .map(|_| ())
     }
 
     fn build_fixture() -> Result<ResolveFixture, Box<dyn std::error::Error>> {
@@ -1127,14 +1186,10 @@ mod tests {
         let fixture = build_fixture()?;
         let store = Store::open(&fixture.store_path)?;
         assert!(authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_ok());
-        let result = super::authorize_policy_reference_context(
-            &store,
-            PROJECT_ID,
-            POLICY_NAME,
-            SECRET_NAME,
-            None,
-            "staging",
-        );
+        let approved = super::approved_policy_document(&store, PROJECT_ID, POLICY_NAME)
+            .map_err(|failure| failure.message)?;
+        let result =
+            super::authorize_policy_reference_context(&approved, SECRET_NAME, None, "staging");
         assert!(matches!(result, Err(error) if error.kind == LocketError::AccessDenied));
 
         let incomplete = format!(
@@ -1181,7 +1236,7 @@ mod tests {
                 "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='{PROFILE_NAME}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n[secrets.{SECRET_NAME}]\n{acl}\n"
             );
             install_source_policy(&fixture, &source, &[SECRET_NAME])?;
-            let state = unlocked_state(&fixture).await;
+            let state = unlocked_state(&fixture).await?;
             let response = handle_resolve(
                 &RequestEnvelope::new(
                     "acl",
@@ -1207,13 +1262,17 @@ mod tests {
             "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='staging'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\n[paths.'apps/api']\nprofile='{PROFILE_NAME}'\nrequired_secrets=['{SECRET_NAME}']\n[secrets.{SECRET_NAME}]\nallow_argv=[['pnpm','deploy']]\nallow_paths=['apps/api/**']\n"
         );
         install_source_policy(&fixture, &source, &[])?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let binding = serde_json::from_value(
             json!({"pid": std::process::id(), "process_start_time":"0", "execution":{"policy_name":POLICY_NAME,"cwd":api}}),
         )?;
         let mut grant = test_grant_record(i128::MAX);
         grant.binding = binding;
-        state.grants.lock().await.insert(grant);
+        state
+            .grants
+            .lock()
+            .await
+            .insert_policy_grant_for_tests(grant, fixture_policy_revision(&fixture, POLICY_NAME)?);
         let mut request = serde_json::to_value(resolve_request(&fixture))?;
         request["binding"]["execution"] = json!({"policy_name":POLICY_NAME,"cwd":api});
         let response = handle_resolve(
@@ -1259,7 +1318,7 @@ mod tests {
     async fn expiry_lock_audit_uses_wrapped_project_audit_key()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let entry = UnlockEntry::new(
             fixture.master_key.to_vec(),
             0,
@@ -1610,9 +1669,21 @@ mod tests {
         Ok(())
     }
 
-    async fn unlocked_state(fixture: &ResolveFixture) -> AgentSocketState {
+    async fn unlocked_state(
+        fixture: &ResolveFixture,
+    ) -> Result<AgentSocketState, Box<dyn std::error::Error>> {
+        unlocked_state_for_policy(fixture, POLICY_NAME).await
+    }
+
+    async fn unlocked_state_for_policy(
+        fixture: &ResolveFixture,
+        policy_name: &str,
+    ) -> Result<AgentSocketState, Box<dyn std::error::Error>> {
         let state = AgentSocketState::locked("test-version");
-        state.grants.lock().await.insert(test_grant_record(i128::MAX));
+        state.grants.lock().await.insert_policy_grant_for_tests(
+            test_grant_record(i128::MAX),
+            fixture_policy_revision(fixture, policy_name)?,
+        );
         state.unlock_cache.lock().await.insert(
             PROJECT_ID.to_owned(),
             UnlockEntry::new(
@@ -1622,7 +1693,7 @@ mod tests {
                 UnlockMethod::Passphrase,
             ),
         );
-        state
+        Ok(state)
     }
 
     async fn resolve_with_fixture(
@@ -1630,7 +1701,7 @@ mod tests {
         reference: impl Into<String>,
         now_unix_nanos: i128,
     ) -> Result<ResponseEnvelope, Box<dyn std::error::Error>> {
-        let state = unlocked_state(fixture).await;
+        let state = unlocked_state(fixture).await?;
         let mut request = resolve_request(fixture);
         request.reference = reference.into();
         let envelope = RequestEnvelope::new(
@@ -1769,7 +1840,7 @@ mod tests {
     async fn handle_resolve_returns_value_with_live_grant_and_unlock()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let envelope = RequestEnvelope::new(
             "req-ok",
             AgentMethod::ResolveReference,
@@ -1838,7 +1909,14 @@ mod tests {
                     grant.action = action;
                     grant.binding = binding.clone();
                     grant.observed_peer_pid = Some(binding.pid);
-                    grants.insert(grant);
+                    if action == GrantAction::ResolveReference {
+                        grants.insert_policy_grant_for_tests(
+                            grant,
+                            fixture_policy_revision(&fixture, POLICY_NAME)?,
+                        );
+                    } else {
+                        grants.insert(grant);
+                    }
                 }
             }
             let mut reference = resolve_request(&fixture);
@@ -1894,7 +1972,8 @@ mod tests {
     async fn grant_mint_and_use_require_the_kernel_observed_pid()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
-        let state = AgentSocketState::locked("test");
+        let state =
+            AgentSocketState::locked("test").with_canonical_store_path(fixture.store_path.clone());
         state.seed_master_key(PROJECT_ID, &fixture.master_key)?;
         let unlock = RequestEnvelope::new(
             "unlock",
@@ -1912,6 +1991,7 @@ mod tests {
             AgentMethod::RequestGrant,
             json!({
                 "project_id": PROJECT_ID, "profile_id": PROFILE_ID, "action": "ResolveReference",
+                "policy_name": POLICY_NAME,
                 "ttl_seconds": 30, "binding": {"pid": pid, "process_start_time": binding.process_start_time},
             }),
         );
@@ -2070,7 +2150,7 @@ mod tests {
             locket_store::SecretExpiryPolicy { expires_at: Some(5), rotate_after_days: None },
             2,
         )?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let request = RequestEnvelope::new(
             "expired",
             AgentMethod::ResolveReference,
@@ -2086,7 +2166,7 @@ mod tests {
     async fn handle_resolve_requires_caller_policy_name() -> Result<(), Box<dyn std::error::Error>>
     {
         let fixture = build_fixture()?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let mut request = resolve_request(&fixture);
         request.policy_name = None;
         let envelope = RequestEnvelope::new(
@@ -2104,7 +2184,7 @@ mod tests {
     async fn resolve_requires_explicit_project_profile_policy_and_store_selectors()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let valid = serde_json::to_value(resolve_request(&fixture))?;
         for field in ["project_id", "profile_id", "policy_name", "store_path"] {
             let mut payload = valid.clone();
@@ -2123,7 +2203,7 @@ mod tests {
     async fn handle_resolve_returns_policy_not_found_for_unknown_policy()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let mut request = resolve_request(&fixture);
         request.policy_name = Some("missing-policy".to_owned());
         let envelope = RequestEnvelope::new(
@@ -2148,7 +2228,7 @@ mod tests {
             "deny-database",
             &["OTHER_SECRET"],
         )?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state_for_policy(&fixture, "deny-database").await?;
         let mut request = resolve_request(&fixture);
         request.policy_name = Some("deny-database".to_owned());
         let envelope = RequestEnvelope::new(
@@ -2167,6 +2247,92 @@ mod tests {
         assert_eq!(audits[0]["policy"], "deny-database");
         assert_eq!(audits[0]["secret_name"], SECRET_NAME);
         assert!(audits[0].get("value").is_none());
+        Ok(())
+    }
+
+    async fn issue_reference_grant(
+        state: &AgentSocketState,
+        method: AgentMethod,
+        binding: &GrantBinding,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let mut payload = json!({
+            "project_id": PROJECT_ID, "profile_id": PROFILE_ID,
+            "action": "ResolveReference", "ttl_seconds": 30, "binding": binding,
+        });
+        if method == AgentMethod::PrepareExec {
+            payload["policy_name"] = json!(POLICY_NAME);
+        }
+        if method == AgentMethod::RequestGrantBatch {
+            payload = json!({"grants": [payload]});
+        }
+        let request = RequestEnvelope::new("issue", method, payload);
+        let result = crate::tests::dispatch_as_current_process(&request, state).await;
+        let ResponseEnvelope::Success(success) = result else {
+            return Err(format!("fixture grant was denied: {result:?}").into());
+        };
+        let grant = if method == AgentMethod::RequestGrantBatch {
+            &success.payload["grants"][0]
+        } else {
+            &success.payload
+        };
+        assert!(grant.get("policy_revision").is_none());
+        Ok(grant["grant_id"].as_str().ok_or("fixture grant_id missing")?.to_owned())
+    }
+
+    #[tokio::test]
+    async fn reference_grants_require_reissue_after_policy_reapproval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for method in
+            [AgentMethod::RequestGrant, AgentMethod::RequestGrantBatch, AgentMethod::PrepareExec]
+        {
+            let fixture = build_fixture()?;
+            let state = unlocked_state(&fixture)
+                .await?
+                .with_canonical_store_path(fixture.store_path.clone());
+            let root = fixture.directory.path().canonicalize()?;
+            let binding =
+                crate::tests::test_process_binding().with_execution(POLICY_NAME, root.clone());
+            let mut reference = resolve_request(&fixture);
+            reference.binding = Some(binding.clone());
+            reference.grant_id = Some(issue_reference_grant(&state, method, &binding).await?);
+            let request =
+                |reference: &ResolveRequest| -> Result<RequestEnvelope, serde_json::Error> {
+                    Ok(RequestEnvelope::new(
+                        "resolve",
+                        AgentMethod::ResolveReference,
+                        serde_json::to_value(reference)?,
+                    ))
+                };
+            assert!(matches!(
+                crate::tests::dispatch_as_current_process(&request(&reference)?, &state).await,
+                ResponseEnvelope::Success(_)
+            ));
+
+            let source = std::fs::read_to_string(root.join("locket.toml"))?;
+            let mut document: toml::Value = toml::from_str(&source)?;
+            document["commands"][POLICY_NAME]
+                .as_table_mut()
+                .ok_or("fixture command is not a table")?
+                .insert("ttl".into(), toml::Value::String("30s".into()));
+            crate::prepare_exec::install_approved_policy_fixture(
+                &mut Store::open(&fixture.store_path)?,
+                &root,
+                &toml::to_string(&document)?,
+            )?;
+            let rejection =
+                crate::tests::dispatch_as_current_process(&request(&reference)?, &state).await;
+            assert!(
+                matches!(rejection, ResponseEnvelope::Error(error)
+                if error.error == "GrantRequired" && error.message.contains("policy approval changed")),
+                "{method:?} grant should require reissue"
+            );
+
+            reference.grant_id = Some(issue_reference_grant(&state, method, &binding).await?);
+            assert!(matches!(
+                crate::tests::dispatch_as_current_process(&request(&reference)?, &state).await,
+                ResponseEnvelope::Success(_)
+            ));
+        }
         Ok(())
     }
 
@@ -2301,7 +2467,7 @@ mod tests {
             "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='prod'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n"
         );
         install_source_policy(&fixture, &source, &[SECRET_NAME])?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let mut request = resolve_request(&fixture);
         request.reference = "lk://prod/DATABASE_URL".to_owned();
         let envelope = RequestEnvelope::new(
@@ -2350,7 +2516,10 @@ mod tests {
     {
         let fixture = build_fixture()?;
         let state = AgentSocketState::locked("test-version");
-        state.grants.lock().await.insert(test_grant_record(i128::MAX));
+        state.grants.lock().await.insert_policy_grant_for_tests(
+            test_grant_record(i128::MAX),
+            fixture_policy_revision(&fixture, POLICY_NAME)?,
+        );
         let envelope = RequestEnvelope::new(
             "req-locked",
             AgentMethod::ResolveReference,
@@ -2417,7 +2586,7 @@ mod tests {
             "allow-missing",
             &["MISSING_KEY"],
         )?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state_for_policy(&fixture, "allow-missing").await?;
         let mut request = resolve_request(&fixture);
         request.reference = "lk://dev/MISSING_KEY".to_owned();
         request.policy_name = Some("allow-missing".to_owned());
@@ -2465,7 +2634,7 @@ mod tests {
     async fn handle_resolve_maps_store_open_failure_to_corrupt_db()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
-        let state = unlocked_state(&fixture).await;
+        let state = unlocked_state(&fixture).await?;
         let mut request = resolve_request(&fixture);
         request.store_path = Some(
             fixture
