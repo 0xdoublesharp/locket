@@ -814,6 +814,8 @@ mod tests {
 
     #[test]
     fn tls_rejects_a_peer_that_does_not_negotiate_tls() -> Result<()> {
+        // Loading the OS trust store can outlast the fixture peer's read deadline.
+        let _ = tls_config()?;
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let endpoint = Endpoint::parse(&format!("https://{}", listener.local_addr()?))?;
         let peer = std::thread::spawn(move || -> io::Result<()> {
