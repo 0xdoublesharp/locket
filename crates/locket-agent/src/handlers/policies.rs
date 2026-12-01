@@ -238,8 +238,8 @@ pub struct RegisterCommandPoliciesRequest {
     /// Path to the user-scoped `store.db` used to append the
     /// metadata-only `POLICY_UPDATE` audit row.
     pub store_path: PathBuf,
-    /// Optional active profile id recorded on the audit row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy field retained for Rust clients. Snapshot audit is project-scoped.
+    #[serde(skip)]
     pub audit_profile_id: Option<String>,
 }
 
@@ -447,7 +447,7 @@ pub async fn handle_register_command_policies(
     let timestamp = i64::try_from(now_unix_nanos).unwrap_or(i64::MAX);
     let audit = AuditWrite {
         project_id: &typed.project_id,
-        profile_id: typed.audit_profile_id.as_deref(),
+        profile_id: None,
         action: "POLICY_UPDATE",
         status: "SUCCESS",
         secret_name: None,

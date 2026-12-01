@@ -555,7 +555,8 @@ fn import_refuses_fifo_and_oversized_input_before_writes() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
-async fn snapshot_registration_uses_project_audit_key() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_registration_uses_project_scoped_audit() -> Result<(), Box<dyn std::error::Error>>
+{
     let fixture = Fixture::new()?;
     let source = std::fs::read_to_string(fixture.scope.project_root.join("locket.toml"))?;
     crate::prepare_exec::install_approved_policy_fixture(
@@ -564,12 +565,12 @@ async fn snapshot_registration_uses_project_audit_key() -> Result<(), Box<dyn st
         &source,
     )?;
     let state = fixture.state(GrantAction::ApplyPolicy).await;
-    let request = crate::RegisterCommandPoliciesRequest {
-        project_id: PROJECT.into(),
-        policies: vec![fixture.policy().policy],
-        store_path: fixture.scope.store_path.clone(),
-        audit_profile_id: Some(PROFILE.into()),
-    };
+    let request = json!({
+        "project_id": PROJECT,
+        "policies": [fixture.policy().policy],
+        "store_path": fixture.scope.store_path,
+        "audit_profile_id": PROFILE,
+    });
     let response = crate::policies::handle_register_command_policies(
         &envelope(crate::AgentMethod::RegisterCommandPolicies, &request),
         &state,
@@ -578,7 +579,12 @@ async fn snapshot_registration_uses_project_audit_key() -> Result<(), Box<dyn st
     .await;
     assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
     assert_eq!(state.command_policies.lock().await.len(), 1);
-    assert!(fixture.store().verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    let store = fixture.store();
+    assert!(store.verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
+    let rows = store.list_exportable_audit_rows(PROJECT)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "POLICY_UPDATE");
+    assert_eq!(rows[0].profile_id, None);
     Ok(())
 }
 
@@ -598,7 +604,7 @@ async fn snapshot_registration_audit_failure_does_not_publish_memory()
         project_id: PROJECT.into(),
         policies: vec![fixture.policy().policy],
         store_path: fixture.scope.store_path.clone(),
-        audit_profile_id: Some(PROFILE.into()),
+        audit_profile_id: None,
     };
     let response = crate::policies::handle_register_command_policies(
         &envelope(crate::AgentMethod::RegisterCommandPolicies, &request),

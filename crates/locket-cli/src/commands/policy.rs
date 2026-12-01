@@ -2363,7 +2363,6 @@ pub fn pump_policies_to_agent(
             "project_id": project_id,
             "policies": snapshots,
             "store_path": context.store_path,
-            "audit_profile_id": serde_json::Value::Null,
         });
         if let Err(error) = pump_policies_endpoint(context, payload)
             && std::env::var_os("LOCKET_DEBUG").is_some()
