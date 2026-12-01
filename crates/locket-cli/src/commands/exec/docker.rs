@@ -355,6 +355,7 @@ fn select_policy_secrets(
     }
     let profile = effective_policy_profile(store, resolved, effective)?;
     let selections = policy_secret_selections(store, resolved, &profile, policy)?;
+    super::run::check_policy_secret_availability(store, &selections)?;
     Ok((profile, selections))
 }
 

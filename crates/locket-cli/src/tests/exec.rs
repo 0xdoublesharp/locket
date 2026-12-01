@@ -3000,6 +3000,59 @@ fn docker_helpers_reject_routing_secrets_before_decryption()
 }
 
 #[test]
+fn docker_helpers_reject_expired_secrets_before_decryption()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::commands::secrets::expiry::SECRET_EXPIRED_MESSAGE;
+    use locket_store::SecretExpiryPolicy;
+
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    init_docker_test_project(&context, "docker-expiry-fixture")?;
+    fs::OpenOptions::new().append(true).open(directory.path().join("locket.toml"))?.write_all(
+        br#"
+[commands.docker_app]
+argv = ["docker", "run", "fixture-image"]
+required_secrets = ["API_KEY"]
+inherit_env = ["DOCKER_CONFIG"]
+[commands.compose_app]
+argv = ["docker", "compose", "run", "fixture-service"]
+required_secrets = ["API_KEY"]
+inherit_env = ["DOCKER_CONFIG"]
+"#,
+    )?;
+    approve_test_policy(&context, "docker_app")?;
+    approve_test_policy(&context, "compose_app")?;
+
+    let store = crate::open_store(&context)?;
+    let project = crate::require_project(&context)?;
+    let profile = crate::default_profile(&store, &project.config)?;
+    let fixture = store
+        .get_active_secret(&profile.project_id, &profile.id, "API_KEY", "user-local")?
+        .ok_or("missing API_KEY fixture")?;
+    let expired = SecretExpiryPolicy { expires_at: Some(1), rotate_after_days: None };
+    assert!(store.set_secret_expiry_policy(&fixture.id, expired, 2)?);
+
+    let unavailable = test_context_with_key_store(&directory, Arc::new(UnavailableMasterKeyStore));
+    for (policy, argv) in [
+        ("docker_app", &["docker", "run", "fixture-image"][..]),
+        ("compose_app", &["docker", "compose", "run", "fixture-service"][..]),
+    ] {
+        let prepare = if policy == "docker_app" {
+            crate::prepare_docker_policy_execution
+        } else {
+            crate::prepare_compose_policy_execution
+        };
+        let argv = argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let Err(error) = prepare(&unavailable, policy, &argv, docker_test_env(&directory)) else {
+            return Err(format!("{policy} accepted expired API_KEY").into());
+        };
+        assert_eq!(error.locket_kind(), Some(locket_core::LocketError::MetadataInvalid));
+        assert_eq!(error.to_string(), SECRET_EXPIRED_MESSAGE);
+    }
+    Ok(())
+}
+
+#[test]
 fn docker_helpers_remote_allow_requires_exact_policy_confirmation()
 -> Result<(), Box<dyn std::error::Error>> {
     use sha2::{Digest, Sha256};

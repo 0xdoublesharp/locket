@@ -36,6 +36,57 @@ fn cli_json(
 }
 
 #[test]
+fn exec_rejects_expired_local_and_linked_secrets_before_spawning()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::commands::secrets::expiry::SECRET_EXPIRED_MESSAGE;
+    use locket_store::SecretExpiryPolicy;
+
+    let workspace = tempdir()?;
+    let context = test_context_with_key_store(&workspace, Arc::new(ProjectKeys::default()));
+    run_cli_args(&context, &["init", "--name", "expiry-consumer", "--no-device", "--no-passkey"])?;
+    run_cli_args(&context, &["set", "LOCAL_TOKEN"])?;
+    run_cli_args(&context, &["set", "LOCAL_TOKEN", "--source", "machine-local"])?;
+    run_cli_args(&context, &["shared", "init"])?;
+    run_cli_args(&context, &["shared", "set", "GLOBAL_TOKEN"])?;
+    run_cli_args(&context, &["link", "LINKED_TOKEN", "@shared/GLOBAL_TOKEN"])?;
+
+    let store = crate::open_store(&context)?;
+    let project = crate::require_project(&context)?;
+    let profile = crate::default_profile(&store, &project.config)?;
+    for (name, linked, source) in
+        [("LOCAL_TOKEN", false, "machine-local"), ("LINKED_TOKEN", true, "user-local")]
+    {
+        let selected = store
+            .resolve_effective_secret(&profile.project_id, &profile.id, name)?
+            .ok_or("missing selected secret metadata")?;
+        assert_eq!(selected.linked, linked);
+        assert_eq!(selected.secret.source, source);
+        let expired = SecretExpiryPolicy { expires_at: Some(1), rotate_after_days: None };
+        assert!(store.set_secret_expiry_policy(&selected.secret.id, expired, 2)?);
+
+        for selection in [["--secret", name], ["--all", "--force"]] {
+            let args = ["exec", selection[0], selection[1], "--", test_true()];
+            let error = run_cli_args(&context, &args).err().ok_or("expected expiry refusal")?;
+            assert_eq!(error.locket_kind(), Some(LocketError::MetadataInvalid));
+            assert_eq!(error.to_string(), SECRET_EXPIRED_MESSAGE);
+        }
+        assert!(store.set_secret_expiry_policy(
+            &selected.secret.id,
+            SecretExpiryPolicy::default(),
+            3
+        )?);
+    }
+
+    let sessions: u32 =
+        store
+            .connection()
+            .query_row("SELECT count(*) FROM runtime_sessions", [], |row| row.get(0))?;
+    assert_eq!(sessions, 0);
+    assert_eq!(run_cli_result(&context, &["exec", "--all", "--force", "--", test_true()])?.0, 0);
+    Ok(())
+}
+
+#[test]
 fn link_and_unlink_report_mutations_denials_and_usage_changes()
 -> Result<(), Box<dyn std::error::Error>> {
     let workspace = tempfile::tempdir()?;

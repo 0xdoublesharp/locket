@@ -16,6 +16,7 @@ use super::run::{
 };
 use crate::commands::agent::ensure_agent_running_for_execution;
 use crate::commands::discovery::{SHARED_PROJECT_PREFIX, select_project, trusted_project_configs};
+use crate::commands::secrets::expiry::check_secret_expiry;
 use crate::runtime::RuntimeContext;
 use crate::runtime::dangerous_profile::ensure_dangerous_profile_consent;
 use crate::runtime::error::{
@@ -171,6 +172,7 @@ fn resolve_exec_secrets(
                 error
             }
         })?;
+        check_secret_expiry(store, &secret.id)?;
         require_linked_secret_access(context, store, profile, &secret, true)?;
         let source = if secret.project_id == profile.project_id {
             secret.source.clone()

@@ -2017,7 +2017,7 @@ pub(super) fn local_keys_load_silently(
     })
 }
 
-fn check_policy_secret_availability(
+pub(super) fn check_policy_secret_availability(
     store: &Store,
     selections: &[PolicySecretSelection],
 ) -> Result<(), CliError> {
