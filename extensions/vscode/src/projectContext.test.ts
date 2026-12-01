@@ -59,6 +59,33 @@ test('metadata resolver rejects invalid JSON, missing fields, and unrelated root
   } finally { await fixture.cleanup(); }
 });
 
+test('metadata resolver requires the canonical Locket project to be inside the workspace', async (t) => {
+  const fixture = await makeFixture();
+  t.after(fixture.cleanup);
+  const alias = path.join(fixture.workspace, 'project-alias');
+  const parentAlias = path.join(fixture.workspace, 'parent-alias');
+  await symlink(fixture.nested, alias);
+  await symlink(fixture.directory, parentAlias);
+  const options = {
+    trusted: true, cwd: fixture.nested, workspaceRoots: [fixture.workspace], pathEnvironment: fixture.bin,
+  };
+  const reportRoot = async (root: string): Promise<void> => {
+    const metadata = {
+      root, project_id: 'lk_proj_fixture', project_name: 'fixture',
+      profile_id: 'lk_prof_fixture', profile_name: 'dev', store_path: path.join(fixture.directory, 'store.db'),
+    };
+    await writeFile(path.join(fixture.bin, 'locket'),
+      `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(JSON.stringify(metadata))});\n`);
+  };
+
+  await reportRoot(alias);
+  assert.equal((await resolveProjectContext(options)).root, fixture.nested);
+  for (const root of [fixture.directory, parentAlias]) {
+    await reportRoot(root);
+    await assert.rejects(resolveProjectContext(options), /Open the Locket project folder in VS Code/u);
+  }
+});
+
 test('project resolution requires workspace membership and an executable CLI on PATH', async () => {
   const fixture = await makeFixture();
   try {

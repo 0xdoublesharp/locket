@@ -61,10 +61,17 @@ export async function resolveProjectContext(options: ResolveProjectOptions): Pro
   if (required.some((field) => typeof fields[field] !== 'string' || (fields[field] as string).trim().length === 0 || (fields[field] as string).includes('\0'))) {
     throw new Error('Locket returned invalid project metadata.');
   }
-  const root = fields.root as string;
+  const reportedRoot = fields.root as string;
   const storePath = fields.store_path as string;
-  if (!path.isAbsolute(root) || !path.isAbsolute(storePath) || !pathIsWithin(cwd, root)) {
+  if (!path.isAbsolute(reportedRoot) || !path.isAbsolute(storePath)) {
     throw new Error('Locket returned unrelated project metadata.');
+  }
+  const root = await realpath(reportedRoot).catch(() => undefined);
+  if (root === undefined || !pathIsWithin(cwd, root)) {
+    throw new Error('Locket returned unrelated project metadata.');
+  }
+  if (!roots.some((workspaceRoot) => pathIsWithin(root, workspaceRoot))) {
+    throw new Error('Open the Locket project folder in VS Code to use Locket here.');
   }
   return { root, storePath, cliPath, projectId: fields.project_id as string, projectName: fields.project_name as string, defaultProfileId: fields.profile_id as string, profileName: fields.profile_name as string };
 }
