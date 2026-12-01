@@ -277,7 +277,8 @@ fn approved_run_and_compose_unlock_the_global_and_project_vaults_in_one_prompt()
         assert!(prompts.try_recv().is_err());
 
         assert_eq!(agent.expire_all_unlocks()?, 2);
-        let argv = ["docker", "compose", "up"].map(str::to_owned);
+        let argv = ["docker", "compose", "--profile", "fixture", "up", "private-service"]
+            .map(str::to_owned);
         let mut env = locket_exec::EnvMap::new();
         env.insert(
             "DOCKER_HOST".to_owned(),
@@ -302,7 +303,8 @@ fn approved_run_and_compose_unlock_the_global_and_project_vaults_in_one_prompt()
         assert_eq!(plan.plan.injected_names, ["RPC_URL"]);
         let reason = prompts.try_recv()?.reason;
         assert!(reason.contains("app (dev), Global Vault (default)"), "{reason}");
-        assert!(reason.contains("docker compose"), "{reason}");
+        assert!(reason.contains("\"docker compose up\" on the local Docker daemon"), "{reason}");
+        assert!(!reason.contains("private-service"), "{reason}");
         assert!(prompts.try_recv().is_err());
         Ok(())
     })();

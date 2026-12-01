@@ -45,6 +45,7 @@ use crate::runtime::error::{
     metadata_invalid_error, typed_cli_error, user_verification_failed_error,
 };
 use crate::runtime::key_access::{default_profile, load_profile_key, load_project_key_silently};
+use crate::runtime::prompts::{automatic_unlock_allowed, display_text, preview_user_verification};
 use crate::support::secret_helpers::{
     PolicySecretSelection, decrypt_secret_version, policy_secret_selections,
 };
@@ -910,8 +911,37 @@ fn run_policy_status(
         agent_delivers_values(context, &profile, policy, &selections, state, false)?;
     }
 
+    let auto_unlock = !mode.verification && !freshly_created;
+    if auto_unlock
+        && policy.require_user_verification
+        && !profile.dangerous
+        && automatic_unlock_allowed()
+    {
+        let selections = policy_secret_selections(&store, resolved, &profile, policy)?;
+        let state = agent_probe.vault_state(context, resolved, &profile);
+        let unlock = ExecutionUnlock {
+            context,
+            store: &store,
+            profile: &profile,
+            policy,
+            selections: &selections,
+        };
+        if agent_delivers_values(context, &profile, policy, &selections, state, false)
+            .is_err_and(|error| error.locket_kind() == Some(LocketError::UnlockRequired))
+            && unlock.unlock_targets().is_ok_and(|targets| {
+                targets
+                    .is_some_and(|(_, profiles)| profiles.iter().all(|profile| !profile.dangerous))
+            })
+        {
+            writeln!(
+                diagnostics,
+                "locket: two verifications are required, one to confirm the command and one to unlock the vault."
+            )?;
+            diagnostics.flush()?;
+        }
+    }
     let (confirmation_source, user_verification) =
-        authorize_run_invocation(context, output, policy, &profile)?;
+        authorize_run_invocation(context, output, resolved, policy, &profile)?;
     if insecure_argv {
         writeln!(
             diagnostics,
@@ -929,7 +959,6 @@ fn run_policy_status(
     } else {
         Ok(())
     };
-    let auto_unlock = !mode.verification && !freshly_created;
     let mut prepared_policy = vault_access
         .and_then(|()| {
             prepare_policy_execution(
@@ -1160,6 +1189,7 @@ fn run_policy_status(
 fn authorize_run_invocation(
     context: &RuntimeContext,
     output: &mut impl Write,
+    resolved: &ResolvedProject,
     policy: &CommandPolicy,
     profile: &ProfileRecord,
 ) -> Result<(Option<&'static str>, Option<locket_platform::LocalUserVerification>), CliError> {
@@ -1178,10 +1208,14 @@ fn authorize_run_invocation(
         None
     };
     let user_verification = if policy.require_user_verification {
-        let request = LocalUserVerificationRequest::new(
-            "run",
-            format!("run the approved command {} (profile {})", policy.name, profile.name),
+        let reason = format!(
+            "run the approved command {} for Locket project {} (profile {})",
+            display_text(&policy.name, 48),
+            display_text(&resolved.config.name, 48),
+            display_text(&profile.name, 32),
         );
+        preview_user_verification(&reason);
+        let request = LocalUserVerificationRequest::new("run", reason);
         match context.user_verifier.verify_user(&request) {
             Ok(verified) => Some(verified),
             Err(
@@ -1750,8 +1784,10 @@ impl PrepareOptions {
             )?;
             Ok((state == AgentVaultState::Unlocked, agent_values))
         };
-        diagnostics
-            .map_or_else(|| check(false), |diagnostics| unlock.retry_if_locked(diagnostics, check))
+        diagnostics.map_or_else(
+            || check(false),
+            |diagnostics| unlock.retry_if_locked(diagnostics, None, check),
+        )
     }
 }
 

@@ -14,6 +14,14 @@ use crate::runtime::error::{
     CliError, keychain_interaction_required_error, profile_not_found_error,
     project_not_found_error, typed_cli_error,
 };
+use crate::runtime::prompts::vault_display_label;
+
+fn passphrase_vault_label(context: &RuntimeContext, project_id: &str) -> String {
+    let project = Store::open_read_only(&context.store_path)
+        .ok()
+        .and_then(|store| store.get_project(project_id).ok().flatten());
+    vault_display_label(project_id, project.as_ref().map_or(project_id, |record| &record.name))
+}
 
 #[derive(Clone, Copy)]
 enum PassphrasePromptReason {
@@ -63,7 +71,8 @@ pub fn store_master_key_with_fallback(
         Ok(()) => MasterKeySource::OsKeyStore,
         Err(_primary_error) => {
             explain_passphrase_prompt(PassphrasePromptReason::NewFallback);
-            let passphrase = context.passphrase_reader.new_passphrase()?;
+            let vault_label = passphrase_vault_label(context, project_id);
+            let passphrase = context.passphrase_reader.new_passphrase_for(&vault_label)?;
             context.passphrase_store.store_master_key(
                 project_id,
                 master_key,
@@ -204,7 +213,8 @@ pub fn load_fallback_master_key(
         return Ok(key);
     }
     explain_passphrase_prompt(PassphrasePromptReason::ExistingFallback);
-    let passphrase = context.passphrase_reader.existing_passphrase()?;
+    let vault_label = passphrase_vault_label(context, project_id);
+    let passphrase = context.passphrase_reader.existing_passphrase_for(&vault_label)?;
     let key = context.passphrase_store.load_master_key(project_id, passphrase.as_bytes())?;
     context.master_key_cache.insert(project_id, key.clone(), MasterKeySource::PassphraseFallback);
     Ok(key)

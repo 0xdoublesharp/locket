@@ -648,7 +648,10 @@ fn approved_named_run_verifies_on_lock_and_cancel_never_spawns()
                         error.exit_code(),
                         locket_core::LocketError::UnlockRequired.exit_code()
                     );
-                    assert!(error.to_string().contains("verification failed or is unavailable"));
+                    assert!(
+                        error.to_string().contains("verification failed or timed out"),
+                        "{error}",
+                    );
                 }
                 assert_eq!(directory.path().join("started").exists(), allow);
                 let verification = prompts.try_recv()?;
@@ -659,10 +662,16 @@ fn approved_named_run_verifies_on_lock_and_cancel_never_spawns()
                 assert!(prompts.try_recv().is_err());
                 assert_eq!(keys.prompted_loads(), usize::from(allow));
                 let diagnostics = String::from_utf8(diagnostics)?;
+                let method = if cfg!(target_os = "macos") {
+                    "Touch ID or your Mac password"
+                } else {
+                    "local verification"
+                };
                 assert!(
-                    diagnostics.starts_with(
-                        "Vault app is locked; confirm with Touch ID to unlock it for "
-                    )
+                    diagnostics.starts_with(&format!(
+                        "Vault app is locked; confirm with {method} to unlock it for "
+                    )),
+                    "{diagnostics}",
                 );
                 assert_eq!(diagnostics.lines().count(), 1, "{diagnostics}");
                 Ok(())

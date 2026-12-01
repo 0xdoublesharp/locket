@@ -43,7 +43,7 @@ pub fn setup_command(
     match command {
         Some(SetupCommand::Status) => setup_status(context, output),
         Some(SetupCommand::Agent) => setup_agent(output),
-        Some(SetupCommand::Share) => setup_share(output),
+        Some(SetupCommand::Share) => setup_share(context, output),
         None => setup_project(
             context,
             output,
@@ -132,7 +132,10 @@ fn setup_project(
         from_template.map(|name| load_project_template(&context.template_dir, name)).transpose()?;
     let plan = SetupPlan::stage(context, existing, root, args, template.as_ref(), literal)?;
     let Some(approval) = plan.confirm(context, review, terminal)? else {
-        writeln!(output, "Project setup declined.")?;
+        writeln!(
+            output,
+            "Project setup declined. Nothing was written; run `locket setup` again when ready."
+        )?;
         return Ok(());
     };
     plan.recheck()?;
@@ -857,7 +860,7 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
     let next = if store.get_project(resolved.config.project_id.as_str())?.is_none()
         || profile.is_none()
     {
-        "locket init".to_owned()
+        "locket setup".to_owned()
     } else if !store.project_root_is_trusted(
         resolved.config.project_id.as_str(),
         &crate::root_hash(&resolved.root)?,
@@ -933,12 +936,17 @@ fn setup_agent(output: &mut impl Write) -> Result<(), CliError> {
     Ok(())
 }
 
-fn setup_share(output: &mut impl Write) -> Result<(), CliError> {
+fn setup_share(context: &RuntimeContext, output: &mut impl Write) -> Result<(), CliError> {
+    let project = resolve_project(&context.cwd)?;
+    let profile = project.as_ref().map_or("dev", |project| project.config.default_profile.as_str());
     writeln!(output, "setup: share_access")?;
     writeln!(output, "metadata_only: yes")?;
     writeln!(output, "agent_path: locket setup agent")?;
-    writeln!(output, "team_path: locket team invite <name> --profile dev")?;
-    writeln!(output, "bundle_path: locket backup --sealed --recipient <descriptor> --profile dev")?;
+    writeln!(output, "team_path: locket team invite <name> --profile {profile}")?;
+    writeln!(
+        output,
+        "bundle_path: locket backup --sealed --recipient <descriptor> --profile {profile}"
+    )?;
     Ok(())
 }
 
@@ -1273,7 +1281,10 @@ mod tests {
         let mut output = Vec::new();
         let mut review = Vec::new();
         setup_project(&context, &mut output, &mut review, &setup_args()?, None, false, TTY)?;
-        assert_eq!(String::from_utf8(output)?, "Project setup declined.\n");
+        assert_eq!(
+            String::from_utf8(output)?,
+            "Project setup declined. Nothing was written; run `locket setup` again when ready.\n",
+        );
         let review = String::from_utf8(review)?;
         assert!(review.contains("Commands requiring full review: tenant:migrate"), "{review}");
         assert!(review.contains("type 'dev' to confirm policy refresh"), "{review}");

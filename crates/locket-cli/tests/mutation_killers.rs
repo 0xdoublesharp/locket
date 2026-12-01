@@ -873,7 +873,7 @@ shared_secrets = ["SHARED_SETTING"]
         assert!(output.status.success(), "{output:?}");
         assert!(
             String::from_utf8(output.stderr)?.contains(
-                "locket: waiting for vault unlock for 3 vaults (Touch ID or password)..."
+                "locket: waiting for vault unlock (mutation, web, Global Vault (@shared)) (Touch ID or password)..."
             )
         );
         assert!(!observed.exists());

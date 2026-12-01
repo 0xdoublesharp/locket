@@ -315,7 +315,7 @@ const fn status_next_action(
     scan_warning_count: usize,
 ) -> &'static str {
     if project.is_none() || profile.is_none() {
-        "run locket init to resume local metadata setup"
+        "run locket setup to resume local metadata setup"
     } else if !trusted_root {
         "run locket project trust-root"
     } else if !example_exists {
@@ -1590,7 +1590,7 @@ struct FleetNextCommands {
     create_profiles: Vec<String>,
     ignore_files: Vec<FleetIgnoreHint>,
     refresh: Option<String>,
-    /// `locket init --here` for each folder holding a conflicting nested file.
+    /// `locket setup --here` for each folder holding a conflicting nested file.
     nested_projects: Vec<String>,
 }
 
@@ -1634,7 +1634,7 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
                 {
                     let path = Path::new(root).join(folder).display().to_string();
                     nested_projects.push(format!(
-                        "cd {} && locket init --here",
+                        "cd {} && locket setup --here",
                         crate::support::handoff::shell_quote(&path)
                     ));
                 }
@@ -1810,7 +1810,7 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
                     .parent()
                     .map_or_else(String::new, |folder| folder.display().to_string());
                 tags.push(format!(
-                    "conflict: {} defined with a different value by another '{}' file; run `locket init --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
+                    "conflict: {} defined with a different value by another '{}' file; run `locket setup --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
                     file.conflict_keys.join(", "),
                     file.target_profile,
                     crate::support::handoff::shell_quote(&file.rel_path),

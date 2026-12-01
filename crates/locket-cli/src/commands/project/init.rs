@@ -51,13 +51,13 @@ fn write_already_initialized(
             style::write_kv(
                 output,
                 "hint",
-                "run `locket init --here` to create a separate nested project in this directory",
+                "run `locket setup --here` to create a separate nested project in this directory",
             )?;
         }
     } else if is_parent_project {
         writeln!(
             output,
-            "locket: project already initialized in parent directory {} ({}, {}); run `locket init --here` to create a separate nested project in this directory",
+            "locket: project already initialized in parent directory {} ({}, {}); run `locket setup --here` to create a separate nested project in this directory",
             resolved.root.display(),
             resolved.config.name,
             resolved.config.project_id

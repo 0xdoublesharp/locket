@@ -301,11 +301,12 @@ fn create_invite_locally(
         context,
         "team invite",
         format!(
-            "Invite {} to project {} as {} with profiles {}",
+            "invite {} to Locket project {} as {} with profiles {} (expires in {})",
             locket_core::team_join::display_name(&args.name),
             locket_core::team_join::display_name(&resolved.config.name),
             role,
-            names.join(", ")
+            names.join(", "),
+            invite_expiry_label(ttl),
         ),
     )?;
     let local = device::ensure_pairing_device(context, store, resolved)?;
@@ -349,6 +350,19 @@ fn create_invite_locally(
     let id = code.ctx.invite_id;
     let encoded = code.encode().map_err(failure)?;
     Ok((id, encoded))
+}
+
+fn invite_expiry_label(mut seconds: u64) -> String {
+    let mut parts = Vec::new();
+    for (unit, size) in [("hour", 3600), ("minute", 60), ("second", 1)] {
+        let count = seconds / size;
+        if count > 0 {
+            let suffix = if count == 1 { "" } else { "s" };
+            parts.push(format!("{count} {unit}{suffix}"));
+            seconds %= size;
+        }
+    }
+    parts.join(" ")
 }
 
 fn owner_signer(
@@ -517,6 +531,11 @@ fn review(
         else {
             return Err(metadata_invalid_error("no bound pairing request"));
         };
+        let teammate = crate::runtime::prompts::display_text(&info.label, 120);
+        writeln!(output, "Teammate: {teammate}")?;
+        if let Some(prefix) = info.fingerprint.as_deref().and_then(|fp| fp.get(..12)) {
+            writeln!(output, "Device: {prefix}")?;
+        }
         writeln!(output, "{reason}")?;
         if !compare(context, output)? {
             return cancel(output, store, project, id, master, &signer, false);
@@ -650,7 +669,7 @@ fn join_folder(
         }
         return Ok(attempt.folder.clone());
     }
-    if args.manual || code.ctx.delivery_hint.requires_manual() {
+    if code.ctx.delivery_hint.requires_manual() {
         if args.folder.is_some() {
             return Err(metadata_invalid_error("this join uses manual pairing"));
         }
@@ -718,6 +737,11 @@ pub(super) fn join(
         supplied.as_ref().or_else(|| saved.as_ref().map(|attempt| &attempt.code)).ok_or_else(
             || metadata_invalid_error("no saved team join; use `locket team join <code>`"),
         )?;
+    if saved.is_none() && args.manual && !code.ctx.delivery_hint.requires_manual() {
+        return Err(metadata_invalid_error(
+            "this invite uses a shared folder, not manual pairing. Re-run `locket team join <code>` (or pass `--folder <path>`), or ask the owner to issue a `--manual` invite",
+        ));
+    }
     let checked_at = now().map_err(failure)?;
     if let Some(store) = &read_only {
         pairing::check_join_preflight(store, project, code, checked_at).map_err(failure)?;
@@ -1158,7 +1182,53 @@ fn show_remote_hint(output: &mut impl Write, hint: &DeliveryHint) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use locket_core::team_join::Decision;
+    use clap::Parser;
+    use locket_core::team_join::{Context, Decision};
+
+    #[test]
+    fn folder_invite_rejects_manual_without_saving_an_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let context =
+            crate::tests::init_project_in(&crate::tests::test_context(&directory), "app")?;
+        let project_id = require_project(&context)?.config.project_id.into_string();
+        let code = Code::new(
+            Context {
+                v: 1,
+                project_id: project_id.clone(),
+                team_id: "team".to_owned(),
+                invite_id: [1; 16],
+                owner_fingerprint: "ab".repeat(32),
+                expires: now()? + 3600,
+                delivery_hint: DeliveryHint::Folder,
+                role: "developer".to_owned(),
+                profiles: vec![GrantedProfile {
+                    id: "profile".to_owned(),
+                    name: "dev".to_owned(),
+                    dangerous: false,
+                }],
+            },
+            &[2; 32],
+        )?
+        .encode()?;
+        let cli = crate::Cli::try_parse_from(["locket", "team", "join", &code, "--manual"])?;
+        let Some(crate::Command::Team { command: crate::TeamCommand::Join(args) }) = cli.command
+        else {
+            return Err("expected Team Join command".into());
+        };
+        let mut output = Vec::new();
+        let error = crate::runtime::prompts::with_prompts_disabled(true, || {
+            join(&context, &mut output, &args)
+        })
+        .err()
+        .ok_or("manual pairing unexpectedly accepted a folder invite")?;
+        assert_eq!(error.locket_kind(), Some(locket_core::LocketError::MetadataInvalid));
+        assert!(error.to_string().contains("this invite uses a shared folder"), "{error}");
+        assert_eq!(output, [] as [u8; 0]);
+        let store = Store::open_read_only(&context.store_path)?;
+        assert!(pairing::load_attempt(&store, &project_id)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn manual_paste_blocks_fit_terminal_line_limits_and_round_trip()
@@ -1185,7 +1255,6 @@ mod tests {
     #[test]
     fn team_join_accepts_remote_without_owner_for_two_step_resume()
     -> Result<(), Box<dyn std::error::Error>> {
-        use clap::Parser;
         let cli = crate::Cli::try_parse_from(["locket", "team", "join", "--remote"])?;
         let Some(crate::Command::Team { command: crate::TeamCommand::Join(args) }) = cli.command
         else {

@@ -384,7 +384,7 @@ fn team_accept_command(
     args: &TeamAcceptArgs,
 ) -> Result<(), CliError> {
     let invite = read_signed_invite(&args.invite)?;
-    let TeamAcceptPreflight { mut store, project_id, local_device } =
+    let TeamAcceptPreflight { mut store, project_id, project_name, local_device } =
         preflight_team_accept(context, &invite)?;
 
     write_accept_summary(output, &invite)?;
@@ -393,7 +393,7 @@ fn team_accept_command(
         context,
         "user_verification_required_for.team_accept",
         "team accept",
-        "accept team invite",
+        format!("accept team invite for Locket project {project_name}"),
     ) {
         Ok(audit) => audit,
         Err(error) => {
@@ -463,6 +463,7 @@ pub fn read_signed_invite_for_tests(
 struct TeamAcceptPreflight {
     store: locket_store::Store,
     project_id: String,
+    project_name: String,
     local_device: DeviceRecord,
 }
 
@@ -485,7 +486,8 @@ fn preflight_team_accept(
     let local_device = validate_invite_recipient(context, &mut store, project_id_str, invite)?;
     ensure_invite_pending_with_denial(context, &mut store, project_id_str, invite)?;
 
-    Ok(TeamAcceptPreflight { store, project_id, local_device })
+    let project_name = crate::runtime::prompts::display_text(&resolved.config.name, 120);
+    Ok(TeamAcceptPreflight { store, project_id, project_name, local_device })
 }
 
 fn validate_invite_signature_and_expiry(

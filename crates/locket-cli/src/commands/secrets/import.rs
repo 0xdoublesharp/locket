@@ -398,7 +398,7 @@ fn require_import_project(
                 if error.exit_code() == LocketError::ProjectNotFound.exit_code() {
                     typed_cli_error(
                         LocketError::ProjectNotFound,
-                        "project not found in this directory; run `locket init` first (or pass `--project <name>` to import into an existing project)",
+                        "project not found in this directory; run `locket setup` first (or pass `--project <name>` to import into an existing project)",
                     )
                 } else {
                     error

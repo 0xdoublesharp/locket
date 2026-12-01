@@ -9,7 +9,7 @@ Everyday
   get             Get secret metadata, reveal, or copy
   list            List secrets
   unlock          Unlock the local vault
-  lock            Lock local agent-held keys
+  lock            Clear the vault keys cached by the local agent
   status          Show metadata-only status
   doctor          Run locked-safe local diagnostics
 

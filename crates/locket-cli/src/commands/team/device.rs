@@ -77,8 +77,12 @@ pub(crate) fn device_init_command(
             return Ok(());
         }
         refuse_anchored_identity_change(&store, project_id)?;
-        let verification =
-            require_user_verification(context, "device init --force", "Replace local device key")?;
+        let project_name = crate::runtime::prompts::display_text(&resolved.config.name, 120);
+        let verification = require_user_verification(
+            context,
+            "device init --force",
+            format!("replace local device key for Locket project {project_name}"),
+        )?;
         Some((existing, verification))
     } else {
         None
@@ -86,11 +90,12 @@ pub(crate) fn device_init_command(
     let user_verification = if let Some((_, verification)) = existing_replacement.as_ref() {
         *verification
     } else {
+        let project_name = crate::runtime::prompts::display_text(&resolved.config.name, 120);
         configured_user_verification(
             context,
             "user_verification_required_for.device_register",
             "device init",
-            "register a local device",
+            format!("register a local device for Locket project {project_name}"),
         )?
     };
     let generated = generate_local_device_record(project_id, timestamp)?;

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::runtime::error::{confirmation_failed_error, tty_required_error, typed_cli_error};
 use crate::runtime::key_access::{MasterKeySource, load_project_key_with_master};
-use crate::runtime::prompts::prompts_disabled;
+use crate::runtime::prompts::{prompts_disabled, vault_display_label};
 use crate::runtime::user_verification::{UserVerificationAudit, require_user_verification};
 use crate::{
     CliError, RecoverArgs, RecoveryCommand, ResolvedProject, RuntimeContext, format_hex,
@@ -37,7 +37,11 @@ pub fn recover_command(
     let recovery_dir = recovery_dir(&resolved);
     let (requested_kdf, _) = load_recovery_state(&recovery_dir)
         .map_err(|error| metadata_invalid_error(format!("recovery/envelope.bin: {error}")))?;
-    let code = context.recovery_code_reader.read_recovery_code("recovery code")?;
+    let vault_label =
+        vault_display_label(resolved.config.project_id.as_str(), &resolved.config.name);
+    let code = context
+        .recovery_code_reader
+        .read_recovery_code(&format!("recovery code for {vault_label}"))?;
     let code_bytes = recovery_code_decode(code.trim())?;
     let _lock = lock_recovery(context)?;
     let (kdf, envelope) = load_recovery_state(&recovery_dir)
@@ -67,8 +71,12 @@ pub fn recovery_rotate_command(
 ) -> Result<(), CliError> {
     let resolved = require_project(context)?;
     let project_id = resolved.config.project_id.as_str();
-    let user_verification =
-        require_user_verification(context, "recovery rotate", "Rotate the local recovery code")?;
+    let vault_label = vault_display_label(project_id, &resolved.config.name);
+    let user_verification = require_user_verification(
+        context,
+        "recovery rotate",
+        format!("rotate the local recovery code for Locket vault {vault_label}"),
+    )?;
     let recovery_dir = recovery_dir(&resolved);
     let _lock = lock_recovery(context)?;
     let envelope_path = recovery_dir.join("envelope.bin");
@@ -89,7 +97,9 @@ pub fn recovery_rotate_command(
         let (old_kdf, old_envelope) = load_recovery_state(&recovery_dir)
             .map_err(|error| metadata_invalid_error(format!("recovery/envelope.bin: {error}")))?;
         validate_recovery_metadata(project_id, &old_kdf, &old_envelope)?;
-        let old_code = context.recovery_code_reader.read_recovery_code("current recovery code")?;
+        let old_code = context
+            .recovery_code_reader
+            .read_recovery_code(&format!("current recovery code for {vault_label}"))?;
         let old_code_bytes = recovery_code_decode(old_code.trim())?;
         let old_salt = old_kdf
             .decode_salt()
@@ -168,10 +178,13 @@ pub fn recovery_reseal_command(
     let resolved = require_project(context)?;
     let project_id = resolved.config.project_id.as_str();
     confirm_reseal(context, output, &resolved.config.name)?;
+    let vault_label = vault_display_label(project_id, &resolved.config.name);
     let user_verification = require_user_verification(
         context,
         "recovery rotate --reseal",
-        "Seal the current vault key under a new recovery code",
+        format!(
+            "seal the current vault key for Locket vault {vault_label} under a new recovery code"
+        ),
     )?;
     let (master_key, _source) = load_master_key(context, project_id)?;
     require_current_vault_key(context, project_id, &master_key, |error| {
@@ -438,10 +451,11 @@ fn restore_keys(
         ));
     }
     let force_verification = if previous_master.is_some() {
+        let vault_label = vault_display_label(project_id, &resolved.config.name);
         Some(require_user_verification(
             context,
             "recover --force",
-            "Overwrite an intact recovery target",
+            format!("overwrite an intact recovery target for Locket vault {vault_label}"),
         )?)
     } else {
         None

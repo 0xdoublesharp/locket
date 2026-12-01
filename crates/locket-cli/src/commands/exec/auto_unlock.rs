@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use locket_core::{CommandPolicy, CommandSpec, LocketError};
+use locket_docker::DockerContextClass;
 use locket_store::{ProfileRecord, Store};
 
 use crate::commands::agent::{AgentVaultState, probe_matching_agent_vault};
@@ -12,7 +13,7 @@ use crate::commands::discovery::SHARED_PROJECT_PREFIX;
 use crate::commands::vault::lock::unlock_for_execution;
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, metadata_invalid_error, profile_not_found_error};
-use crate::runtime::prompts::automatic_unlock_allowed;
+use crate::runtime::prompts::{automatic_unlock_allowed, display_text};
 use crate::support::secret_helpers::PolicySecretSelection;
 
 /// Retry the same pre-spawn check using the same effective profile, selections,
@@ -29,6 +30,7 @@ impl ExecutionUnlock<'_> {
     pub(super) fn retry_if_locked<T>(
         &self,
         diagnostics: &mut dyn Write,
+        docker_destination: Option<DockerContextClass>,
         mut check: impl FnMut(bool) -> Result<T, CliError>,
     ) -> Result<T, CliError> {
         let original = match check(false) {
@@ -51,7 +53,7 @@ impl ExecutionUnlock<'_> {
         if profiles.iter().any(|profile| profile.dangerous) {
             return Err(original);
         }
-        let recipient = verification_recipient(self.policy, &self.context.cwd);
+        let recipient = verification_recipient(self.policy, &self.context.cwd, docker_destination);
         let verification_method = local_verification_label();
         let pronoun = if profiles.len() == 1 { "it" } else { "them" };
         writeln!(
@@ -59,7 +61,7 @@ impl ExecutionUnlock<'_> {
             "{subject}; confirm with {verification_method} to unlock {pronoun} for {recipient}."
         )?;
         diagnostics.flush()?;
-        unlock_for_execution(self.context, &profiles, &recipient).map_err(|error| {
+        unlock_for_execution(self.context, self.store, &profiles, &recipient).map_err(|error| {
             if error.locket_kind() == Some(LocketError::AgentUnavailable) {
                 error
             } else {
@@ -84,7 +86,7 @@ impl ExecutionUnlock<'_> {
         Ok(())
     }
 
-    fn unlock_targets(&self) -> Result<Option<(String, Vec<ProfileRecord>)>, CliError> {
+    pub(super) fn unlock_targets(&self) -> Result<Option<(String, Vec<ProfileRecord>)>, CliError> {
         let mut profiles = Vec::new();
         let mut seen = BTreeSet::new();
         let project_is_global = self.profile.project_id.starts_with(SHARED_PROJECT_PREFIX);
@@ -144,7 +146,7 @@ impl ExecutionUnlock<'_> {
 const fn local_verification_label() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "Touch ID"
+        "Touch ID or your Mac password"
     }
     #[cfg(target_os = "windows")]
     {
@@ -182,7 +184,11 @@ fn display_cwd(cwd: &Path) -> String {
 
 /// Only display configured recipient metadata. Arbitrary arguments, shell
 /// bodies, interpolated references, and inherited environment can carry values.
-fn verification_recipient(policy: &CommandPolicy, cwd: &Path) -> String {
+fn verification_recipient(
+    policy: &CommandPolicy,
+    cwd: &Path,
+    docker_destination: Option<DockerContextClass>,
+) -> String {
     let command = match &policy.command {
         CommandSpec::Argv(argv) => match argv.as_slice() {
             [runner, verb, target, ..]
@@ -200,8 +206,11 @@ fn verification_recipient(policy: &CommandPolicy, cwd: &Path) -> String {
             {
                 format!("{runner} {target}")
             }
-            [docker, compose, ..] if docker == "docker" && compose == "compose" => {
-                "docker compose".to_owned()
+            [docker, compose, options @ ..] if docker == "docker" && compose == "compose" => {
+                compose_subcommand(options).map_or_else(
+                    || "docker compose".to_owned(),
+                    |subcommand| format!("docker compose {subcommand}"),
+                )
             }
             [program, ..] => display_text(program, 56),
             [] => "the command".to_owned(),
@@ -210,12 +219,39 @@ fn verification_recipient(policy: &CommandPolicy, cwd: &Path) -> String {
     };
     let directory = display_cwd(cwd);
     let policy = display_text(&policy.name, 48);
-    format!("\"{command}\" (policy {policy}) in {directory}")
+    let destination = match docker_destination {
+        Some(DockerContextClass::Local) => " on the local Docker daemon",
+        Some(DockerContextClass::Remote) => " on a remote Docker daemon",
+        Some(DockerContextClass::Unknown) | None => "",
+    };
+    format!("\"{command}\"{destination} (policy {policy}) in {directory}")
 }
 
-fn display_text(value: &str, limit: usize) -> String {
-    value.chars().filter(|character| {
-        !character.is_control()
-            && !matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    }).take(limit).collect()
+fn compose_subcommand(mut args: &[String]) -> Option<&str> {
+    while let [arg, rest @ ..] = args {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        match flag {
+            "--ansi"
+            | "--env-file"
+            | "--file"
+            | "-f"
+            | "--parallel"
+            | "--profile"
+            | "--progress"
+            | "--project-directory"
+            | "--project-name"
+            | "-p" => {
+                args = if flag == arg { rest.get(1..)? } else { rest };
+            }
+            "--dry-run" | "--compatibility" => args = rest,
+            "build" | "config" | "create" | "down" | "exec" | "logs" | "ps" | "pull"
+            | "restart" | "run" | "start" | "stop" | "up"
+                if flag == arg =>
+            {
+                return Some(arg);
+            }
+            _ => return None,
+        }
+    }
+    None
 }

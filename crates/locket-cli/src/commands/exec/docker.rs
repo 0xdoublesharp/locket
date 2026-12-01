@@ -179,7 +179,15 @@ fn prepare_docker_helper_policy_execution(
     let endpoint =
         preflight_docker_endpoint(context, &source.document, &policy, argv, &parent_env)?;
     let (profile, locket_env) = if helper_kind == DockerHelperKind::Compose {
-        resolve_compose_locket_env(context, &store, &resolved, &effective, &policy, &source)?
+        resolve_compose_locket_env(
+            context,
+            &store,
+            &resolved,
+            &effective,
+            &policy,
+            &source,
+            locket_docker::classify_docker_endpoint(Some(&endpoint)),
+        )?
     } else {
         let (profile, _, env) =
             resolve_policy_locket_env(context, &store, &resolved, &effective, &policy)?;
@@ -282,31 +290,33 @@ fn resolve_compose_locket_env(
     effective: &EffectiveCommandPolicy,
     policy: &CommandPolicy,
     source: &ApprovedPolicySource,
+    destination: locket_docker::DockerContextClass,
 ) -> Result<(ProfileRecord, locket_exec::EnvMap), CliError> {
     let (profile, selections) = select_policy_secrets(store, resolved, effective, policy)?;
     crate::commands::agent::ensure_agent_running_for_execution(context)?;
     let unlock =
         ExecutionUnlock { context, store, profile: &profile, policy, selections: &selections };
-    let agent_values = unlock.retry_if_locked(&mut std::io::stderr(), |after_unlock| {
-        if after_unlock {
-            source.require_current(store, resolved, &policy.name)?;
-        }
-        let state = crate::commands::agent::probe_matching_agent_vault(
-            context,
-            &profile.project_id,
-            "run a Compose policy",
-        )?;
-        super::run::agent_delivers_values(
-            context,
-            &profile,
-            policy,
-            &selections,
-            state,
-            // When the agent already holds the vault unlocked, route Compose secret delivery
-            // through ResolveReference so idle unlock renews and no local Keychain read occurs.
-            true,
-        )
-    })?;
+    let agent_values =
+        unlock.retry_if_locked(&mut std::io::stderr(), Some(destination), |after_unlock| {
+            if after_unlock {
+                source.require_current(store, resolved, &policy.name)?;
+            }
+            let state = crate::commands::agent::probe_matching_agent_vault(
+                context,
+                &profile.project_id,
+                "run a Compose policy",
+            )?;
+            super::run::agent_delivers_values(
+                context,
+                &profile,
+                policy,
+                &selections,
+                state,
+                // When the agent already holds the vault unlocked, route Compose secret delivery
+                // through ResolveReference so idle unlock renews and no local Keychain read occurs.
+                true,
+            )
+        })?;
     if agent_values {
         let agent_access = super::run::prepare_agent_policy_access(
             context,

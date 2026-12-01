@@ -2008,7 +2008,7 @@ fn policy_doctor_warns_when_root_policy_overlaps_nested_locket_project_keys()
 }
 
 #[test]
-fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_without_archive()
+fn import_dry_run_hints_setup_when_uninitialized_and_shows_consumer_warnings_without_archive()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let root = directory.path();
@@ -2024,7 +2024,7 @@ fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_with
         return Err("uninitialized import should fail".into());
     };
     assert_eq!(err.exit_code(), locket_core::LocketError::ProjectNotFound.exit_code());
-    assert!(err.to_string().contains("locket init"), "{err}");
+    assert!(err.to_string().contains("locket setup"), "{err}");
 
     run_with_context(
         Cli::try_parse_from(["locket", "init", "--name", "preview-app", "--profile", "dev"])?,
@@ -2291,7 +2291,7 @@ fn init_here_creates_nested_project_and_policy_remove_trims_keys()
     )?;
     let reuse_text = String::from_utf8(reuse_out)?;
     assert!(
-        reuse_text.contains("parent directory") && reuse_text.contains("locket init --here"),
+        reuse_text.contains("parent directory") && reuse_text.contains("locket setup --here"),
         "{reuse_text}"
     );
     assert!(!nested.join(crate::LOCKET_TOML).exists());

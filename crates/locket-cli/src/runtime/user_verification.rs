@@ -9,6 +9,7 @@ use crate::commands::config::spec::{
 };
 use crate::runtime::RuntimeContext;
 use crate::runtime::error::{CliError, typed_cli_error};
+use crate::runtime::prompts::preview_user_verification;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 pub struct UserVerificationAudit {
@@ -40,6 +41,8 @@ pub fn require_user_verification(
     action: &'static str,
     reason: impl Into<String>,
 ) -> Result<UserVerificationAudit, CliError> {
+    let reason = reason.into();
+    preview_user_verification(&reason);
     let verification = context
         .user_verifier
         .verify_user(&LocalUserVerificationRequest::new(action, reason))

@@ -811,7 +811,7 @@ impl ConsumerScan<'_> {
                         } else {
                             self.advise(
                                 format!(
-                                    "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                                    "{path} loads {source_name}; run through `locket run <policy>` or `locket run -- <cmd>` once archived"
                                 ),
                                 loader_group(&path, source_name),
                             );
@@ -848,7 +848,7 @@ impl ConsumerScan<'_> {
             self.warn(
                 js_loader_kind(text, matches_source),
                 format!(
-                    "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                    "{path} loads {source_name}; run through `locket run <policy>` or `locket run -- <cmd>` once archived"
                 ),
                 Some(loader_group(path, source_name)),
             );
@@ -911,7 +911,7 @@ impl ConsumerScan<'_> {
                 self.warn(
                     js_loader_kind(&text, &matches_source),
                     format!(
-                        "{path} loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                        "{path} loads {source_name}; run through `locket run <policy>` or `locket run -- <cmd>` once archived"
                     ),
                     Some(loader_group(&path, source_name)),
                 );
@@ -941,7 +941,7 @@ impl ConsumerScan<'_> {
             if declared {
                 self.advise(
                     format!(
-                        "{path} depends on {dep}; Rust code calling `{dep}::dotenv()` requires `locket run <policy>` or `locket exec` once {source_name} is archived"
+                        "{path} depends on {dep}; Rust code calling `{dep}::dotenv()` requires `locket run <policy>` or `locket run -- <cmd>` once {source_name} is archived"
                     ),
                     AdvisoryGroup {
                         kind: "dotenv_dependency",
@@ -980,7 +980,7 @@ impl ConsumerScan<'_> {
                     if has_dep(dep) {
                         self.advise(
                             format!(
-                                "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket exec` once archived"
+                                "{path} depends on {dep}; code loading {source_name} (such as `import 'dotenv/config'`) requires `locket run <policy>` or `locket run -- <cmd>` once archived"
                             ),
                             AdvisoryGroup {
                                 kind: "dotenv_dependency",
@@ -1073,7 +1073,7 @@ impl ConsumerScan<'_> {
                 if has_dep(framework) {
                     self.advise(
                         format!(
-                            "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                            "{path} uses {framework}, which auto-loads {source_name}; run through `locket run <policy>` or `locket run -- <cmd>` once archived"
                         ),
                         AdvisoryGroup {
                             kind: "framework_auto_load",
@@ -1095,7 +1095,7 @@ impl ConsumerScan<'_> {
                 if let Some(tool) = tool {
                     self.advise(
                         format!(
-                            "{path} uses {tool}, which auto-loads {source_name}; run through `locket run <policy>` or `locket exec` once archived"
+                            "{path} uses {tool}, which auto-loads {source_name}; run through `locket run <policy>` or `locket run -- <cmd>` once archived"
                         ),
                         AdvisoryGroup {
                             kind: "vite_auto_load",
@@ -3051,7 +3051,7 @@ mod tests {
                     kind: "loader",
                     count: 1,
                     example: "seed.mjs".to_owned(),
-                    message: "packages/api/tools/seed.mjs loads .env; run through `locket run <policy>` or `locket exec` once archived".to_owned(),
+                    message: "packages/api/tools/seed.mjs loads .env; run through `locket run <policy>` or `locket run -- <cmd>` once archived".to_owned(),
                 },
             ]
         );
@@ -3079,7 +3079,7 @@ mod tests {
             assert_eq!(
                 warnings,
                 [format!(
-                    "package.json uses vite, which auto-loads {file}; run through `locket run <policy>` or `locket exec` once archived"
+                    "package.json uses vite, which auto-loads {file}; run through `locket run <policy>` or `locket run -- <cmd>` once archived"
                 )],
                 "{file}"
             );

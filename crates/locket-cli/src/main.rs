@@ -275,6 +275,9 @@ enum Command {
     #[command(hide = true)]
     Exec(ExecArgs),
     /// Run a saved command policy or inject secrets with `-- <command>`.
+    ///
+    /// In a terminal, a locked vault with a non-dangerous profile can unlock
+    /// automatically after local verification. Set `LOCKET_NO_AUTO_UNLOCK=1` to opt out.
     #[command(display_order = 2)]
     Run(RunArgs),
     /// Inspect runtime environment decisions, including matched path scopes.
@@ -285,13 +288,19 @@ enum Command {
         command: EnvCommand<EnvFileCommand>,
     },
     /// Execute Docker Compose with scoped policy and path injection.
+    ///
+    /// In a terminal, a locked vault with a non-dangerous profile can unlock
+    /// automatically after local verification. Set `LOCKET_NO_AUTO_UNLOCK=1` to opt out.
     #[command(display_order = 3)]
     Compose {
         /// Compose command.
         #[command(subcommand)]
         command: ComposeCommand,
     },
-    /// Lock local agent-held keys.
+    /// Clear the vault keys cached by the local agent.
+    ///
+    /// To have a lock block execution, set `require_agent = true` on the policy
+    /// or use passphrase-only mode.
     #[command(display_order = 9)]
     Lock(LockArgs),
     /// Unlock the local vault.
@@ -1118,7 +1127,9 @@ pub enum ComposeCommand {
 #[derive(Debug, Args)]
 #[command(
     after_help = "Policy-backed Compose injection includes the deepest matching [paths.\"...\"]\n\
-                        env set for the current project directory before Compose interpolation."
+                        env set for the current project directory before Compose interpolation.\n\n\
+                        In a terminal, a locked vault with a non-dangerous profile can unlock\n\
+                        automatically after local verification. Set LOCKET_NO_AUTO_UNLOCK=1 to opt out."
 )]
 pub struct ComposeRunArgs {
     /// Command policy name from [commands.<policy>], before path-scope merging.
@@ -1150,6 +1161,9 @@ struct UnlockArgs {
     /// Require local user verification before unlock.
     #[arg(long)]
     verify_user: bool,
+    /// Describe why the vault is being unlocked (shown in the OS verification prompt; requires --verify-user).
+    #[arg(long, value_name = "REASON", requires = "verify_user", conflicts_with = "all")]
+    pub reason: Option<String>,
     /// Unlock every vault in the store through the agent, reading the OS
     /// Keychain root item once. Vaults without an OS Keychain key are skipped.
     #[arg(long, conflicts_with_all = ["project", "shared"])]
@@ -1555,7 +1569,9 @@ enum PasskeyCommand {
         /// Passkey label or credential id prefix.
         passkey: String,
     },
-    /// Unlock the project master key using a registered passkey PRF wrap.
+    /// Recover the local vault key using a registered PRF-capable passkey.
+    ///
+    /// Run `locket unlock` afterward to unlock the agent.
     Unlock {
         /// Optional passkey label or credential id prefix.
         passkey: Option<String>,
@@ -1588,18 +1604,21 @@ enum DeviceCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TeamCommand {
+    /// Invite a teammate and compare a four-word phrase.
+    Invite(TeamInviteArgs),
     /// Join a team with an invite code or resume a saved pairing.
     Join(TeamJoinArgs),
-    /// Add a verified device to owner-published team updates.
-    #[command(hide = true)]
-    Add(TeamAddArgs),
-    /// Publish an encrypted signed snapshot to the configured delivery backend.
-    Publish,
+    /// List pending pairing requests or review a specific invite.
+    Pending(TeamPendingArgs),
+    /// List team members and pending invites.
+    Members,
     /// Check or apply authenticated updates from the configured delivery backend.
     Sync {
         #[command(subcommand)]
         command: Option<TeamSyncCommand>,
     },
+    /// Publish an encrypted signed snapshot to the configured delivery backend.
+    Publish,
     /// Choose this machine's shared folder (local consent, never imported).
     Folder(TeamFolderArgs),
     /// Manage the shared delivery backend on this machine.
@@ -1607,25 +1626,23 @@ pub(crate) enum TeamCommand {
         #[command(subcommand)]
         command: commands::team::remote::RemoteCommand,
     },
+    /// Remove a member from the team.
+    Remove(TeamRemoveArgs),
+    /// Revoke a team member's device.
+    #[command(name = "revoke-device")]
+    RevokeDevice(TeamRevokeDeviceArgs),
     /// Initialize a team for this project.
+    #[command(hide = true)]
     Init(TeamInitArgs),
-    /// Invite a teammate and compare a four-word phrase.
-    Invite(TeamInviteArgs),
-    /// List pending pairing requests or review a specific invite.
-    Pending(TeamPendingArgs),
+    /// Add a verified device to owner-published team updates.
+    #[command(hide = true)]
+    Add(TeamAddArgs),
     /// Revoke a pending team invite.
     #[command(name = "revoke-invite", hide = true)]
     RevokeInvite(TeamRevokeInviteArgs),
     /// Accept a signed team invite.
     #[command(hide = true)]
     Accept(TeamAcceptArgs),
-    /// List team members and pending invites.
-    Members,
-    /// Remove a member from the team.
-    Remove(TeamRemoveArgs),
-    /// Revoke a team member's device.
-    #[command(name = "revoke-device")]
-    RevokeDevice(TeamRevokeDeviceArgs),
 }
 
 #[derive(Args)]

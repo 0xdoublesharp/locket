@@ -1,6 +1,6 @@
 //! Interactive prompt readers and helpers used by the CLI runtime.
 
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 
 use crate::runtime::error::{
     CliError, confirmation_failed_error, invalid_reference_error, metadata_invalid_error,
@@ -16,6 +16,31 @@ pub fn prompts_disabled() -> bool {
     std::env::var("LOCKET_NO_PROMPT").is_ok_and(|value| {
         ["1", "true", "yes"].iter().any(|enabled| value.eq_ignore_ascii_case(enabled))
     })
+}
+
+pub fn display_text(value: &str, limit: usize) -> String {
+    value
+        .chars()
+        .filter(|character| {
+            !character.is_control()
+                && !matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(limit)
+        .collect()
+}
+
+pub fn vault_display_label(project_id: &str, name: &str) -> String {
+    if project_id.starts_with(crate::commands::discovery::SHARED_PROJECT_PREFIX) {
+        return "Global Vault (@shared)".to_owned();
+    }
+    let name = display_text(name.trim(), 120);
+    if name.trim().is_empty() { display_text(project_id, 120) } else { name }
+}
+
+pub fn preview_user_verification(reason: &str) {
+    if !prompts_disabled() {
+        let _ = writeln!(io::stderr(), "locket: verifying to {reason}...");
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +153,20 @@ pub trait PassphraseReader {
     fn existing_passphrase(&self) -> Result<zeroize::Zeroizing<String>, CliError>;
 
     fn new_passphrase(&self) -> Result<zeroize::Zeroizing<String>, CliError>;
+
+    fn existing_passphrase_for(
+        &self,
+        _vault_label: &str,
+    ) -> Result<zeroize::Zeroizing<String>, CliError> {
+        self.existing_passphrase()
+    }
+
+    fn new_passphrase_for(
+        &self,
+        _vault_label: &str,
+    ) -> Result<zeroize::Zeroizing<String>, CliError> {
+        self.new_passphrase()
+    }
 }
 
 pub trait RecoveryCodeReader {
@@ -153,14 +192,39 @@ impl PassphraseReader for EnvOrPromptPassphraseReader {
     }
 
     fn new_passphrase(&self) -> Result<zeroize::Zeroizing<String>, CliError> {
-        require_interactive_passphrase("passphrase fallback setup")?;
-        let first = read_hidden_passphrase("new locket passphrase: ")?;
-        let second = read_hidden_passphrase("confirm locket passphrase: ")?;
-        if *first != *second {
-            return Err(confirmation_failed_error("passphrases did not match"));
-        }
-        Ok(first)
+        read_new_passphrase("new locket passphrase: ", "confirm locket passphrase: ")
     }
+
+    fn existing_passphrase_for(
+        &self,
+        vault_label: &str,
+    ) -> Result<zeroize::Zeroizing<String>, CliError> {
+        require_interactive_passphrase("passphrase fallback unlock")?;
+        read_hidden_passphrase(&format!("{vault_label} — locket passphrase: "))
+    }
+
+    fn new_passphrase_for(
+        &self,
+        vault_label: &str,
+    ) -> Result<zeroize::Zeroizing<String>, CliError> {
+        read_new_passphrase(
+            &format!("{vault_label} — new locket passphrase: "),
+            &format!("{vault_label} — confirm locket passphrase: "),
+        )
+    }
+}
+
+fn read_new_passphrase(
+    first_prompt: &str,
+    confirm_prompt: &str,
+) -> Result<zeroize::Zeroizing<String>, CliError> {
+    require_interactive_passphrase("passphrase fallback setup")?;
+    let first = read_hidden_passphrase(first_prompt)?;
+    let second = read_hidden_passphrase(confirm_prompt)?;
+    if *first != *second {
+        return Err(confirmation_failed_error("passphrases did not match"));
+    }
+    Ok(first)
 }
 
 pub fn require_interactive_passphrase(reason: &str) -> Result<(), CliError> {
