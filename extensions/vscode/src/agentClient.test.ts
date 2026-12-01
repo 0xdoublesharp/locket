@@ -11,6 +11,7 @@ import {
   type AgentClientOptions,
   AgentClientError,
   RequestEnvelope,
+  type StatusEvent,
   displayCopyForAgentCode,
   encodeFrame,
   resolveAgentSocketPath,
@@ -109,9 +110,8 @@ test('typed display copy mirrors shared Locket error text', () => {
   assert.equal(unavailable.nextAction, 'Run locket agent start, then retry.');
 });
 
-test('status subscription streams status events until disposed', async () => {
+test('status subscription streams status events until disposed', { timeout: 5_000 }, async () => {
   const { socketPath, cleanup } = await temporarySocketPath();
-  let sawDispose = false;
   const server = net.createServer((socket) => {
     socket.once('data', (frame: Buffer) => {
       const request = decodeRequest(frame);
@@ -134,29 +134,23 @@ test('status subscription streams status events until disposed', async () => {
         }),
       );
     });
-    socket.once('close', () => {
-      sawDispose = true;
-    });
+  });
+  const closed = new Promise<void>((resolve) => {
+    server.once('connection', (socket) => socket.once('close', resolve));
   });
 
   try {
     await listen(server, socketPath);
     const client = new AgentClient({ socketPath, connectTimeoutMs: 500 });
-    const event = await new Promise<{ sequence: number; lock_state: string }>((resolve, reject) => {
-      client
-        .subscribeStatus(
-          (status) => resolve(status),
-          (error) => reject(error),
-        )
-        .then((subscription) => {
-          setTimeout(() => subscription.dispose(), 10);
-        })
-        .catch(reject);
+    let subscribing!: ReturnType<AgentClient['subscribeStatus']>;
+    const receiving = new Promise<StatusEvent>((resolve, reject) => {
+      subscribing = client.subscribeStatus(resolve, reject);
     });
+    const [subscription, event] = await Promise.all([subscribing, receiving]);
+    subscription.dispose();
+    await closed;
     assert.equal(event.sequence, 1);
     assert.equal(event.lock_state, 'unlocked');
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(sawDispose, true);
   } finally {
     server.close();
     await cleanup();
