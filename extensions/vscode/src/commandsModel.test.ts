@@ -7,7 +7,6 @@ import { AgentClientError } from './agentClient';
 import {
   LOCKET_COMMAND_ROUTES,
   agentErrorMessage,
-  buildDirectoryGrantPayload,
   buildListAuditRequest,
   buildListPoliciesRequest,
   buildLockRequest,
@@ -153,18 +152,6 @@ test('unlock request retries with the supplied passphrase', () => {
 test('unlock request rejects blank required fields', () => {
   assert.throws(() => buildUnlockRequest('', '/tmp/store.db', null, null), /project id is required/u);
   assert.throws(() => buildUnlockRequest('lk_proj_demo', '', null, null), /store path is required/u);
-});
-
-test('directory grant payload binds to the host process and defaults TTL', () => {
-  const payload = buildDirectoryGrantPayload({
-    projectId: 'lk_proj_demo',
-    profileId: 'prof-dev',
-    pid: 4242,
-    processStartTime: 'token',
-  });
-  assert.equal(payload.action, 'ResolveReference');
-  assert.equal(payload.ttl_seconds, 1800);
-  assert.deepEqual(payload.binding, { pid: 4242, process_start_time: 'token' });
 });
 
 test('register ide env-session payload preserves env-name order', () => {

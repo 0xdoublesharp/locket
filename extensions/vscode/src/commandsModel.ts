@@ -7,13 +7,11 @@
 import { AgentClientError } from './agentClient';
 import { AuditRow } from './auditView';
 
-/// Default TTL applied to IDE env-name sessions and directory grants. The
+/// Default TTL applied to IDE env-name sessions. The
 /// agent enforces its own ceiling; this value mirrors the agent's default.
 export const IDE_SESSION_DEFAULT_TTL_SECONDS = 1800;
 
-/// Resolved Locket project descriptor for a workspace folder. The
-/// terminal-autobind handler and IDE env-session register code reuse the
-/// same shape so they can share the workspace-folder discovery helper.
+/// Resolved Locket project descriptor for a workspace folder.
 export interface ResolvedLocketProject {
   readonly root: string;
   readonly projectId: string;
@@ -95,21 +93,6 @@ export interface ListPoliciesResponseLike {
     readonly required_secrets?: readonly string[];
     readonly optional_secrets?: readonly string[];
   }>;
-}
-
-/// Wire payload for a directory `RequestGrant` issued when an integrated
-/// terminal opens inside a Locket project. The grant is bound to the
-/// host VS Code process so the agent can fail closed if the requesting
-/// pid disappears mid-flight.
-export interface RequestGrantDirectoryPayload {
-  readonly project_id: string;
-  readonly profile_id: string;
-  readonly action: 'ResolveReference';
-  readonly ttl_seconds: number;
-  readonly binding: {
-    readonly pid: number;
-    readonly process_start_time: string;
-  };
 }
 
 /// Wire payload for `RegisterIdeEnvSession`. The IDE generates the
@@ -280,29 +263,6 @@ export function buildUnlockRequest(
     audit: {
       store_path: trimmedStorePath,
       profile_id: profileId,
-    },
-  };
-}
-
-/// Build a directory `RequestGrant` payload. The action is fixed to
-/// `ResolveReference` because that is the only grant the autobind path
-/// needs to authorize; widening it would require an explicit policy
-/// match.
-export function buildDirectoryGrantPayload(options: {
-  readonly projectId: string;
-  readonly profileId: string;
-  readonly pid: number;
-  readonly processStartTime: string;
-  readonly ttlSeconds?: number;
-}): RequestGrantDirectoryPayload {
-  return {
-    project_id: options.projectId,
-    profile_id: options.profileId,
-    action: 'ResolveReference',
-    ttl_seconds: options.ttlSeconds ?? IDE_SESSION_DEFAULT_TTL_SECONDS,
-    binding: {
-      pid: options.pid,
-      process_start_time: options.processStartTime,
     },
   };
 }

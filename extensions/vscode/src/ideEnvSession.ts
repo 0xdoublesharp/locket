@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import { AgentClient, AgentClientError } from './agentClient';
+import type { AgentClient } from './agentClient';
 import {
   ListPoliciesResponseLike,
   ResolvedLocketProject,
@@ -38,8 +38,7 @@ export async function registerIdeEnvSessionWithAgent(
       privacy_redact_names: false,
     });
   } catch {
-    // Agent unavailable or rejected: skip silently — terminal-injection is
-    // best-effort and must never block terminal creation.
+    // An unavailable policy list still allows the terminal to open.
     return undefined;
   }
   const envNames = policyAllowList(policies);
@@ -56,10 +55,7 @@ export async function registerIdeEnvSessionWithAgent(
   });
   try {
     await deps.agentClient.invoke('RegisterIdeEnvSession', payload);
-  } catch (error) {
-    if (error instanceof AgentClientError) {
-      return undefined;
-    }
+  } catch {
     return undefined;
   }
   return { sessionId, envNames };
@@ -69,17 +65,7 @@ export async function registerIdeEnvSessionWithAgent(
 /// extension actually uses. Defining it here keeps this module free of a
 /// `vscode` import so it stays unit-testable.
 export interface EnvironmentVariableCollectionLike {
-  replace(name: string, value: string): void;
   delete(name: string): void;
-}
-
-/// Applies `LOCKET_IDE_ENV_SESSION` to the integrated terminal environment
-/// collection.
-export function applyIdeEnvSessionToTerminals(
-  collection: EnvironmentVariableCollectionLike,
-  sessionId: string,
-): void {
-  collection.replace(LOCKET_IDE_ENV_SESSION_VARIABLE, sessionId);
 }
 
 export function clearIdeEnvSessionFromTerminals(

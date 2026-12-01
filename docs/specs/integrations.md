@@ -13,7 +13,7 @@ Features:
 - Command palette actions for unlock, lock, switch profile, run policy, scan workspace, reveal/copy with gating, and open audit view.
 - Reference completion for `lk://` URIs in `.env.example`, JSON, TOML, YAML, shell scripts, and source files.
 - Diagnostics for `process.env.KEY` and similar references when `KEY` is missing from the active profile, and diagnostics for pinned `lk://...@vN` references that target deprecated versions near grace expiry or past grace expiry.
-- Integrated terminal auto-binds to the agent and current workspace grant.
+- Create Terminal registers a names-only IDE session for the dedicated Locket terminal. The CLI acquires any required grants using its own process identity.
 - Gated reveal through a webview that uses short-lived data and does not persist plaintext.
 
 Explicit non-goals:

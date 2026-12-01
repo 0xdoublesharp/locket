@@ -150,6 +150,8 @@ test('activated extension drives VS Code features and tears down its registratio
       createTerminal(options: vscode.TerminalOptions) {
         const entry = { options, shown: false };
         terminalCalls.push(entry);
+        const cwd = typeof options.cwd === 'string' ? options.cwd : undefined;
+        openTerminal.fire({ creationOptions: { cwd } });
         return { show: () => { entry.shown = true; } };
       },
       showQuickPick: async <T>(items: readonly T[]) => pickProject ? items[0] : undefined,
@@ -185,9 +187,6 @@ test('activated extension drives VS Code features and tears down its registratio
     if (method === 'ListPolicies') {
       assert.deepEqual(payload, { project_id: project.projectId, privacy_redact_names: false });
       return { rows: policies };
-    }
-    if (method === 'RequestGrant') {
-      throw AgentClientError.agent({ error: 'ConfirmationFailed', message: 'fixture denial', retryable: false });
     }
     return {};
   });
@@ -289,7 +288,10 @@ test('activated extension drives VS Code features and tears down its registratio
   await t.test('terminal sessions are scoped to explicitly created terminals and workspace events clear stale state', async () => {
     const createTerminal = commands.get('locket.createTerminal');
     assert.ok(createTerminal);
+    const projectResolutions = resolveProject.mock.callCount();
+    const firstRequest = invoke.mock.callCount();
     await createTerminal();
+    await setImmediate();
     const first = terminalCalls[0];
     assert.ok(first);
     const sessionId = first.options.env?.[LOCKET_IDE_ENV_SESSION_VARIABLE];
@@ -298,28 +300,36 @@ test('activated extension drives VS Code features and tears down its registratio
       options: { cwd: project.root, name: 'Locket', env: { [LOCKET_IDE_ENV_SESSION_VARIABLE]: sessionId } },
       shown: true,
     });
-    const registration = invoke.mock.calls.find(({ arguments: args }) => args[0] === 'RegisterIdeEnvSession');
+    const sessionRequests = invoke.mock.calls.slice(firstRequest);
+    assert.deepEqual(sessionRequests.map(({ arguments: args }) => args[0]), [
+      'ListPolicies', 'RegisterIdeEnvSession',
+    ]);
+    assert.equal(resolveProject.mock.callCount(), projectResolutions + 1);
+    const registration = sessionRequests[1];
     assert.deepEqual(registration?.arguments[1], {
       session_id: sessionId, project_id: project.projectId, store_path: project.storePath,
       profile_id: project.defaultProfileId, env_names: ['API_KEY'], ttl_seconds: 1800,
     });
     assert.equal(collection.size, 0);
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0] ?? '', /^Locket: /u);
+    assert.deepEqual(warnings, []);
 
     policies = [];
     await createTerminal();
-    assert.deepEqual(terminalCalls[1], { options: { cwd: project.root, name: 'Locket', env: {} }, shown: true });
-    assert.equal(warnings.length, 1);
+    assert.deepEqual(terminalCalls[1], {
+      options: { cwd: project.root, name: 'Locket', env: { [LOCKET_IDE_ENV_SESSION_VARIABLE]: null } },
+      shown: true,
+    });
 
     collection.set(LOCKET_IDE_ENV_SESSION_VARIABLE, 'stale-session');
     changeFolders.fire();
     assert.equal(collection.size, 0);
 
     const beforeOpen = resolveProject.mock.callCount();
+    const requestsBeforeOpen = invoke.mock.callCount();
     openTerminal.fire({ creationOptions: { cwd: project.root } });
     await setImmediate();
-    assert.equal(resolveProject.mock.callCount(), beforeOpen + 1);
+    assert.equal(resolveProject.mock.callCount(), beforeOpen);
+    assert.equal(invoke.mock.callCount(), requestsBeforeOpen);
     assert.equal(terminalCalls.length, 2);
     assert.equal(collection.size, 0);
 

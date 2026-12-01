@@ -9,7 +9,6 @@ import { AgentClient, AgentMethod, RequestEnvelope } from './agentClient';
 import { ResolvedLocketProject } from './commandsModel';
 import {
   LOCKET_IDE_ENV_SESSION_VARIABLE,
-  applyIdeEnvSessionToTerminals,
   clearIdeEnvSessionFromTerminals,
   registerIdeEnvSessionWithAgent,
 } from './ideEnvSession';
@@ -198,22 +197,13 @@ test('registerIdeEnvSessionWithAgent returns undefined if agent rejects', async 
   }
 });
 
-test('applyIdeEnvSessionToTerminals replaces and clears LOCKET_IDE_ENV_SESSION', () => {
-  const calls: Array<['replace', string, string] | ['delete', string]> = [];
-  const collection = {
-    replace: (name: string, value: string): void => {
-      calls.push(['replace', name, value]);
-    },
-    delete: (name: string): void => {
-      calls.push(['delete', name]);
-    },
-  };
-  applyIdeEnvSessionToTerminals(collection, 'session-uuid');
-  clearIdeEnvSessionFromTerminals(collection);
-  assert.deepEqual(calls, [
-    ['replace', LOCKET_IDE_ENV_SESSION_VARIABLE, 'session-uuid'],
-    ['delete', LOCKET_IDE_ENV_SESSION_VARIABLE],
+test('clearing a stale global terminal session preserves other environment entries', () => {
+  const collection = new Map([
+    [LOCKET_IDE_ENV_SESSION_VARIABLE, 'stale-session'],
+    ['OTHER_SETTING', 'fixture'],
   ]);
+  clearIdeEnvSessionFromTerminals(collection);
+  assert.deepEqual([...collection], [['OTHER_SETTING', 'fixture']]);
 });
 
 test('session registration is best-effort when either operation fails unexpectedly', async (t) => {
