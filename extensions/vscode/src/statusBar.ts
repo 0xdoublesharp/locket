@@ -14,7 +14,7 @@ import {
 
 const WINDOWS_STATUS_POLL_INTERVAL_MS = 1000;
 
-export function registerLocketStatusBar(agentClient: AgentClient): vscode.Disposable {
+export function registerLocketStatusBar(agentClient: AgentClient, onReconnect?: () => void): vscode.Disposable {
   const vscodeApi = loadVscodeApi();
   const item = vscodeApi.window.createStatusBarItem(
     'locket.status',
@@ -34,6 +34,7 @@ export function registerLocketStatusBar(agentClient: AgentClient): vscode.Dispos
       globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>);
     },
     disposeItem: () => item.dispose(),
+    onReconnect,
   });
   controller.start();
   return controller;
@@ -45,6 +46,7 @@ export interface StatusBarHost {
   readonly setTimeout: (handler: () => void, ms: number) => unknown;
   readonly clearTimeout: (handle: unknown) => void;
   readonly disposeItem: () => void;
+  readonly onReconnect?: () => void;
 }
 
 /// The Windows agent pipe handles only unary requests, so the status bar
@@ -103,7 +105,7 @@ export class LocketStatusBarController implements vscode.Disposable {
         if (this.disposed) {
           return;
         }
-        this.reconnectAttempts = 0;
+        this.markConnected();
         this.applyPlan(statusPayloadBarPlan(status));
         this.scheduleRefresh(WINDOWS_STATUS_POLL_INTERVAL_MS);
       })
@@ -127,8 +129,11 @@ export class LocketStatusBarController implements vscode.Disposable {
   }
 
   private onEvent(event: StatusEvent): void {
+    if (this.disposed) {
+      return;
+    }
     // A connected socket can close before the agent sends any status.
-    this.reconnectAttempts = 0;
+    this.markConnected();
     const next = statusEventBarPlan(event);
     if (
       event.kind === 'heartbeat' &&
@@ -141,6 +146,13 @@ export class LocketStatusBarController implements vscode.Disposable {
       return;
     }
     this.applyPlan(next);
+  }
+
+  private markConnected(): void {
+    if (this.reconnectAttempts > 0) {
+      this.reconnectAttempts = 0;
+      this.host.onReconnect?.();
+    }
   }
 
   private onStatusError(error: AgentClientError): void {

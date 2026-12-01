@@ -11,8 +11,9 @@ import { registerLocketTerminalAutobind } from './terminalAutobind';
 
 export function activate(context: vscode.ExtensionContext): void {
   const agentClient = new AgentClient();
-  context.subscriptions.push(registerLocketDiagnostics(agentClient));
-  context.subscriptions.push(registerLocketStatusBar(agentClient));
+  const diagnostics = registerLocketDiagnostics(agentClient);
+  context.subscriptions.push(diagnostics);
+  context.subscriptions.push(registerLocketStatusBar(agentClient, () => diagnostics.refreshWorkspace()));
   context.subscriptions.push(registerReferenceCompletionProvider(agentClient));
   context.subscriptions.push(registerLocketCommands(agentClient));
   context.subscriptions.push(registerLocketTerminalAutobind(context, agentClient));

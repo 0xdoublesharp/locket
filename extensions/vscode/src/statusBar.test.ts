@@ -131,7 +131,8 @@ test('Windows backs off when polling fails and discards a pending result on disp
     throw AgentClientError.protocol('status streams require a Unix socket');
   });
   t.mock.method(client, 'invoke', async () => null);
-  const host = recordingHost();
+  const onReconnect = t.mock.fn();
+  const host = Object.assign(recordingHost(), { onReconnect });
   const controller = new LocketStatusBarController(client, host, 'win32');
   t.after(() => controller.dispose());
 
@@ -140,18 +141,24 @@ test('Windows backs off when polling fails and discards a pending result on disp
     await setImmediate();
     assert.equal(host.plans.at(-1)?.background, 'warning');
     assert.equal(host.timers[0]?.delay, delay);
+    assert.equal(onReconnect.mock.callCount(), 0);
     available = delay === 2000;
     host.fireNextTimer();
   }
   await setImmediate();
   assert.equal(host.plans.at(-1)?.text, '$(key) Locket');
   assert.equal(host.timers[0]?.delay, 1000);
+  assert.equal(onReconnect.mock.callCount(), 1);
+
+  host.fireNextTimer();
+  await setImmediate();
+  assert.equal(onReconnect.mock.callCount(), 1);
 
   let finishPoll: ((status: StatusPayload) => void) | undefined;
   statusPromise = new Promise((resolve) => { finishPoll = resolve; });
   host.fireNextTimer();
   await setImmediate();
-  assert.equal(status.mock.callCount(), 5);
+  assert.equal(status.mock.callCount(), 6);
   assert.deepEqual(host.timers, []);
   controller.dispose();
   assert.ok(finishPoll);
@@ -159,6 +166,7 @@ test('Windows backs off when polling fails and discards a pending result on disp
   await setImmediate();
   assert.equal(host.plans.at(-1)?.text, '$(key) Locket');
   assert.deepEqual(host.timers, []);
+  assert.equal(onReconnect.mock.callCount(), 1);
 });
 
 test('controller subscribes to SubscribeStatus and renders status events', async () => {

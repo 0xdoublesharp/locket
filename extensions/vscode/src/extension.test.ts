@@ -191,7 +191,7 @@ test('activated extension drives VS Code features and tears down its registratio
   let onStatus: ((value: StatusEvent) => void) | undefined;
   let onStatusError: ((value: AgentClientError) => void) | undefined;
   let policies = [{ allowed_secrets: ['API_KEY'] }];
-  let listedSecrets: string[] | undefined = [];
+  let listedSecrets: string[] | undefined;
   let listingBarrier: Promise<void> | undefined;
   const disposeStream = t.mock.fn();
   const disposeClient = t.mock.method(AgentClient.prototype, 'dispose');
@@ -219,6 +219,7 @@ test('activated extension drives VS Code features and tears down its registratio
     }
     return {};
   });
+  const metadataRequests = () => invoke.mock.calls.filter(({ arguments: args }) => args[0] === 'ListSecrets').length;
 
   const { activate, deactivate } = await import('./extension.js');
   const subscriptions: vscode.Disposable[] = [];
@@ -239,10 +240,30 @@ test('activated extension drives VS Code features and tears down its registratio
   assert.equal(statusItem.show.mock.callCount(), 1);
   assert.equal(statusItem.text, '$(sync~spin) Locket');
   assert.equal(statusItem.backgroundColor, undefined);
-  assert.ok(onStatus);
-  onStatus({ ...snapshot, kind: 'heartbeat', sequence: 7 });
-  assert.equal(statusItem.text, '$(lock) Locket');
-  assert.match(statusItem.tooltip, /last seen sequence 7/u);
+
+  await t.test('diagnostics retry once when the agent becomes available', async (subtest) => {
+    subtest.mock.timers.enable({ apis: ['setTimeout'] });
+    assert.ok(onStatusError);
+    onStatusError(AgentClientError.unavailable('agent offline'));
+    await setImmediate();
+    assert.equal(metadataRequests(), 1);
+    assert.equal(diagnostics.has(editorDocument.uri), false);
+
+    listedSecrets = [];
+    subtest.mock.timers.tick(500);
+    assert.equal(subscribe.mock.callCount(), 2);
+    assert.ok(onStatus);
+    onStatus({ ...snapshot, kind: 'status', sequence: 6 });
+    await setImmediate();
+    assert.equal(diagnostics.get(editorDocument.uri)?.[0]?.code, 'locket.missingEnvSecret');
+    assert.equal(metadataRequests(), 2);
+
+    onStatus({ ...snapshot, kind: 'heartbeat', sequence: 7 });
+    await setImmediate();
+    assert.equal(statusItem.text, '$(lock) Locket');
+    assert.match(statusItem.tooltip, /last seen sequence 7/u);
+    assert.equal(metadataRequests(), 2);
+  });
 
   await t.test('completion registers triggers and replaces the fragment with typed snippets', async () => {
     assert.ok(completion);
@@ -291,39 +312,38 @@ test('activated extension drives VS Code features and tears down its registratio
     assert.equal(missing?.severity, severity.Warning);
     assert.deepEqual(missing?.range.coordinates, [{ line: 0, character: 12 }, { line: 0, character: 31 }]);
 
-    const metadataRequests = () => invoke.mock.calls.filter(({ arguments: args }) => args[0] === 'ListSecrets').length;
-    assert.equal(metadataRequests(), 1);
+    const initialRequests = metadataRequests();
     activeProfileId = 'new-fixture-profile';
     listedSecrets = ['API_KEY'];
     changeProjectConfig.fire({ scheme: 'file', fsPath: `${project.root}/locket.toml` } as vscode.Uri);
     await setImmediate();
     assert.deepEqual(diagnostics.get(editorDocument.uri), []);
-    assert.equal(metadataRequests(), 2);
+    assert.equal(metadataRequests(), initialRequests + 1);
 
     const changed = { ...editorDocument, getText: () => 'process.env.OTHER_KEY' };
     changeDocument.fire({ document: changed });
     await setImmediate();
     assert.match(diagnostics.get(editorDocument.uri)?.[0]?.message ?? '', /OTHER_KEY/u);
-    assert.equal(metadataRequests(), 2);
+    assert.equal(metadataRequests(), initialRequests + 1);
 
     activeProfileId = project.defaultProfileId;
     changeFolders.fire();
     await setImmediate();
     assert.deepEqual(diagnostics.get(editorDocument.uri), []);
-    assert.equal(metadataRequests(), 3);
+    assert.equal(metadataRequests(), initialRequests + 2);
 
     listedSecrets = undefined;
     changeFolders.fire();
     await setImmediate();
     assert.equal(diagnostics.has(editorDocument.uri), false);
-    assert.equal(metadataRequests(), 4);
+    assert.equal(metadataRequests(), initialRequests + 3);
 
     let finishListing: () => void = () => assert.fail('expected a pending metadata request');
     listingBarrier = new Promise((resolve) => { finishListing = resolve; });
     listedSecrets = [];
     changeFolders.fire();
     await setImmediate();
-    assert.equal(metadataRequests(), 5);
+    assert.equal(metadataRequests(), initialRequests + 4);
     closeDocument.fire(editorDocument);
     openDocuments.length = 0;
     finishListing();
@@ -334,7 +354,7 @@ test('activated extension drives VS Code features and tears down its registratio
     await setImmediate();
     trusted = true;
     assert.equal(diagnostics.size, 0);
-    assert.equal(metadataRequests(), 5);
+    assert.equal(metadataRequests(), initialRequests + 4);
   });
 
   await t.test('terminal sessions are scoped to explicitly created terminals and workspace events clear stale state', async () => {

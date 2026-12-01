@@ -44,7 +44,7 @@ interface CachedSecrets {
   readonly activeSecrets?: readonly LocketSecretMetadata[];
 }
 
-export function registerLocketDiagnostics(agentClient: AgentClient): vscode.Disposable {
+export function registerLocketDiagnostics(agentClient: AgentClient): LocketDiagnostics {
   const collection = vscode.languages.createDiagnosticCollection('locket');
   return new LocketDiagnostics(collection, agentClient);
 }
@@ -94,7 +94,8 @@ class LocketDiagnostics implements vscode.Disposable {
     }
   }
 
-  private refreshWorkspace(): void {
+  public refreshWorkspace(): void {
+    if (this.disposed) return;
     this.scopeRevision += 1;
     this.cache.clear();
     this.pending.clear();
