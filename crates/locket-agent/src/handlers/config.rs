@@ -15,7 +15,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
-use crate::keys::{KeyError, cached_master_key, unwrap_audit_key_with_master};
+use crate::keys::{KeyError, master_key_array, unwrap_audit_key_with_master};
+use crate::server::UserVerificationAudit;
+use crate::unlock_cache::UnlockEntry;
 
 const UI_THEME: &str = "ui.theme";
 const UI_DENSITY: &str = "ui.density";
@@ -379,10 +381,10 @@ pub enum ConfigRpcError {
     Protocol(String),
     #[error("{0}")]
     MetadataInvalid(String),
-    #[error("unlock required")]
-    UnlockRequired,
     #[error("profile not found")]
     ProfileNotFound,
+    #[error("changing a dangerous-profile marker requires a team owner")]
+    TeamRoleDenied,
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -408,8 +410,8 @@ impl ConfigRpcError {
             | Self::Platform(_)
             | Self::TomlDeserialize(_)
             | Self::TomlSerialize(_) => "MetadataInvalid",
-            Self::UnlockRequired => "UnlockRequired",
             Self::ProfileNotFound => "ProfileNotFound",
+            Self::TeamRoleDenied => "TeamRoleDenied",
             Self::Key(_) => "AuditIntegrityFailed",
             Self::StoreIdentity(_) => "AccessDenied",
             Self::Store(error) => match error.locket_error() {
@@ -444,6 +446,7 @@ pub async fn handle_read_config(
 pub async fn handle_write_config(
     request: &RequestEnvelope,
     state: &crate::server::AgentSocketState,
+    peer: Option<crate::PeerIdentity>,
 ) -> ResponseEnvelope {
     let payload: WriteConfigRequest = match serde_json::from_value(request.payload.clone()) {
         Ok(payload) => payload,
@@ -451,11 +454,125 @@ pub async fn handle_write_config(
             return error_response(request, "ProtocolError", "invalid WriteConfig payload");
         }
     };
-    let now = crate::server::current_unix_nanos();
-    match write_settings(&payload, state, now).await {
+    let denied = || error_response(request, "AccessDenied", "could not authorize settings change");
+    let Some(binding) = peer.and_then(crate::PeerIdentity::live_binding) else {
+        return denied();
+    };
+    if state.user_config_path() != Some(payload.config_path.as_path()) {
+        return error_response(
+            request,
+            "AccessDenied",
+            "settings must use the agent's user config",
+        );
+    }
+    if payload.changes.dangerous_profile.is_some() && payload.profile_name.is_none() {
+        return error_response(
+            request,
+            "ProtocolError",
+            "profile_name is required for dangerous_profile",
+        );
+    }
+
+    let session = state.session_gate.lock().await;
+    if !session.is_empty() {
+        return error_response(request, "UnlockRequired", "OS session is locked or suspended");
+    }
+    let generation = state
+        .unlock_cache
+        .lock()
+        .await
+        .lookup(&payload.project_id)
+        .map(crate::unlock_cache::UnlockEntry::unlock_generation);
+    let Some(generation) = generation else {
+        return error_response(request, "UnlockRequired", "unlock required");
+    };
+    drop(session);
+    let verification = match verify_settings_change(request, state, &payload).await {
+        Ok(verification) => verification,
+        Err(response) => return response,
+    };
+    let session = state.session_gate.lock().await;
+    if !session.is_empty() {
+        return error_response(request, "UnlockRequired", "OS session is locked or suspended");
+    }
+    if !binding.matches_live_process() {
+        return denied();
+    }
+    let cache = state.unlock_cache.lock().await;
+    let Some(entry) =
+        cache.lookup(&payload.project_id).filter(|entry| entry.unlock_generation() == generation)
+    else {
+        return error_response(request, "UnlockRequired", "unlock required");
+    };
+    let result = write_settings(
+        &payload,
+        state,
+        entry,
+        crate::server::current_unix_nanos(),
+        verification.as_ref(),
+    );
+    drop(cache);
+    drop(session);
+    match result {
         Ok(response) => success_response(request, response),
         Err(error) => error_response(request, error.error_name(), error.to_string()),
     }
+}
+
+async fn verify_settings_change(
+    request: &RequestEnvelope,
+    state: &crate::server::AgentSocketState,
+    payload: &WriteConfigRequest,
+) -> Result<Option<UserVerificationAudit>, ResponseEnvelope> {
+    let changes = &payload.changes;
+    let modifies_verification = changes.user_verification_required_for.is_some()
+        || changes.unset_keys.iter().any(|key| key.starts_with("user_verification_required_for."));
+    let modifies_redaction = changes.run_redact_output.is_some()
+        || changes.unset_keys.iter().any(|key| key == RUN_REDACT_OUTPUT);
+    if changes.dangerous_profile.is_none() && !modifies_verification && !modifies_redaction {
+        return Ok(None);
+    }
+    let now = crate::server::current_unix_nanos();
+    let (store, _) = crate::keys::open_verified_store_for_state_with(
+        state,
+        &payload.project_id,
+        &payload.store_path,
+        now,
+        true,
+    )
+    .await
+    .map_err(|_| error_response(request, "AccessDenied", "could not verify settings store"))?;
+    let project = store.get_project(&payload.project_id).ok().flatten().ok_or_else(|| {
+        error_response(request, "AccessDenied", "could not verify settings project")
+    })?;
+    let mut operations = Vec::new();
+    if let Some(dangerous) = changes.dangerous_profile {
+        require_dangerous_profile_owner(&store, &payload.project_id)
+            .map_err(|error| error_response(request, error.error_name(), error.to_string()))?;
+        let profile_name = payload.profile_name.as_deref().unwrap_or_default();
+        let profile =
+            store
+                .get_profile_by_name(&payload.project_id, profile_name)
+                .ok()
+                .flatten()
+                .ok_or_else(|| error_response(request, "ProfileNotFound", "profile not found"))?;
+        let verb = if dangerous { "mark" } else { "clear" };
+        operations.push(format!(
+            "{verb} the dangerous flag for profile {} in Locket project {}",
+            profile.name, project.name
+        ));
+    }
+    if modifies_verification {
+        operations.push("change verification requirements in Locket user settings".to_owned());
+    }
+    if modifies_redaction {
+        operations.push("change output redaction in Locket user settings".to_owned());
+    }
+    drop(store);
+    state
+        .verify_local_user(request, "write_security_config", operations.join(" and "))
+        .await
+        .map(Some)
 }
 
 fn success_response<T: Serialize>(request: &RequestEnvelope, payload: T) -> ResponseEnvelope {
@@ -505,22 +622,17 @@ async fn read_settings(
     )
 }
 
-async fn write_settings(
+fn write_settings(
     request: &WriteConfigRequest,
     state: &crate::server::AgentSocketState,
+    entry: &UnlockEntry,
     now_unix_nanos: i128,
+    verification: Option<&UserVerificationAudit>,
 ) -> Result<WriteConfigResponse, ConfigRpcError> {
     let timestamp = i64::try_from(now_unix_nanos).unwrap_or(i64::MAX);
-    let master_key = cached_master_key(state, &request.project_id, now_unix_nanos)
-        .await?
-        .ok_or(ConfigRpcError::UnlockRequired)?;
-    let (mut store, _) = crate::keys::open_verified_store_for_state(
-        state,
-        &request.project_id,
-        &request.store_path,
-        now_unix_nanos,
-    )
-    .await?;
+    let master_key = master_key_array(entry.key_bytes())?;
+    let (mut store, _) =
+        state.open_store(&request.store_path, entry.store_identity.as_ref(), false)?;
     let audit_key = unwrap_audit_key_with_master(&store, &request.project_id, &master_key)?;
 
     // The user config is shared across projects and with the CLI's
@@ -545,6 +657,9 @@ async fn write_settings(
     let settings_changed = !changed_keys.is_empty();
     let mut written = None;
     let result = store.with_atomic_write(|store| {
+        if profile_change.is_some() {
+            require_dangerous_profile_owner(store, &request.project_id)?;
+        }
         for key in &changed_keys {
             append_config_update_audit(
                 store,
@@ -553,6 +668,7 @@ async fn write_settings(
                 key,
                 audit_key.as_ref(),
                 timestamp,
+                verification,
             )?;
         }
         if let Some((name, dangerous)) = profile_change {
@@ -563,6 +679,7 @@ async fn write_settings(
                 dangerous,
                 audit_key.as_ref(),
                 timestamp,
+                verification,
             )?;
             changed_keys.push("profile.dangerous".to_owned());
         }
@@ -589,6 +706,14 @@ async fn write_settings(
     }
     drop(file);
     result
+}
+
+fn require_dangerous_profile_owner(store: &Store, project_id: &str) -> Result<(), ConfigRpcError> {
+    if store.can_change_dangerous_profile(project_id)? {
+        Ok(())
+    } else {
+        Err(ConfigRpcError::TeamRoleDenied)
+    }
 }
 
 fn apply_settings_patch(
@@ -796,6 +921,7 @@ fn update_profile_dangerous(
     dangerous: bool,
     audit_key: &[u8],
     timestamp: i64,
+    verification: Option<&UserVerificationAudit>,
 ) -> Result<(), ConfigRpcError> {
     // The standalone audited setter starts its own SQLite transaction.
     // Compose the update and the same audit row in the caller's savepoint.
@@ -804,7 +930,7 @@ fn update_profile_dangerous(
     if !store.set_profile_dangerous(project_id, name, dangerous)? {
         return Err(ConfigRpcError::ProfileNotFound);
     }
-    let metadata = json!({
+    let mut metadata = json!({
         "schema_version": 1,
         "action": "PROFILE_CHANGE",
         "status": "SUCCESS",
@@ -815,6 +941,9 @@ fn update_profile_dangerous(
         "prior_dangerous": profile.dangerous,
         "new_dangerous": dangerous,
     });
+    if let Some(verification) = verification {
+        metadata["user_verification"] = json!(verification);
+    }
     store.append_audit(
         audit_key,
         &AuditWrite {
@@ -851,6 +980,7 @@ fn append_config_update_audit(
     key: &str,
     audit_key: &[u8],
     timestamp: i64,
+    verification: Option<&UserVerificationAudit>,
 ) -> Result<(), ConfigRpcError> {
     let digest = Sha256::digest(config_path.to_string_lossy().as_bytes());
     let path_hash: String =
@@ -859,7 +989,7 @@ fn append_config_update_audit(
             let _ = write!(s, "{b:02x}");
             s
         });
-    let metadata = json!({
+    let mut metadata = json!({
         "schema_version": 1,
         "action": "CONFIG_UPDATE",
         "status": "SUCCESS",
@@ -868,6 +998,9 @@ fn append_config_update_audit(
         "config_keys": [key],
         "updated_field_count": 1,
     });
+    if let Some(verification) = verification {
+        metadata["user_verification"] = json!(verification);
+    }
     let audit = AuditWrite {
         project_id,
         profile_id: None,
@@ -1250,7 +1383,7 @@ mod tests {
     use super::*;
     use crate::envelope::RequestEnvelope;
     use crate::method::AgentMethod;
-    use crate::server::{AgentSocketState, current_unix_nanos, dispatch};
+    use crate::server::{AgentSocketState, current_unix_nanos, dispatch_with_peer};
     use crate::unlock_cache::{UnlockEntry, UnlockMethod};
 
     fn initialized_store(path: &Path) -> Store {
@@ -1263,6 +1396,196 @@ mod tests {
         crate::tests::insert_wrapped_audit_key(&store, "lk_proj_test", &[42; 32], &[11; 32])
             .expect("wrap audit key");
         store
+    }
+
+    async fn dispatch(request: &RequestEnvelope, state: &AgentSocketState) -> ResponseEnvelope {
+        if matches!(request.method(), Ok(AgentMethod::WriteConfig)) {
+            let config_path = request.payload["config_path"].as_str().expect("fixture config");
+            let state = state.clone().with_user_config_path(config_path.into()).with_user_verifier(
+                std::sync::Arc::new(locket_platform::MemoryLocalUserVerifier::allowing()),
+            );
+            return dispatch_with_peer(request, &state, Some(crate::tests::test_peer(&state)))
+                .await;
+        }
+        dispatch_with_peer(request, state, Some(crate::tests::test_peer(state))).await
+    }
+
+    #[tokio::test]
+    async fn dangerous_profile_write_rechecks_team_owner_after_verification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use locket_platform::{
+            LocalUserVerification, LocalUserVerificationRequest, LocalUserVerifier,
+            MemoryLocalUserVerifier, PlatformError,
+        };
+        use std::sync::Arc;
+
+        struct DowngradeOwner(PathBuf);
+        impl LocalUserVerifier for DowngradeOwner {
+            fn verify_user(
+                &self,
+                request: &LocalUserVerificationRequest,
+            ) -> Result<LocalUserVerification, PlatformError> {
+                let store =
+                    Store::open(&self.0).map_err(|_| PlatformError::LocalUserVerificationFailed)?;
+                store
+                    .connection()
+                    .execute(
+                        "UPDATE team_members SET role = 'developer' WHERE id = 'lk_member_test'",
+                        [],
+                    )
+                    .map_err(|_| PlatformError::LocalUserVerificationFailed)?;
+                MemoryLocalUserVerifier::allowing().verify_user(request)
+            }
+        }
+
+        let directory = tempdir()?;
+        let config_path = directory.path().join("config.toml");
+        let store_path = directory.path().join("store.db");
+        let store = initialized_store(&store_path);
+        store.set_profile_dangerous("lk_proj_test", "default", true)?;
+        store.connection().execute_batch(
+            "INSERT INTO teams(id, project_id, name, created_at, updated_at)
+             VALUES ('lk_team_test', 'lk_proj_test', 'Test team', 1, 1);
+             INSERT INTO devices(id, project_id, name, signing_public_key, sealing_public_key,
+                                 fingerprint, local, created_at)
+             VALUES ('lk_dev_test', 'lk_proj_test', 'test-device', zeroblob(32), zeroblob(32),
+                     'fixture-fingerprint', 1, 1);",
+        )?;
+        store.insert_team_member(
+            "lk_member_test",
+            "lk_team_test",
+            Some("lk_dev_test"),
+            "Test member",
+            "owner",
+            1,
+        )?;
+        let original = "[ui]\ntheme = 'system'\n";
+        fs::write(&config_path, original)?;
+        let state = AgentSocketState::locked("test-version")
+            .with_user_config_path(config_path.clone())
+            .with_user_verifier(Arc::new(DowngradeOwner(store_path.clone())));
+        state.unlock_cache.lock().await.insert(
+            "lk_proj_test".to_owned(),
+            UnlockEntry::new(
+                vec![42; 32],
+                current_unix_nanos(),
+                Duration::from_secs(60),
+                UnlockMethod::Passphrase,
+            ),
+        );
+        let mut request = RequestEnvelope::new(
+            "fixture-marker",
+            AgentMethod::WriteConfig,
+            json!({
+                "config_path": config_path, "store_path": store_path,
+                "project_id": "lk_proj_test", "profile_name": "default",
+                "changes": {"dangerous_profile": false, "ui_theme": "dark"}
+            }),
+        );
+        assert!(store.can_change_dangerous_profile("lk_proj_test")?);
+        let response =
+            dispatch_with_peer(&request, &state, Some(crate::tests::test_peer(&state))).await;
+        assert!(
+            matches!(response, ResponseEnvelope::Error(error) if error.error == "TeamRoleDenied")
+        );
+        assert!(!store.can_change_dangerous_profile("lk_proj_test")?);
+        assert!(store.get_profile_by_name("lk_proj_test", "default")?.ok_or("profile")?.dangerous);
+        assert_eq!(fs::read_to_string(&config_path)?, original);
+        assert_eq!(store.list_recent_audit_actions("lk_proj_test", 10)?, Vec::<String>::new());
+
+        let state = state.with_user_verifier(Arc::new(MemoryLocalUserVerifier::denying()));
+        let response =
+            dispatch_with_peer(&request, &state, Some(crate::tests::test_peer(&state))).await;
+        assert!(
+            matches!(response, ResponseEnvelope::Error(error) if error.error == "TeamRoleDenied")
+        );
+        request.payload["changes"] = json!({"ui_theme": "dark"});
+        let response =
+            dispatch_with_peer(&request, &state, Some(crate::tests::test_peer(&state))).await;
+        assert!(matches!(response, ResponseEnvelope::Success(success)
+            if success.payload["settings"]["ui_theme"] == "dark"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn security_settings_use_the_configured_path_and_require_fresh_verification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use locket_platform::MemoryLocalUserVerifier;
+        use std::sync::Arc;
+
+        let directory = tempdir()?;
+        let config_path = directory.path().join("config.toml");
+        let unrelated = directory.path().join("other.toml");
+        let store_path = directory.path().join("store.db");
+        let store = initialized_store(&store_path);
+        store.set_profile_dangerous("lk_proj_test", "default", true)?;
+        let original =
+            "[run]\nredact_output = 'always'\n[user_verification_required_for]\nreveal = true\n";
+        fs::write(&config_path, original)?;
+        let state = AgentSocketState::locked("test-version")
+            .with_user_config_path(config_path.clone())
+            .with_user_verifier(Arc::new(MemoryLocalUserVerifier::denying()));
+        state.unlock_cache.lock().await.insert(
+            "lk_proj_test".to_owned(),
+            UnlockEntry::new(
+                vec![42; 32],
+                current_unix_nanos(),
+                Duration::from_secs(60),
+                UnlockMethod::Passphrase,
+            ),
+        );
+        let mut request = RequestEnvelope::new(
+            "fixture-write",
+            AgentMethod::WriteConfig,
+            json!({
+                "config_path": unrelated,
+                "store_path": store_path,
+                "project_id": "lk_proj_test",
+                "profile_name": "default",
+                "changes": {
+                    "dangerous_profile": false,
+                    "run_redact_output": "never",
+                    "unset_keys": ["user_verification_required_for.reveal"]
+                }
+            }),
+        );
+        let response =
+            dispatch_with_peer(&request, &state, Some(crate::tests::test_peer(&state))).await;
+        assert!(
+            matches!(response, ResponseEnvelope::Error(error) if error.error == "AccessDenied")
+        );
+        assert!(!unrelated.exists());
+
+        request.payload["config_path"] = json!(config_path);
+        let response = dispatch_with_peer(&request, &state, None).await;
+        assert!(
+            matches!(response, ResponseEnvelope::Error(error) if error.error == "AccessDenied")
+        );
+        let response =
+            dispatch_with_peer(&request, &state, Some(crate::tests::test_peer(&state))).await;
+        assert!(
+            matches!(response, ResponseEnvelope::Error(error) if error.error == "UserVerificationFailed")
+        );
+        assert_eq!(fs::read_to_string(&config_path)?, original);
+        assert!(store.get_profile_by_name("lk_proj_test", "default")?.ok_or("profile")?.dangerous);
+        assert_eq!(store.list_recent_audit_actions("lk_proj_test", 10)?, Vec::<String>::new());
+
+        let state = state.with_user_verifier(Arc::new(MemoryLocalUserVerifier::allowing()));
+        let response =
+            dispatch_with_peer(&request, &state, Some(crate::tests::test_peer(&state))).await;
+        assert!(matches!(response, ResponseEnvelope::Success(_)));
+        assert!(!store.get_profile_by_name("lk_proj_test", "default")?.ok_or("profile")?.dangerous);
+        assert_ne!(fs::read_to_string(&config_path)?, original);
+        let audit_metadata: String = store.connection().query_row(
+            "SELECT metadata_json FROM audit_log WHERE action = 'PROFILE_CHANGE'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&audit_metadata)?["user_verification"]["verified"],
+            true
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1494,7 +1817,11 @@ mod tests {
             ),
         ] {
             store.connection().execute_batch(trigger)?;
-            let Err(error) = write_settings(&request, &state, now).await else {
+            let cache = state.unlock_cache.lock().await;
+            let entry = cache.lookup("lk_proj_test").ok_or("fixture unlock")?;
+            let result = write_settings(&request, &state, entry, now, None);
+            drop(cache);
+            let Err(error) = result else {
                 panic!("expected {expected_error}");
             };
             assert!(error.to_string().contains(expected_error), "{error}");

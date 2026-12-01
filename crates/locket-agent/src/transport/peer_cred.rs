@@ -51,6 +51,12 @@ impl PeerIdentity {
                 .is_none_or(|time| binding.process_start_time.parse::<u64>() == Ok(time))
             && binding.matches_live_process()
     }
+
+    pub(crate) fn live_binding(self) -> Option<crate::GrantBinding> {
+        let observed = locket_platform::process_binding_for_pid(self.pid?).ok()?;
+        let binding = crate::GrantBinding::new(observed.pid, observed.process_start_time);
+        self.matches_binding(&binding).then_some(binding)
+    }
 }
 
 /// Returns the effective UID of the running process.

@@ -10,6 +10,7 @@
 //! before it touches the store. It returns only typed envelopes and
 //! never includes secret values in error metadata.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use locket_core::{LkReferenceUri, LocketError, SecretVersion};
@@ -17,7 +18,9 @@ use locket_crypto::{
     EncryptedSecretValue, KeyPurpose, KeyWrapAad, KeyWrapPurpose, decrypt_secret_value_v1,
     key_wrap_aad_v1, secret_blob_aad_v1,
 };
-use locket_store::{AuditWrite, SecretRecord, SecretVersionRecord, Store};
+use locket_store::{
+    AuditWrite, CommandPolicyIndexRecord, SecretRecord, SecretVersionRecord, Store,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -590,7 +593,7 @@ pub fn approved_policy_document(
             LocketError::PolicyNotFound,
         ));
     };
-    let source_path = policy.normalized_json.get("source_path").and_then(Value::as_str);
+    let source_path = crate::policies::indexed_policy_source_path(&policy);
     let source_digest = policy.normalized_json.get("source_digest").and_then(Value::as_str);
     let (Some(path), Some(expected_digest)) = (source_path, source_digest) else {
         return Err(ResolveFailure::new(
@@ -599,45 +602,46 @@ pub fn approved_policy_document(
             LocketError::AccessDenied,
         ));
     };
-    let current = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|metadata| metadata.file_type().is_file())
-        .and_then(|_| std::fs::read_to_string(path).ok())
-        .and_then(|source| toml::from_str::<toml::Value>(&source).ok());
-    let matches = current.as_ref().is_some_and(|document| {
-        let digest_matches =
-            locket_core::policy::policy_source_digest(document, policy_name).ok().as_deref()
-                == Some(expected_digest);
-        digest_matches
-            && document.get("project_id").and_then(toml::Value::as_str) == Some(project_id)
-            && document
-                .get("commands")
-                .and_then(|commands| commands.get(policy_name))
-                .and_then(|command| serde_json::to_value(command).ok())
-                .as_ref()
-                == Some(&policy.policy_json)
-    });
-    if !matches {
-        return Err(ResolveFailure::new(
-            ERROR_ACCESS_DENIED,
-            "command configuration changed; review locket.toml and run `locket policy refresh <name>` before resolving references",
-            LocketError::AccessDenied,
-        ));
+    let source = crate::policies::TrustedPolicySource::read(store, project_id, path)
+        .ok_or_else(policy_configuration_changed)?;
+    if source.approved_digest(&policy) != Some(expected_digest) {
+        return Err(policy_configuration_changed());
     }
-    let document = current.ok_or_else(reference_access_denied)?;
-    let parsed = locket_core::PolicyDocument::from_toml_value(&document)
-        .map_err(|_| reference_access_denied())?;
-    let root = Path::new(path)
-        .parent()
-        .ok_or_else(reference_access_denied)?
-        .canonicalize()
-        .map_err(|_| reference_access_denied())?;
-    let default_profile =
-        document.get("default_profile").and_then(toml::Value::as_str).map(str::to_owned);
-    Ok((parsed, root, default_profile))
+    let default_profile = source.default_profile().map(str::to_owned);
+    Ok((source.document, source.root, default_profile))
 }
 
-fn effective_policy_profile_name<'a>(
+pub fn read_policy_source(path: &Path) -> Option<toml::Value> {
+    let mut source = String::new();
+    locket_platform::open_regular_file(path).ok()?.read_to_string(&mut source).ok()?;
+    toml::from_str(&source).ok()
+}
+
+pub fn matches_policy_approval(
+    document: &toml::Value,
+    policy: &CommandPolicyIndexRecord,
+    expected_digest: &str,
+) -> bool {
+    document.get("project_id").and_then(toml::Value::as_str) == Some(policy.project_id.as_str())
+        && locket_core::policy::policy_source_digest(document, &policy.name).ok().as_deref()
+            == Some(expected_digest)
+        && document
+            .get("commands")
+            .and_then(|commands| commands.get(&policy.name))
+            .and_then(|command| serde_json::to_value(command).ok())
+            .as_ref()
+            == Some(&policy.policy_json)
+}
+
+const fn policy_configuration_changed() -> ResolveFailure {
+    ResolveFailure::new(
+        ERROR_ACCESS_DENIED,
+        "command configuration changed; review locket.toml and run `locket policy refresh <name>` before resolving references",
+        LocketError::AccessDenied,
+    )
+}
+
+pub fn effective_policy_profile_name<'a>(
     document: &'a locket_core::PolicyDocument,
     root: &Path,
     cwd: &Path,
@@ -975,6 +979,9 @@ mod tests {
         store.initialize_schema()?;
         store.insert_project_if_absent(PROJECT_ID, "resolve-test", 1)?;
         store.insert_profile_if_absent(PROFILE_ID, PROJECT_ID, PROFILE_NAME, false, 1)?;
+        let root = directory.path().canonicalize()?;
+        let root_hash = fixture_root_hash(&root);
+        store.trust_project_root(PROJECT_ID, &root_hash, root.to_str(), 1)?;
         insert_policy_index(&mut store, directory.path(), POLICY_NAME, &[SECRET_NAME])?;
 
         let master_key = [7_u8; 32];
@@ -1020,6 +1027,28 @@ mod tests {
             profile_fingerprint_key,
             expected_value,
         })
+    }
+
+    fn fixture_root_hash(root: &std::path::Path) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(root.to_string_lossy().as_bytes()).into()
+    }
+
+    #[test]
+    fn removing_project_root_trust_disables_existing_policy_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_fixture()?;
+        let store = Store::open(&fixture.store_path)?;
+        let cwd = fixture.directory.path().canonicalize()?;
+        let scope = crate::grant::ExecutionScope { policy_name: POLICY_NAME.to_owned(), cwd };
+        assert!(authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_ok());
+        assert!(super::approved_run_scope(&store, PROJECT_ID, PROFILE_ID, &scope, false).is_ok());
+
+        assert!(store.untrust_project_root(PROJECT_ID, &fixture_root_hash(&scope.cwd))?);
+        assert!(store.get_command_policy_index(PROJECT_ID, POLICY_NAME)?.is_some());
+        assert!(authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_err());
+        assert!(super::approved_run_scope(&store, PROJECT_ID, PROFILE_ID, &scope, false).is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1942,7 +1971,17 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let fixture = build_fixture()?;
-        let state = AgentSocketState::locked("child grant fixture");
+        let source = format!(
+            "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='{PROFILE_NAME}'\n\
+             [commands.{POLICY_NAME}]\nargv=['deploy']\nrequired_secrets=['{SECRET_NAME}']\nttl='120s'\n"
+        );
+        crate::prepare_exec::install_approved_policy_fixture(
+            &mut Store::open(&fixture.store_path)?,
+            fixture.directory.path(),
+            &source,
+        )?;
+        let state = AgentSocketState::locked("child grant fixture")
+            .with_canonical_store_path(fixture.store_path.clone());
         state.seed_master_key(PROJECT_ID, &fixture.master_key)?;
         let unlock = RequestEnvelope::new(
             "unlock",
@@ -1950,16 +1989,6 @@ mod tests {
             json!({"project_id": PROJECT_ID, "ttl_seconds": 60}),
         );
         assert!(matches!(crate::dispatch(&unlock, &state).await, ResponseEnvelope::Success(_)));
-        let document = locket_core::PolicyDocument::from_toml_str(
-            "schema_version=1\n[commands.deploy]\nargv=['deploy']\nrequired_secrets=['DATABASE_URL']\nttl='120s'\n",
-        )?;
-        state
-            .set_command_policies_for_tests(vec![crate::CommandPolicySnapshot::from_policy(
-                PROJECT_ID,
-                &document.commands[POLICY_NAME],
-                1,
-            )])
-            .await;
         let mut child =
             Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
         let result = async {
@@ -2195,11 +2224,17 @@ mod tests {
         // grant_id on the `PrepareExecResponse`; the follow-up
         // `ResolveReference` call must accept that umbrella grant
         // without a separate `RequestGrant(ResolveReference)`.
-        use crate::policies::CommandPolicySnapshot;
         use crate::prepare_exec::{PrepareExecRequest, PrepareExecResponse, handle_prepare_exec};
 
         let fixture = build_fixture()?;
-        let state = AgentSocketState::locked("test-version");
+        let source = std::fs::read_to_string(fixture.directory.path().join("locket.toml"))?;
+        crate::prepare_exec::install_approved_policy_fixture(
+            &mut Store::open(&fixture.store_path)?,
+            fixture.directory.path(),
+            &source,
+        )?;
+        let state = AgentSocketState::locked("test-version")
+            .with_canonical_store_path(fixture.store_path.clone());
         // Mirror the `unlocked_state` helper but skip pre-seeding the
         // `ResolveReference` grant — we want the only live grant to be
         // the one minted by `handle_prepare_exec`.
@@ -2212,25 +2247,6 @@ mod tests {
                 UnlockMethod::Passphrase,
             ),
         );
-        state
-            .set_command_policies_for_tests(vec![CommandPolicySnapshot {
-                project_id: PROJECT_ID.to_owned(),
-                name: POLICY_NAME.to_owned(),
-                command_kind: "argv".to_owned(),
-                command_preview: "deploy".to_owned(),
-                required_secrets: vec![SECRET_NAME.to_owned()],
-                optional_secrets: Vec::new(),
-                allowed_secrets: vec![SECRET_NAME.to_owned()],
-                confirm: false,
-                require_user_verification: false,
-                require_agent: true,
-                allow_remote_docker: false,
-                ttl_seconds: 600,
-                env_mode: "minimal".to_owned(),
-                override_mode: "locket".to_owned(),
-                updated_at_unix_nanos: 1,
-            }])
-            .await;
 
         let binding = crate::tests::test_process_binding();
         let prepare_request = PrepareExecRequest {

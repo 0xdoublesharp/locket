@@ -132,4 +132,20 @@ impl Store {
             .optional()
             .map_err(StoreError::from)
     }
+
+    /// Lists a project's indexed command policies in name order.
+    /// # Errors
+    /// Returns a store error when SQLite cannot query or decode the rows.
+    pub fn list_command_policy_indexes(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<CommandPolicyIndexRecord>, StoreError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT project_id, name, policy_json, normalized_json, created_at, updated_at
+             FROM command_policies WHERE project_id = ?1 ORDER BY name",
+        )?;
+        Ok(statement
+            .query_map([project_id], command_policy_index_record_from_row)?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
 }

@@ -659,7 +659,11 @@ impl AgentSocketState {
         open_verified_store_with(&path, Some(&identity), read_only)
     }
 
-    fn verification_required(
+    pub(crate) fn user_config_path(&self) -> Option<&Path> {
+        self.user_config_path.as_deref()
+    }
+
+    pub(crate) fn verification_required(
         &self,
         store: Option<&Store>,
         project_id: &str,
@@ -1950,12 +1954,15 @@ async fn dispatch_prepared(
             crate::set_secret::handle_set_secret(envelope, state, current_unix_nanos()).await
         }
         Ok(AgentMethod::SetActiveProfile) => {
-            crate::profile::handle_set_active_profile(envelope, state, current_unix_nanos()).await
+            crate::profile::handle_set_active_profile(envelope, state, current_unix_nanos(), peer)
+                .await
         }
         Ok(AgentMethod::VerifyAudit) => handle_verify_audit(envelope, state).await,
         Ok(AgentMethod::ListAudit) => handle_list_audit(envelope, state).await,
         Ok(AgentMethod::ReadConfig) => crate::config::handle_read_config(envelope, state).await,
-        Ok(AgentMethod::WriteConfig) => crate::config::handle_write_config(envelope, state).await,
+        Ok(AgentMethod::WriteConfig) => {
+            crate::config::handle_write_config(envelope, state, peer).await
+        }
         Ok(method @ (AgentMethod::RegisterIdeEnvSession | AgentMethod::IdeEnvSession)) => {
             ide_env_session_dispatch(method, envelope, state).await
         }
@@ -3423,7 +3430,7 @@ async fn handle_request_grant(
     } else {
         None
     };
-    let AuthorizedGrant { payload, peer, secret } = authorized;
+    let AuthorizedGrant { payload, peer, secret, prepared_policy } = authorized;
     let grant_audit = match secret {
         Some(check) => {
             match finish_secret_grant(envelope, state, &payload, check, verification).await {
@@ -3441,6 +3448,17 @@ async fn handle_request_grant(
         let mut grants = state.grants.lock().await;
         if cache.as_ref().is_some_and(|cache| cache.lookup(&payload.project_id).is_none()) {
             return unlock_required_for_grant(envelope);
+        }
+        if let Some(approved) = &prepared_policy
+            && let Err(response) = crate::prepare_exec::recheck_preparation(
+                envelope,
+                state,
+                &payload,
+                cache.as_ref().and_then(|cache| cache.lookup(&payload.project_id)),
+                approved,
+            )
+        {
+            return response;
         }
         match grants.issue_with_peer(payload, now, now.saturating_add(ttl_nanos), peer, None) {
             Ok(record) => {
@@ -3484,6 +3502,7 @@ pub struct AuthorizedGrant {
     pub peer: PeerIdentity,
     /// Vault checks for secret-bearing actions.
     pub secret: Option<SecretGrantCheck>,
+    pub(crate) prepared_policy: Option<crate::prepare_exec::ApprovedPreparation>,
 }
 
 impl AuthorizedGrant {
@@ -3535,7 +3554,16 @@ pub async fn authorize_grant_request(
     {
         return Err(unlock_required_for_grant(envelope));
     }
-    if state.enforce_daemon_user_verification && payload.action == crate::GrantAction::RunPolicy {
+    let prepared_policy = if payload.action == crate::GrantAction::PrepareExec {
+        Some(crate::prepare_exec::authorize_preparation(envelope, state, &payload).await?)
+    } else {
+        None
+    };
+    if let Some(approved) = &prepared_policy {
+        payload.ttl_seconds = approved.policy.ttl.as_secs();
+    } else if state.enforce_daemon_user_verification
+        && payload.action == crate::GrantAction::RunPolicy
+    {
         payload.ttl_seconds = authorize_run_policy_grant(envelope, state, &payload).await?;
     } else if let Some(policy_name) = payload.policy_name.clone() {
         let policy_ttl_seconds = {
@@ -3563,12 +3591,18 @@ pub async fn authorize_grant_request(
         payload.ttl_seconds = payload.ttl_seconds.min(crate::grant::DESKTOP_CRUD_GRANT_TTL_SECS);
     }
     let secret = match verification_actions {
-        Some(actions) => Some(
-            check_secret_grant(envelope, state, &payload, actions, current_unix_nanos()).await?,
-        ),
+        Some(actions) => {
+            let mut check =
+                check_secret_grant(envelope, state, &payload, actions, current_unix_nanos())
+                    .await?;
+            check.required |= prepared_policy
+                .as_ref()
+                .is_some_and(|approved| approved.policy.require_user_verification);
+            Some(check)
+        }
         None => None,
     };
-    Ok(AuthorizedGrant { payload, peer, secret })
+    Ok(AuthorizedGrant { payload, peer, secret, prepared_policy })
 }
 
 async fn authorize_run_policy_grant(
@@ -3672,15 +3706,15 @@ impl SecretGrantCheck {
     }
 }
 
-pub async fn authorize_secret_grant(
+pub async fn authorize_prepared_grant(
     envelope: &RequestEnvelope,
     state: &AgentSocketState,
     payload: &crate::grant::RequestGrantPayload,
-    verification_actions: &[&str],
     now_unix_nanos: i128,
+    force_verification: bool,
 ) -> Result<Option<GrantVerificationAudit>, ResponseEnvelope> {
-    let check =
-        check_secret_grant(envelope, state, payload, verification_actions, now_unix_nanos).await?;
+    let mut check = check_secret_grant(envelope, state, payload, &[], now_unix_nanos).await?;
+    check.required |= force_verification;
     if !check.required {
         return Ok(None);
     }
@@ -3704,13 +3738,18 @@ pub async fn check_secret_grant(
     let (store, master) = {
         let cache = state.unlock_cache.lock().await;
         let entry = cache.lookup(&payload.project_id).ok_or_else(locked)?;
-        let path = envelope
-            .payload
-            .get("store_path")
-            .and_then(serde_json::Value::as_str)
-            .map(Path::new)
-            .or_else(|| entry.audit_context().map(|context| context.store_path.as_path()))
-            .or(state.canonical_store_path.as_deref());
+        let cached_path = entry.audit_context().map(|context| context.store_path.as_path());
+        let path = if payload.action == GrantAction::PrepareExec {
+            state.canonical_store_path.as_deref().or(cached_path)
+        } else {
+            envelope
+                .payload
+                .get("store_path")
+                .and_then(serde_json::Value::as_str)
+                .map(Path::new)
+                .or(cached_path)
+                .or(state.canonical_store_path.as_deref())
+        };
         let store = path
             .map(|path| state.open_store(path, entry.store_identity.as_ref(), false))
             .transpose()
@@ -4250,6 +4289,24 @@ mod unlock_key_load_tests {
 }
 
 #[cfg(test)]
+fn prepare_grant_test_state(
+    directory: &tempfile::TempDir,
+) -> Result<AgentSocketState, Box<dyn std::error::Error>> {
+    let path = directory.path().join("store.db");
+    let mut store = Store::open(&path)?;
+    store.initialize_schema()?;
+    store.insert_project_if_absent("project", "Prepare fixture", 1)?;
+    store.insert_profile_if_absent("profile", "project", "dev", false, 1)?;
+    crate::prepare_exec::install_approved_policy_fixture(
+        &mut store,
+        directory.path(),
+        "schema_version=1\nproject_id='project'\ndefault_profile='dev'\n\
+         [commands.dev]\nargv=['fixture']\nttl='60s'\n",
+    )?;
+    Ok(AgentSocketState::locked("test").with_canonical_store_path(path))
+}
+
+#[cfg(test)]
 mod team_sync_lock_tests {
     use super::*;
     use crate::unlock_cache::{UnlockEntry, UnlockMethod};
@@ -4295,7 +4352,8 @@ mod team_sync_lock_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn team_sync_lock_waits_for_prepared_grant_then_revokes_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let state = AgentSocketState::locked("test");
+        let directory = tempfile::tempdir()?;
+        let state = prepare_grant_test_state(&directory)?;
         state.unlock_cache.lock().await.insert(
             "project".into(),
             UnlockEntry::new(
@@ -4305,12 +4363,6 @@ mod team_sync_lock_tests {
                 UnlockMethod::Passphrase,
             ),
         );
-        state.set_command_policies_for_tests(vec![serde_json::from_value(serde_json::json!({
-            "project_id":"project", "name":"dev", "command_kind":"argv", "command_preview":"test",
-            "required_secrets":[], "optional_secrets":[], "allowed_secrets":[], "confirm":false,
-            "require_user_verification":false, "require_agent":true, "allow_remote_docker":false,
-            "ttl_seconds":60, "env_mode":"minimal", "override_mode":"locket", "updated_at_unix_nanos":1
-        }))?]).await;
         let grants = state.grants.lock().await;
         let preparing_state = state.clone();
         let preparing = tokio::spawn(async move {
@@ -4393,7 +4445,8 @@ mod cache_status_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn native_lock_waits_for_prepared_grant_then_revokes_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let state = AgentSocketState::locked("test");
+        let directory = tempfile::tempdir()?;
+        let state = prepare_grant_test_state(&directory)?;
         state.unlock_cache.lock().await.insert(
             "project".into(),
             UnlockEntry::new(
@@ -4403,12 +4456,6 @@ mod cache_status_tests {
                 UnlockMethod::Passphrase,
             ),
         );
-        state.set_command_policies_for_tests(vec![serde_json::from_value(serde_json::json!({
-            "project_id":"project", "name":"dev", "command_kind":"argv", "command_preview":"test",
-            "required_secrets":[], "optional_secrets":[], "allowed_secrets":[], "confirm":false,
-            "require_user_verification":false, "require_agent":true, "allow_remote_docker":false,
-            "ttl_seconds":60, "env_mode":"minimal", "override_mode":"locket", "updated_at_unix_nanos":1
-        }))?]).await;
         // Hold issuance after PrepareExec has checked the cache. Native locking
         // must wait for the whole request, then revoke its newly created grant.
         let grants = state.grants.lock().await;

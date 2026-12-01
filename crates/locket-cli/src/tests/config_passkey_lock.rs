@@ -1911,7 +1911,9 @@ fn cli_config_set_and_agent_settings_writes_in_separate_processes_keep_both_edit
     fs::set_permissions(agent_dir.path(), fs::Permissions::from_mode(0o700))?;
     let project = RuntimeContext { agent_data_dir: Some(agent_dir.path().into()), ..project };
     let project_id = crate::require_project(&project)?.config.project_id.to_string();
-    let agent = FixtureAgent::start(&project)?;
+    let agent = FixtureAgent::start_with(&project, |state| {
+        state.with_user_config_path(project.config_path.clone())
+    })?;
     FixtureAgent::unlock(&project)?;
 
     let mut child = std::process::Command::new(std::env::current_exe()?)

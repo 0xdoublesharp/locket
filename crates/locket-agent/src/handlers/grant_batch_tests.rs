@@ -362,6 +362,7 @@ fn the_prompt_groups_by_project_and_profile() {
             payload: serde_json::from_value(payload).unwrap(),
             peer: crate::PeerIdentity::new(0, Some(1), 1),
             secret: None,
+            prepared_policy: None,
         }
     };
     let grants = [

@@ -21,20 +21,16 @@
 //! at the eventual `RUN`/`EXEC` step. The audit ledger therefore
 //! intentionally remains untouched here.
 
-use locket_core::LocketError;
+use std::path::{Path, PathBuf};
+
+use locket_core::{CommandPolicy, CommandSpec, LocketError};
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
 use crate::grant::{GrantAction, GrantBinding, RequestGrantPayload};
-use crate::policies::CommandPolicySnapshot;
-
-/// Default `command_kind` value emitted when the looked-up policy is
-/// argv-shaped.
-///
-/// Saved policies most often describe an argv-style invocation; the
-/// other supported value is `"shell"`, used for explicit shell
-/// pipelines.
-const DEFAULT_COMMAND_KIND: &str = "argv";
+use crate::policies::{TrustedPolicySource, indexed_policy_source_path};
+use crate::server::AgentSocketState;
+use crate::unlock_cache::UnlockEntry;
 
 /// Wire `error` value used when the vault is locked.
 const ERROR_UNLOCK_REQUIRED: &str = "UnlockRequired";
@@ -51,15 +47,6 @@ const UNLOCK_REQUIRED_MESSAGE: &str =
 /// missing.
 const POLICY_NOT_FOUND_MESSAGE: &str = "command policy not found";
 
-/// Fallback TTL for prepare-exec grants when the policy itself does
-/// not declare an explicit value. Saved policies always carry a TTL
-/// today, so this constant is only consulted if the in-memory snapshot
-/// reports `0`.
-// TODO(policy-ttls): centralize prepare-exec/run-policy TTL fallbacks
-// in the policy crate so the agent does not have to second-guess
-// snapshots that report `ttl_seconds = 0`.
-const DEFAULT_PREPARE_EXEC_TTL_SECONDS: u64 = 60;
-
 /// Request payload for `PrepareExec`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PrepareExecRequest {
@@ -67,7 +54,7 @@ pub struct PrepareExecRequest {
     pub policy_name: String,
     /// Profile id whose secrets the policy should resolve against.
     pub profile_id: String,
-    /// Project id whose policy registry should be consulted.
+    /// Project id whose durable policy approval should be consulted.
     pub project_id: String,
     /// Explicit confirmation to prepare execution against a dangerous profile.
     #[serde(default)]
@@ -123,22 +110,6 @@ pub async fn handle_prepare_exec_with_peer(
     };
     let project_id = typed.project_id.as_str();
 
-    // Look up the named policy from the in-memory registry. Cloning
-    // the snapshot lets us drop the lock before we touch the unlock
-    // cache and grant table.
-    let policy = {
-        let policies = state.command_policies.lock().await;
-        find_policy(&policies, project_id, &typed.policy_name).cloned()
-    };
-    let Some(policy) = policy else {
-        return typed_error(
-            request,
-            ERROR_POLICY_NOT_FOUND,
-            POLICY_NOT_FOUND_MESSAGE,
-            LocketError::PolicyNotFound,
-        );
-    };
-
     // Verify the project is unlocked. The unlock cache lookup is the
     // same gate the reveal/copy/resolve handlers use, so prepare-exec
     // shares the same fail-closed semantics.
@@ -162,10 +133,6 @@ pub async fn handle_prepare_exec_with_peer(
         );
     }
 
-    let ttl_seconds = ttl_seconds(&policy);
-    let command_kind = command_kind(&policy);
-    let allowed_env_names = policy.allowed_secrets.clone();
-
     let Some(binding) = typed.binding.or_else(|| prepare_binding(observed_pid)) else {
         return typed_error(
             request,
@@ -177,12 +144,17 @@ pub async fn handle_prepare_exec_with_peer(
     let mut grant_payload = RequestGrantPayload {
         project_id: project_id.to_owned(),
         profile_id: typed.profile_id.clone(),
-        policy_name: Some(policy.name.clone()),
+        policy_name: Some(typed.policy_name),
         action: GrantAction::PrepareExec,
         confirm_dangerous: typed.confirm_dangerous,
-        ttl_seconds,
+        ttl_seconds: 1,
         binding,
     };
+    let approved = match authorize_preparation(request, state, &grant_payload).await {
+        Ok(approved) => approved,
+        Err(response) => return response,
+    };
+    grant_payload.ttl_seconds = approved.policy.ttl.as_secs();
     let Some(peer) = peer.filter(|peer| peer.pid.is_some()) else {
         return typed_error(
             request,
@@ -207,12 +179,12 @@ pub async fn handle_prepare_exec_with_peer(
             LocketError::AccessDenied,
         );
     }
-    let grant_audit = match crate::server::authorize_secret_grant(
+    let grant_audit = match crate::server::authorize_prepared_grant(
         request,
         state,
         &grant_payload,
-        &[],
         now_unix_nanos,
+        approved.policy.require_user_verification,
     )
     .await
     {
@@ -226,13 +198,10 @@ pub async fn handle_prepare_exec_with_peer(
         if grant_audit.is_some() { crate::server::current_unix_nanos() } else { now_unix_nanos };
     let grant_id = {
         let mut grants = state.grants.lock().await;
-        if cache.lookup(project_id).is_none() {
-            return typed_error(
-                request,
-                ERROR_UNLOCK_REQUIRED,
-                UNLOCK_REQUIRED_MESSAGE,
-                LocketError::UnlockRequired,
-            );
+        if let Err(response) =
+            recheck_preparation(request, state, &grant_payload, cache.lookup(project_id), &approved)
+        {
+            return response;
         }
         if let Ok(record) = grants.issue_with_peer(
             grant_payload,
@@ -268,8 +237,16 @@ pub async fn handle_prepare_exec_with_peer(
     drop(cache);
 
     let response = PrepareExecResponse {
-        allowed_env_names,
-        command_kind: command_kind.to_owned(),
+        allowed_env_names: approved
+            .policy
+            .allowed_secrets
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        command_kind: match approved.policy.command {
+            CommandSpec::Argv(_) => "argv".to_owned(),
+            CommandSpec::Shell(_) => "shell".to_owned(),
+        },
         ttl_seconds: u32::try_from(ttl_seconds).unwrap_or(u32::MAX),
         grant_id,
     };
@@ -285,20 +262,160 @@ fn prepare_binding(observed_pid: Option<u32>) -> Option<GrantBinding> {
     Some(GrantBinding::new(pid, live.process_start_time))
 }
 
-fn find_policy<'a>(
-    policies: &'a [CommandPolicySnapshot],
-    project_id: &str,
+#[derive(Eq, PartialEq)]
+pub struct ApprovedPreparation {
+    pub policy: CommandPolicy,
+    digest: String,
+    root: PathBuf,
+    unlock_generation: u64,
+}
+
+pub async fn authorize_preparation(
+    request: &RequestEnvelope,
+    state: &AgentSocketState,
+    payload: &RequestGrantPayload,
+) -> Result<ApprovedPreparation, ResponseEnvelope> {
+    let cache = state.unlock_cache.lock().await;
+    load_preparation(request, state, payload, cache.lookup(&payload.project_id))
+}
+
+pub fn recheck_preparation(
+    request: &RequestEnvelope,
+    state: &AgentSocketState,
+    payload: &RequestGrantPayload,
+    entry: Option<&UnlockEntry>,
+    approved: &ApprovedPreparation,
+) -> Result<(), ResponseEnvelope> {
+    let current = load_preparation(request, state, payload, entry)?;
+    if &current != approved {
+        return Err(policy_scope_denied(request));
+    }
+    Ok(())
+}
+
+fn load_preparation(
+    request: &RequestEnvelope,
+    state: &AgentSocketState,
+    payload: &RequestGrantPayload,
+    entry: Option<&UnlockEntry>,
+) -> Result<ApprovedPreparation, ResponseEnvelope> {
+    let entry = entry.ok_or_else(|| {
+        typed_error(
+            request,
+            ERROR_UNLOCK_REQUIRED,
+            UNLOCK_REQUIRED_MESSAGE,
+            LocketError::UnlockRequired,
+        )
+    })?;
+    let policy_name = payload.policy_name.as_deref().ok_or_else(|| policy_scope_denied(request))?;
+    let path = state
+        .canonical_store_path()
+        .or_else(|| entry.audit_context().map(|context| context.store_path.as_path()))
+        .ok_or_else(|| policy_scope_denied(request))?;
+    let (store, _) = state
+        .open_store(path, entry.store_identity.as_ref(), true)
+        .map_err(|_| policy_scope_denied(request))?;
+    let index = store
+        .get_command_policy_index(&payload.project_id, policy_name)
+        .map_err(|_| policy_scope_denied(request))?
+        .ok_or_else(|| {
+            typed_error(
+                request,
+                ERROR_POLICY_NOT_FOUND,
+                POLICY_NOT_FOUND_MESSAGE,
+                LocketError::PolicyNotFound,
+            )
+        })?;
+    let source = indexed_policy_source_path(&index)
+        .and_then(|path| TrustedPolicySource::read(&store, &payload.project_id, path))
+        .ok_or_else(|| policy_scope_denied(request))?;
+    let digest = source.approved_digest(&index).ok_or_else(|| policy_scope_denied(request))?;
+    let cwd = preparation_directory(payload, policy_name, &source.root)
+        .ok_or_else(|| policy_scope_denied(request))?;
+    let expected = crate::resolve::effective_policy_profile_name(
+        &source.document,
+        &source.root,
+        cwd,
+        source.default_profile(),
+    )
+    .ok_or_else(|| policy_scope_denied(request))?;
+    let profile = store
+        .get_profile_by_name(&payload.project_id, expected)
+        .map_err(|_| policy_scope_denied(request))?
+        .filter(|profile| profile.id == payload.profile_id)
+        .ok_or_else(|| policy_scope_denied(request))?;
+    if profile.dangerous && !payload.confirm_dangerous {
+        return Err(typed_error(
+            request,
+            "ConfirmationFailed",
+            "dangerous profile requires explicit confirmation",
+            LocketError::ConfirmationFailed,
+        ));
+    }
+    let policy = source
+        .document
+        .effective_command(policy_name, &source.root, cwd)
+        .ok_or_else(|| policy_scope_denied(request))?;
+    Ok(ApprovedPreparation {
+        policy,
+        digest: digest.to_owned(),
+        root: source.root,
+        unlock_generation: entry.unlock_generation(),
+    })
+}
+
+fn preparation_directory<'a>(
+    payload: &'a RequestGrantPayload,
     policy_name: &str,
-) -> Option<&'a CommandPolicySnapshot> {
-    policies.iter().find(|policy| policy.project_id == project_id && policy.name == policy_name)
+    root: &'a Path,
+) -> Option<&'a Path> {
+    let Some(scope) = &payload.binding.execution else { return Some(root) };
+    (scope.policy_name == policy_name
+        && scope.cwd.starts_with(root)
+        && scope.cwd.canonicalize().ok().as_ref() == Some(&scope.cwd)
+        && scope.cwd.is_dir())
+    .then_some(scope.cwd.as_path())
 }
 
-const fn ttl_seconds(policy: &CommandPolicySnapshot) -> u64 {
-    if policy.ttl_seconds == 0 { DEFAULT_PREPARE_EXEC_TTL_SECONDS } else { policy.ttl_seconds }
+fn policy_scope_denied(request: &RequestEnvelope) -> ResponseEnvelope {
+    typed_error(
+        request,
+        "AccessDenied",
+        "command policy must have a current approval for this directory and profile; review locket.toml and run `locket policy refresh <name>`",
+        LocketError::AccessDenied,
+    )
 }
 
-fn command_kind(policy: &CommandPolicySnapshot) -> &str {
-    if policy.command_kind == "shell" { "shell" } else { DEFAULT_COMMAND_KIND }
+#[cfg(test)]
+pub fn install_approved_policy_fixture(
+    store: &mut locket_store::Store,
+    root: &Path,
+    source: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest as _, Sha256};
+
+    let root = root.canonicalize()?;
+    let path = root.join("locket.toml");
+    let document: toml::Value = toml::from_str(source)?;
+    let project_id = document.get("project_id").and_then(toml::Value::as_str).ok_or("project")?;
+    let policies = document.get("commands").and_then(toml::Value::as_table).ok_or("commands")?;
+    let root_hash = Sha256::digest(root.to_string_lossy().as_bytes()).into();
+    store.trust_project_root(project_id, &root_hash, root.to_str(), 1)?;
+    std::fs::write(&path, source)?;
+    for (name, policy) in policies {
+        store.upsert_command_policy_index(
+            project_id,
+            name,
+            &serde_json::to_value(policy)?,
+            &serde_json::json!({
+                "source_path": path,
+                "source_digest": locket_core::policy::policy_source_digest(&document, name)?,
+            }),
+            1,
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 fn protocol_error(request: &RequestEnvelope, message: &str) -> ResponseEnvelope {
@@ -319,14 +436,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     #![allow(clippy::panic)]
 
-    use super::{
-        DEFAULT_COMMAND_KIND, DEFAULT_PREPARE_EXEC_TTL_SECONDS, PrepareExecRequest,
-        PrepareExecResponse, handle_prepare_exec,
-    };
+    use super::{PrepareExecRequest, PrepareExecResponse, handle_prepare_exec};
     use crate::envelope::{RequestEnvelope, ResponseEnvelope};
     use crate::grant::GrantBinding;
     use crate::method::AgentMethod;
-    use crate::policies::CommandPolicySnapshot;
     use crate::server::AgentSocketState;
     use crate::unlock_cache::{UnlockEntry, UnlockMethod};
     use serde_json::json;
@@ -336,34 +449,28 @@ mod tests {
     const PROFILE_ID: &str = "lk_prof_dev";
     const POLICY_NAME: &str = "deploy-staging";
 
-    fn snapshot(ttl_seconds: u64, command_kind: &str, allowed: &[&str]) -> CommandPolicySnapshot {
-        CommandPolicySnapshot {
-            project_id: PROJECT_ID.to_owned(),
-            name: POLICY_NAME.to_owned(),
-            command_kind: command_kind.to_owned(),
-            command_preview: "deploy".to_owned(),
-            required_secrets: allowed.iter().map(|s| (*s).to_owned()).collect(),
-            optional_secrets: Vec::new(),
-            allowed_secrets: allowed.iter().map(|s| (*s).to_owned()).collect(),
-            confirm: false,
-            require_user_verification: false,
-            require_agent: true,
-            allow_remote_docker: false,
-            ttl_seconds,
-            env_mode: "minimal".to_owned(),
-            override_mode: "locket".to_owned(),
-            updated_at_unix_nanos: 1,
-        }
-    }
-
-    async fn unlocked_state(policy: CommandPolicySnapshot) -> AgentSocketState {
-        let state = AgentSocketState::locked("test-version");
-        state.set_command_policies_for_tests(vec![policy]).await;
+    async fn unlocked_state(
+        directory: &tempfile::TempDir,
+        policy: &str,
+    ) -> Result<AgentSocketState, Box<dyn std::error::Error>> {
+        let store_path = directory.path().join("store.db");
+        let mut store = locket_store::Store::open(&store_path)?;
+        store.initialize_schema()?;
+        store.insert_project_if_absent(PROJECT_ID, "Prepare fixture", 1)?;
+        store.insert_profile_if_absent(PROFILE_ID, PROJECT_ID, "dev", false, 1)?;
+        super::install_approved_policy_fixture(
+            &mut store,
+            directory.path(),
+            &format!(
+                "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='dev'\n[commands.{POLICY_NAME}]\n{policy}"
+            ),
+        )?;
+        let state = AgentSocketState::locked("test-version").with_canonical_store_path(store_path);
         state.unlock_cache.lock().await.insert(
             PROJECT_ID.to_owned(),
             UnlockEntry::new(vec![7_u8; 32], 0, Duration::from_secs(60), UnlockMethod::Passphrase),
         );
-        state
+        Ok(state)
     }
 
     fn request_payload(project_id: Option<&str>) -> serde_json::Value {
@@ -419,8 +526,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prepare_exec_returns_policy_env_names_and_ttl()
     -> Result<(), Box<dyn std::error::Error>> {
-        let policy = snapshot(900, "argv", &["DATABASE_URL", "API_TOKEN"]);
-        let state = unlocked_state(policy).await;
+        let directory = tempfile::tempdir()?;
+        let state = unlocked_state(
+            &directory,
+            "argv=['deploy']\nrequired_secrets=['DATABASE_URL','API_TOKEN']\nttl='900s'\n",
+        )
+        .await?;
         let envelope = RequestEnvelope::new(
             "req-prepare",
             AgentMethod::PrepareExec,
@@ -433,8 +544,8 @@ mod tests {
         };
         assert_eq!(success.id, "req-prepare");
         let decoded: PrepareExecResponse = serde_json::from_value(success.payload)?;
-        assert_eq!(decoded.allowed_env_names, vec!["DATABASE_URL", "API_TOKEN"]);
-        assert_eq!(decoded.command_kind, DEFAULT_COMMAND_KIND);
+        assert_eq!(decoded.allowed_env_names, vec!["API_TOKEN", "DATABASE_URL"]);
+        assert_eq!(decoded.command_kind, "argv");
         assert_eq!(decoded.ttl_seconds, 900);
 
         // The response surfaces the live grant id so callers can
@@ -464,8 +575,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prepare_exec_emits_shell_command_kind() -> Result<(), Box<dyn std::error::Error>>
     {
-        let policy = snapshot(120, "shell", &["DEPLOY_TOKEN"]);
-        let state = unlocked_state(policy).await;
+        let directory = tempfile::tempdir()?;
+        let state = unlocked_state(
+            &directory,
+            "shell='deploy'\nrequired_secrets=['DEPLOY_TOKEN']\nttl='120s'\n",
+        )
+        .await?;
         let envelope = RequestEnvelope::new(
             "req-shell",
             AgentMethod::PrepareExec,
@@ -483,10 +598,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_prepare_exec_falls_back_to_default_ttl_when_policy_ttl_is_zero()
+    async fn handle_prepare_exec_uses_the_parsed_policy_default_ttl()
     -> Result<(), Box<dyn std::error::Error>> {
-        let policy = snapshot(0, "argv", &["DATABASE_URL"]);
-        let state = unlocked_state(policy).await;
+        let directory = tempfile::tempdir()?;
+        let state = unlocked_state(&directory, "argv=['deploy']\n").await?;
         let envelope = RequestEnvelope::new(
             "req-default-ttl",
             AgentMethod::PrepareExec,
@@ -498,7 +613,10 @@ mod tests {
             return Err("expected success envelope".into());
         };
         let decoded: PrepareExecResponse = serde_json::from_value(success.payload)?;
-        assert_eq!(u64::from(decoded.ttl_seconds), DEFAULT_PREPARE_EXEC_TTL_SECONDS);
+        assert_eq!(
+            u64::from(decoded.ttl_seconds),
+            locket_core::policy::DEFAULT_COMMAND_POLICY_TTL_SECONDS
+        );
         Ok(())
     }
 
@@ -507,9 +625,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let store_path = dir.path().join("store.db");
-        let policy = snapshot(60, "argv", &["DATABASE_URL"]);
         let state = AgentSocketState::locked("test-version").with_canonical_store_path(store_path);
-        state.set_command_policies_for_tests(vec![policy]).await;
         let envelope = RequestEnvelope::new(
             "req-locked",
             AgentMethod::PrepareExec,
@@ -531,19 +647,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_prepare_exec_returns_policy_not_found_for_missing_policy() {
-        let state = AgentSocketState::locked("test-version");
+    async fn handle_prepare_exec_returns_policy_not_found_for_missing_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let state = unlocked_state(&directory, "argv=['deploy']\n").await?;
+        let store = locket_store::Store::open(directory.path().join("store.db"))?;
+        store.connection().execute("DELETE FROM command_policies", [])?;
         let envelope = RequestEnvelope::new(
             "req-missing",
             AgentMethod::PrepareExec,
             request_payload(Some(PROJECT_ID)),
         );
 
-        let response = handle_prepare_exec(&envelope, &state, 1, None).await;
+        let response = handle_prepare_exec(&envelope, &state, 1, Some(std::process::id())).await;
         let ResponseEnvelope::Error(error) = response else {
             panic!("expected error envelope");
         };
         assert_eq!(error.error, "PolicyNotFound");
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]

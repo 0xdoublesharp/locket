@@ -123,7 +123,7 @@ async fn issue_batch(
     let mut writers: BTreeMap<String, GrantVerificationAudit> = BTreeMap::new();
     let mut pending = Vec::with_capacity(total);
     for (index, grant) in authorized.into_iter().enumerate() {
-        let AuthorizedGrant { payload, peer, secret } = grant;
+        let AuthorizedGrant { payload, peer, secret, .. } = grant;
         required.push(secret.as_ref().is_some_and(|check| check.required));
         if let Some(check) = secret {
             secret_projects.insert(payload.project_id.clone());

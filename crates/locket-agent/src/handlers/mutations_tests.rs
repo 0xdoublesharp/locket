@@ -549,6 +549,12 @@ fn import_refuses_fifo_and_oversized_input_before_writes() -> Result<(), Box<dyn
 #[tokio::test]
 async fn snapshot_registration_uses_project_audit_key() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
+    let source = std::fs::read_to_string(fixture.scope.project_root.join("locket.toml"))?;
+    crate::prepare_exec::install_approved_policy_fixture(
+        &mut fixture.store(),
+        &fixture.scope.project_root,
+        &source,
+    )?;
     let state = fixture.state(GrantAction::ApplyPolicy).await;
     let request = crate::RegisterCommandPoliciesRequest {
         project_id: PROJECT.into(),
@@ -563,6 +569,7 @@ async fn snapshot_registration_uses_project_audit_key() -> Result<(), Box<dyn st
     )
     .await;
     assert!(matches!(response, ResponseEnvelope::Success(_)), "{response:?}");
+    assert_eq!(state.command_policies.lock().await.len(), 1);
     assert!(fixture.store().verify_audit_chain_read_only(PROJECT, &AUDIT)?.hmac_ok);
     Ok(())
 }
@@ -572,6 +579,12 @@ async fn snapshot_registration_audit_failure_does_not_publish_memory()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
     let state = fixture.state(GrantAction::ApplyPolicy).await;
+    let source = std::fs::read_to_string(fixture.scope.project_root.join("locket.toml"))?;
+    crate::prepare_exec::install_approved_policy_fixture(
+        &mut fixture.store(),
+        &fixture.scope.project_root,
+        &source,
+    )?;
     fixture.store().connection().execute_batch("CREATE TRIGGER fail_snapshot BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;
     let request = crate::RegisterCommandPoliciesRequest {
         project_id: PROJECT.into(),
@@ -685,6 +698,7 @@ async fn shared_vault_profile_switch_rejects_folder_config()
         &envelope(crate::AgentMethod::SetActiveProfile, &request),
         &state,
         NOW,
+        Some(crate::tests::test_peer(&state)),
     )
     .await;
     assert_eq!(code(response), "MetadataInvalid");

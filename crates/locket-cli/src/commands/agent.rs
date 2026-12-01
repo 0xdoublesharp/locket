@@ -1277,6 +1277,7 @@ fn bind_and_record(
     let state = AgentSocketState::for_canonical_store(env!("CARGO_PKG_VERSION"), store_path)
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true)
+        .with_user_config_path(config_path.to_path_buf())
         .with_unlock_config_path(config_path.to_path_buf())
         .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
     Ok((listener, state))
@@ -1483,6 +1484,7 @@ pub fn run_internal_agent_serve(
         )
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true)
+        .with_user_config_path(config_path.to_path_buf())
         .with_unlock_config_path(config_path.to_path_buf())
         .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
         let mut observer = start_session_observer(&state, args.require_session_monitoring).await?;

@@ -2272,6 +2272,17 @@ async fn daemon_verification_gates_resolve_and_prepare_exec_and_binds_policy()
     store.insert_profile_if_absent("dev", "p", "dev", false, 1)?;
     store.insert_profile_if_absent("prod", "p", "prod", true, 1)?;
     insert_wrapped_audit_key(&store, "p", &[42; 32], &[11; 32])?;
+    let prod_directory = directory.path().join("prod-dir");
+    std::fs::create_dir(&prod_directory)?;
+    let prod_directory = prod_directory.canonicalize()?;
+    crate::prepare_exec::install_approved_policy_fixture(
+        &mut store,
+        directory.path(),
+        "schema_version=1\nproject_id='p'\ndefault_profile='dev'\n\
+         [commands.policy-a]\nargv=['fixture']\nrequired_secrets=['API_KEY']\nttl='60s'\n\
+         [commands.policy-b]\nargv=['fixture']\nrequired_secrets=['API_KEY']\nttl='60s'\n\
+         [paths.'prod-dir']\nprofile='prod'\n",
+    )?;
 
     let rejected = crate::AgentSocketState::locked("test")
         .with_canonical_store_path(path.clone())
@@ -2347,6 +2358,10 @@ async fn daemon_verification_gates_resolve_and_prepare_exec_and_binds_policy()
     }
 
     let prepare_req = |profile: &str, policy: &str, confirm_dangerous: bool| {
+        let mut process = crate::GrantBinding::new(binding.pid, binding.process_start_time.clone());
+        if profile == "prod" {
+            process = process.with_execution(policy, prod_directory.clone());
+        }
         RequestEnvelope::new(
             "prepare",
             AgentMethod::PrepareExec,
@@ -2355,7 +2370,7 @@ async fn daemon_verification_gates_resolve_and_prepare_exec_and_binds_policy()
                 "profile_id": profile,
                 "policy_name": policy,
                 "confirm_dangerous": confirm_dangerous,
-                "binding": {"pid": binding.pid, "process_start_time": binding.process_start_time},
+                "binding": process,
             }),
         )
     };
@@ -2724,6 +2739,9 @@ fn seed_profile_test_store(
     store.insert_profile_if_absent("lk_prof_prod", project_id, "prod", true, 2)?;
     store.insert_profile_if_absent("lk_prof_staging", project_id, "staging", false, 3)?;
     insert_snapshot_fixture_audit_key(&store, project_id)?;
+    let root = store_path.parent().ok_or("missing fixture root")?.canonicalize()?;
+    let root_hash = <sha2::Sha256 as sha2::Digest>::digest(root.to_string_lossy().as_bytes());
+    store.trust_project_root(project_id, &root_hash.into(), root.to_str(), 1)?;
     Ok(store)
 }
 
@@ -2753,7 +2771,7 @@ async fn set_active_profile_switches_profile_revokes_project_grants_and_audits()
     use crate::grant::{GrantAction, GrantBinding, GrantRecord, GrantRecordFields};
     use crate::method::AgentMethod;
     use crate::profile::SetActiveProfileResponse;
-    use crate::server::{AgentSocketState, dispatch};
+    use crate::server::AgentSocketState;
     use serde_json::json;
 
     let directory = tempfile::tempdir()?;
@@ -2799,11 +2817,11 @@ async fn set_active_profile_switches_profile_revokes_project_grants_and_audits()
             "store_path": store_path,
             "project_id": project_id,
             "profile_name": "staging",
-            "privacy_redact_names": true,
-            "root_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "privacy_redact_names": true
         }),
     );
-    let ResponseEnvelope::Success(success) = dispatch(&request, &state).await else {
+    let ResponseEnvelope::Success(success) = dispatch_as_current_process(&request, &state).await
+    else {
         panic!("SetActiveProfile should succeed");
     };
     let payload: SetActiveProfileResponse = serde_json::from_value(success.payload)?;
@@ -2884,11 +2902,15 @@ async fn set_active_profile_preserves_config_and_grants_when_audit_rejects_switc
             "profile_name": "dev", "privacy_redact_names": true,
         }),
     );
-    assert!(matches!(crate::dispatch(&request, &state).await, ResponseEnvelope::Success(success)
-        if success.payload["changed"] == false && success.payload["live_grants_revoked"] == 0));
+    assert!(
+        matches!(dispatch_as_current_process(&request, &state).await, ResponseEnvelope::Success(success)
+        if success.payload["changed"] == false && success.payload["live_grants_revoked"] == 0)
+    );
     request.payload["profile_name"] = json!("staging");
-    assert!(matches!(crate::dispatch(&request, &state).await, ResponseEnvelope::Error(error)
-        if error.error == "CorruptDb"));
+    assert!(
+        matches!(dispatch_as_current_process(&request, &state).await, ResponseEnvelope::Error(error)
+        if error.error == "CorruptDb")
+    );
     assert_eq!(std::fs::read(&config_path)?, initial);
     assert!(state.grants.lock().await.get("profile-grant").is_some());
     assert_eq!(store.list_recent_audit_actions(project_id, 5)?, Vec::<String>::new());
@@ -2900,7 +2922,7 @@ async fn set_active_profile_locked_vault_fails_before_writing()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::envelope::{RequestEnvelope, ResponseEnvelope};
     use crate::method::AgentMethod;
-    use crate::server::{AgentSocketState, dispatch};
+    use crate::server::AgentSocketState;
     use serde_json::json;
 
     let directory = tempfile::tempdir()?;
@@ -2921,7 +2943,7 @@ async fn set_active_profile_locked_vault_fails_before_writing()
             "profile_name": "staging"
         }),
     );
-    let ResponseEnvelope::Error(error) = dispatch(&request, &state).await else {
+    let ResponseEnvelope::Error(error) = dispatch_as_current_process(&request, &state).await else {
         panic!("locked SetActiveProfile should fail");
     };
     assert_eq!(error.error, "UnlockRequired");
@@ -2942,7 +2964,7 @@ async fn set_active_profile_rejects_invalid_missing_and_unconfirmed_dangerous_pr
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::envelope::{RequestEnvelope, ResponseEnvelope};
     use crate::method::AgentMethod;
-    use crate::server::{AgentSocketState, dispatch};
+    use crate::server::AgentSocketState;
     use serde_json::json;
 
     let directory = tempfile::tempdir()?;
@@ -2965,7 +2987,7 @@ async fn set_active_profile_rejects_invalid_missing_and_unconfirmed_dangerous_pr
             "profile_name": "Prod"
         }),
     );
-    let ResponseEnvelope::Error(error) = dispatch(&invalid, &state).await else {
+    let ResponseEnvelope::Error(error) = dispatch_as_current_process(&invalid, &state).await else {
         panic!("invalid profile name should fail");
     };
     assert_eq!(error.error, "InvalidProfileName");
@@ -2980,7 +3002,7 @@ async fn set_active_profile_rejects_invalid_missing_and_unconfirmed_dangerous_pr
             "profile_name": "qa"
         }),
     );
-    let ResponseEnvelope::Error(error) = dispatch(&missing, &state).await else {
+    let ResponseEnvelope::Error(error) = dispatch_as_current_process(&missing, &state).await else {
         panic!("missing profile should fail");
     };
     assert_eq!(error.error, "ProfileNotFound");
@@ -2996,22 +3018,34 @@ async fn set_active_profile_rejects_invalid_missing_and_unconfirmed_dangerous_pr
             "confirmation": "wrong"
         }),
     );
-    let ResponseEnvelope::Error(error) = dispatch(&dangerous, &state).await else {
+    let ResponseEnvelope::Error(error) = dispatch_as_current_process(&dangerous, &state).await
+    else {
         panic!("unconfirmed dangerous profile should fail");
     };
     assert_eq!(error.error, "ConfirmationFailed");
 
     let mut wrong_context = dangerous.clone();
-    let foreign_config = directory.path().join("foreign.toml");
+    let foreign_root = tempfile::tempdir()?;
+    let foreign_config = foreign_root.path().join("locket.toml");
     write_profile_test_config(&foreign_config, "lk_proj_other_context", "dev")?;
     wrong_context.payload["config_path"] = json!(foreign_config);
-    assert!(matches!(dispatch(&wrong_context, &state).await, ResponseEnvelope::Error(error)
-        if error.error == "MetadataInvalid" && error.message.contains("project_id does not match")));
-    let unsupported = std::fs::read_to_string(&config_path)?
-        .replace("schema_version = 1", "schema_version = 999");
-    std::fs::write(&foreign_config, unsupported)?;
-    assert!(matches!(dispatch(&wrong_context, &state).await, ResponseEnvelope::Error(error)
-        if error.error == "MetadataInvalid" && error.message.contains("unsupported")));
+    assert!(
+        matches!(dispatch_as_current_process(&wrong_context, &state).await, ResponseEnvelope::Error(error)
+        if error.error == "ProjectNotTrusted")
+    );
+    let replaced_project = std::fs::read_to_string(&config_path)?;
+    write_profile_test_config(&config_path, "lk_proj_other_context", "dev")?;
+    assert!(
+        matches!(dispatch_as_current_process(&dangerous, &state).await, ResponseEnvelope::Error(error)
+        if error.error == "MetadataInvalid" && error.message.contains("project_id does not match"))
+    );
+    let unsupported = replaced_project.replace("schema_version = 1", "schema_version = 999");
+    std::fs::write(&config_path, unsupported)?;
+    assert!(
+        matches!(dispatch_as_current_process(&dangerous, &state).await, ResponseEnvelope::Error(error)
+        if error.error == "MetadataInvalid" && error.message.contains("unsupported"))
+    );
+    std::fs::write(&config_path, replaced_project)?;
     let config = read_profile_test_config(&directory.path().join("locket.toml"))?;
     assert_eq!(config.default_profile.as_str(), "dev");
     let store = locket_store::Store::open(directory.path().join("store.db"))?;
@@ -3021,6 +3055,132 @@ async fn set_active_profile_rejects_invalid_missing_and_unconfirmed_dangerous_pr
         |row| row.get(0),
     )?;
     assert_eq!(count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_active_profile_requires_live_peer_trusted_root_and_configured_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    use locket_platform::MemoryLocalUserVerifier;
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir()?;
+    let store_path = directory.path().join("store.db");
+    let config_path = directory.path().join("locket.toml");
+    let user_config = directory.path().join("settings.toml");
+    let project_id = "lk_proj_agent_profile";
+    let store = seed_profile_test_store(&store_path, project_id)?;
+    write_profile_test_config(&config_path, project_id, "dev")?;
+    std::fs::write(
+        &user_config,
+        "[user_verification_required_for]\ndangerous_profile_switch = true\n",
+    )?;
+    let denied = crate::AgentSocketState::locked("profile-verification")
+        .with_user_config_path(user_config)
+        .with_user_verifier(Arc::new(MemoryLocalUserVerifier::denying()));
+    unlock_profile_test_state(&denied, project_id).await;
+
+    let mut request = RequestEnvelope::new(
+        "verify-profile",
+        AgentMethod::SetActiveProfile,
+        json!({
+            "config_path": config_path, "store_path": store_path, "project_id": project_id,
+            "profile_name": "prod", "confirmation": "prod",
+        }),
+    );
+    let original = std::fs::read(&config_path)?;
+    assert!(matches!(crate::dispatch(&request, &denied).await, ResponseEnvelope::Error(error)
+        if error.error == "AccessDenied"));
+    request.payload["root_hash"] = json!(format!("{:064}", 0));
+    assert!(
+        matches!(dispatch_as_current_process(&request, &denied).await, ResponseEnvelope::Error(error)
+        if error.error == "MetadataInvalid" && error.message.contains("root hash"))
+    );
+    request.payload.as_object_mut().ok_or("invalid fixture request")?.remove("root_hash");
+    assert!(
+        matches!(dispatch_as_current_process(&request, &denied).await, ResponseEnvelope::Error(error)
+        if error.error == "UserVerificationFailed")
+    );
+    assert_eq!(std::fs::read(&config_path)?, original);
+    assert_eq!(store.list_recent_audit_actions(project_id, 5)?, Vec::<String>::new());
+
+    let allowed = denied.clone().with_user_verifier(Arc::new(MemoryLocalUserVerifier::allowing()));
+    assert!(
+        matches!(dispatch_as_current_process(&request, &allowed).await, ResponseEnvelope::Success(success)
+        if success.payload["changed"] == true && success.payload["profile_name"] == "prod")
+    );
+    assert!(
+        matches!(dispatch_as_current_process(&request, &denied).await, ResponseEnvelope::Success(success)
+        if success.payload["changed"] == false)
+    );
+    let audit = store.connection().query_row(
+        "SELECT metadata_json FROM audit_log WHERE action = 'PROFILE_CHANGE'",
+        [],
+        |row| row.get::<_, String>(0),
+    )?;
+    let audit: serde_json::Value = serde_json::from_str(&audit)?;
+    assert_eq!(audit["confirmation_source"], "typed");
+    assert_eq!(audit["user_verification"]["verified"], true);
+    assert_eq!(audit["user_verification"]["method"], "test");
+    assert_eq!(read_profile_test_config(&config_path)?.default_profile.as_str(), "prod");
+    assert_eq!(store.list_recent_audit_actions(project_id, 5)?, ["PROFILE_CHANGE"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_active_profile_rechecks_unlock_after_local_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::unlock_cache::{UnlockCache, UnlockEntry, UnlockMethod};
+    use locket_platform::{
+        LocalUserVerification, LocalUserVerificationRequest, LocalUserVerifier,
+        MemoryLocalUserVerifier, PlatformError,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    struct ReplacingUnlock(Arc<tokio::sync::Mutex<UnlockCache>>);
+    impl LocalUserVerifier for ReplacingUnlock {
+        fn verify_user(
+            &self,
+            request: &LocalUserVerificationRequest,
+        ) -> Result<LocalUserVerification, PlatformError> {
+            self.0.try_lock().map_err(|_| PlatformError::LocalUserVerificationFailed)?.insert(
+                "lk_proj_agent_profile".to_owned(),
+                UnlockEntry::new(
+                    vec![42; 32],
+                    crate::server::current_unix_nanos(),
+                    Duration::from_secs(60),
+                    UnlockMethod::Passphrase,
+                ),
+            );
+            MemoryLocalUserVerifier::allowing().verify_user(request)
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store_path = directory.path().join("store.db");
+    let config_path = directory.path().join("locket.toml");
+    let project_id = "lk_proj_agent_profile";
+    let store = seed_profile_test_store(&store_path, project_id)?;
+    write_profile_test_config(&config_path, project_id, "dev")?;
+    let state =
+        crate::AgentSocketState::locked("profile-verification").with_daemon_user_verification(true);
+    unlock_profile_test_state(&state, project_id).await;
+    let verifier = Arc::new(ReplacingUnlock(Arc::clone(&state.unlock_cache)));
+    let state = state.with_user_verifier(verifier);
+    let request = RequestEnvelope::new(
+        "stale-profile",
+        AgentMethod::SetActiveProfile,
+        json!({
+            "config_path": config_path, "store_path": store_path, "project_id": project_id,
+            "profile_name": "prod", "confirmation": "prod",
+        }),
+    );
+    assert!(
+        matches!(dispatch_as_current_process(&request, &state).await, ResponseEnvelope::Error(error)
+        if error.error == "UnlockRequired")
+    );
+    assert_eq!(read_profile_test_config(&config_path)?.default_profile.as_str(), "dev");
+    assert_eq!(store.list_recent_audit_actions(project_id, 5)?, Vec::<String>::new());
     Ok(())
 }
 
@@ -4027,7 +4187,7 @@ mod server_tests {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn register_command_policies_replaces_project_snapshot_and_runs_prepare_exec()
+async fn register_command_policies_refreshes_committed_metadata_and_runs_prepare_exec()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::server::{AgentSocketState, dispatch};
 
@@ -4038,6 +4198,12 @@ async fn register_command_policies_replaces_project_snapshot_and_runs_prepare_ex
     store.insert_project_if_absent("p-pump", "pump project", 1)?;
     store.insert_profile_if_absent("prof-1", "p-pump", "dev", false, 1)?;
     insert_snapshot_fixture_audit_key(&store, "p-pump")?;
+    crate::prepare_exec::install_approved_policy_fixture(
+        &mut store,
+        directory.path(),
+        "schema_version=1\nproject_id='p-pump'\ndefault_profile='dev'\n\
+         [commands.deploy]\nargv=['pnpm','deploy']\nrequired_secrets=['DATABASE_URL']\nttl='600s'\n",
+    )?;
     drop(store);
 
     let state = AgentSocketState::locked("test-version");
@@ -4067,23 +4233,7 @@ async fn register_command_policies_replaces_project_snapshot_and_runs_prepare_ex
         json!({
             "project_id": "p-pump",
             "store_path": store_path,
-            "policies": [{
-                "project_id": "p-pump",
-                "name": "deploy",
-                "command_kind": "argv",
-                "command_preview": "pnpm deploy",
-                "required_secrets": ["DATABASE_URL"],
-                "optional_secrets": [],
-                "allowed_secrets": ["DATABASE_URL"],
-                "confirm": false,
-                "require_user_verification": false,
-                "require_agent": false,
-                "allow_remote_docker": false,
-                "ttl_seconds": 600,
-                "env_mode": "minimal",
-                "override_mode": "locket",
-                "updated_at_unix_nanos": 100,
-            }],
+            "policies": [],
         }),
     );
     let response = dispatch(&request, &state).await;
@@ -4098,6 +4248,7 @@ async fn register_command_policies_replaces_project_snapshot_and_runs_prepare_ex
     let entry =
         snapshot.iter().find(|s| s.project_id == "p-pump" && s.name == "deploy").expect("snapshot");
     assert_eq!(entry.ttl_seconds, 600);
+    assert_eq!(entry.updated_at_unix_nanos, 1);
 
     drop(snapshot);
     let prepare_request = RequestEnvelope::new(
@@ -4121,6 +4272,18 @@ async fn register_command_policies_replaces_project_snapshot_and_runs_prepare_ex
     assert_eq!(decoded.command_kind, "argv");
     assert_eq!(decoded.ttl_seconds, 600);
     assert!(decoded.grant_id.starts_with("lk_grant_"));
+
+    // A saved edit needs reapproval even while the prior snapshot is cached.
+    let config_path = directory.path().join("locket.toml");
+    let previous = std::fs::read_to_string(&config_path)?;
+    std::fs::write(&config_path, previous.replace("600s", "900s"))?;
+    assert!(matches!(
+        dispatch_as_current_process(&prepare_request, &state).await,
+        ResponseEnvelope::Error(error) if error.error == "AccessDenied"
+    ));
+    assert_eq!(state.grants.lock().await.len(), 1);
+    assert!(matches!(dispatch(&request, &state).await, ResponseEnvelope::Success(_)));
+    assert!(state.command_policies.lock().await.is_empty());
 
     Ok(())
 }
@@ -4371,6 +4534,12 @@ async fn register_command_policies_does_not_drop_other_projects()
     store.initialize_schema()?;
     store.insert_project_if_absent("p-a", "a", 1)?;
     insert_snapshot_fixture_audit_key(&store, "p-a")?;
+    crate::prepare_exec::install_approved_policy_fixture(
+        &mut store,
+        directory.path(),
+        "schema_version=1\nproject_id='p-a'\ndefault_profile='dev'\n\
+         [commands.a-policy]\nargv=['echo','a']\nttl='60s'\n",
+    )?;
     drop(store);
 
     let state = AgentSocketState::locked("test-version");
@@ -4576,7 +4745,11 @@ impl AgentAuditFixture {
         let store_path = directory.path().join("store.db");
         seed_profile_test_store(&store_path, Self::PROJECT)?;
         write_profile_test_config(&config_path, Self::PROJECT, "dev")?;
-        let state = crate::server::AgentSocketState::locked("audit-test");
+        let state = crate::server::AgentSocketState::locked("audit-test")
+            .with_user_config_path(config_path.clone())
+            .with_user_verifier(std::sync::Arc::new(
+                locket_platform::MemoryLocalUserVerifier::allowing(),
+            ));
         state.seed_master_key(Self::PROJECT, &[42; 32])?;
         let fixture = Self { _directory: directory, config_path, store_path, state };
         fixture
@@ -4598,7 +4771,7 @@ impl AgentAuditFixture {
     }
 
     async fn success(&self, method: AgentMethod, payload: serde_json::Value) -> serde_json::Value {
-        match crate::dispatch(&self.request(method, payload), &self.state).await {
+        match dispatch_as_current_process(&self.request(method, payload), &self.state).await {
             ResponseEnvelope::Success(response) => response.payload,
             ResponseEnvelope::Error(error) => panic!("{} failed: {error:?}", method.as_str()),
         }
@@ -4780,7 +4953,8 @@ async fn audit_rpcs_fail_closed_with_missing_or_invalid_project_audit_key()
             fixture.request(AgentMethod::WriteConfig, fixture.config_change()),
             fixture.request(AgentMethod::RegisterIdeEnvSession, AgentAuditFixture::ide_session()),
         ] {
-            let ResponseEnvelope::Error(error) = crate::dispatch(&request, &fixture.state).await
+            let ResponseEnvelope::Error(error) =
+                dispatch_as_current_process(&request, &fixture.state).await
             else {
                 panic!("{} succeeded without an audit key", request.kind);
             };

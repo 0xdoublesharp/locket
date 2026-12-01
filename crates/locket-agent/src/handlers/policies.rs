@@ -1,14 +1,17 @@
 //! Metadata-only saved command policy listing for desktop policy views.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-use locket_core::{CommandPolicy, CommandSpec, LkReferenceUri, LocketError, privacy_alias};
-use locket_store::{AuditWrite, Store};
+use locket_core::{
+    CommandPolicy, CommandSpec, LkReferenceUri, LocketError, PolicyDocument, privacy_alias,
+};
+use locket_store::{AuditWrite, CommandPolicyIndexRecord, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
-use super::resolve::version_is_resolvable;
+use super::resolve::{matches_policy_approval, read_policy_source, version_is_resolvable};
 use crate::envelope::{ErrorEnvelope, RequestEnvelope, ResponseEnvelope, SuccessEnvelope};
 use crate::grant::GrantBinding;
 use crate::keys::{master_key_array, unwrap_audit_key_with_master};
@@ -228,8 +231,9 @@ pub fn success_response(
 pub struct RegisterCommandPoliciesRequest {
     /// Active project identifier whose snapshot should be replaced.
     pub project_id: String,
-    /// Replacement snapshots for `project_id`. The agent retains
-    /// snapshots for other projects unchanged.
+    /// Legacy refresh hint. The agent derives its snapshots from approved
+    /// policy sources and does not publish client-supplied fields.
+    #[serde(default)]
     pub policies: Vec<CommandPolicySnapshot>,
     /// Path to the user-scoped `store.db` used to append the
     /// metadata-only `POLICY_UPDATE` audit row.
@@ -310,6 +314,70 @@ pub fn replace_project_snapshots(
     }
 }
 
+pub fn indexed_policy_source_path(policy: &CommandPolicyIndexRecord) -> Option<&Path> {
+    policy.normalized_json.get("source_path")?.as_str().map(Path::new)
+}
+
+pub struct TrustedPolicySource {
+    pub document: PolicyDocument,
+    pub root: PathBuf,
+    source: toml::Value,
+}
+
+impl TrustedPolicySource {
+    pub(crate) fn read(store: &Store, project_id: &str, path: &Path) -> Option<Self> {
+        if !path.is_absolute() || path.file_name()? != "locket.toml" {
+            return None;
+        }
+        let root = path.parent()?.canonicalize().ok()?;
+        let root_hash = Sha256::digest(root.to_string_lossy().as_bytes()).into();
+        if !store.project_root_is_trusted(project_id, &root_hash).ok()? {
+            return None;
+        }
+        let source = read_policy_source(&root.join("locket.toml"))?;
+        let document = PolicyDocument::from_toml_value(&source).ok()?;
+        Some(Self { document, root, source })
+    }
+
+    pub(crate) fn approved_digest<'a>(
+        &self,
+        index: &'a CommandPolicyIndexRecord,
+    ) -> Option<&'a str> {
+        let digest = index.normalized_json.get("source_digest")?.as_str()?;
+        matches_policy_approval(&self.source, index, digest).then_some(digest)
+    }
+
+    pub(crate) fn default_profile(&self) -> Option<&str> {
+        self.source.get("default_profile")?.as_str()
+    }
+}
+
+fn approved_project_snapshots(
+    store: &Store,
+    project_id: &str,
+) -> Result<Vec<CommandPolicySnapshot>, locket_store::StoreError> {
+    let mut sources: BTreeMap<PathBuf, Option<TrustedPolicySource>> = BTreeMap::new();
+    let mut snapshots = Vec::new();
+    for index in store.list_command_policy_indexes(project_id)? {
+        let Some(path) = indexed_policy_source_path(&index) else { continue };
+        let source = sources
+            .entry(path.to_owned())
+            .or_insert_with(|| TrustedPolicySource::read(store, project_id, path));
+        let Some(source) = source else { continue };
+        if source.approved_digest(&index).is_none() {
+            continue;
+        }
+        if let Some(policy) = source.document.commands.get(&index.name) {
+            snapshots.push(CommandPolicySnapshot::from_policy(
+                project_id,
+                policy,
+                index.updated_at,
+            ));
+        }
+    }
+    Ok(snapshots)
+}
+
 /// Handler for `RegisterCommandPolicies`.
 ///
 /// The agent must have a live unlock-cache entry for `project_id` so
@@ -352,7 +420,18 @@ pub async fn handle_register_command_policies(
             false,
         ));
     };
-    let policy_count = typed.policies.len();
+    let Ok((mut store, _)) =
+        state.open_store(&typed.store_path, entry.store_identity.as_ref(), false)
+    else {
+        return protocol_failure(request, "CorruptDb", "failed to open policy audit store");
+    };
+    let Ok(audit_key) = unwrap_audit_key_with_master(&store, &typed.project_id, &master) else {
+        return protocol_failure(request, "CorruptDb", "failed to derive policy audit key");
+    };
+    let mut snapshots = state.command_policies.lock().await;
+    let Ok(approved) = approved_project_snapshots(&store, &typed.project_id) else {
+        return protocol_failure(request, "CorruptDb", "failed to read approved command policies");
+    };
     let metadata = json!({
         "schema_version": 1,
         "action": "POLICY_UPDATE",
@@ -362,7 +441,7 @@ pub async fn handle_register_command_policies(
         "change_kind": "snapshot",
         "policy": "*",
         "policy_name": "*",
-        "command_policy_count": policy_count,
+        "command_policy_count": approved.len(),
         "metadata_only": true,
     });
     let timestamp = i64::try_from(now_unix_nanos).unwrap_or(i64::MAX);
@@ -376,25 +455,6 @@ pub async fn handle_register_command_policies(
         metadata_json: &metadata,
         timestamp,
     };
-    let Ok((mut store, _)) =
-        state.open_store(&typed.store_path, entry.store_identity.as_ref(), false)
-    else {
-        return ResponseEnvelope::Error(ErrorEnvelope::new(
-            request.id.clone(),
-            "CorruptDb",
-            "failed to open policy audit store",
-            false,
-        ));
-    };
-    let Ok(audit_key) = unwrap_audit_key_with_master(&store, &typed.project_id, &master) else {
-        return ResponseEnvelope::Error(ErrorEnvelope::new(
-            request.id.clone(),
-            "CorruptDb",
-            "failed to derive policy audit key",
-            false,
-        ));
-    };
-    let mut snapshots = state.command_policies.lock().await;
     if store.append_audit(audit_key.as_ref(), &audit).is_err() {
         return ResponseEnvelope::Error(ErrorEnvelope::new(
             request.id.clone(),
@@ -403,11 +463,15 @@ pub async fn handle_register_command_policies(
             false,
         ));
     }
-    replace_project_snapshots(&mut snapshots, &typed.project_id, typed.policies);
+    replace_project_snapshots(&mut snapshots, &typed.project_id, approved);
     drop(snapshots);
     drop(cache);
 
     ResponseEnvelope::Success(SuccessEnvelope::new(request.id.clone(), serde_json::Value::Null))
+}
+
+fn protocol_failure(request: &RequestEnvelope, code: &str, message: &str) -> ResponseEnvelope {
+    ResponseEnvelope::Error(ErrorEnvelope::new(request.id.clone(), code, message, false))
 }
 
 /// Handler for `PolicyDoctor`.

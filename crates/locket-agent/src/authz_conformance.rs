@@ -226,6 +226,11 @@ fn install_policies(
     store: &mut Store,
     root: &std::path::Path,
 ) -> FixtureResult<Vec<CommandPolicySnapshot>> {
+    use sha2::{Digest as _, Sha256};
+
+    let root = root.canonicalize()?;
+    let root_hash = Sha256::digest(root.to_string_lossy().as_bytes()).into();
+    store.trust_project_root(PROJECT, &root_hash, root.to_str(), 1)?;
     let path = root.join("locket.toml");
     let policy = json!({"argv": ["fixture"], "required_secrets": [SECRET]});
     let document = toml::Value::try_from(json!({
@@ -365,7 +370,7 @@ impl Model {
                 "requested_action": "run-policy",
             }),
         );
-        let expected = self.unlocked && (!scope.dangerous || confirmed) && allow;
+        let expected = self.unlocked && !scope.dangerous && allow;
         let response = check(fixture.dispatch(&request, Binding::Owner, allow).await, expected)?;
         if expected {
             self.record_grant(&response, scope, GrantAction::PrepareExec, confirmed)?;
@@ -473,6 +478,7 @@ impl Model {
                 self.unlocked
                     && allow
                     && binding == Binding::Owner
+                    && (action != GrantAction::PrepareExec || !scope.dangerous)
                     && (!scope.dangerous || confirmed),
             ),
             Step::Prepare(scope, confirmed, credential) => {
