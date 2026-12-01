@@ -14,6 +14,9 @@
 
 use std::time::Duration;
 
+#[cfg(any(not(target_os = "macos"), test))]
+use std::sync::Mutex;
+
 use thiserror::Error;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -143,9 +146,27 @@ impl ClipboardBackend for arboard::Clipboard {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+static COPY_GENERATION: Mutex<u64> = Mutex::new(0);
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn write_next_copy(
+    generation: &Mutex<u64>,
+    write: impl FnOnce() -> Result<(), ClipboardError>,
+) -> Result<u64, ClipboardError> {
+    let mut latest =
+        generation.lock().map_err(|error| ClipboardError::Backend(error.to_string()))?;
+    let next = latest
+        .checked_add(1)
+        .ok_or_else(|| ClipboardError::Backend("clipboard copy generation exhausted".into()))?;
+    write()?;
+    *latest = next;
+    Ok(next)
+}
+
 /// Copy on a native worker and acknowledge only after the write succeeds.
 /// At expiry, macOS checks pasteboard ownership. Elsewhere the worker retains
-/// the selection and checks whether it still holds the value.
+/// the selection and checks whether its latest write still holds the value.
 pub(crate) async fn copy_with_ttl(value: String, ttl: Duration) -> Result<(), ClipboardError> {
     copy_with_worker(value, ttl, |value, ttl, ready| {
         #[cfg(target_os = "macos")]
@@ -158,7 +179,14 @@ pub(crate) async fn copy_with_ttl(value: String, ttl: Duration) -> Result<(), Cl
             std::thread::sleep,
         );
         #[cfg(not(target_os = "macos"))]
-        copy_on_worker(value, ttl, ready, ClipboardSession::new, std::thread::sleep);
+        copy_on_worker(
+            value,
+            ttl,
+            ready,
+            &COPY_GENERATION,
+            ClipboardSession::new,
+            std::thread::sleep,
+        );
     })
     .await
 }
@@ -209,24 +237,29 @@ pub(crate) fn copy_plain_text(text: String) -> Result<(), ClipboardError> {
         locket_platform::write_plain_text(&text)
             .map_err(|error| ClipboardError::Backend(error.to_string()))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     {
-        // The X11 selection remains available while this process has an owner.
-        static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> =
-            std::sync::Mutex::new(None);
-        let mut clipboard =
-            CLIPBOARD.lock().map_err(|error| ClipboardError::Backend(error.to_string()))?;
-        let clipboard = match clipboard.as_mut() {
-            Some(owner) => owner,
-            None => clipboard.insert(ClipboardSession::new()?),
-        };
-        clipboard.set_text(text).map_err(|error| ClipboardError::Backend(error.to_string()))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        ClipboardSession::new()?
-            .set_text(text)
-            .map_err(|error| ClipboardError::Backend(error.to_string()))
+        write_next_copy(&COPY_GENERATION, || {
+            #[cfg(target_os = "linux")]
+            {
+                // The X11 selection remains available while this process has an owner.
+                static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+                let mut clipboard =
+                    CLIPBOARD.lock().map_err(|error| ClipboardError::Backend(error.to_string()))?;
+                let clipboard = match clipboard.as_mut() {
+                    Some(owner) => owner,
+                    None => clipboard.insert(ClipboardSession::new()?),
+                };
+                clipboard.set_text(text).map_err(|error| ClipboardError::Backend(error.to_string()))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                ClipboardSession::new()?
+                    .set_text(text)
+                    .map_err(|error| ClipboardError::Backend(error.to_string()))
+            }
+        })
+        .map(|_| ())
     }
 }
 
@@ -235,6 +268,7 @@ fn copy_on_worker<B: ClipboardBackend>(
     value: Zeroizing<String>,
     ttl: Duration,
     ready: oneshot::Sender<Result<(), ClipboardError>>,
+    generation: &Mutex<u64>,
     open: impl FnOnce() -> Result<B, ClipboardError>,
     wait: impl FnOnce(Duration),
 ) {
@@ -245,18 +279,27 @@ fn copy_on_worker<B: ClipboardBackend>(
             return;
         }
     };
-    if let Err(error) = clipboard.write(&value) {
-        let _ = ready.send(Err(error));
-        return;
-    }
+    let own_generation = match write_next_copy(generation, || clipboard.write(&value)) {
+        Ok(own_generation) => own_generation,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
     // If the caller disappeared before acknowledgement, expire immediately.
     if ready.send(Ok(())).is_ok() {
         wait(ttl);
     }
-    let current = clipboard.read().ok().map(Zeroizing::new);
-    if decide_clear(current.as_deref().map(String::as_str), &value) == ClipboardCopyDecision::Clear
+    // Serialize the ownership check and clear with every local clipboard write.
+    if let Ok(latest) = generation.lock()
+        && *latest == own_generation
     {
-        let _ = clipboard.clear();
+        let current = clipboard.read().ok().map(Zeroizing::new);
+        if decide_clear(current.as_deref().map(String::as_str), &value)
+            == ClipboardCopyDecision::Clear
+        {
+            let _ = clipboard.clear();
+        }
     }
 }
 
@@ -264,6 +307,7 @@ fn copy_on_worker<B: ClipboardBackend>(
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::Mutex;
     use std::time::Duration;
     use zeroize::Zeroizing;
 
@@ -306,6 +350,26 @@ mod tests {
         }
     }
 
+    impl ClipboardBackend for &Mutex<Option<String>> {
+        fn write(&mut self, value: &str) -> Result<(), ClipboardError> {
+            *self.lock().map_err(|error| ClipboardError::Backend(error.to_string()))? =
+                Some(value.into());
+            Ok(())
+        }
+
+        fn read(&mut self) -> Result<String, ClipboardError> {
+            self.lock()
+                .map_err(|error| ClipboardError::Backend(error.to_string()))?
+                .clone()
+                .ok_or_else(|| ClipboardError::Backend("no text".into()))
+        }
+
+        fn clear(&mut self) -> Result<(), ClipboardError> {
+            *self.lock().map_err(|error| ClipboardError::Backend(error.to_string()))? = None;
+            Ok(())
+        }
+    }
+
     #[test]
     fn clipboard_owner_survives_acknowledgement_until_expiry() {
         let alive = Rc::new(Cell::new(true));
@@ -320,6 +384,7 @@ mod tests {
             Zeroizing::new("clipboard-lifetime-test".into()),
             Duration::from_secs(30),
             ready,
+            &Mutex::new(0),
             || Ok(clipboard),
             |ttl| {
                 assert_eq!(ttl, Duration::from_secs(30));
@@ -346,11 +411,61 @@ mod tests {
             Zeroizing::new("initial".into()),
             Duration::from_secs(30),
             ready,
+            &Mutex::new(0),
             || Ok(clipboard),
             |_| *contents.borrow_mut() = Some("replacement".into()),
         );
         assert!(!alive.get());
         assert_eq!(contents.borrow().as_deref(), Some("replacement"));
+    }
+
+    #[test]
+    fn earlier_clipboard_expiry_preserves_a_later_copy_of_the_same_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let generation = &Mutex::new(0);
+        let contents = &Mutex::new(None);
+        let text = "repeated clipboard fixture";
+        std::thread::scope(|scope| -> Result<(), Box<dyn std::error::Error>> {
+            let (expire_first, first_expiry) = std::sync::mpsc::channel();
+            let (first_ready, first_written) = tokio::sync::oneshot::channel();
+            let first = scope.spawn(move || {
+                copy_on_worker(
+                    Zeroizing::new(text.into()),
+                    Duration::ZERO,
+                    first_ready,
+                    generation,
+                    || Ok(contents),
+                    |_| {
+                        let _ = first_expiry.recv();
+                    },
+                );
+            });
+            first_written.blocking_recv()??;
+
+            let (expire_second, second_expiry) = std::sync::mpsc::channel();
+            let (second_ready, second_written) = tokio::sync::oneshot::channel();
+            let second = scope.spawn(move || {
+                copy_on_worker(
+                    Zeroizing::new(text.into()),
+                    Duration::ZERO,
+                    second_ready,
+                    generation,
+                    || Ok(contents),
+                    |_| {
+                        let _ = second_expiry.recv();
+                    },
+                );
+            });
+            second_written.blocking_recv()??;
+            expire_first.send(())?;
+            first.join().map_err(|_| "first copy worker stopped")?;
+            assert_eq!(contents.lock().map_err(|_| "read clipboard")?.as_deref(), Some(text));
+
+            expire_second.send(())?;
+            second.join().map_err(|_| "second copy worker stopped")?;
+            assert!(contents.lock().map_err(|_| "read clipboard")?.is_none());
+            Ok(())
+        })
     }
 
     #[test]
@@ -368,6 +483,7 @@ mod tests {
             Zeroizing::new("initial".into()),
             Duration::from_secs(30),
             ready,
+            &Mutex::new(0),
             || Ok(clipboard),
             |_| waited.set(true),
         );
