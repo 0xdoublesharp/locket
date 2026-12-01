@@ -20,7 +20,7 @@ class Locket < Formula
   # from offline signing ceremony.
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
-  version "0.3.25"
+  version "0.4.0"
 
   depends_on "rust" => :build
 
