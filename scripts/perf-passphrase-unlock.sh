@@ -25,8 +25,8 @@ elif [[ "${build_profile}" != "debug" ]]; then
 fi
 
 "${cargo_bin}" run -p locket-crypto --example perf_passphrase_unlock \
-  "${offline_args[@]}" \
-  "${profile_args[@]}" \
+  ${offline_args[@]+"${offline_args[@]}"} \
+  ${profile_args[@]+"${profile_args[@]}"} \
   -j "${jobs}" \
   -- \
   --samples "${samples}" \

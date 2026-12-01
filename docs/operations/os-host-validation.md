@@ -58,10 +58,18 @@ locket passkey register --label validation-key
 locket passkey list
 locket lock
 locket passkey unlock validation-key
+locket unlock
 ```
 
 - Confirm registration requires local OS verification and the key's PIN/touch,
   and reports a successful PRF wrap.
+- Confirm each security-key prompt names the vault, the credential label, and
+  the relying party, and that the two touches of registration are labelled
+  `Step 1 of 2` and `Step 2 of 2`.
+- `locket passkey unlock` recovers the local vault key through the key's PRF
+  output; it does not unlock the running agent. Run `locket unlock` afterward
+  to unlock the agent cache, and check both: the passkey recovery succeeds and
+  `locket agent status` then shows the vault held.
 - Lock and unlock twice with the same key; both must recover the same project.
 - Unplug the key and repeat unlock; it must fail.
 - Cancel a new enrollment and confirm it leaves no credential or successful

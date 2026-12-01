@@ -2329,7 +2329,7 @@ async fn unlocked_project(
     project_id: &str,
 ) -> Result<UnlockedProject, ResponseEnvelope> {
     let cache = state.unlock_cache.lock().await;
-    let Some(entry) = cache.lookup(project_id, current_unix_nanos()) else {
+    let Some(entry) = cache.lookup(project_id) else {
         return Err(error_response(envelope, "UnlockRequired", "unlock the vault first"));
     };
     let Some(context) = entry.audit_context() else {
@@ -2366,7 +2366,7 @@ async fn require_unlocked(
 ) -> Option<ResponseEnvelope> {
     let unlocked = {
         let cache = state.unlock_cache.lock().await;
-        cache.lookup(project_id, current_unix_nanos()).is_some()
+        cache.lookup(project_id).is_some()
     };
     (!unlocked).then(|| error_response(envelope, "UnlockRequired", "unlock the vault first"))
 }

@@ -75,12 +75,14 @@ run_command() {
 run_machete() {
   require_optional_tool "cargo machete" "cargo-machete" || return 0
   read -r -a command_parts <<< "${cargo_machete}"
+  : "${command_parts[0]:?CARGO_MACHETE must name a command}"
   run_command "cargo machete" "${command_parts[@]}"
 }
 
 run_udeps() {
   require_optional_tool "cargo udeps" "cargo-udeps" || return 0
   read -r -a command_parts <<< "${cargo_udeps}"
+  : "${command_parts[0]:?CARGO_UDEPS must name a command}"
   run_command "cargo udeps" "${command_parts[@]}" --workspace --all-targets --all-features
 }
 

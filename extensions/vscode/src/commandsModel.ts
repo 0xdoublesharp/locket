@@ -33,7 +33,7 @@ export interface UnlockAuditPayload {
 export interface UnlockRequestPayload {
   readonly project_id: string;
   readonly passphrase: string | null;
-  readonly ttl_seconds: number;
+  readonly ttl_seconds?: number;
   readonly audit: UnlockAuditPayload;
 }
 
@@ -256,12 +256,14 @@ export function buildListAuditRequest(
 // so the extension never sends raw key bytes; `passphrase` is null on
 // the first attempt and re-sent only after the agent surfaces a typed
 // `UnlockRequired` error and the user provides one in a password prompt.
+// `ttl_seconds` is omitted by default so the agent applies the user's
+// configured `agent.unlock_idle` / `agent.unlock_max` policy.
 export function buildUnlockRequest(
   projectId: string,
   storePath: string,
   profileId: string | null,
   passphrase: string | null,
-  ttlSeconds: number = IDE_SESSION_DEFAULT_TTL_SECONDS,
+  ttlSeconds?: number,
 ): UnlockRequestPayload {
   const trimmedProjectId = projectId.trim();
   const trimmedStorePath = storePath.trim();
@@ -274,7 +276,7 @@ export function buildUnlockRequest(
   return {
     project_id: trimmedProjectId,
     passphrase,
-    ttl_seconds: ttlSeconds,
+    ...(ttlSeconds !== undefined ? { ttl_seconds: ttlSeconds } : {}),
     audit: {
       store_path: trimmedStorePath,
       profile_id: profileId,

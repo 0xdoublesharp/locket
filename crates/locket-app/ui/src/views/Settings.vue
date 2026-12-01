@@ -26,7 +26,8 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ update: [patch: WriteConfigChanges] }>();
 
-const presets = ['15m', '1h', '4h', '8h'];
+const presets = ['15m', '1h', '4h', '8h', '12h', '24h'];
+const idlePresets = ['15m', '1h', '2h', '4h', 'off'];
 const themeOptions = [
   { value: 'system', label: 'System' },
   { value: 'light', label: 'Light' },
@@ -40,11 +41,6 @@ const redactionOptions = [
   { value: 'auto', label: 'Auto' },
   { value: 'always', label: 'Always' },
   { value: 'never', label: 'Never' },
-] as const;
-const shellOptions = [
-  { value: 'off', label: 'Off' },
-  { value: 'prompt-only', label: 'Prompt only' },
-  { value: 'hook', label: 'Hook' },
 ] as const;
 const updateChannelOptions = [
   { value: 'off', label: 'Off' },
@@ -63,6 +59,8 @@ const verificationOptions = [
 
 const duration = ref('');
 const durationError = ref('');
+const idle = ref('');
+const idleError = ref('');
 const revealTtl = ref('');
 const revealTtlError = ref('');
 const rotationGraceTtl = ref('');
@@ -78,6 +76,14 @@ watch(
   (value) => {
     duration.value = value ?? '';
     durationError.value = '';
+  },
+  { immediate: true },
+);
+watch(
+  () => props.state.unlockIdle,
+  (value) => {
+    idle.value = value ?? '';
+    idleError.value = '';
   },
   { immediate: true },
 );
@@ -126,12 +132,30 @@ function saveDuration(value: string): void {
   const next = value.trim();
   const seconds = configuredDurationSeconds(next);
   if (seconds !== unlockTtl(seconds)) {
-    durationError.value = 'Enter a duration between 1s and 8h, such as 45m.';
+    durationError.value = 'Enter a duration between 1s and 24h, such as 45m.';
     return;
   }
   durationError.value = '';
   duration.value = next;
-  emit('update', { agent_unlock_ttl: next });
+  emit('update', { agent_unlock_max: next });
+}
+
+function saveIdle(value: string = idle.value): void {
+  const next = value.trim();
+  if (!next) {
+    idleError.value = '';
+    idle.value = '';
+    emit('update', { unset_keys: ['agent.unlock_idle'] });
+    return;
+  }
+  const seconds = configuredDurationSeconds(next);
+  if (next !== 'off' && next !== '0' && seconds !== unlockTtl(seconds)) {
+    idleError.value = 'Enter a duration between 1s and 24h, or off.';
+    return;
+  }
+  idleError.value = '';
+  idle.value = next;
+  emit('update', { agent_unlock_idle: next });
 }
 
 function saveRevealTtl(): void {
@@ -248,7 +272,7 @@ type McpClient = (typeof mcpClients)[number];
 
 const activeMcpClient = shallowRef<McpClient>(mcpClients[0]);
 const mcpConfigPending = ref(desktop);
-const mcpSnippets = ref(mcpClientSnippets('locket', ['mcp']));
+const mcpSnippets = ref(mcpClientSnippets('locket', ['ai', 'mcp']));
 const mcpTokens = computed(() => {
   const parts = mcpSnippets.value.json.split(/("(?:[^"\\]|\\.)*"|[[\]{},:])/u);
   return parts.map((text, index) => {
@@ -360,13 +384,13 @@ async function copyAgentPrompt(): Promise<void> {
       <div class="settings__stack">
         <section class="settings__card" aria-labelledby="settings-session">
           <h3 id="settings-session"><AppIcon name="clock" /> Vault session &amp; agent</h3>
-          <p>Set how long an unlock stays valid and whether the CLI starts the agent on demand.</p>
-          <div class="settings__actions" aria-label="Session length presets">
+          <p>Receiving a secret restarts the idle timeout. The maximum is measured from unlock.</p>
+          <div class="settings__actions" aria-label="Maximum unlock duration presets">
             <button
               v-for="preset in presets"
               :key="preset"
               type="button"
-              :aria-pressed="(state.unlockTtl ?? '15m') === preset"
+              :aria-pressed="(state.unlockTtl ?? '12h') === preset"
               :disabled="loading || !canEditVault"
               @click="saveDuration(preset)"
             >
@@ -378,11 +402,11 @@ async function copyAgentPrompt(): Promise<void> {
             @submit.prevent="saveDuration(duration)"
           >
             <label class="settings__duration">
-              Custom duration
+              Maximum unlock duration
               <input
                 v-model="duration"
                 type="text"
-                placeholder="45m"
+                placeholder="12h"
                 autocomplete="off"
                 :disabled="loading || !canEditVault"
                 :aria-invalid="durationError ? 'true' : undefined"
@@ -393,10 +417,57 @@ async function copyAgentPrompt(): Promise<void> {
             <button type="submit" :disabled="loading || !canEditVault || !duration.trim()">
               Save duration
             </button>
+            <button
+              v-if="state.unlockTtl"
+              type="button"
+              aria-label="Reset maximum unlock duration"
+              :disabled="loading || !canEditVault"
+              @click="emit('update', { unset_keys: ['agent.unlock_max', 'agent.unlock_ttl'] })"
+            >
+              Reset
+            </button>
           </form>
           <p id="settings-duration-error" class="settings__error" role="status">
             {{ durationError }}
           </p>
+          <div class="settings__actions" aria-label="Idle timeout presets">
+            <button
+              v-for="preset in idlePresets"
+              :key="preset"
+              type="button"
+              :aria-pressed="(state.unlockIdle ?? '2h') === preset"
+              :disabled="loading || !canEditVault"
+              @click="saveIdle(preset)"
+            >
+              {{ preset }}
+            </button>
+          </div>
+          <form class="settings__actions settings__duration-form" @submit.prevent="saveIdle()">
+            <label class="settings__duration">
+              Idle timeout (enter off to disable)
+              <input
+                v-model="idle"
+                type="text"
+                placeholder="2h"
+                autocomplete="off"
+                :disabled="loading || !canEditVault"
+                :aria-invalid="idleError ? 'true' : undefined"
+                aria-describedby="settings-idle-error"
+                @input="idleError = ''"
+              />
+            </label>
+            <button type="submit" :disabled="loading || !canEditVault">Save idle timeout</button>
+            <button
+              v-if="state.unlockIdle"
+              type="button"
+              aria-label="Reset idle timeout"
+              :disabled="loading || !canEditVault"
+              @click="emit('update', { unset_keys: ['agent.unlock_idle'] })"
+            >
+              Reset
+            </button>
+          </form>
+          <p id="settings-idle-error" class="settings__error" role="status">{{ idleError }}</p>
           <label class="settings__switch">
             <input
               type="checkbox"
@@ -435,7 +506,9 @@ async function copyAgentPrompt(): Promise<void> {
         </section>
         <section class="settings__card" aria-labelledby="settings-limits">
           <h3 id="settings-limits"><AppIcon name="clock" /> Retention &amp; TTL limits</h3>
-          <p>Configure reveal windows, rotation grace caps, and runtime session metadata retention.</p>
+          <p>
+            Configure reveal windows, rotation grace caps, and runtime session metadata retention.
+          </p>
           <form class="settings__actions settings__duration-form" @submit.prevent="saveRevealTtl">
             <label class="settings__duration">
               Reveal TTL (max 5m)
@@ -597,7 +670,7 @@ async function copyAgentPrompt(): Promise<void> {
           <p>Uses aliases in project, secret, and activity views and the menu bar.</p>
         </section>
         <section class="settings__card" aria-labelledby="settings-cli">
-          <h3 id="settings-cli"><AppIcon name="settings" /> CLI &amp; shell workflow</h3>
+          <h3 id="settings-cli"><AppIcon name="settings" /> CLI workflow</h3>
           <div class="settings__field">
             <span class="settings__label">Command output redaction</span>
             <div class="settings__actions" aria-label="Command output redaction">
@@ -613,21 +686,6 @@ async function copyAgentPrompt(): Promise<void> {
               </button>
             </div>
           </div>
-          <div class="settings__field">
-            <span class="settings__label">Shell integration</span>
-            <div class="settings__actions" aria-label="Shell integration">
-              <button
-                v-for="option in shellOptions"
-                :key="option.value"
-                type="button"
-                :aria-pressed="(state.shellIntegration ?? 'off') === option.value"
-                :disabled="loading || !canEditVault"
-                @click="emit('update', { shell_integration: option.value })"
-              >
-                {{ option.label }}
-              </button>
-            </div>
-          </div>
           <label class="settings__switch">
             <input
               type="checkbox"
@@ -637,7 +695,10 @@ async function copyAgentPrompt(): Promise<void> {
             />
             <span>Auto-refresh <code>.env.example</code> on secret changes</span>
           </label>
-          <form class="settings__actions settings__duration-form" @submit.prevent="saveEditorDefault">
+          <form
+            class="settings__actions settings__duration-form"
+            @submit.prevent="saveEditorDefault"
+          >
             <label class="settings__duration settings__duration--wide">
               Default editor
               <input

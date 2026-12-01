@@ -96,6 +96,9 @@ async function terminalValueAccess(
 async function unlock(agentClient: AgentClient, resolveProject: ProjectResolver): Promise<void> {
   const project = await resolveProject();
   if (project === undefined) { return; }
+  const projectLabel = project.projectName === '@shared' || project.projectId === '@shared'
+    ? 'Global Vault (@shared)'
+    : project.projectName || project.projectId;
   await runUnlockFlow(agentClient, {
     promptProjectId: async () => project.projectId,
     promptStorePath: async () => project.storePath,
@@ -103,8 +106,9 @@ async function unlock(agentClient: AgentClient, resolveProject: ProjectResolver)
       Promise.resolve(
         vscode.window.showInputBox({
           password: true,
-          prompt: 'Locket vault passphrase',
-          ignoreFocusOut: false,
+          title: `Unlock Locket: ${projectLabel}`,
+          prompt: `Passphrase for ${projectLabel}`,
+          ignoreFocusOut: true,
         }),
       ),
     showInfo: (message) => {
@@ -117,6 +121,7 @@ async function unlock(agentClient: AgentClient, resolveProject: ProjectResolver)
       void vscode.window.showErrorMessage(message);
     },
     profileId: project.defaultProfileId,
+    projectLabel,
   });
 }
 
@@ -216,7 +221,7 @@ async function scanWorkspace(resolveProject: ProjectResolver): Promise<void> {
   try {
     const terminal = vscode.window.createTerminal({
       name: 'Locket Scan', shellPath: project.cliPath,
-      shellArgs: ['scan', '--require-known'], cwd: project.root,
+      shellArgs: ['check', 'scan', '--require-known'], cwd: project.root,
     });
     terminal.show();
     void vscode.window.showInformationMessage('Continue the scan in the terminal. Known-value coverage requires an unlocked vault; findings and coverage are reported there.');

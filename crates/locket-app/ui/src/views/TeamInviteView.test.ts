@@ -110,26 +110,26 @@ it('gates issue commands on validation and exact dangerous environment confirmat
   expect(nodeText(root)).toMatch(/future/);
   await input(byProp(root, 'type', 'datetime-local'), '');
   expect(nodeText(root)).toContain('dangerous profile(s)');
-  expect(nodeText(root)).not.toContain('Agent request command');
   setProps({ metadataLoaded: true });
   await settle();
-  expect(byProp(root, 'aria-label', 'Agent request command').value).toContain(
-    'locket agent invite request',
-  );
   await input(field('dangerous-confirmation'), 'dev');
   expect(nodeText(root)).not.toContain('Issue invite command');
   await input(field('dangerous-confirmation'), 'prod');
   expect(byProp(root, 'aria-label', 'Issue invite command').value).toContain(
     '--profile dev --profile prod',
   );
-  expect(byProp(root, 'aria-label', 'Agent invite command').value).toContain(
-    'locket agent invite create',
-  );
+  expect(nodeText(root)).not.toContain('locket agent invite');
 });
 
 it('requires fingerprint and user verification before accept, and matching invite IDs before revoke', async () => {
-  const { root } = teamInvites();
+  const { root } = teamInvites({ projectId: 'fixture-vault' });
   const field = (suffix: string) => byProp(root, 'data-testid', `team-invite-${suffix}`);
+  expect(nodeText(byProp(root, 'class', 'view__disclosure'))).toContain('Legacy signed invites');
+  const accept = byProp(root, 'aria-labelledby', 'team-invite-accept-heading');
+  expect(nodeText(accept)).toContain('legacy signed invite blocks');
+  expect(nodeText(accept)).toContain('locket team accept -');
+  expect(nodeText(accept)).toContain('Pending joins');
+  expect(nodeText(accept)).toContain('locket team join <code>');
   await input(field('accept-text'), 'opaque-fixture-invite-'.repeat(5));
   await input(field('accept-fingerprint'), 'invalid');
   expect(nodeText(root)).toContain('Fingerprint must be 64 hexadecimal characters');
@@ -139,9 +139,7 @@ it('requires fingerprint and user verification before accept, and matching invit
   expect(byProp(root, 'aria-label', 'Accept pasted invite command').value).toContain(
     'locket team accept -',
   );
-  expect(byProp(root, 'aria-label', 'Accept pasted agent invite command').value).toContain(
-    'locket agent invite accept -',
-  );
+  expect(nodeText(root)).not.toContain('locket agent invite');
 
   await input(field('revoke-id'), 'invalid');
   expect(nodeText(root)).toContain('Invite id must begin with lk_invite_');
@@ -173,3 +171,16 @@ it.each([{ projectId: 'next-vault' }, { privacyMode: true }])(
     expect(byProp(root, 'type', 'search').value).toBe('');
   },
 );
+
+it('shows the CLI join hint in the team view and omits pairing panel for Global Vault', () => {
+  const { root } = teamInvites();
+  expect(nodeText(root)).toContain(
+    'To join a team, run locket team join <code> in the project folder.',
+  );
+
+  const shared = teamInvites({ projectId: 'lk_proj_shared_global', isShared: true });
+  expect(nodeText(shared.root)).toContain(
+    'Team pairing is available for project vaults, not the Global Vault.',
+  );
+  expect(nodeText(shared.root)).not.toContain('Pending joins');
+});

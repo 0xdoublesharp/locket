@@ -51,8 +51,6 @@ This spec describes the intended v1 product surface for Locket. A conforming imp
 - Core secret lifecycle: `init`, `set`, `get`, `rm`, `purge`, `list`, `rotate`, rotation grace/deprecated-version handling, `history`, and `diff`.
 - CLI reveal/copy gates with TTY and `--force` semantics.
 - Local agent/daemon with authenticated local transport and TTL grants.
-- Signed automation-client identities for scoped local agent requests.
-- Shell integration through `shellenv`, `hook`, `allow`, and `deny`.
 - VS Code extension backed by the local agent.
 - Command policies, secret ACLs, path-scoped env sets for monorepos, and `locket run`.
 - Config management through `locket config`.
@@ -60,7 +58,7 @@ This spec describes the intended v1 product surface for Locket. A conforming imp
 - `locket exec` with explicit `--secret`, `--all`, conservative env isolation, argv commands, explicit shell commands, and policy enforcement.
 - Unobtrusive env layering for existing local environments, including Docker and Docker Compose helpers.
 - `.env` import, `.env.example` generation, `.gitignore` updates, and scripted migration flow.
-- Scanner, staged scanner, pre-commit hook installation, redactor, AI context output, and `ai-safe` command output capture.
+- Scanner, staged scanner, pre-commit hook installation, redactor, `ai context` metadata, and `ai run` command output capture.
 - Tauri v2 desktop UI and system tray/status panel.
 - Audit HMAC chain, `locket audit verify`, and audit coverage for sensitive success, denial, and failure events.
 - Sealed export/import for one-user multi-machine sync and multi-recipient team bundles.
@@ -76,7 +74,7 @@ The v1 surface is organized by dependency boundary:
 1. Foundation: typed core models, validation, error taxonomy, project resolution, storage schema, crypto envelopes, and audit chain.
 2. Local CLI MVP: `init`, `set`, metadata-only `get`, `list`, `rotate`, `rm`, `purge`, `.env` import, `.env.example`, and scan/redact basics.
 3. Agent and runtime: authenticated local agent, grants, `lk://` resolution, command policies, path-scoped env sets, `locket run`, and Docker/Compose helpers.
-4. Desktop and integrations: Tauri v2 app/tray, shell hook, VS Code extension, status streams, and local user-verification gates.
+4. Desktop and integrations: Tauri v2 app and tray, VS Code extension, status streams, and local user-verification gates.
 5. Team and distribution: sealed bundles, invite flows, signed packages, update manifests, and release provenance.
 
 Each supported surface may ship only when its behaviors meet the corresponding specs, tests, and failure modes. Public release readiness requires the full v1 surface or an explicitly documented reduced edition.

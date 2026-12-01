@@ -94,7 +94,7 @@ interface TeamInviteIssueCommandOptions {
 }
 
 export const TEAM_INVITE_DESKTOP_NOTICE =
-  'Desktop invite history is reconstructed from metadata-only audit rows. ' +
+  'Legacy invite history is reconstructed from metadata-only audit rows. ' +
   'Use the Locket CLI to issue, accept, or revoke team invites.';
 
 export function defaultIssueForm(): TeamInviteIssueFormState {
@@ -282,21 +282,6 @@ export function teamInviteAcceptCliCommand(inviteText: string): string {
 
 export function teamInviteRevokeCliCommand(inviteId: string): string {
   return `locket team revoke-invite ${shellQuote(inviteId.trim())}`;
-}
-
-export function agentInviteRequestCliCommand(deviceDescriptor: string): string {
-  return `locket agent invite request --device ${shellQuote(deviceDescriptor.trim())}`;
-}
-
-export function agentInviteCreateCliCommand(
-  state: TeamInviteIssueFormState,
-  options: TeamInviteIssueCommandOptions = {},
-): string {
-  return inviteCreateCliCommand('locket agent invite create', state, options);
-}
-
-export function agentInviteAcceptCliCommand(inviteText: string): string {
-  return inviteAcceptCliCommand('locket agent invite accept -', inviteText, 'LOCKET_AGENT_INVITE');
 }
 
 function inviteCreateCliCommand(

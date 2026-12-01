@@ -1,21 +1,17 @@
 <script setup lang="ts">
 import { formatTime } from '../utils/formatTime';
-// Desktop view for metadata-only team invite history and validated
-// invite forms. Secret values and wrapped keys never pass through the
-// webview; invite mutations remain available through the CLI.
+// Team pairing, encrypted package delivery, and legacy invite history.
 
 import { computed, ref, watch } from 'vue';
 
 import AppIcon from '../components/AppIcon.vue';
 import CommandHandoff from '../components/CommandHandoff.vue';
+import TeamJoinPanel from '../components/TeamJoinPanel.vue';
 import TeamSharingPanel from '../components/TeamSharingPanel.vue';
 import {
   defaultAcceptForm,
   defaultIssueForm,
   defaultRevokeForm,
-  agentInviteAcceptCliCommand,
-  agentInviteCreateCliCommand,
-  agentInviteRequestCliCommand,
   filterTeamInviteRows,
   issueDangerousConfirmationMatches,
   issueRequiresDangerousConfirmation,
@@ -36,6 +32,8 @@ import type { AuditWireRow } from '../agent/types';
 
 interface Props {
   projectId?: string;
+  isShared?: boolean;
+  initialProfileId?: string;
   privacyMode?: boolean;
   confirmDangerous?: (action: string) => Promise<string | false | undefined>;
   /** Audit rows for the active project, used for invite reconstruction. */
@@ -126,6 +124,10 @@ const revokeCanSubmit = computed<boolean>(
   () => props.metadataLoaded && revokeValidation.value.valid,
 );
 
+const isSharedVault = computed<boolean>(() =>
+  Boolean(props.isShared || props.projectId?.startsWith('lk_proj_shared_')),
+);
+
 const issueCliCommand = computed<string | null>(() =>
   issueCanSubmit.value ? teamInviteIssueCliCommand(issueForm.value) : null,
 );
@@ -134,17 +136,6 @@ const acceptCliCommand = computed<string | null>(() =>
 );
 const revokeCliCommand = computed<string | null>(() =>
   revokeCanSubmit.value ? teamInviteRevokeCliCommand(revokeForm.value.inviteId) : null,
-);
-const agentRequestCliCommand = computed<string | null>(() =>
-  props.metadataLoaded && issueForm.value.deviceDescriptor.trim().length > 0
-    ? agentInviteRequestCliCommand(issueForm.value.deviceDescriptor)
-    : null,
-);
-const agentIssueCliCommand = computed<string | null>(() =>
-  issueCanSubmit.value ? agentInviteCreateCliCommand(issueForm.value) : null,
-);
-const agentAcceptCliCommand = computed<string | null>(() =>
-  acceptCanSubmit.value ? agentInviteAcceptCliCommand(acceptForm.value.inviteText) : null,
 );
 
 function refresh(): void {
@@ -190,6 +181,19 @@ function statusBadge(status: TeamInviteRow['status']): string {
       </div>
     </header>
 
+    <p v-if="isSharedVault" class="view__notice">
+      Team pairing is available for project vaults, not the Global Vault.
+    </p>
+    <p v-else class="view__notice">
+      To join a team, run <code>locket team join &lt;code&gt;</code> in the project folder.
+    </p>
+    <TeamJoinPanel
+      v-if="projectId && !isSharedVault && !privacyMode"
+      :key="projectId"
+      :project-id="projectId"
+      :initial-profile-id="initialProfileId"
+    />
+
     <TeamSharingPanel
       :project-id="projectId"
       :privacy-mode="privacyMode"
@@ -198,7 +202,7 @@ function statusBadge(status: TeamInviteRow['status']): string {
     <details v-if="!privacyMode" class="view__disclosure">
       <summary>
         <AppIcon name="chevron-down" class="view__chevron" />
-        <span>Invite history and advanced commands</span>
+        <span>Legacy signed invites and history</span>
       </summary>
       <div class="view__disclosure-body">
         <p class="view__notice">
@@ -376,28 +380,26 @@ function statusBadge(status: TeamInviteRow['status']): string {
                 label="Issue invite command"
                 data-testid="team-invite-issue-cli-command"
               />
-              <CommandHandoff
-                v-if="agentRequestCliCommand"
-                :command="agentRequestCliCommand"
-                label="Agent request command"
-                data-testid="agent-invite-request-cli-command"
-              />
-              <CommandHandoff
-                v-if="agentIssueCliCommand"
-                :command="agentIssueCliCommand"
-                label="Agent invite command"
-                data-testid="agent-invite-create-cli-command"
-              />
               <span v-else class="view__muted">Complete the fields to show the CLI command.</span>
             </div>
           </form>
         </section>
 
         <section aria-labelledby="team-invite-accept-heading" class="view__panel">
-          <h3 id="team-invite-accept-heading" class="view__panel-heading">Accept invite</h3>
+          <h3 id="team-invite-accept-heading" class="view__panel-heading">
+            Accept a legacy invite
+          </h3>
+          <p class="view__notice">
+            Use this form for legacy signed invite blocks accepted with
+            <code>locket team accept -</code>.
+            <template v-if="projectId && !isSharedVault">
+              New teammates use the two-step code flow in <strong>Pending joins</strong> above. They
+              run <code>locket team join &lt;code&gt;</code> in the project folder.
+            </template>
+          </p>
           <form @submit.prevent>
             <label class="view__field">
-              <span>Paste invite text</span>
+              <span>Paste signed invite block</span>
               <textarea
                 v-model="acceptForm.inviteText"
                 rows="6"
@@ -436,12 +438,6 @@ function statusBadge(status: TeamInviteRow['status']): string {
                 :command="acceptCliCommand"
                 label="Accept pasted invite command"
                 data-testid="team-invite-accept-cli-command"
-              />
-              <CommandHandoff
-                v-if="agentAcceptCliCommand"
-                :command="agentAcceptCliCommand"
-                label="Accept pasted agent invite command"
-                data-testid="agent-invite-accept-cli-command"
               />
               <span v-else class="view__muted">Complete the checks to show the CLI command.</span>
             </div>

@@ -32,7 +32,7 @@ it('emits a partial wire patch when a vault duration preset is selected', () => 
     const preset = findNode(view.root, (node) => node.tag === 'button' && node.text === '4h');
     expect(preset).toBeDefined();
     (preset?.props.onClick as (() => void) | undefined)?.();
-    expect(update).toHaveBeenCalledWith({ agent_unlock_ttl: '4h' });
+    expect(update).toHaveBeenCalledWith({ agent_unlock_max: '4h' });
   } finally {
     view.unmount();
   }
@@ -71,7 +71,7 @@ it('patches verification independently and preserves the other gates', () => {
 
 it('copies the native MCP JSON and the command for each selected client', async () => {
   const command = '/Applications/Locket Dev.app/locket';
-  const args = ['mcp'];
+  const args = ['ai', 'mcp'];
   const json = JSON.stringify({ mcpServers: { locket: { command, args } } }, null, 2);
   vi.mocked(invoke)
     .mockResolvedValueOnce(false)
@@ -107,7 +107,7 @@ it('copies the native MCP JSON and the command for each selected client', async 
       ['Codex CLI', 'codex'],
     ] as const) {
       await click(label);
-      const text = `${program} mcp add locket -- '${command}' mcp`;
+      const text = `${program} mcp add locket -- '${command}' ai mcp`;
       const snippet = findNode(view.root, (node) => node.tag === 'code' && node.text === text);
       expect(snippet).toBeDefined();
       await click(`Copy ${label} command`, true);
@@ -160,15 +160,15 @@ it('validates custom durations and persists the desktop login toggle with pendin
     expect(button(root, '15m').props.disabled).toBe(true);
     setProps({ loading: false });
     await settle();
-    const duration = control(root, 'Custom duration');
-    await input(duration, '9h');
+    const duration = control(root, 'Maximum unlock duration');
+    await input(duration, '25h');
     await submit(root);
-    expect(nodeText(root)).toContain('Enter a duration between 1s and 8h');
+    expect(nodeText(root)).toContain('Enter a duration between 1s and 24h');
     expect(duration.props['aria-invalid']).toBe('true');
     expect(onUpdate).not.toHaveBeenCalled();
     await input(duration, ' 45m ');
     await submit(root);
-    expect(onUpdate).toHaveBeenLastCalledWith({ agent_unlock_ttl: '45m' });
+    expect(onUpdate).toHaveBeenLastCalledWith({ agent_unlock_max: '45m' });
     setProps({
       state: { ...state, unlockTtl: '1h', dangerousProfileFlag: true },
       saveMessage: 'Saved.',
@@ -272,10 +272,10 @@ it('exposes and validates all user config.toml sections in Settings', async () =
       agentAutostart: false,
       unlockTtlSeconds: 900,
       unlockTtl: '15m',
+      unlockIdle: '2h',
       sessionSecretNameRetention: '90d',
       revealTtl: '60s',
       rotationMaxGraceTtl: '7d',
-      shellIntegration: 'off',
       updatesChannel: 'off',
       updatesManifestUrl: 'https://updates.example.test/manifest.json',
       exampleAutoRefresh: true,
@@ -307,10 +307,20 @@ it('exposes and validates all user config.toml sections in Settings', async () =
     expect(onUpdate).toHaveBeenLastCalledWith({ ui_density: 'compact' });
     await click(button(root, 'Always'));
     expect(onUpdate).toHaveBeenLastCalledWith({ run_redact_output: 'always' });
-    await click(button(root, 'Prompt only'));
-    expect(onUpdate).toHaveBeenLastCalledWith({ shell_integration: 'prompt-only' });
+    expect(nodeText(root)).not.toContain('Shell integration');
     await click(button(root, 'Stable'));
     expect(onUpdate).toHaveBeenLastCalledWith({ updates_channel: 'stable' });
+
+    const session = byProp(root, 'aria-labelledby', 'settings-session');
+    const idlePresets = byProp(session, 'aria-label', 'Idle timeout presets');
+    await click(button(idlePresets, 'off'));
+    expect(onUpdate).toHaveBeenLastCalledWith({ agent_unlock_idle: 'off' });
+    await click(byProp(session, 'aria-label', 'Reset maximum unlock duration'));
+    expect(onUpdate).toHaveBeenLastCalledWith({
+      unset_keys: ['agent.unlock_max', 'agent.unlock_ttl'],
+    });
+    await click(byProp(session, 'aria-label', 'Reset idle timeout'));
+    expect(onUpdate).toHaveBeenLastCalledWith({ unset_keys: ['agent.unlock_idle'] });
 
     await check(control(root, 'Autostart agent'), true);
     expect(onUpdate).toHaveBeenLastCalledWith({ agent_autostart: true });

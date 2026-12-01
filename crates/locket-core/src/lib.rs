@@ -76,6 +76,7 @@ pub use update_manifest::{
     verify_update_manifest_key_rotation,
 };
 
+pub use formats::team_join;
 pub use formats::team_package;
 
 #[cfg(kani)]

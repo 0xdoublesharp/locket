@@ -428,6 +428,8 @@ pub enum PolicyApprovalOperation {
     Refresh,
     /// A detected command approved by `locket run`.
     Approve,
+    /// A command reviewed by the CLI setup prompt.
+    SetupSimple,
 }
 
 impl PolicyApprovalOperation {
@@ -442,6 +444,16 @@ impl PolicyApprovalOperation {
             Self::Edit => "edit",
             Self::Refresh => "refresh",
             Self::Approve => "approve",
+            Self::SetupSimple => "setup_simple",
+        }
+    }
+    /// Adds setup provenance to an otherwise standard policy update audit row.
+    pub fn add_setup_audit_fields(self, metadata: &mut Value, script_sha256: Option<&str>) {
+        if self == Self::SetupSimple
+            && let Some(script_sha256) = script_sha256
+        {
+            metadata["approval"] = json!("setup_simple");
+            metadata["script_sha256"] = json!(script_sha256);
         }
     }
 }
@@ -454,6 +466,9 @@ pub struct PolicyApproval {
     /// `source_digest` of the policy the user reviewed. The agent approves
     /// only while the file still has this revision.
     pub source_digest: String,
+    /// SHA-256 of the exact script text shown by the CLI for setup approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_sha256: Option<String>,
 }
 
 /// Metadata-only result of [`ApproveCommandPoliciesRequest`].
@@ -606,7 +621,7 @@ async fn authorize(
         return Err(failure("GrantRequired", "a matching live grant is required"));
     }
     let entry = cache
-        .lookup(&scope.project_id, now)
+        .lookup(&scope.project_id)
         .ok_or_else(|| failure("UnlockRequired", "unlock the selected project before retrying"))?;
     let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
     Ok((cache, master))
@@ -676,13 +691,13 @@ async fn authorize_import_promotion(
         grants.revoke(grant_id);
     }
     if !cache
-        .lookup(&request.scope.project_id, now)
+        .lookup(&request.scope.project_id)
         .is_some_and(|entry| entry.store_identity.as_ref() == Some(identity))
     {
         return Err(failure("UnlockRequired", "unlock the source vault before promoting secrets"));
     }
     let target_entry = cache
-        .lookup(&profile.project_id, now)
+        .lookup(&profile.project_id)
         .filter(|entry| entry.store_identity.as_ref() == Some(identity))
         .ok_or_else(|| {
             failure("UnlockRequired", "unlock the Global Vault before promoting secrets")
@@ -703,7 +718,7 @@ pub async fn handle_import_dotenv(
         let (cache_guard, master) =
             authorize(&typed.scope, GrantAction::ImportDotenv, state, now).await?;
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (store, store_identity) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -773,7 +788,7 @@ pub async fn handle_record_env_archive(
             (cache_guard, master)
         };
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (mut store, _) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -859,13 +874,13 @@ pub(super) mod archive_seam {
 async fn already_recorded_terminal(
     request: &RecordEnvArchiveRequest,
     state: &crate::AgentSocketState,
-    now: i128,
+    _now: i128,
 ) -> Option<RecordEnvArchiveResponse> {
     if !valid_archive_operation_id(&request.operation_id) {
         return None;
     }
     let cache = state.unlock_cache.clone().lock_owned().await;
-    let pin = cache.lookup(&request.scope.project_id, now)?.store_identity.as_ref();
+    let pin = cache.lookup(&request.scope.project_id)?.store_identity.as_ref();
     let (store, _) = state.open_store(&request.scope.store_path, pin, false).ok()?;
     let ended = store
         .audit_operation_state(&request.scope.project_id, "ENV_ARCHIVE", &request.operation_id)
@@ -913,7 +928,7 @@ async fn authorize_archive_rollback(
         )
         .map_err(|_| required())?;
     let entry = cache
-        .lookup(&scope.project_id, now)
+        .lookup(&scope.project_id)
         .ok_or_else(|| failure("UnlockRequired", "unlock the selected project before retrying"))?;
     let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;
     Ok((cache, master, row))
@@ -1008,7 +1023,7 @@ pub async fn handle_apply_policy(
         let (cache_guard, master) =
             authorize(&typed.scope, GrantAction::ApplyPolicy, state, now).await?;
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (store, _) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -1045,7 +1060,7 @@ pub async fn handle_approve_command_policies(
         let (cache_guard, master) =
             authorize(&typed.scope, GrantAction::ApplyPolicy, state, now).await?;
         let pin = cache_guard
-            .lookup(&typed.scope.project_id, now)
+            .lookup(&typed.scope.project_id)
             .and_then(|entry| entry.store_identity.as_ref());
         let (store, _) = state
             .open_store(&typed.scope.store_path, pin, false)
@@ -1089,8 +1104,17 @@ fn approve_policies_in_store(
             "command configuration changed during approval; review it again and retry",
         )
     };
+    if matches!(request.operation, PolicyApprovalOperation::SetupSimple) {
+        return Err(failure(
+            "MetadataInvalid",
+            "setup_simple policy approval is only permitted during local setup",
+        ));
+    }
     let mut rows = Vec::with_capacity(request.policies.len());
     for approval in &request.policies {
+        if approval.script_sha256.is_some() {
+            return Err(metadata());
+        }
         let policy = parsed
             .commands
             .get(&approval.name)
@@ -1105,7 +1129,7 @@ fn approve_policies_in_store(
         normalized["source_digest"] = json!(digest);
         let raw =
             serde_json::to_value(&document["commands"][&approval.name]).map_err(|_| metadata())?;
-        rows.push((approval.name.as_str(), raw, normalized));
+        rows.push((approval, raw, normalized));
     }
     let audit_key = unwrap_audit_key_with_master(&store, &request.scope.project_id, master)
         .map_err(|_| storage())?;
@@ -1114,7 +1138,8 @@ fn approve_policies_in_store(
         if context(store, &request.scope)? != verified {
             return Err(metadata());
         }
-        for (name, raw, normalized) in &rows {
+        for (approval, raw, normalized) in &rows {
+            let name = &approval.name;
             let metadata_json = json!({"schema_version":1,"action":"POLICY_UPDATE","status":"SUCCESS","command":"policy","operation":operation,"policy":name,"policy_name":name,"change_kind":operation,"metadata_only":true});
             let audit = AuditWrite {
                 project_id: &request.scope.project_id,
@@ -1146,7 +1171,7 @@ fn approve_policies_in_store(
             CommandPolicySnapshot::from_policy(&request.scope.project_id, policy, timestamp)
         })
         .collect();
-    let approved = rows.into_iter().map(|(name, _, _)| name.to_owned()).collect();
+    let approved = rows.into_iter().map(|(approval, _, _)| approval.name.clone()).collect();
     Ok((ApproveCommandPoliciesResponse { approved }, snapshots))
 }
 
@@ -1770,7 +1795,7 @@ impl SkipVerification<'_> {
         let locked = || failure("UnlockRequired", SHARED_LINK_UNLOCK_REQUIRED_MESSAGE);
         let (cache, identity) = self.shared_ctx.ok_or_else(locked)?;
         let entry = cache
-            .lookup(&target.project_id, i128::from(self.timestamp))
+            .lookup(&target.project_id)
             .filter(|entry| entry.store_identity.as_ref().is_none_or(|pin| pin == identity))
             .ok_or_else(locked)?;
         let shared_master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;

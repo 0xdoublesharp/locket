@@ -2,14 +2,16 @@
 #![allow(missing_docs, clippy::too_many_arguments, clippy::too_many_lines)]
 mod folder;
 mod keys;
+pub mod pairing;
 mod pending;
 mod prune;
 mod snapshot;
 pub mod transport;
 pub use folder::{
     SyncStatus, configure_folder, configure_folder_guarded, flush_outbox, flush_outbox_with_master,
-    status, sync_folder, sync_folder_guarded,
+    flush_pairing_outbox_with_master, status, sync_folder, sync_folder_guarded,
 };
+pub(crate) use folder::{flush_configured_pairing_outbox, poll_folder_guarded};
 pub use keys::{load_key, store_key};
 use locket_core::team_package::DeviceIdentity;
 use locket_store::DeviceRecord;
@@ -42,6 +44,8 @@ pub enum SyncError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Package(#[from] locket_core::team_package::PackageError),
+    #[error("{0}")]
+    Pairing(#[from] locket_core::team_join::JoinError),
     #[error("team folder operation failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("protected device key unavailable: {0}")]
@@ -86,7 +90,7 @@ pub use crate::handlers::team_sync::spawn_team_sync_poll;
 pub use transport::{
     CredentialMode, JoinPackages, PutOutcome, RemoteTestResult, TeamTransport, TransportConfig,
     TransportSecretInput, TransportSummary, WebDavAuthKind, clear_transport, configure_transport,
-    configure_transport_guarded, list_and_read_configured_join_packages,
+    configure_transport_guarded, has_configured_transport, list_and_read_configured_join_packages,
     list_and_read_configured_join_packages_for_recipient, list_and_read_join_packages,
     list_and_read_join_packages_for_recipient, read_package_file, test_configured_transport,
     test_transport,

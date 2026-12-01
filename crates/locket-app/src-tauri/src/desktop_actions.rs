@@ -199,7 +199,7 @@ fn open_project_at(store_path: &Path, path: &Path) -> Result<DesktopProjectConte
     }
     if !store.project_root_is_trusted(project_id, &root_hash(&root)).map_err(metadata_error)? {
         return Err(
-            "This folder is not trusted for the project. Run `locket trust` in this folder first."
+            "This folder is not trusted for the project. Run `locket project trust-root` in this folder first."
                 .into(),
         );
     }
@@ -540,7 +540,7 @@ pub(crate) struct DesktopMcpConfigSnippet {
 }
 
 fn mcp_config_snippet(command: String) -> Result<DesktopMcpConfigSnippet, String> {
-    let args = vec!["mcp".into()];
+    let args = vec!["ai".into(), "mcp".into()];
     let config =
         serde_json::json!({ "mcpServers": { "locket": { "command": command, "args": args } } });
     let json = serde_json::to_string_pretty(&config)
@@ -811,6 +811,10 @@ fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn is_scan_command(args: &[&str]) -> bool {
+    matches!(args, ["scan", ..] | ["check", "scan", ..])
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn terminal_script(cli: &Path, root: &Path, args: &[&str]) -> String {
     format!("#!/bin/sh\n/bin/rm -- \"$0\"\n{}", terminal_command_script(cli, root, args))
@@ -840,7 +844,7 @@ fn terminal_command_script_for(
         args.iter().map(|arg| posix_quote(arg)).collect::<Vec<_>>().join(" ")
     );
     let root = posix_quote(&root.to_string_lossy());
-    if args.first() == Some(&"scan") {
+    if is_scan_command(args) {
         format!(
             "{instance_line}cd -- {root} && {command}\nscan_status=$?\nprintf '\\nScan finished (exit %s). Press Enter to close.\\n' \"$scan_status\"\nIFS= read -r scan_dismiss\nexit \"$scan_status\"\n"
         )
@@ -861,7 +865,7 @@ fn posix_terminal_command_for(
     root: &Path,
     args: &[&str],
 ) -> Vec<std::ffi::OsString> {
-    if args.first() == Some(&"scan") {
+    if is_scan_command(args) {
         return vec![
             "/bin/sh".into(),
             "-c".into(),
@@ -1559,8 +1563,8 @@ fn scan_project_with(
         "Scanning requires a connected project folder with locket.toml.".to_string()
     })?;
     let cli = resolve()?;
-    launch(&cli, root, &["scan", "--require-known"])?;
-    Ok(DesktopRunResponse { launched: true, command: "locket scan --require-known".into() })
+    launch(&cli, root, &["check", "scan", "--require-known"])?;
+    Ok(DesktopRunResponse { launched: true, command: "locket check scan --require-known".into() })
 }
 
 #[tauri::command]
@@ -1631,7 +1635,7 @@ fn windows_terminal_args(cli: &Path, root: &Path, args: &[&str]) -> Vec<String> 
     fn quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', "''"))
     }
-    let ending = if args.first() == Some(&"scan") {
+    let ending = if is_scan_command(args) {
         "$scanExit = $LASTEXITCODE; Read-Host \"Scan finished (exit $scanExit). Press Enter to close\" | Out-Null; exit $scanExit"
     } else {
         "exit $LASTEXITCODE"

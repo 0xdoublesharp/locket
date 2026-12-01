@@ -1111,18 +1111,11 @@ fn opens_only_regular_files_without_following_symlinks_or_waiting_on_fifos()
 fn memory_store_debug_reveals_neither_keys_nor_identifiers() -> Result<(), PlatformError> {
     let master = MemoryMasterKeyStore::default();
     let device = MemoryDevicePrivateKeyStorage::default();
-    let automation = crate::MemoryAutomationClientKeyStore::default();
     master.store_master_key(PROJECT_ID, &MASTER_KEY)?;
     device.store(DEVICE_ID_A, &PRIVATE_KEY_A)?;
-    crate::AutomationClientKeyStore::store_client_key(
-        &automation,
-        "lk_private_client",
-        &MASTER_KEY,
-    )?;
 
     assert_eq!(format!("{master:?}"), "MemoryMasterKeyStore { .. }");
     assert_eq!(format!("{device:?}"), "MemoryDevicePrivateKeyStorage { .. }");
-    assert_eq!(format!("{automation:?}"), "MemoryAutomationClientKeyStore { .. }");
     Ok(())
 }
 
@@ -1179,6 +1172,34 @@ fn without_keyring_user_interaction_is_reentrant() {
         crate::without_keyring_user_interaction(|| 42_u8)
     });
     assert_eq!(nested, 42);
+}
+
+#[test]
+fn delete_legacy_automation_client_key_respects_disabled_keyring_prompts() {
+    let service = crate::LocketInstance::current().keyring_service();
+    let result = crate::without_keyring_prompts(|| {
+        crate::delete_legacy_automation_client_key(
+            "lk_client_test",
+            Some(service),
+            Some("automation-client:lk_client_test"),
+        )
+    });
+    assert!(matches!(result, Err(PlatformError::KeyringInteractionRequired)));
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_policy_file_document_uses_0644_permissions() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("locket.toml");
+    let value: toml::Value = toml::from_str("schema_version = 1\n")?;
+    let doc = crate::PolicyFileDocument::stage_new(path.clone(), value);
+    doc.save()?;
+    let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    Ok(())
 }
 
 #[test]

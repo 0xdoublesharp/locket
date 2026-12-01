@@ -26,7 +26,6 @@ pub struct ConfigKeySpec {
 #[derive(Clone, Copy)]
 pub enum ConfigValueKind {
     Bool,
-    Duration,
     DurationMax { max_secs: u64, message: &'static str },
     Enum { values: &'static [&'static str], message: &'static str },
     EditorDefault,
@@ -36,8 +35,25 @@ pub enum ConfigValueKind {
 
 const UI_THEME_VALUES: &[&str] = &["system", "light", "dark"];
 const UI_DENSITY_VALUES: &[&str] = &["comfortable", "compact"];
-const SHELL_INTEGRATION_VALUES: &[&str] = &["off", "prompt-only", "hook"];
 const UPDATES_CHANNEL_VALUES: &[&str] = &["off", "stable", "beta"];
+
+pub const UNLOCK_MAX_KEY: &str = "agent.unlock_max";
+pub const UNLOCK_TTL_KEY: &str = "agent.unlock_ttl";
+const UNLOCK_IDLE_KEY: &str = "agent.unlock_idle";
+pub const UNLOCK_CONFIG_CONFLICT: &str = "agent.unlock_max takes precedence over agent.unlock_ttl";
+
+pub fn unlock_max_alias(key: &str) -> Option<&'static str> {
+    match key {
+        UNLOCK_MAX_KEY => Some(UNLOCK_TTL_KEY),
+        UNLOCK_TTL_KEY => Some(UNLOCK_MAX_KEY),
+        _ => None,
+    }
+}
+
+pub fn unlock_max_conflict(config: &toml::Table) -> bool {
+    config_get_value(config, UNLOCK_MAX_KEY).is_some()
+        && config_get_value(config, UNLOCK_TTL_KEY).is_some()
+}
 
 pub const CONFIG_KEY_SPECS: &[ConfigKeySpec] = &[
     ConfigKeySpec {
@@ -59,7 +75,30 @@ pub const CONFIG_KEY_SPECS: &[ConfigKeySpec] = &[
     ConfigKeySpec { key: "privacy.redact_names", kind: ConfigValueKind::Bool, audit: false },
     ConfigKeySpec { key: "editor.default", kind: ConfigValueKind::EditorDefault, audit: false },
     ConfigKeySpec { key: "agent.autostart", kind: ConfigValueKind::Bool, audit: true },
-    ConfigKeySpec { key: "agent.unlock_ttl", kind: ConfigValueKind::Duration, audit: true },
+    ConfigKeySpec {
+        key: UNLOCK_IDLE_KEY,
+        kind: ConfigValueKind::DurationMax {
+            max_secs: 24 * 60 * 60,
+            message: "agent.unlock_idle must be 24h or less",
+        },
+        audit: true,
+    },
+    ConfigKeySpec {
+        key: UNLOCK_MAX_KEY,
+        kind: ConfigValueKind::DurationMax {
+            max_secs: 24 * 60 * 60,
+            message: "agent.unlock_max must be 24h or less",
+        },
+        audit: true,
+    },
+    ConfigKeySpec {
+        key: UNLOCK_TTL_KEY,
+        kind: ConfigValueKind::DurationMax {
+            max_secs: 24 * 60 * 60,
+            message: "agent.unlock_ttl must be 24h or less",
+        },
+        audit: true,
+    },
     ConfigKeySpec {
         key: "runtime.session_secret_name_retention",
         kind: ConfigValueKind::RuntimeSessionSecretNameRetention,
@@ -78,14 +117,6 @@ pub const CONFIG_KEY_SPECS: &[ConfigKeySpec] = &[
         kind: ConfigValueKind::DurationMax {
             max_secs: 30 * 24 * 60 * 60,
             message: "rotation.max_grace_ttl must be 30d or less",
-        },
-        audit: true,
-    },
-    ConfigKeySpec {
-        key: "shell.integration",
-        kind: ConfigValueKind::Enum {
-            values: SHELL_INTEGRATION_VALUES,
-            message: "shell.integration must be off, prompt-only, or hook",
         },
         audit: true,
     },
@@ -145,6 +176,9 @@ pub const CONFIG_KEY_SPECS: &[ConfigKeySpec] = &[
 ];
 
 pub fn validate_config_key(key: &str) -> Result<&'static ConfigKeySpec, CliError> {
+    if key == "shell.integration" {
+        return Err(metadata_invalid_error("shell.integration was removed in 0.4"));
+    }
     CONFIG_KEY_SPECS
         .iter()
         .find(|spec| spec.key == key)
@@ -170,12 +204,10 @@ pub fn parse_config_value(spec: &ConfigKeySpec, value: &str) -> Result<toml::Val
             "false" => Ok(toml::Value::Boolean(false)),
             _ => Err(metadata_invalid_error("config value must be true or false")),
         },
-        ConfigValueKind::Duration => {
-            LocketDuration::from_str(value)
-                .map_err(|_| metadata_invalid_error("invalid config duration"))?;
-            Ok(toml::Value::String(value.to_owned()))
-        }
         ConfigValueKind::DurationMax { max_secs, message } => {
+            if spec.key == UNLOCK_IDLE_KEY && matches!(value, "0" | "off") {
+                return Ok(toml::Value::String(value.to_owned()));
+            }
             let duration = LocketDuration::from_str(value)
                 .map_err(|_| metadata_invalid_error("invalid config duration"))?;
             if duration.as_secs() > max_secs {
@@ -213,6 +245,9 @@ pub fn validate_stored_config_value(
     spec: &ConfigKeySpec,
     value: &toml::Value,
 ) -> Result<(), CliError> {
+    if spec.key == UNLOCK_IDLE_KEY && value.as_integer() == Some(0) {
+        return Ok(());
+    }
     match spec.kind {
         ConfigValueKind::Bool => {
             if value.as_bool().is_some() {
@@ -221,8 +256,7 @@ pub fn validate_stored_config_value(
                 Err(invalid_stored_config_value(spec.key))
             }
         }
-        ConfigValueKind::Duration
-        | ConfigValueKind::DurationMax { .. }
+        ConfigValueKind::DurationMax { .. }
         | ConfigValueKind::Enum { .. }
         | ConfigValueKind::EditorDefault
         | ConfigValueKind::HttpsUrl

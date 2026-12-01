@@ -86,12 +86,17 @@ pub fn status_json(context: &RuntimeContext, scan: bool) -> Result<Value, CliErr
         "policy_names": policy_names,
         "metadata_only": true,
     });
-    if let Some(until) = project_snapshot
-        .filter(|_| vault_unlocked == Some(true))
-        .and_then(|snapshot| snapshot["unlocked_until_unix"].as_i64())
-    {
-        status["unlocked_until_unix"] = json!(until);
-        status["unlocked_until"] = json!(crate::commands::agent::local_time_label(until));
+    if let Some(unlocked_snapshot) = project_snapshot.filter(|_| vault_unlocked == Some(true)) {
+        if let Some(until) = unlocked_snapshot["unlocked_until_unix"].as_i64() {
+            status["unlocked_until_unix"] = json!(until);
+            status["unlocked_until"] = json!(crate::commands::agent::local_time_label(until));
+        }
+        if let Some(idle) = unlocked_snapshot["unlock_idle_seconds"].as_u64() {
+            status["unlock_idle_seconds"] = json!(idle);
+        }
+        if let Some(max) = unlocked_snapshot["unlock_max_seconds"].as_u64() {
+            status["unlock_max_seconds"] = json!(max);
+        }
     }
     if scan {
         status["scan_warnings"] = json!(status_scan_warning_count(&resolved.root)?);
@@ -107,7 +112,14 @@ fn write_unlocked_until(
     output: &mut impl Write,
     snapshot: Option<&serde_json::Value>,
 ) -> Result<(), CliError> {
-    if let Some(until) = snapshot.and_then(|snapshot| snapshot["unlocked_until_unix"].as_i64()) {
+    let Some(snapshot) = snapshot else { return Ok(()) };
+    if let Some(idle) = snapshot["unlock_idle_seconds"].as_u64() {
+        writeln!(output, "unlock_idle_seconds: {idle}")?;
+    }
+    if let Some(max) = snapshot["unlock_max_seconds"].as_u64() {
+        writeln!(output, "unlock_max_seconds: {max}")?;
+    }
+    if let Some(until) = snapshot["unlocked_until_unix"].as_i64() {
         writeln!(output, "unlocked_until: {}", crate::commands::agent::local_time_label(until))?;
     }
     Ok(())
@@ -120,7 +132,7 @@ pub fn status_with_scan(
 ) -> Result<(), CliError> {
     let Some(resolved) = resolve_project(&context.cwd)? else {
         writeln!(output, "locket: not initialized")?;
-        writeln!(output, "next_action: run locket init")?;
+        writeln!(output, "next_action: run locket setup")?;
         return Ok(());
     };
 
@@ -303,7 +315,7 @@ const fn status_next_action(
     scan_warning_count: usize,
 ) -> &'static str {
     if project.is_none() || profile.is_none() {
-        "run locket init to resume local metadata setup"
+        "run locket setup to resume local metadata setup"
     } else if !trusted_root {
         "run locket project trust-root"
     } else if !example_exists {
@@ -1578,7 +1590,7 @@ struct FleetNextCommands {
     create_profiles: Vec<String>,
     ignore_files: Vec<FleetIgnoreHint>,
     refresh: Option<String>,
-    /// `locket init --here` for each folder holding a conflicting nested file.
+    /// `locket setup --here` for each folder holding a conflicting nested file.
     nested_projects: Vec<String>,
 }
 
@@ -1622,7 +1634,7 @@ fn build_fleet_next_commands(summary: &FleetSummary) -> FleetNextCommands {
                 {
                     let path = Path::new(root).join(folder).display().to_string();
                     nested_projects.push(format!(
-                        "cd {} && locket init --here",
+                        "cd {} && locket setup --here",
                         crate::support::handoff::shell_quote(&path)
                     ));
                 }
@@ -1798,7 +1810,7 @@ fn format_env_file_summary(files: &[FleetEnvFile]) -> String {
                     .parent()
                     .map_or_else(String::new, |folder| folder.display().to_string());
                 tags.push(format!(
-                    "conflict: {} defined with a different value by another '{}' file; run `locket init --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
+                    "conflict: {} defined with a different value by another '{}' file; run `locket setup --here` in {folder} for a nested project, or compare values from the project root with `locket parity --against {} --profile {}`",
                     file.conflict_keys.join(", "),
                     file.target_profile,
                     crate::support::handoff::shell_quote(&file.rel_path),

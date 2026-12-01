@@ -52,7 +52,7 @@ repo_root="$(pwd)"
 binary="${repo_root}/target/release/locket"
 
 echo "perf-cli-cold-start: building locket-cli --release"
-"${cargo_bin}" build -p locket-cli --release "${offline_args[@]}" -j "${jobs}" >/dev/null
+"${cargo_bin}" build -p locket-cli --release ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}" >/dev/null
 
 if [[ ! -x "${binary}" ]]; then
   echo "perf-cli-cold-start: expected release binary at ${binary}" >&2

@@ -52,7 +52,7 @@ Error UX:
 
 Empty states:
 
-- No project: explain `locket init` or `locket team accept`.
+- No project: offer `locket setup` for a new project or `locket team join <code>` from a cloned project directory to join an existing team.
 - No profile: offer `locket profile create dev`.
 - No secrets: offer `locket set <KEY>` or `locket import .env`.
 - No policy: offer `locket policy add dev -- <cmd>`.
@@ -62,7 +62,7 @@ Empty states:
 Confirmation UX:
 
 - Dangerous-profile actions require typing the profile name.
-- `--all`, shell grants, tray reveal/copy, member removal, device revocation, destructive import conflict resolution, and recovery must show what will happen using names and metadata only.
+- `--all`, tray reveal/copy, member removal, device revocation, destructive import conflict resolution, and recovery must show what will happen using names and metadata only.
 - Confirmations must be auditable and must not include values.
 
 ## Tray

@@ -196,7 +196,7 @@ enum ExternalEnvSource {
 }
 
 // In-memory agent type only. Never serialized to SQLite, written to
-// config.toml, stored in shell hook files, or persisted as a token.
+// config.toml or persisted as a token.
 struct Grant {
     id: GrantId,
     project_id: ProjectId,
@@ -223,15 +223,6 @@ struct AgentErrorEnvelope {
     error: String,
     message: String,
     retryable: bool,
-}
-
-struct DirectoryGrant {
-    project_id: ProjectId,
-    profile_id: ProfileId,
-    directory_hash: [u8; 32],
-    granted_by: Option<MemberId>,
-    created_at: Timestamp,
-    revoked_at: Option<Timestamp>,
 }
 
 struct Team {
@@ -294,44 +285,6 @@ struct PasskeyCredential {
 // user_handle is never shown through CLI, UI, debug bundles, logs, or
 // audit metadata. v1 intentionally provides no flag to reveal it; it
 // exists only for authenticator protocol compatibility and local lookup.
-
-struct AutomationClient {
-    id: ClientId,
-    project_id: ProjectId,
-    name: String,
-    public_key: Vec<u8>, // Ed25519 signing public key for challenge-response authentication
-    fingerprint: String,
-    // v1 automation clients may contain only RunPolicy, ResolveReference,
-    // ScanKnownValues, and Redact. PrepareExec is agent-internal through
-    // RunPolicy; SetSecret, Reveal, Copy, and Export are human-gated in v1. Client
-    // registration, bundle import, and policy-index refresh must reject
-    // excluded variants.
-    allowed_actions: Vec<GrantAction>,
-    allowed_policies: Vec<String>,
-    created_at: Timestamp,
-    last_used_at: Option<Timestamp>,
-    revoked_at: Option<Timestamp>,
-}
-
-struct AutomationClientNonce {
-    client_id: ClientId,
-    nonce: [u8; 24], // agent-issued challenge nonce, not a client-generated nonce
-    request_timestamp: Timestamp,
-    seen_at: Timestamp,
-    expires_at: Timestamp,
-}
-
-struct AutomationClientPrivateKeyRef {
-    client_id: ClientId,
-    storage: ClientPrivateKeyStorage,
-    created_at: Timestamp,
-}
-
-enum ClientPrivateKeyStorage {
-    External,
-    OsKeychain,
-    WrappedLocalFile(PathBuf),
-}
 
 struct TeamInvite {
     id: InviteId,
@@ -462,8 +415,6 @@ REDACT
 PROFILE_CREATE
 PROFILE_CHANGE
 TRUST_ROOT
-ALLOW_DIRECTORY
-DENY_DIRECTORY
 AGENT_GRANT
 BACKUP_EXPORT
 BACKUP_IMPORT
@@ -478,9 +429,6 @@ DEVICE_REVOKE
 PASSKEY_REGISTER
 PASSKEY_REMOVE
 PASSKEY_AUTH
-CLIENT_ADD
-CLIENT_REVOKE
-CLIENT_AUTH
 CONFIG_UPDATE
 BOOTSTRAP
 DOCTOR
@@ -570,6 +518,6 @@ Metadata fields:
 
 Secret metadata is not protected like secret values. Names, descriptions, owners, tags, sources, origins, profile names, and policy names can appear in local metadata surfaces and must not contain plaintext secret values, recovery codes, private keys, access tokens, or credential material. Metadata input paths (`set`, `rotate`, `meta`, import reports, policy editing, templates, team/member/device labels, and UI edits) must apply provider-token and high-entropy detection. Exact known-secret metadata matches are refused when the vault is unlocked and known-value matching is available; provider-shaped or high-entropy metadata is refused by default unless an explicit typed confirmation acknowledges that the field is metadata and may be visible locally. Control characters, NUL bytes, and terminal escape sequences are invalid in display metadata.
 
-`SecretMeta.origin` is set once at creation and never updated. It records how the logical secret first entered the project: `Manual` (created by `locket set`), `Imported` (created by `locket import`), `TeamAccept` (created by `locket team accept` or `locket import-bundle`), or `ProfileCopy` (created by `locket copy`). `SecretVersion.origin` records how each individual version was created: `locket set` writes `Manual`; `locket import` and `--overwrite` rotation write `Imported`; `locket team accept` and `locket import-bundle` write `TeamAccept`; `locket copy` writes `ProfileCopy`.
+`SecretMeta.origin` is set once at creation and never updated. It records how the logical secret first entered the project: `Manual` (created by `locket set`), `Imported` (created by `locket import`), `TeamAccept` (created by `locket team accept` or `locket restore`), or `ProfileCopy` (created by `locket copy`). `SecretVersion.origin` records how each individual version was created: `locket set` writes `Manual`; `locket import` and `--overwrite` rotation write `Imported`; `locket team accept` and `locket restore` write `TeamAccept`; `locket copy` writes `ProfileCopy`.
 
 List, history, diff, UI, and `.env.example` generation may show this metadata. Values remain hidden unless reveal/copy rules are satisfied.

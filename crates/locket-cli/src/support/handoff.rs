@@ -10,6 +10,7 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+#[cfg(test)]
 pub fn shell_words_command<I, S>(parts: I) -> String
 where
     I: IntoIterator<Item = S>,
@@ -18,11 +19,13 @@ where
     parts.into_iter().map(|part| shell_quote(part.as_ref())).collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(test)]
 pub fn heredoc_command(command: &str, text: &str, base_delimiter: &str) -> String {
     let delimiter = heredoc_delimiter_for(text, base_delimiter);
     format!("cat <<'{delimiter}' | {command}\n{text}\n{delimiter}")
 }
 
+#[cfg(test)]
 fn heredoc_delimiter_for(text: &str, base_delimiter: &str) -> String {
     let used_lines = text.lines().collect::<std::collections::BTreeSet<_>>();
     let mut delimiter = base_delimiter.to_owned();

@@ -18,7 +18,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 const DEFAULT_S3_REGION: &str = "us-east-1";
-const WEBDAV_SECRET: &[&str] = &["LOCKET_WEBDAV_SECRET", "LOCKET_WEBDAV_TOKEN"];
+pub(super) const WEBDAV_SECRET: &[&str] = &["LOCKET_WEBDAV_SECRET", "LOCKET_WEBDAV_TOKEN"];
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommand {
@@ -496,7 +496,7 @@ fn read_credential(
     context.secret_value_reader.read_secret_value(prompt)
 }
 
-fn env_value(names: &[&str]) -> Result<Option<Zeroizing<String>>, CliError> {
+pub(super) fn env_value(names: &[&str]) -> Result<Option<Zeroizing<String>>, CliError> {
     for name in names {
         match std::env::var(name) {
             Ok(value) if !value.is_empty() => return Ok(Some(Zeroizing::new(value))),

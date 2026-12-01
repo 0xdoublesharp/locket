@@ -65,11 +65,11 @@ Directly above each prompt the command prints that step's warnings and the count
 
 ### Keychain access counters
 
-Each process counts the OS Keychain calls its wrapped master-key store makes in a scope: `root_reads` and `root_creates` for `root:local-v1`, `legacy_reads` for `master:<project_id>` items, and `migrated` for keys newly wrapped into `master-keys.v1.json`. A read is a load that reached an existing item, including one the user or OS refused, because each can raise a dialog. Lookups that find no item and root keys served from the scope's cache are not reads. `locket unlock` and `locket keychain migrate` print the counters, and the agent returns its own in `Unlock` and `UnlockBatch` responses, so the output shows which process touched the Keychain. `locket import --json`, `locket parity --json` (`--against` and `--project-files`) and `locket doctor --json` add a `keychain` object (`reads`, `root`, `legacy`, `migrated`, and the per-process read counts `cli` and `agent`), and `locket run --report-keychain` prints the `keychain:` line to standard error when the run ends. The CLI sums the counts from the agent's unlock replies during the command; `agent` is `null` (or `unknown` in the text line) when a reply carried none.
+Each process counts the OS Keychain calls its wrapped master-key store makes in a scope: `root_reads` and `root_creates` for `root:local-v1`, `legacy_reads` for `master:<project_id>` items, and `migrated` for keys newly wrapped into `master-keys.v1.json`. A read is a load that reached an existing item, including one the user or OS refused, because each can raise a dialog. Lookups that find no item and root keys served from the scope's cache are not reads. `locket unlock` and `locket keychain migrate` print the counters, and the agent returns its own in `Unlock` and `UnlockBatch` responses, so the output shows which process touched the Keychain. `locket import --json`, `locket check parity --json` (`--against` and `--project-files`) and `locket doctor --json` add a `keychain` object (`reads`, `root`, `legacy`, `migrated`, and the per-process read counts `cli` and `agent`), and `locket run --report-keychain` prints the `keychain:` line to standard error when the run ends. The CLI sums the counts from the agent's unlock replies during the command; `agent` is `null` (or `unknown` in the text line) when a reply carried none.
 
 Use SQLite through `rusqlite`. Encrypted secret blobs live in the SQLite `blobs` table so metadata and ciphertext updates can be transactional. External blob directories are out of scope for this spec.
 
-Each project stores recovery material under `<project>/.locket/recovery/`, outside the shared user store. Its `envelope.bin` contains the KDF metadata plus the encrypted master, device and managed automation-client keys. Keep an independent backup of this encrypted file and its recovery code. The directory must never contain plaintext keys, plaintext secrets, or the recovery code itself.
+Each project stores recovery material under `<project>/.locket/recovery/`, outside the shared user store. Its `envelope.bin` contains the KDF metadata plus the encrypted master and device keys. Keep an independent backup of this encrypted file and its recovery code. The directory must never contain plaintext keys, plaintext secrets, or the recovery code itself.
 
 Recovery state embeds KDF TOML and the inner encrypted envelope in one `envelope.bin`, using the container specified in [crypto.md](crypto.md). Rotation syncs a new file, then atomically replaces the prior file. A crash cannot commit only one half of a pair. An `envelope.bin` without the container header, or a separate `kdf.toml`, is not read. KDF and inner envelope profile IDs must match or recovery fails closed. SQLite stores no recovery-code salt, recovery-code verifier, or recovery unwrap key. The envelope's `created_at_unix_nanos` is compared with the `created_at` of the project-scoped key rows to detect an envelope sealed before the current master key (see `recovery_envelope_freshness` in [project-cli.md](project-cli.md)). `locket recovery rotate --reseal` keeps each replaced envelope next to the new one as `envelope.bin.replaced-<YYYYMMDDTHHMMSS>` (`0600`); it is encrypted under its own code like `envelope.bin` and is never read by Locket.
 
@@ -104,7 +104,9 @@ schema_migrations
 
 The `secret_links` table maps a project, profile, and local variable name to one active Global Vault target. It contains no secret value. The `local_value_fingerprints` table indexes secret versions with tags keyed by the Global Vault fingerprint key. Both tables stay in the local database and are excluded from Team Sync, CI packages, and recovery and sealed bundle exports.
 
-Plaintext secret values must never be stored in SQLite, `config.toml`, generated files, app state, VS Code state, shell hook files, crash logs, or debug logs.
+Pre-0.4 directory grant and automation client tables remain readable for store compatibility. Their rows carry no authority. `locket doctor` reports a count when the store contains legacy automation client records.
+
+Plaintext secret values must never be stored in SQLite, `config.toml`, generated files, app state, VS Code state, crash logs, or debug logs.
 
 Minimum SQLite column definitions for security-critical tables:
 
@@ -168,14 +170,6 @@ CREATE UNIQUE INDEX keys_profile_scope_unique
   ON keys(project_id, profile_id, purpose)
   WHERE profile_id IS NOT NULL;
 
-CREATE TABLE automation_client_nonces (
-  client_id TEXT NOT NULL REFERENCES automation_clients(id) ON DELETE CASCADE,
-  nonce BLOB NOT NULL CHECK (length(nonce) = 24), -- agent-issued challenge nonce echoed in payload.auth.nonce
-  request_timestamp INTEGER NOT NULL,
-  seen_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  PRIMARY KEY (client_id, nonce)
-);
 ```
 
 `Vec<u8>` fields use SQLite `BLOB`; opaque ids and enum values use `TEXT`; `Timestamp` uses `INTEGER` UTC Unix nanoseconds; version numbers use `INTEGER` with the u32 range check above. The bootstrap may add indexes, triggers, and additional tables, but it must preserve these column meanings and constraints.
@@ -189,15 +183,12 @@ Rules:
 - Prior versions may remain for rotation/history, but their values are never displayed by `history`.
 - `fingerprints` stores keyed fingerprints by secret id and version. It is not sufficient for leak scanning by itself and must update in the same transaction as secret metadata and blob writes.
 - Denied and failed sensitive actions must also write audit rows when enough project context is available.
-- `directory_grants` stores durable directory consent created by `locket allow`; live TTL grants remain in agent memory only.
 - `runtime_sessions` stores non-secret execution/session metadata. Rows are inserted at spawn with `started_at`, `process_id`, and `process_start_time`; updated at exit with `ended_at` and `exit_status`. Crashed processes leave incomplete rows that `locket doctor` reports. `secret_names` are sensitive metadata and have a default 90-day retention window. `locket doctor` reports rows whose `secret_names` retention window has expired and offers to prune only the `secret_names` field, preserving session timing, policy name, pid/start-time, exit status, and audit linkage. The retention window is controlled by `runtime.session_secret_name_retention`; setting it to `off` disables storing `secret_names` in new rows rather than retaining them forever.
 - `keys` stores randomly generated wrapped key material. Project-scoped rows are keyed by `(project_id, null profile_id, purpose)` for `ProjectMetadata` and `Audit`; profile-scoped rows are keyed by `(project_id, profile_id, purpose)` for `ProfileSecret` and `ProfileFingerprint`. The persisted purpose strings are `project-metadata`, `project-audit`, `profile-secret`, and `profile-fingerprint`; `KeyPurpose::Audit` serializes as `project-audit`. The master key is held by the OS keychain or recovered through the recovery envelope and is never stored in this table.
 - `secrets` stores per-secret metadata including the current version pointer, source, whole-secret state (`Active` or `Deleted`), and delete timestamp where applicable. `secret_versions` stores per-version metadata keyed by `(secret_id, version)` with columns `secret_id`, `version` (u32), `source` (SecretSource), `origin` (SecretOrigin), `state` (SecretVersionState), `created_at`, `deprecated_at` (nullable), `grace_until` (nullable), and `purged_at` (nullable); `blobs` stores ciphertext keyed by `(secret_id, version)`. `secret_versions.source` is denormalized for history, diff, bundle manifest, and source-precedence workflows and must match the immutable parent `secrets.source`; writes that would make them differ fail with `StorageError`. The three tables update inside one transaction on every write. Rotation marks the prior version `SecretVersionState::Deprecated`, sets `deprecated_at = now`, and sets `grace_until = now + --grace-ttl` when a grace window is requested. `grace_until` controls how long a pinned `lk://...@vN` reference may resolve and how long scans include that deprecated value. Omitting `--grace-ttl` leaves `grace_until` null, making the deprecated version unavailable for pinned resolution and known-value scanning immediately after rotation. Purge never hard-deletes `secret_versions`; it deletes `blobs` and keyed fingerprints for the selected versions, sets those version rows to `SecretVersionState::Purged`, clears `grace_until`, and sets `purged_at = now`. Whole-secret deprecation is not a v1 lifecycle state; retiring a key uses `rm` or `purge`.
 - AAD bytes are never stored as trusted data. The `blobs.aad_schema_version` field records which deterministic AAD derivation function to use; AAD is re-derived from canonical project/profile/secret/version metadata at encryption and decryption time.
 - Secret rows are unique by `(project_id, profile_id, name, source)`. Runtime resolution treats `name` as the logical environment variable and applies the source precedence rules to select one active source. This permits machine-local and user-local overrides without overloading one `SecretMeta` row.
 - `fingerprints` is keyed by `(secret_id, version)`. `SecretFingerprint` does not store `profile_id`; profile is obtained through the immutable `SecretMeta.secret_id -> profile_id` relationship.
-- `automation_client_private_key_refs` stores `AutomationClientPrivateKeyRef` rows for Locket-managed client private keys. The table stores storage mode and local path/keychain reference metadata only, never plaintext private keys.
-- `automation_client_nonces` stores recently seen signed-client challenge nonces with a unique `(client_id, nonce)` constraint so replay protection survives agent restarts. The stored nonce is the 24-byte agent-issued challenge nonce echoed in `payload.auth.nonce`, not a separate client-generated value.
 - `imported_audit_chains` stores metadata for remote audit checkpoints imported from sealed bundles. When `--include-audit` is used, full remote audit rows are stored encrypted with the local project metadata key in this table as a separate chain and are never merged into the local `audit_log`. The AAD binds project id, source device fingerprint, bundle digest, checkpoint sequence, checkpoint HMAC, and `aad_schema_version`.
 - SQLite must enable foreign keys, use WAL mode where available, configure a 5000 ms busy timeout by default, and run integrity checks through `locket doctor`.
 - Required indexes include project/profile/name lookups for secrets, secret/version lookups for blobs and fingerprints, audit sequence ordering, trusted root hash lookup, and bundle/import conflict lookup by profile/name/version.
@@ -211,7 +202,7 @@ Schema versions:
 
 Component checks:
 
-- Plaintext does not appear in SQLite rows, generated files, logs, shell hook files, or editor state.
+- Plaintext does not appear in SQLite rows, generated files, logs, or editor state.
 - Concurrent writes are serialized or fail with a typed storage error.
 - A schema newer than the current binary fails closed with a clear upgrade message.
 
@@ -230,17 +221,17 @@ All duration strings in `config.toml`, `locket.toml`, and policy TOML use the ca
 - `schema_version`: integer config schema version.
 - `ui.theme`: `system | light | dark`.
 - `ui.density`: `comfortable | compact`.
-- `privacy.redact_names`: boolean, default `false`. When true, status-oriented surfaces replace project, profile, policy, member, device, and secret names with stable local aliases where exact names are not required for correctness. This affects tray, shell prompt, VS Code status, `locket status`, `locket context --redact-names`, redaction labels, and debug bundles. It does not alter audit rows, policy files, `.env.example`, storage keys, command execution, or local authorization decisions.
+- `privacy.redact_names`: boolean, default `false`. When true, status-oriented surfaces replace project, profile, policy, member, device, and secret names with stable local aliases where exact names are not required for correctness. This affects the tray, VS Code status, `locket status`, `locket ai context --redact-names`, redaction labels, and debug bundles. It does not alter audit rows, policy files, `.env.example`, storage keys, command execution, or local authorization decisions.
 - `editor.default`: command name or absolute path, never shell-expanded.
 - `agent.autostart`: boolean.
-- `agent.unlock_ttl`: duration string, capped by project policy.
+- `agent.unlock_idle` accepts a duration up to 24 hours or `off` to disable idle expiry. Default is `2h`.
+- `agent.unlock_max` accepts a duration up to 24 hours. Default is `12h`. It takes precedence over the legacy alias `agent.unlock_ttl`.
 - `fleet.ignore_paths`: array of absolute path globs, or globs starting with `~/` (for example `["~/Workspaces/worktrees/coolify/*"]`). `locket status --fleet --scan-unmanaged` skips each matching folder and its subtree. `*` and `?` match within a single path segment, and a `**` segment matches any number of segments. Locket rejects relative entries, `~user` entries, `.` or `..` segments, `[ ]`/`{ }` patterns and non-string entries, and names the offending entry in the error. Edit this setting directly in `config.toml`; `locket config set` does not manage it.
 - `verify.log_dir`: absolute path, or a path starting with `~/`, where `locket fleet verify` writes its per-run log directories. Default: `~/Library/Logs/Locket/verify` on macOS (`Locket Dev` for the development instance), `logs/verify` under the instance's state or local data directory elsewhere, and `logs/verify` beside `store.db` when `LOCKET_HOME` or another store location is in use. Edit this setting directly in `config.toml`; `locket config set` does not manage it.
 - `verify.keep_runs`: integer from 1 to 10000, default 20. After `fleet verify` creates a batch directory under `verify.log_dir`, it deletes the oldest batch directories beyond this count. Only directories named like `20261128T142233Z` (optionally with a `-N` suffix) are counted or deleted; other files, directories and symlinks are left alone. Edit this setting directly in `config.toml`.
 - `runtime.session_secret_name_retention`: duration string or `off`, default `90d`. This controls how long `runtime_sessions.secret_names` are retained for local troubleshooting and audit correlation. It does not delete audit rows and does not affect whether execution audit metadata is written.
 - `reveal.ttl`: duration string, default 60 seconds, capped at 5 minutes.
 - `rotation.max_grace_ttl`: duration string, default 7 days, capped at 30 days by the binary. Project config may lower this cap but may not raise it above the binary maximum.
-- `shell.integration`: `off | prompt-only | hook`.
 - `updates.channel`: `off | stable | beta`.
 - `updates.manifest_url`: HTTPS URL for signed manifests; ignored unless update checks are enabled.
 - `example.auto_refresh`: boolean, default `true`. When `false`, `set`, `rotate`, `rm`, `purge`, `import`, `copy`, and `team accept` do not automatically refresh `.env.example`; use `locket emit-example` to regenerate on demand. Version-level deprecation created by `rotate --grace-ttl` does not change `.env.example` membership because the current version remains active. May be set in `config.toml` (user default) or `locket.toml` (project override); project-level wins.

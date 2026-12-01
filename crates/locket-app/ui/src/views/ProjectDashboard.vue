@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { DEFAULT_UNLOCK_MAX_SECONDS } from '../dashboard/health';
 import { computed, ref } from 'vue';
 import AppIcon from '../components/AppIcon.vue';
+import { useUnlockCountdownDisplay } from '../composables/useUnlockCountdown';
 import { formatDuration, formatTime } from '../utils/formatTime';
 import VariableReadinessPanel from '../components/VariableReadinessPanel.vue';
 import type {
@@ -19,6 +21,7 @@ const props = defineProps<{
   profileId?: string;
   privacyMode?: boolean;
   lockLabel: string;
+  unlockRemainingSeconds?: number | null;
   projectLabel: string;
   profileLabel: string;
   loading: boolean;
@@ -64,6 +67,13 @@ const failedRuns = computed(
   () => props.sessions.filter((row) => row.state === 'failed' || row.state === 'stale').length,
 );
 const requiredVariables = computed(() => props.secrets.filter((row) => row.required).length);
+const {
+  label: unlockCountdownLabel,
+  title: unlockCountdownTitle,
+  isoDuration: unlockCountdownIsoDuration,
+} = useUnlockCountdownDisplay(
+  computed(() => (props.lockLabel === 'Unlocked' ? (props.unlockRemainingSeconds ?? null) : null)),
+);
 const vaultTone = computed(() => {
   switch (props.lockLabel) {
     case 'Unlocked':
@@ -78,7 +88,9 @@ const vaultTone = computed(() => {
       return 'error';
   }
 });
-const unlockDuration = computed(() => formatDuration(props.settings.unlockTtlSeconds || 900));
+const unlockDuration = computed(() =>
+  formatDuration(props.settings.unlockTtlSeconds || DEFAULT_UNLOCK_MAX_SECONDS),
+);
 const readiness = computed(() => ({
   projectId: props.projectId,
   profileId: props.profileId,
@@ -206,6 +218,15 @@ const readiness = computed(() => ({
           <dd :class="`dashboard__status--${vaultTone}`">
             <span class="dashboard__dot" aria-hidden="true"></span>
             <strong>{{ lockLabel }}</strong>
+            <time
+              v-if="unlockCountdownLabel"
+              class="dashboard__vault-ttl"
+              data-testid="dashboard-unlock-countdown"
+              :datetime="unlockCountdownIsoDuration"
+              :title="unlockCountdownTitle"
+            >
+              · {{ unlockCountdownLabel }}
+            </time>
           </dd>
         </div>
         <div class="dashboard__fact">
@@ -217,8 +238,10 @@ const readiness = computed(() => ({
           <dd>{{ profileLabel }}</dd>
         </div>
         <div class="dashboard__fact">
-          <dt>Unlock duration</dt>
-          <dd :title="`${settings.unlockTtlSeconds || 900} seconds`">{{ unlockDuration }}</dd>
+          <dt>Maximum unlock duration</dt>
+          <dd :title="`${settings.unlockTtlSeconds || DEFAULT_UNLOCK_MAX_SECONDS} seconds`">
+            {{ unlockDuration }}
+          </dd>
         </div>
       </dl>
     </section>
@@ -485,6 +508,7 @@ const readiness = computed(() => ({
 
 .dashboard__facts dd {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem;
   margin: 0.2rem 0 0;
@@ -495,6 +519,12 @@ const readiness = computed(() => ({
 
 .dashboard__facts dd strong {
   font-weight: 650;
+}
+
+.dashboard__vault-ttl {
+  color: var(--text-secondary);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
 .dashboard__dot {

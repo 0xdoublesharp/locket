@@ -29,6 +29,7 @@ use crate::peer_cred::PeerIdentity;
 use crate::server::{
     AgentSocketState, AuthorizedGrant, GrantVerificationAudit, append_grant_audit_row,
     authorize_grant_request, current_unix_nanos, error_response, finish_secret_grant,
+    format_unlock_vault_label,
 };
 
 /// Handles `RequestGrantBatch`.
@@ -58,14 +59,6 @@ async fn issue_batch(
             envelope,
             "UnlockRequired",
             "OS session is locked or suspended",
-        ));
-    }
-    // Automation clients never prompt, so they have nothing to batch.
-    if envelope.payload.get("auth").is_some() {
-        return Err(error_response(
-            envelope,
-            "AccessDenied",
-            "automation clients cannot request grant batches",
         ));
     }
     let items = envelope.payload.get("grants").and_then(Value::as_array).ok_or_else(|| {
@@ -100,7 +93,7 @@ async fn issue_batch(
         }
         let item_envelope =
             RequestEnvelope::new(envelope.id.clone(), AgentMethod::RequestGrant, item.clone());
-        let mut grant = authorize_grant_request(&item_envelope, state, peer, false)
+        let mut grant = authorize_grant_request(&item_envelope, state, peer)
             .await
             .map_err(|response| item_error(envelope, index, total, item, response))?;
         let project_id = grant.payload.project_id.clone();
@@ -151,9 +144,10 @@ async fn issue_batch(
     // Re-check every vault and publish all grants under the cache and grant locks.
     let cache =
         if secret_projects.is_empty() { None } else { Some(state.unlock_cache.lock().await) };
+    let mut grants = state.grants.lock().await;
     let now = current_unix_nanos();
     if let Some(cache) = &cache
-        && secret_projects.iter().any(|project| cache.lookup(project, now).is_none())
+        && secret_projects.iter().any(|project| cache.lookup(project).is_none())
     {
         return Err(error_response(
             envelope,
@@ -161,7 +155,6 @@ async fn issue_batch(
             "unlock every project in the batch before requesting grants",
         ));
     }
-    let mut grants = state.grants.lock().await;
     let mut issued: Vec<crate::grant::GrantRecord> = Vec::with_capacity(total);
     for ((payload, peer), required) in pending.into_iter().zip(required) {
         let ttl_nanos = i128::from(payload.ttl_seconds).saturating_mul(1_000_000_000);
@@ -209,31 +202,18 @@ fn batchable(item: &Value) -> bool {
     action.is_some_and(|action| BATCHABLE_ACTIONS.contains(&action)) && !bundle_scope
 }
 
-/// Project and dangerous-profile names the agent read from its own store,
-/// for the batch prompt.
+/// Project and profile labels the agent read from its own store for the batch prompt.
 #[derive(Default)]
 pub struct BatchNames {
-    /// Project name by project id.
-    pub projects: BTreeMap<String, String>,
-    /// Profile name by `(project id, profile id)`, for dangerous profiles only.
-    pub dangerous_profiles: BTreeMap<(String, String), String>,
+    labels: BTreeMap<(String, String), String>,
 }
 
 impl BatchNames {
     fn record(&mut self, store: &locket_store::Store, project_id: &str, profile_id: &str) {
-        if !self.projects.contains_key(project_id)
-            && let Ok(Some(project)) = store.get_project(project_id)
-        {
-            self.projects.insert(project_id.to_owned(), project.name);
-        }
         let key = (project_id.to_owned(), profile_id.to_owned());
-        if !self.dangerous_profiles.contains_key(&key)
-            && let Ok(profiles) = store.list_profiles(project_id)
-            && let Some(profile) =
-                profiles.into_iter().find(|profile| profile.id == profile_id && profile.dangerous)
-        {
-            self.dangerous_profiles.insert(key, profile.name);
-        }
+        self.labels.entry(key).or_insert_with(|| {
+            format_unlock_vault_label(Some(store), project_id, Some(profile_id))
+        });
     }
 }
 
@@ -262,48 +242,32 @@ fn item_error(
 /// profile the batch touches.
 pub fn batch_reason(authorized: &[AuthorizedGrant], names: &BatchNames) -> String {
     let total = authorized.len();
-    let mut actions: BTreeMap<String, usize> = BTreeMap::new();
-    let mut projects: Vec<&str> = Vec::new();
-    let mut dangerous: Vec<String> = Vec::new();
-    for grant in authorized {
-        *actions.entry(grant.payload.action.prompt_phrase().to_owned()).or_default() += 1;
-        let project = grant.payload.project_id.as_str();
-        let label = names.projects.get(project).map_or(project, String::as_str);
-        if !projects.contains(&label) {
-            projects.push(label);
-        }
-        let key = (project.to_owned(), grant.payload.profile_id.clone());
-        if let Some(profile) = names.dangerous_profiles.get(&key) {
-            let profile = format!("{label}/{profile}");
-            if !dangerous.contains(&profile) {
-                dangerous.push(profile);
-            }
-        }
+    let mut groups = BTreeMap::<_, (_, BTreeMap<_, usize>)>::new();
+    for (index, grant) in authorized.iter().enumerate() {
+        let scope = (grant.payload.project_id.clone(), grant.payload.profile_id.clone());
+        let (_, actions) = groups.entry(scope).or_insert_with(|| (index, BTreeMap::new()));
+        *actions.entry(grant.payload.action.prompt_phrase()).or_default() += 1;
     }
-    let actions = actions
-        .iter()
-        .map(
-            |(action, count)| {
-                if *count == 1 { action.clone() } else { format!("{action} ({count})") }
-            },
-        )
+    let mut groups = groups.into_iter().collect::<Vec<_>>();
+    groups.sort_by_key(|(_, (index, _))| *index);
+    let groups = groups
+        .into_iter()
+        .map(|(scope, (_, actions))| {
+            let label = names
+                .labels
+                .get(&scope)
+                .map_or_else(|| format_unlock_vault_label(None, &scope.0, None), Clone::clone);
+            let actions = actions
+                .into_iter()
+                .map(|(action, count)| format!("{action} ({count})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{label}: {actions}")
+        })
         .collect::<Vec<_>>()
         .join("; ");
-    let shown = projects.iter().take(3).copied().collect::<Vec<_>>().join(", ");
-    let projects = match projects.len() {
-        1 => format!("project {shown}"),
-        count @ 2..=3 => format!("{count} projects ({shown})"),
-        count => format!("{count} projects ({shown}, and {} more)", count - 3),
-    };
-    let noun = if total == 1 { "action" } else { "actions" };
-    let shown = dangerous.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-    let dangerous = match dangerous.len() {
-        0 => String::new(),
-        1 => format!(", including dangerous profile {shown}"),
-        2..=3 => format!(", including dangerous profiles {shown}"),
-        count => format!(", including dangerous profiles {shown}, and {} more", count - 3),
-    };
-    format!("approve {total} Locket {noun} for {projects}{dangerous}: {actions}")
+    let noun = if total == 1 { "grant" } else { "grants" };
+    format!("approve {total} Locket {noun}: {groups}")
 }
 
 #[cfg(test)]

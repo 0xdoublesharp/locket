@@ -13,7 +13,10 @@ use locket_store::{AuditWrite, RuntimeSessionSecretNameRetention, SCHEMA_VERSION
 use serde_json::{Value, json};
 
 use crate::commands::agent::{agent_snapshot_version, request_status_snapshot};
-use crate::commands::config::spec::{CONFIG_KEY_SPECS, config_get_value, read_user_config};
+use crate::commands::config::spec::{
+    CONFIG_KEY_SPECS, UNLOCK_CONFIG_CONFLICT, config_get_value, read_user_config,
+    unlock_max_conflict,
+};
 use crate::runtime::error::corrupt_db_error;
 use crate::{
     CliError, GITIGNORE_FILE, HOOK_BEGIN, LOCKET_TOML, RuntimeContext, absolutize, agent_log_path,
@@ -207,6 +210,7 @@ impl DiagnosticReport {
 #[derive(Clone, Debug, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct DoctorOptions {
+    pub fix: bool,
     pub prune_runtime_session_secret_names: bool,
     pub prune_legacy_keychain: bool,
     pub dry_run: bool,
@@ -243,13 +247,7 @@ pub fn doctor_command(
     }
     let (result, keychain) = crate::runtime::keychain_report::with_keychain_counts(|| {
         flush_pending_run_audits_if_available(context);
-        let report = collect_diagnostics(
-            context,
-            options.prune_runtime_session_secret_names,
-            options.prune_legacy_keychain,
-            options.dry_run,
-            DetailScope::Local,
-        );
+        let report = collect_diagnostics(context, options, DetailScope::Local);
         write_doctor_audit_if_available(context, &report).map(|()| report)
     });
     let report = result?;
@@ -280,7 +278,8 @@ pub fn debug_bundle_command(
     }
 
     // A bundle is meant to be shared: no local file paths in check details.
-    let diagnostics = collect_diagnostics(context, false, false, false, DetailScope::Shareable);
+    let diagnostics =
+        collect_diagnostics(context, &DoctorOptions::default(), DetailScope::Shareable);
     let project = resolve_project(&context.cwd)?;
     let redact_names = privacy_redact_names_enabled(context, false)?;
     let alias_replacements =
@@ -417,12 +416,13 @@ fn redact_debug_bundle_value(mut value: Value, replacements: &[(String, String)]
 #[allow(clippy::too_many_lines)]
 fn collect_diagnostics(
     context: &RuntimeContext,
-    prune_runtime_session_secret_names: bool,
-    prune_legacy_keychain: bool,
-    prune_dry_run: bool,
+    options: &DoctorOptions,
     scope: DetailScope,
 ) -> DiagnosticReport {
     let mut checks = Vec::new();
+    if read_user_config(context).is_ok_and(|config| unlock_max_conflict(&config)) {
+        checks.push(DiagnosticCheck::warn("agent_unlock_max", UNLOCK_CONFIG_CONFLICT));
+    }
 
     match resolve_project(&context.cwd) {
         Ok(Some(project)) => {
@@ -476,9 +476,8 @@ fn collect_diagnostics(
                         context,
                         &store,
                         project.config.project_id.as_str(),
-                        prune_runtime_session_secret_names,
+                        options.prune_runtime_session_secret_names,
                     ));
-                    checks.push(check_automation_client_nonces_pruning(&store));
                     checks.push(check_stranded_env_archives(
                         &store,
                         project.config.project_id.as_str(),
@@ -546,6 +545,9 @@ fn collect_diagnostics(
         }
     }
 
+    if matches!(scope, DetailScope::Local) {
+        checks.extend(check_legacy_automation_clients(context, options.fix));
+    }
     let agent_snapshot = diagnostic_agent_snapshot(context);
     checks.push(check_agent_placeholder(context));
     checks.push(check_agent_version_match(agent_snapshot.as_ref()));
@@ -554,7 +556,11 @@ fn collect_diagnostics(
     checks.push(check_hardening(agent_snapshot.as_ref()));
     checks.push(check_degraded_audit_log(context));
     checks.push(check_pending_run_audits(context));
-    checks.extend(check_master_key_wrapping(context, prune_legacy_keychain, prune_dry_run));
+    checks.extend(check_master_key_wrapping(
+        context,
+        options.prune_legacy_keychain,
+        options.dry_run,
+    ));
     checks.extend(check_legacy_keychain_items(context, scope));
     checks.extend(check_locket_home(context, scope));
     checks.extend(check_device_identity(context, scope));
@@ -1309,25 +1315,37 @@ fn runtime_session_secret_name_cutoff(
     }
 }
 
-fn check_automation_client_nonces_pruning(store: &locket_store::Store) -> DiagnosticCheck {
-    let now = match now_unix_nanos() {
-        Ok(now) => now,
-        Err(error) => {
-            return DiagnosticCheck::fail(
-                "automation_client_nonces_pruning",
-                false,
-                error.to_string(),
-            );
-        }
-    };
-    match store.prune_automation_client_nonces(now) {
-        Ok(pruned) => DiagnosticCheck::pass(
-            "automation_client_nonces_pruning",
-            format!("pruned_nonce_rows={pruned}"),
-        ),
-        Err(error) => {
-            DiagnosticCheck::fail("automation_client_nonces_pruning", false, error.to_string())
-        }
+fn check_legacy_automation_clients(context: &RuntimeContext, fix: bool) -> Option<DiagnosticCheck> {
+    const NAME: &str = "legacy_automation_clients";
+    if fix {
+        use super::legacy_automation_clients::{delete_key, purge, store_allows_keychain_delete};
+
+        let allow_keychain = !crate::commands::default_home::is_side_by_side(context)
+            && store_allows_keychain_delete(&context.store_path);
+        return match purge(&context.store_path, |path, reference| {
+            delete_key(path, reference, allow_keychain)
+        }) {
+            Ok(counts) if counts.records == 0 && counts.keys == 0 => None,
+            Ok(counts) => Some(DiagnosticCheck::pass(
+                NAME,
+                format!(
+                    "removed {} legacy automation client record(s) and {} stored key(s)",
+                    counts.records, counts.keys,
+                ),
+            )),
+            Err(error) => Some(DiagnosticCheck::fail(NAME, true, error.to_string())),
+        };
+    }
+    let store = super::discovery::read_metadata_store(context).ok()??;
+    match store.count_legacy_automation_clients() {
+        Ok(0) => None,
+        Ok(count) => Some(DiagnosticCheck::info(
+            NAME,
+            format!(
+                "{count} automation client records remain from before 0.4; they no longer grant access (run `locket doctor --fix` to remove them)"
+            ),
+        )),
+        Err(error) => Some(DiagnosticCheck::fail(NAME, false, error.to_string())),
     }
 }
 

@@ -22,6 +22,8 @@ const UI_DENSITY: &str = "ui.density";
 const PRIVACY_REDACT_NAMES: &str = "privacy.redact_names";
 const EDITOR_DEFAULT: &str = "editor.default";
 const AGENT_AUTOSTART: &str = "agent.autostart";
+const AGENT_UNLOCK_IDLE: &str = "agent.unlock_idle";
+const AGENT_UNLOCK_MAX: &str = "agent.unlock_max";
 const AGENT_UNLOCK_TTL: &str = "agent.unlock_ttl";
 const RUNTIME_SESSION_SECRET_NAME_RETENTION: &str = "runtime.session_secret_name_retention";
 const REVEAL_TTL: &str = "reveal.ttl";
@@ -53,11 +55,12 @@ const SUPPORTED_CONFIG_KEYS: &[&str] = &[
     PRIVACY_REDACT_NAMES,
     EDITOR_DEFAULT,
     AGENT_AUTOSTART,
+    AGENT_UNLOCK_IDLE,
+    AGENT_UNLOCK_MAX,
     AGENT_UNLOCK_TTL,
     RUNTIME_SESSION_SECRET_NAME_RETENTION,
     REVEAL_TTL,
     ROTATION_MAX_GRACE_TTL,
-    SHELL_INTEGRATION,
     UPDATES_CHANNEL,
     UPDATES_MANIFEST_URL,
     EXAMPLE_AUTO_REFRESH,
@@ -203,7 +206,13 @@ pub struct WriteConfigChanges {
     /// Set `agent.autostart`.
     #[serde(default)]
     pub agent_autostart: Option<bool>,
-    /// Set `agent.unlock_ttl` to a duration string.
+    /// Set `agent.unlock_idle` to a duration string or `off`.
+    #[serde(default)]
+    pub agent_unlock_idle: Option<String>,
+    /// Set `agent.unlock_max` to a duration string.
+    #[serde(default)]
+    pub agent_unlock_max: Option<String>,
+    /// Legacy spelling of `agent_unlock_max`.
     #[serde(default)]
     pub agent_unlock_ttl: Option<String>,
     /// Set `runtime.session_secret_name_retention` (duration string or `off`).
@@ -215,7 +224,7 @@ pub struct WriteConfigChanges {
     /// Set `rotation.max_grace_ttl` (duration string, 30d or less).
     #[serde(default)]
     pub rotation_max_grace_ttl: Option<String>,
-    /// Set `shell.integration` (`off`, `prompt-only`, or `hook`).
+    /// Legacy field. Non-null values are rejected.
     #[serde(default)]
     pub shell_integration: Option<String>,
     /// Set `updates.channel` (`off`, `stable`, or `beta`).
@@ -284,7 +293,13 @@ pub struct AgentConfigSettings {
     /// Effective `agent.autostart`; missing config defaults to false.
     #[serde(default)]
     pub agent_autostart: bool,
-    /// Configured `agent.unlock_ttl`, if present.
+    /// Configured idle timeout, if present.
+    #[serde(default)]
+    pub agent_unlock_idle: Option<String>,
+    /// Configured maximum lifetime, including legacy configurations.
+    #[serde(default)]
+    pub agent_unlock_max: Option<String>,
+    /// Effective configured maximum for older desktop clients.
     pub agent_unlock_ttl: Option<String>,
     /// Configured `runtime.session_secret_name_retention`, if present.
     #[serde(default)]
@@ -597,7 +612,10 @@ fn apply_enum_patches(
     changed_keys: &mut Vec<String>,
     changes: &WriteConfigChanges,
 ) -> Result<(), ConfigRpcError> {
-    let enum_fields: [(&str, Option<&str>, &[&str], &str); 5] = [
+    if changes.shell_integration.is_some() {
+        return Err(ConfigRpcError::MetadataInvalid("shell.integration is read-only".into()));
+    }
+    let enum_fields: [(&str, Option<&str>, &[&str], &str); 4] = [
         (
             UI_THEME,
             changes.ui_theme.as_deref(),
@@ -609,12 +627,6 @@ fn apply_enum_patches(
             changes.ui_density.as_deref(),
             UI_DENSITY_VALUES,
             "ui.density must be comfortable or compact",
-        ),
-        (
-            SHELL_INTEGRATION,
-            changes.shell_integration.as_deref(),
-            SHELL_INTEGRATION_VALUES,
-            "shell.integration must be off, prompt-only, or hook",
         ),
         (
             UPDATES_CHANNEL,
@@ -658,10 +670,22 @@ fn apply_scalar_patches(
     push_string_patch(
         config,
         changed_keys,
-        AGENT_UNLOCK_TTL,
-        changes.agent_unlock_ttl.as_deref(),
-        validate_duration,
+        AGENT_UNLOCK_IDLE,
+        changes.agent_unlock_idle.as_deref(),
+        validate_unlock_idle,
     )?;
+    let maximum_key =
+        if changes.agent_unlock_max.is_some() { AGENT_UNLOCK_MAX } else { AGENT_UNLOCK_TTL };
+    let maximum = changes.agent_unlock_max.as_deref().or(changes.agent_unlock_ttl.as_deref());
+    push_string_patch(config, changed_keys, maximum_key, maximum, validate_unlock_max)?;
+    if maximum.is_some() {
+        let other =
+            if maximum_key == AGENT_UNLOCK_MAX { AGENT_UNLOCK_TTL } else { AGENT_UNLOCK_MAX };
+        if config_value(config, other)?.is_some() {
+            unset_config_value(config, other)?;
+            changed_keys.push(other.to_owned());
+        }
+    }
     push_string_patch(
         config,
         changed_keys,
@@ -751,6 +775,13 @@ fn apply_unset_keys(
             return Err(ConfigRpcError::Protocol("unsupported config key".to_owned()));
         }
         unset_config_value(config, key)?;
+        if matches!(key.as_str(), AGENT_UNLOCK_MAX | AGENT_UNLOCK_TTL) {
+            let other = if key == AGENT_UNLOCK_MAX { AGENT_UNLOCK_TTL } else { AGENT_UNLOCK_MAX };
+            if config_value(config, other)?.is_some() {
+                unset_config_value(config, other)?;
+                changed_keys.push(other.to_owned());
+            }
+        }
         if !changed_keys.iter().any(|existing| existing == key) {
             changed_keys.push(key.clone());
         }
@@ -877,7 +908,8 @@ fn settings_from_config(
         Ok(())
     })?;
     let agent_autostart = bool_config_value(config, AGENT_AUTOSTART)?.unwrap_or(false);
-    let agent_unlock_ttl = duration_config_value(config, AGENT_UNLOCK_TTL)?;
+    let agent_unlock_idle = unlock_idle_config(config)?;
+    let agent_unlock_max = unlock_max_config(config)?;
     let runtime_session_secret_name_retention = string_config_value(
         config,
         RUNTIME_SESSION_SECRET_NAME_RETENTION,
@@ -936,7 +968,9 @@ fn settings_from_config(
         ui_density,
         editor_default,
         agent_autostart,
-        agent_unlock_ttl,
+        agent_unlock_idle,
+        agent_unlock_ttl: agent_unlock_max.clone(),
+        agent_unlock_max,
         runtime_session_secret_name_retention,
         reveal_ttl,
         rotation_max_grace_ttl,
@@ -989,11 +1023,54 @@ fn bool_config_value(config: &toml::Table, key: &str) -> Result<Option<bool>, Co
         .map(Some)
 }
 
-fn duration_config_value(
-    config: &toml::Table,
-    key: &str,
-) -> Result<Option<String>, ConfigRpcError> {
-    string_config_value(config, key, validate_duration)
+fn unlock_idle_config(config: &toml::Table) -> Result<Option<String>, ConfigRpcError> {
+    if config_value(config, AGENT_UNLOCK_IDLE)?.and_then(toml::Value::as_integer) == Some(0) {
+        return Ok(Some("0".to_owned()));
+    }
+    string_config_value(config, AGENT_UNLOCK_IDLE, validate_unlock_idle)
+}
+
+fn unlock_max_config(config: &toml::Table) -> Result<Option<String>, ConfigRpcError> {
+    if let Some(value) = string_config_value(config, AGENT_UNLOCK_MAX, validate_unlock_max)? {
+        return Ok(Some(value));
+    }
+    string_config_value(config, AGENT_UNLOCK_TTL, validate_unlock_max)
+}
+
+pub const DEFAULT_UNLOCK_IDLE_SECONDS: u64 = 2 * 60 * 60;
+pub const DEFAULT_UNLOCK_MAX_SECONDS: u64 = 12 * 60 * 60;
+pub const MAX_UNLOCK_TTL_SECONDS: u64 = 24 * 60 * 60;
+
+pub fn unlock_limits(path: Option<&Path>) -> Result<(u64, Option<u64>), ConfigRpcError> {
+    let config = path.map(read_config_table).transpose()?.unwrap_or_default();
+    let maximum = unlock_max_config(&config)?
+        .map(|value| value.parse::<LocketDuration>().map(|duration| duration.as_secs()))
+        .transpose()
+        .map_err(|_| invalid_duration())?
+        .unwrap_or(DEFAULT_UNLOCK_MAX_SECONDS);
+    let idle = unlock_idle_config(&config)?
+        .map_or(Ok(Some(DEFAULT_UNLOCK_IDLE_SECONDS)), |value| parse_unlock_idle(&value))?;
+    Ok((maximum, idle))
+}
+
+fn invalid_duration() -> ConfigRpcError {
+    ConfigRpcError::MetadataInvalid("invalid config duration".to_owned())
+}
+
+fn parse_unlock_idle(value: &str) -> Result<Option<u64>, ConfigRpcError> {
+    if matches!(value, "0" | "off") {
+        return Ok(None);
+    }
+    bounded_duration(value, MAX_UNLOCK_TTL_SECONDS, "agent.unlock_idle must be 24h or less")
+        .map(Some)
+}
+
+fn validate_unlock_idle(value: &str) -> Result<(), ConfigRpcError> {
+    parse_unlock_idle(value).map(|_| ())
+}
+
+fn validate_unlock_max(value: &str) -> Result<(), ConfigRpcError> {
+    validate_duration_max(value, MAX_UNLOCK_TTL_SECONDS, "agent.unlock_max must be 24h or less")
 }
 
 fn string_config_value(
@@ -1028,19 +1105,16 @@ fn validate_enum(value: &str, values: &[&str], message: &str) -> Result<(), Conf
     }
 }
 
-fn validate_duration(value: &str) -> Result<(), ConfigRpcError> {
-    LocketDuration::from_str(value)
-        .map(|_| ())
-        .map_err(|_| ConfigRpcError::MetadataInvalid("invalid config duration".to_owned()))
+fn validate_duration_max(value: &str, max_secs: u64, message: &str) -> Result<(), ConfigRpcError> {
+    bounded_duration(value, max_secs, message).map(|_| ())
 }
 
-fn validate_duration_max(value: &str, max_secs: u64, message: &str) -> Result<(), ConfigRpcError> {
-    let duration = LocketDuration::from_str(value)
-        .map_err(|_| ConfigRpcError::MetadataInvalid("invalid config duration".to_owned()))?;
-    if duration.as_secs() > max_secs {
+fn bounded_duration(value: &str, max_secs: u64, message: &str) -> Result<u64, ConfigRpcError> {
+    let seconds = LocketDuration::from_str(value).map_err(|_| invalid_duration())?.as_secs();
+    if seconds > max_secs {
         return Err(ConfigRpcError::MetadataInvalid(message.to_owned()));
     }
-    Ok(())
+    Ok(seconds)
 }
 
 fn validate_session_retention(value: &str) -> Result<(), ConfigRpcError> {
@@ -1218,6 +1292,23 @@ mod tests {
                     && !error.message.contains(canary)));
             assert_eq!(fs::read_to_string(&path)?, contents);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_config_accepts_legacy_shell_integration() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempdir()?;
+        let config_path = directory.path().join("config.toml");
+        fs::write(&config_path, "[shell]\nintegration = 'prompt-only'\n")?;
+        let request = ReadConfigRequest {
+            config_path,
+            store_path: None,
+            project_id: None,
+            profile_name: None,
+        };
+        let settings = read_settings(&request, &AgentSocketState::locked("test")).await?;
+        assert_eq!(settings.shell_integration, "prompt-only");
         Ok(())
     }
 
@@ -1574,7 +1665,6 @@ mod tests {
                     "runtime_session_secret_name_retention": "30d",
                     "reveal_ttl": "2m",
                     "rotation_max_grace_ttl": "14d",
-                    "shell_integration": "prompt-only",
                     "updates_channel": "stable",
                     "updates_manifest_url": "https://updates.example.test/manifest.json",
                     "example_auto_refresh": false,
@@ -1600,7 +1690,7 @@ mod tests {
         assert_eq!(response.settings.runtime_session_secret_name_retention.as_deref(), Some("30d"));
         assert_eq!(response.settings.reveal_ttl.as_deref(), Some("2m"));
         assert_eq!(response.settings.rotation_max_grace_ttl.as_deref(), Some("14d"));
-        assert_eq!(response.settings.shell_integration, "prompt-only");
+        assert_eq!(response.settings.shell_integration, "off");
         assert_eq!(response.settings.updates_channel, "stable");
         assert_eq!(
             response.settings.updates_manifest_url.as_deref(),
@@ -1658,6 +1748,8 @@ mod tests {
             json!({"editor_default": "~/bin/editor"}),
             json!({"editor_default": "ghp_1234567890abcdefghijklmnopqrstuvwxyz"}),
             json!({"ui_theme": "purple"}),
+            json!({"shell_integration": "prompt-only"}),
+            json!({"unset_keys": ["shell.integration"]}),
             json!({"unset_keys": ["unknown.key"]}),
         ] {
             let bad = RequestEnvelope::new(

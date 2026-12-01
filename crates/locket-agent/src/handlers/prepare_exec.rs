@@ -106,16 +106,16 @@ pub async fn handle_prepare_exec(
     observed_pid: Option<u32>,
 ) -> ResponseEnvelope {
     let peer = observed_pid.map(|pid| crate::PeerIdentity::new(state.daemon_uid, Some(pid), 0));
-    handle_prepare_exec_with_auth(request, state, now_unix_nanos, peer, false).await
+    handle_prepare_exec_with_peer(request, state, now_unix_nanos, peer).await
 }
 
+/// Handle a prepare request with the identity observed by the local transport.
 #[allow(clippy::too_many_lines)]
-pub async fn handle_prepare_exec_with_auth(
+pub async fn handle_prepare_exec_with_peer(
     request: &RequestEnvelope,
     state: &crate::server::AgentSocketState,
     now_unix_nanos: i128,
-    peer: Option<crate::peer_cred::PeerIdentity>,
-    authenticated_automation: bool,
+    peer: Option<crate::PeerIdentity>,
 ) -> ResponseEnvelope {
     let observed_pid = peer.and_then(|peer| peer.pid);
     let Ok(typed) = serde_json::from_value::<PrepareExecRequest>(request.payload.clone()) else {
@@ -144,7 +144,7 @@ pub async fn handle_prepare_exec_with_auth(
     // shares the same fail-closed semantics.
     let unlocked = {
         let cache = state.unlock_cache.lock().await;
-        cache.lookup(project_id, now_unix_nanos).is_some()
+        cache.lookup(project_id).is_some()
     };
     if !unlocked {
         crate::degraded_audit::record_locked_refusal(
@@ -212,7 +212,6 @@ pub async fn handle_prepare_exec_with_auth(
         state,
         &grant_payload,
         &[],
-        authenticated_automation,
         now_unix_nanos,
     )
     .await
@@ -225,16 +224,16 @@ pub async fn handle_prepare_exec_with_auth(
     let cache = state.unlock_cache.lock().await;
     let issue_now =
         if grant_audit.is_some() { crate::server::current_unix_nanos() } else { now_unix_nanos };
-    if cache.lookup(project_id, issue_now).is_none() {
-        return typed_error(
-            request,
-            ERROR_UNLOCK_REQUIRED,
-            UNLOCK_REQUIRED_MESSAGE,
-            LocketError::UnlockRequired,
-        );
-    }
     let grant_id = {
         let mut grants = state.grants.lock().await;
+        if cache.lookup(project_id).is_none() {
+            return typed_error(
+                request,
+                ERROR_UNLOCK_REQUIRED,
+                UNLOCK_REQUIRED_MESSAGE,
+                LocketError::UnlockRequired,
+            );
+        }
         if let Ok(record) = grants.issue_with_peer(
             grant_payload,
             issue_now,

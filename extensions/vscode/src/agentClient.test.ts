@@ -95,7 +95,7 @@ test('agent error envelopes become typed client errors', async () => {
 test('typed display copy mirrors shared Locket error text', () => {
   assert.deepEqual(displayCopyForAgentCode('GrantRequired'), {
     reason: 'No live grant covers this action.',
-    nextAction: 'Run locket allow or refresh the shell or editor grant.',
+    nextAction: 'Run the approved Locket policy or refresh the editor grant.',
   });
   assert.deepEqual(displayCopyForAgentCode('AgentUnavailable'), {
     reason: 'The local agent is unavailable.',

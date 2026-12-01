@@ -160,6 +160,19 @@ fn automation_private_key_refs_enforce_metadata_only_storage() -> Result<(), Box
     );
     assert!(bad_key_ref.is_err());
 
+    let (count, refs) = test_store.store.purge_legacy_automation_clients()?;
+    assert_eq!(count, 1);
+    assert_eq!(
+        refs,
+        [crate::LegacyAutomationClientKeyRef {
+            client_id: "lk_client_schema".to_owned(),
+            storage: "os-keychain".to_owned(),
+            keychain_service: Some("locket".to_owned()),
+            keychain_account: Some("lk_client_schema".to_owned()),
+        }]
+    );
+    assert_eq!(test_store.store.purge_legacy_automation_clients()?, (0, Vec::new()));
+
     Ok(())
 }
 
@@ -834,6 +847,41 @@ fn upgrades_existing_team_sync_folder_rows() -> Result<(), Box<dyn std::error::E
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     assert_eq!(row, ("folder".into(), None, "/shared".into(), "cursor.lkpkg".into()));
+    Ok(())
+}
+
+/// A 0.3.25 store has `team_sync_outbound` without `statement_version`;
+/// reopening must add it and treat existing recipients as v1.
+#[test]
+fn upgrades_existing_team_sync_outbound_rows_to_statement_v1() -> Result<(), Box<dyn Error>> {
+    let mut fixture = open_initialized_store()?;
+    fixture.store.connection().execute_batch(
+        "DROP TABLE team_sync_outbound;
+         CREATE TABLE team_sync_outbound (
+             project_id TEXT NOT NULL, recipient TEXT NOT NULL, epoch INTEGER NOT NULL,
+             digest TEXT NOT NULL, content_digest TEXT NOT NULL, expires_at INTEGER NOT NULL,
+             PRIMARY KEY(project_id,recipient)
+         );
+         INSERT INTO team_sync_outbound VALUES ('legacy', 'device', 3, 'd', 'c', 99);",
+    )?;
+    fixture.store.initialize_schema()?;
+    fixture.store.initialize_schema()?;
+    let row: (i64, i64) = fixture.store.connection().query_row(
+        "SELECT epoch, statement_version FROM team_sync_outbound WHERE recipient = 'device'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(row, (3, 1));
+    assert!(
+        fixture
+            .store
+            .connection()
+            .execute(
+                "INSERT INTO team_sync_outbound VALUES ('legacy', 'bad', 4, 'd', 'c', 99, 3)",
+                [],
+            )
+            .is_err()
+    );
     Ok(())
 }
 

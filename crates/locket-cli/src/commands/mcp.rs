@@ -1309,3 +1309,20 @@ fn tools() -> Vec<Value> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod setup_boundary_tests {
+    #[test]
+    fn simple_setup_has_no_mcp_tool_or_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let context = crate::tests::test_context(&directory);
+        for name in
+            ["setup", "locket_setup", "locket_setup_simple", "locket_approve_command_policies"]
+        {
+            assert!(super::tools().iter().all(|tool| tool["name"] != name));
+            assert!(super::call_tool(&context, name, serde_json::json!({})).is_err());
+        }
+        assert!(!context.store_path.exists());
+        Ok(())
+    }
+}

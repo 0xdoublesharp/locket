@@ -25,7 +25,7 @@ pub struct MigrateArgs {
     #[arg(long, required = true)]
     pub fleet: bool,
     /// Agent unlock lifetime in seconds for `unlock --all`. Defaults to the
-    /// configured `agent.unlock_ttl`, as plain `locket unlock` does.
+    /// configured `agent.unlock_max`, as plain `locket unlock` does.
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
     pub ttl: Option<u64>,
     /// How long a dev server must stay up during `fleet verify` (1s to 600s).

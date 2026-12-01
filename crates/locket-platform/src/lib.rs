@@ -17,8 +17,8 @@ mod verification;
 pub(crate) use hardening::{core_dumps, memory_lock};
 pub(crate) use ipc::{agent_pipe, process};
 pub(crate) use storage::{
-    automation_client_key, device_private_key, fs_helpers, keychain_access, legacy_keychain_items,
-    locked_vault_audit, master_key, passphrase, recovery,
+    device_private_key, fs_helpers, keychain_access, legacy_keychain_items, locked_vault_audit,
+    master_key, passphrase, recovery,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use verification::{linux_local_authentication, linux_user_verifier};
@@ -31,10 +31,6 @@ pub(crate) use verification::{windows_local_authentication, windows_user_verifie
 pub use agent_pipe::{
     AGENT_PIPE_PREFIX, agent_pipe_dacl_sddl_for_sid, agent_pipe_name_for_instance,
     agent_pipe_name_for_sid,
-};
-pub use automation_client_key::{
-    AutomationClientKeyStore, AutomationClientKeychainRef, KeyringAutomationClientKeyStore,
-    MemoryAutomationClientKeyStore,
 };
 #[cfg(target_os = "macos")]
 pub use core_dumps::disable_debugger_attach;
@@ -76,8 +72,9 @@ pub use memory_lock::{
 };
 pub use passkey::{
     DefaultPlatformPasskeyRegistrar, MemoryPlatformPasskeyOutcome, MemoryPlatformPasskeyRegistrar,
-    PasskeyAssertionContext, PasskeyRegistration, PlatformPasskeyRegistrar,
-    UnavailablePlatformPasskeyRegistrar, default_platform_passkey_registrar,
+    PasskeyAssertionContext, PasskeyCeremonyContext, PasskeyCeremonyPurpose, PasskeyRegistration,
+    PlatformPasskeyRegistrar, UnavailablePlatformPasskeyRegistrar,
+    default_platform_passkey_registrar,
 };
 pub use passphrase::PassphraseFallbackMasterKeyStore;
 pub use process::{
@@ -94,6 +91,7 @@ pub use recovery::{
 pub use session::{
     NativeSessionEvent, NativeSessionNotification, SessionObserver, run_with_native_session_loop,
 };
+pub use storage::automation_client_key::delete_legacy_automation_client_key;
 #[cfg(target_os = "macos")]
 pub use storage::clipboard::{clear_if_unchanged, write_concealed_secret, write_plain_text};
 pub use storage::file_lock::{
@@ -378,6 +376,33 @@ pub fn default_local_user_verifier() -> std::sync::Arc<dyn LocalUserVerifier + S
     {
         std::sync::Arc::new(UnavailableLocalUserVerifier)
     }
+}
+
+/// Returns the local machine's hostname for default device naming.
+///
+/// Checks `HOSTNAME` and `COMPUTERNAME` environment variables first, then
+/// falls back to the OS kernel hostname (`uname`) on Unix so GUI apps launched
+/// without a shell environment (such as macOS desktop apps) still resolve a
+/// meaningful hostname instead of `"local-device"`.
+#[must_use]
+pub fn local_hostname() -> Option<String> {
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.strip_suffix(".local").unwrap_or(trimmed).to_owned());
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let nodename = rustix::system::uname().nodename().to_string_lossy().into_owned();
+        let trimmed = nodename.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.strip_suffix(".local").unwrap_or(trimmed).to_owned());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

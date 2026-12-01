@@ -355,6 +355,7 @@ fn exercise_desktop_ipc(home: &Path) {
     assert_eq!(event.status.lock_state, locket_agent::LockState::Locked);
     live_agent_commands(&ipc, &vault);
     tray_menu_events(&ipc, &vault);
+    live_pairing_commands(&ipc, &vault, home);
     crate::cancel_status_subscription();
     tauri::async_runtime::block_on(async {
         server.abort();
@@ -362,6 +363,7 @@ fn exercise_desktop_ipc(home: &Path) {
     });
     fs::remove_file(&socket).expect("remove stopped agent socket");
     wire_command_contracts(&ipc, &vault, &socket);
+    pairing_wire_contracts(&ipc, &socket);
     let config = default_config_path().expect("sandbox config");
     fs::create_dir_all(config.parent().expect("sandbox config directory"))
         .expect("config directory");
@@ -374,7 +376,61 @@ fn exercise_desktop_ipc(home: &Path) {
         json!({"project_id":vault.id,"ttl_seconds":90,"source":{"kind":"os-keychain"}}),
     );
     ipc.rejected("desktop_copy_secret_to_shared", copy, "UserVerificationFailed");
+    ipc.rejected(
+        "desktop_team_join_invite",
+        invite_request("Declined", Value::Null),
+        "UserVerificationFailed",
+    );
     server.abort();
+}
+
+fn invite_request(label: &str, folder: Value) -> Value {
+    json!({
+        "project_id":PROJECT, "label":label, "role":"developer", "profile_ids":[PROFILE],
+        "expires_in_minutes":1440, "confirm_dangerous":false, "folder":folder,
+    })
+}
+
+fn live_pairing_commands(ipc: &Ipc, vault: &Vault, home: &Path) {
+    ipc.ok(
+        "agent_unlock",
+        json!({"project_id":vault.id,"ttl_seconds":90,"source":{"kind":"os-keychain"}}),
+    );
+    vault.dangerous(true);
+    let project = json!({"project_id":vault.id});
+    let initial = ipc.ok("desktop_team_join_list", project.clone());
+    assert_eq!(initial["can_invite"], true);
+    assert_eq!(initial["delivery"], "choose_folder");
+    assert_eq!(initial["invites"], json!([]));
+    let exchange = home.join("team-exchange");
+    fs::create_dir(&exchange).expect("fixture shared exchange");
+    let mut invite = invite_request("<Team member>", json!(exchange));
+    ipc.rejected("desktop_team_join_invite", invite.clone(), "TeamJoinRejected");
+    invite["confirm_dangerous"] = json!(true);
+    let created = ipc.ok("desktop_team_join_invite", invite);
+    assert_eq!(created["label"], "<Team member>");
+    let code =
+        locket_core::team_join::Code::decode(created["code"].as_str().expect("fixture code"))
+            .expect("valid pairing code");
+    assert_eq!(code.ctx.project_id, vault.id);
+    assert_eq!(code.ctx.role, "developer");
+    assert!(code.ctx.profiles[0].dangerous);
+    let list = ipc.ok("desktop_team_join_list", project.clone());
+    assert_eq!(list["delivery"], "shared_folder");
+    assert_eq!(list["invites"][0]["state"], "open");
+    assert_eq!(list["invites"][0]["label"], "<Team member>");
+    assert!(list["invites"][0].get("code").is_none());
+    assert_eq!(
+        ipc.ok(
+            "desktop_team_join_cancel",
+            json!({
+                "project_id":PROJECT, "invite_id":list["invites"][0]["id"], "action":"revoke",
+            })
+        ),
+        json!({"cancellation":null}),
+    );
+    assert_eq!(ipc.ok("desktop_team_join_list", project)["invites"][0]["state"], "revoked");
+    vault.dangerous(false);
 }
 
 #[test]
@@ -548,7 +604,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
     fs::write(
         &cli,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n'--version') echo 'locket {}';;\n'init --no-passkey'|'agent start'|'run test'|'scan --require-known') printf '%s\\n' \"$*\" >> .cli-args;;\n'shared init --json') exit 19;;\n*) exit 20;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n'--version') echo 'locket {}';;\n'init --no-passkey'|'agent start'|'run test'|'check scan --require-known') printf '%s\\n' \"$*\" >> .cli-args;;\n'shared init --json') exit 19;;\n*) exit 20;;\nesac\n",
             env!("CARGO_PKG_VERSION")
         ),
     )
@@ -558,7 +614,7 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
 
     let snippet = ipc.invoke("desktop_mcp_config_snippet", json!({})).expect("MCP snippet");
     assert_eq!(snippet["command"], json!(cli.canonicalize().expect("resource CLI")));
-    assert_eq!(snippet["args"], json!(["mcp"]));
+    assert_eq!(snippet["args"], json!(["ai", "mcp"]));
     assert!(ipc.invoke("desktop_copy_text_plain", json!({"text":""})).is_err());
     assert_eq!(
         ipc.invoke("desktop_copy_text_plain", json!({"text":"plain fixture"})),
@@ -609,11 +665,11 @@ fn local_actions(ipc: &Ipc, vault: &Vault, home: &Path) {
     );
     assert_eq!(
         ipc.ok("desktop_scan_project", json!({"project_id":vault.id})),
-        json!({"launched":true,"command":"locket scan --require-known"})
+        json!({"launched":true,"command":"locket check scan --require-known"})
     );
     assert_eq!(
         fs::read_to_string(vault.root.join(".cli-args")).expect("CLI argv log"),
-        "init --no-passkey\nagent start\nrun test\nscan --require-known\n"
+        "init --no-passkey\nagent start\nrun test\ncheck scan --require-known\n"
     );
     assert!(ipc.request("desktop_open_project", json!({"path":home.join("missing")})).is_err());
     assert!(
@@ -1032,7 +1088,12 @@ fn with_exchanges(socket: &Path, exchanges: Vec<Exchange>, run: impl FnOnce()) {
             assert_eq!(request.method().ok(), Some(expected.method));
             if matches!(
                 expected.method,
-                AgentMethod::TeamSyncConfigure | AgentMethod::TeamSyncTestRemote
+                AgentMethod::TeamSyncConfigure
+                    | AgentMethod::TeamSyncTestRemote
+                    | AgentMethod::ApproveJoin
+                    | AgentMethod::CreateJoinInvite
+                    | AgentMethod::ListJoinInvites
+                    | AgentMethod::CancelJoinInvite
             ) {
                 assert_eq!(request.payload, expected.fields);
             } else {
@@ -1070,6 +1131,72 @@ fn with_exchanges(socket: &Path, exchanges: Vec<Exchange>, run: impl FnOnce()) {
             .expect("server assertions");
     });
     fs::remove_file(socket).expect("remove fixture socket");
+}
+
+fn pairing_wire_contracts(ipc: &Ipc, socket: &Path) {
+    let invite_id = "00112233445566778899aabbccddeeff";
+    let hash: Vec<u8> = (0..32).collect();
+    let approval = json!({"project_id":PROJECT,"invite_id":invite_id,"transcript_hash":hash});
+    let wire_approval = json!({
+        "project_id":PROJECT,
+        "invite_id":[0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255],
+        "transcript_hash":hash,
+    });
+    for (field, value) in [
+        ("project_id", json!("garbage")),
+        ("invite_id", json!("invalid")),
+        ("transcript_hash", json!([0])),
+        ("approved", json!(true)),
+    ] {
+        let mut invalid = approval.clone();
+        invalid[field] = value;
+        let err = ipc.request("desktop_team_join_approve", invalid).expect_err("invalid approval");
+        assert_ne!(err["kind"], "unavailable", "validation must precede the agent connection");
+    }
+    for (field, value) in [
+        ("label", json!("A\u{0000}lex")),
+        ("role", json!("owner")),
+        ("profile_ids", json!([PROFILE, PROFILE])),
+        ("expires_in_minutes", json!(4)),
+        ("expires_in_minutes", json!(43_201)),
+        ("folder", json!("relative")),
+    ] {
+        let mut invalid = invite_request("Alex", Value::Null);
+        invalid[field] = value;
+        let err = ipc.request("desktop_team_join_invite", invalid).expect_err("invalid invitation");
+        assert_eq!(err["kind"], "protocol", "{err}");
+    }
+
+    with_exchanges(
+        socket,
+        vec![
+            Exchange::success(
+                AgentMethod::ApproveJoin,
+                wire_approval.clone(),
+                json!({"approved":true}),
+            ),
+            Exchange::success(
+                AgentMethod::ApproveJoin,
+                wire_approval.clone(),
+                json!({"approved":true,"delivered":false,"delivery_error":"delivery pending"}),
+            ),
+            Exchange::reject(AgentMethod::ApproveJoin, wire_approval, "UserVerificationFailed"),
+        ],
+        || {
+            assert_eq!(
+                ipc.ok("desktop_team_join_approve", approval.clone()),
+                json!({"approved": true}),
+            );
+            assert_eq!(
+                ipc.ok("desktop_team_join_approve", approval.clone()),
+                json!({"approved": true, "delivered": false, "delivery_error": "delivery pending"}),
+            );
+            assert_eq!(
+                ipc.rejected("desktop_team_join_approve", approval, "UserVerificationFailed")["message"],
+                "fixture request rejected",
+            );
+        },
+    );
 }
 
 fn native_grant_exchanges(

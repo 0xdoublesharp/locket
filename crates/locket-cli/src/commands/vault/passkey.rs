@@ -1,17 +1,20 @@
 //! Passkey command implementations.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use locket_crypto::{
     KeyPurpose, WrappedKeyMaterial, generate_key, unwrap_master_key_with_passkey_prf,
     wrap_master_key_with_passkey_prf,
 };
-use locket_platform::{PasskeyAssertionContext, PlatformError};
+use locket_platform::{
+    PasskeyAssertionContext, PasskeyCeremonyContext, PasskeyCeremonyPurpose, PlatformError,
+};
 use locket_store::{AuditWrite, PasskeyCredentialRecord, PasskeyPrfWrapRecord, Store};
 use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::runtime::key_access::{load_master_key, store_master_key_with_fallback};
+use crate::runtime::prompts::{display_text, prompts_disabled, vault_display_label};
 use crate::runtime::user_verification::{UserVerificationAudit, require_user_verification};
 use crate::{
     CliError, PasskeyCommand, PasskeyListArgs, PasskeyRegisterArgs, ResolvedProject,
@@ -53,11 +56,12 @@ pub(crate) fn passkey_register_command(
     let resolved = require_project(context)?;
     let mut store = open_store(context)?;
     let project_id = resolved.config.project_id.as_str();
+    let vault_label = vault_display_label(project_id, &resolved.config.name);
     ensure_project_exists(&store, project_id)?;
     let local_device = store.get_active_local_device(project_id)?.ok_or_else(|| {
         invalid_reference_error(
             "no active local device for this project. Run `locket device init` to create one, \
-             or re-run `locket init` (which now sets one up automatically by default).",
+             or re-run `locket setup` (which sets one up automatically by default).",
         )
     })?;
     let member_id = match store.get_team_by_project(project_id)? {
@@ -83,13 +87,26 @@ pub(crate) fn passkey_register_command(
         .ok();
         return Err(map_platform_passkey_error(&error));
     }
+    let display_label = display_text(label, 120);
+    if !prompts_disabled() {
+        let _ = writeln!(
+            io::stderr(),
+            "locket: registering security key \"{display_label}\" for {vault_label} requires your PIN and two touches."
+        );
+    }
     let user_verification = require_user_verification(
         context,
         "passkey register",
-        format!("register passkey {label}"),
+        format!("register security key \"{display_label}\" for Locket vault {vault_label}"),
     )?;
 
-    match context.passkey_registrar.register_passkey(label, relying_party_id) {
+    let ceremony = PasskeyCeremonyContext {
+        purpose: PasskeyCeremonyPurpose::Register,
+        vault_label: &vault_label,
+        credential_label: label,
+        step: Some((1, 2)),
+    };
+    match context.passkey_registrar.register_passkey_with_context(ceremony, relying_party_id) {
         Ok(registration) => {
             let timestamp = now_unix_nanos()?;
             let passkey_id = generate_passkey_id()?;
@@ -114,24 +131,25 @@ pub(crate) fn passkey_register_command(
             // Finish both authenticator ceremonies before recording enrollment.
             // A failed PRF, wrap, or audit must not leave an unusable credential.
             let prf_wrap = if credential.prf_capable {
-                Some(prepare_master_key_prf_wrap(context, &credential, timestamp).inspect_err(
-                    |_| {
-                        // The second PIN/touch ceremony is also an authentication
-                        // attempt. Record a safe denial without masking its error.
-                        let _audit = write_passkey_register_failure_audit(
-                            context,
-                            &mut store,
-                            &PasskeyRegisterFailureAudit {
-                                resolved: &resolved,
-                                label,
-                                relying_party_id,
-                                user_verification,
-                                error: &PlatformError::PasskeyAuthFailed,
-                                timestamp: now_unix_nanos().unwrap_or(timestamp),
-                            },
-                        );
-                    },
-                )?)
+                Some(
+                    prepare_master_key_prf_wrap(context, &credential, &vault_label, timestamp)
+                        .inspect_err(|_| {
+                            // The second PIN/touch ceremony is also an authentication
+                            // attempt. Record a safe denial without masking its error.
+                            let _audit = write_passkey_register_failure_audit(
+                                context,
+                                &mut store,
+                                &PasskeyRegisterFailureAudit {
+                                    resolved: &resolved,
+                                    label,
+                                    relying_party_id,
+                                    user_verification,
+                                    error: &PlatformError::PasskeyAuthFailed,
+                                    timestamp: now_unix_nanos().unwrap_or(timestamp),
+                                },
+                            );
+                        })?,
+                )
             } else {
                 None
             };
@@ -228,12 +246,22 @@ fn generate_passkey_id() -> Result<String, CliError> {
 fn prepare_master_key_prf_wrap(
     context: &RuntimeContext,
     credential: &PasskeyCredentialRecord,
+    vault_label: &str,
     timestamp: i64,
 ) -> Result<PasskeyPrfWrapRecord, CliError> {
     let prf_salt: [u8; 32] = locket_crypto::generate_passphrase_salt()?;
     let prf_output = context
         .passkey_registrar
-        .evaluate_prf(assertion_context(credential), &prf_salt)
+        .evaluate_prf_with_context(
+            assertion_context(credential),
+            PasskeyCeremonyContext {
+                purpose: PasskeyCeremonyPurpose::WrapVaultKey,
+                vault_label,
+                credential_label: &credential.label,
+                step: Some((2, 2)),
+            },
+            &prf_salt,
+        )
         .map_err(|error| map_platform_passkey_error(&error))?;
     let (master_key, _) = load_master_key(context, &credential.project_id)?;
     let wrapped =
@@ -264,6 +292,7 @@ pub fn passkey_unlock_command(
     let resolved = require_project(context)?;
     let mut store = open_store(context)?;
     let project_id = resolved.config.project_id.as_str();
+    let vault_label = vault_display_label(project_id, &resolved.config.name);
     ensure_project_exists(&store, project_id)?;
     let credential = resolve_unlock_candidate(&store, project_id, selector)?;
     let wrap = store
@@ -273,17 +302,32 @@ pub fn passkey_unlock_command(
     if let Err(error) = require_user_verification(
         context,
         "passkey unlock",
-        format!("recover vault access using {}", credential.label),
+        format!(
+            "recover vault key for Locket vault {vault_label} using security key \"{}\"",
+            display_text(&credential.label, 120),
+        ),
     ) {
         write_passkey_auth_audit(context, &mut store, &resolved, &credential, "failed", timestamp)
             .ok();
         return Err(error);
     }
-    let master_key =
-        recover_master_key_via_prf(context, &mut store, &resolved, &credential, &wrap, timestamp)?;
+    let master_key = recover_master_key_via_prf(
+        context,
+        &mut store,
+        &resolved,
+        &credential,
+        &vault_label,
+        &wrap,
+        timestamp,
+    )?;
     let source = store_master_key_with_fallback(context, project_id, &master_key, timestamp)?;
     write_passkey_auth_audit(context, &mut store, &resolved, &credential, "success", timestamp)?;
     writeln!(output, "passkey: unlocked")?;
+    writeln!(output, "vault: {vault_label}")?;
+    writeln!(
+        output,
+        "vault_key_status: recovered to local key store (run `locket unlock` to unlock the running agent)"
+    )?;
     writeln!(output, "passkey_id: {}", credential.id)?;
     writeln!(output, "credential_id_prefix: {}", credential_id_prefix(&credential.credential_id))?;
     writeln!(output, "rp_id: {}", credential.webauthn_relying_party_id)?;
@@ -331,11 +375,20 @@ fn recover_master_key_via_prf(
     store: &mut Store,
     resolved: &ResolvedProject,
     credential: &PasskeyCredentialRecord,
+    vault_label: &str,
     wrap: &PasskeyPrfWrapRecord,
     timestamp: i64,
 ) -> Result<Zeroizing<locket_crypto::KeyBytes>, CliError> {
-    let result =
-        context.passkey_registrar.evaluate_prf(assertion_context(credential), &wrap.prf_salt);
+    let result = context.passkey_registrar.evaluate_prf_with_context(
+        assertion_context(credential),
+        PasskeyCeremonyContext {
+            purpose: PasskeyCeremonyPurpose::UnlockVault,
+            vault_label,
+            credential_label: &credential.label,
+            step: None,
+        },
+        &wrap.prf_salt,
+    );
     let prf_output = match result {
         Ok(output) => output,
         Err(error) => {
@@ -413,6 +466,7 @@ fn passkey_remove_command(
     let resolved = require_project(context)?;
     let mut store = open_store(context)?;
     let project_id = resolved.config.project_id.as_str();
+    let vault_label = vault_display_label(project_id, &resolved.config.name);
     ensure_project_exists(&store, project_id)?;
     let matches = store.find_passkey_credentials(project_id, selector)?;
     let active_matches = matches
@@ -431,7 +485,11 @@ fn passkey_remove_command(
     let user_verification = require_user_verification(
         context,
         "passkey remove",
-        format!("remove passkey {}", credential.label),
+        format!(
+            "remove security key \"{}\" ({}) from Locket vault {vault_label}",
+            display_text(&credential.label, 120),
+            credential_id_prefix(&credential.credential_id),
+        ),
     )?;
     writeln!(output, "passkey: revoke")?;
     writeln!(output, "label: {}", credential.label)?;

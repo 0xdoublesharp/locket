@@ -19,6 +19,14 @@ pub enum AgentMethod {
     TeamSyncTestRemote,
     /// Resolve a verified incoming profile collision using explicit local consent.
     TeamSyncReconcile,
+    /// Create an owner invitation after fresh local verification.
+    CreateJoinInvite,
+    /// List owner invitations and pending phrases.
+    ListJoinInvites,
+    /// Sign a rejection or revocation of an owner invitation.
+    CancelJoinInvite,
+    /// Approve a single pairing transcript after fresh local verification.
+    ApproveJoin,
     /// Return metadata-only agent status.
     Status,
     /// Unlock local key material.
@@ -29,10 +37,6 @@ pub enum AgentMethod {
     Lock,
     /// Gracefully stop the local daemon after clearing key material.
     Shutdown,
-    /// Register an automation client.
-    RegisterClient,
-    /// Revoke an automation client.
-    RevokeClient,
     /// Request a live TTL grant.
     RequestGrant,
     /// Request several live TTL grants approved by one user verification.
@@ -69,8 +73,6 @@ pub enum AgentMethod {
     SubscribeStatus,
     /// Cancel a status subscription.
     CancelSubscription,
-    /// Automation client challenge handshake.
-    ClientHello,
     /// Return metadata-only active-profile secret rows.
     ListSecrets,
     /// Return metadata-only local project summaries.
@@ -142,13 +144,15 @@ impl AgentMethod {
             Self::TeamSyncNow => "TeamSyncNow",
             Self::TeamSyncTestRemote => "team_sync.test_remote",
             Self::TeamSyncReconcile => "TeamSyncReconcile",
+            Self::CreateJoinInvite => "CreateJoinInvite",
+            Self::ListJoinInvites => "ListJoinInvites",
+            Self::CancelJoinInvite => "CancelJoinInvite",
+            Self::ApproveJoin => "ApproveJoin",
             Self::Status => "Status",
             Self::Unlock => "Unlock",
             Self::UnlockBatch => "unlock_batch",
             Self::Lock => "Lock",
             Self::Shutdown => "Shutdown",
-            Self::RegisterClient => "RegisterClient",
-            Self::RevokeClient => "RevokeClient",
             Self::RequestGrant => "RequestGrant",
             Self::RequestGrantBatch => "RequestGrantBatch",
             Self::RevokeGrant => "RevokeGrant",
@@ -167,7 +171,6 @@ impl AgentMethod {
             Self::WriteConfig => "WriteConfig",
             Self::SubscribeStatus => "SubscribeStatus",
             Self::CancelSubscription => "CancelSubscription",
-            Self::ClientHello => "ClientHello",
             Self::ListSecrets => "ListSecrets",
             Self::ListProjects => "ListProjects",
             Self::DiscoverSecrets => "DiscoverSecrets",
@@ -212,13 +215,15 @@ impl FromStr for AgentMethod {
             "TeamSyncNow" => Ok(Self::TeamSyncNow),
             "team_sync.test_remote" => Ok(Self::TeamSyncTestRemote),
             "TeamSyncReconcile" => Ok(Self::TeamSyncReconcile),
+            "CreateJoinInvite" => Ok(Self::CreateJoinInvite),
+            "ListJoinInvites" => Ok(Self::ListJoinInvites),
+            "CancelJoinInvite" => Ok(Self::CancelJoinInvite),
+            "ApproveJoin" => Ok(Self::ApproveJoin),
             "Status" => Ok(Self::Status),
             "Unlock" => Ok(Self::Unlock),
             "unlock_batch" => Ok(Self::UnlockBatch),
             "Lock" => Ok(Self::Lock),
             "Shutdown" => Ok(Self::Shutdown),
-            "RegisterClient" => Ok(Self::RegisterClient),
-            "RevokeClient" => Ok(Self::RevokeClient),
             "RequestGrant" => Ok(Self::RequestGrant),
             "RequestGrantBatch" => Ok(Self::RequestGrantBatch),
             "RevokeGrant" => Ok(Self::RevokeGrant),
@@ -237,7 +242,6 @@ impl FromStr for AgentMethod {
             "WriteConfig" => Ok(Self::WriteConfig),
             "SubscribeStatus" => Ok(Self::SubscribeStatus),
             "CancelSubscription" => Ok(Self::CancelSubscription),
-            "ClientHello" => Ok(Self::ClientHello),
             "ListSecrets" => Ok(Self::ListSecrets),
             "ListProjects" => Ok(Self::ListProjects),
             "DiscoverSecrets" => Ok(Self::DiscoverSecrets),

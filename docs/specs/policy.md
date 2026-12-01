@@ -25,7 +25,7 @@ Behavior:
 - `policy require` marks a secret as required before spawn.
 - `policy edit` opens the configured editor on the policy file or launches the UI editor.
 - `policy refresh <name>` approves the current local command, path scopes, and secret ACLs for agent reference resolution after review and typed confirmation of the policy name. It refreshes the audited SQLite index without changing `locket.toml`, and refuses a source change during confirmation.
-- `policy delete <name>` shows a metadata-only summary of affected shell hooks, tray actions, automation clients, and VS Code tasks, requires typed confirmation of the policy name, removes the saved policy, revokes live grants for that policy, and writes a `POLICY_UPDATE` audit row with deletion metadata.
+- `policy delete <name>` shows a metadata-only summary of affected tray actions and VS Code tasks, requires typed confirmation of the policy name, removes the saved policy, revokes live grants for that policy, and writes a `POLICY_UPDATE` audit row with deletion metadata.
 - `policy doctor` validates command existence, required secrets, profile availability, dangerous-profile confirmations, and `lk://` references. If the agent is unavailable, it warns that `lk://` reference validation was skipped, lists unvalidated references, and exits with a distinct non-zero status separate from ordinary policy validation failure.
 - `policy doctor` reports existing indexes with missing or stale source approval and prints the affected `locket policy refresh <name>` commands. It never approves or refreshes a policy implicitly. Agent availability and unlock failures include the next commands to run.
 - UI policy editing must expose argv vs shell mode clearly and warn when shell mode is selected.
@@ -72,6 +72,14 @@ Policy source of truth:
 - Agent reference resolution requires both a durable `source_path` and a matching `source_digest`; legacy allow-list-only indexes fail closed. The source is read and validated on every resolution, including current command, path, profile, and secret ACL rules. After upgrading, review `locket.toml` and use `locket policy refresh <name>` for any legacy policy reported by doctor.
 - `policy add`, `policy allow`, `policy require`, and `policy edit` update `locket.toml` first. In an interactive terminal (`LOCKET_NO_PROMPT` unset and stdin attached to a TTY), they refresh the local SQLite approval index in the same user-visible operation. In non-interactive runs (`LOCKET_NO_PROMPT=1` or non-TTY stdin), they leave the SQLite approval index unchanged and report `approval: pending` so new or edited policies require explicit human approval via `locket policy refresh <name>` or Locket Desktop before execution. `policy delete` always requires typed confirmation of the policy name before updating `locket.toml` and removing the index entry.
 - If `locket.toml` and SQLite disagree, `locket.toml` wins after a successful parse; invalid TOML fails closed and leaves the prior SQLite index read-only for diagnostics only.
+
+## Setup approval
+
+Start with `locket setup` in a fresh project. It previews the command, profile, vault variable names, and script body or standalone Make recipe. Package script reviews include any defined pre- and post-task hooks. The one-time `y/N` review requires a terminal on stdin and stderr and honors `LOCKET_NO_PROMPT`.
+
+The short review applies only to a policy document generated during setup when `locket.toml` did not already exist. Every command must be a detected package script or Make target from a regular manifest, use argv, and use the project's own vault with a non-dangerous profile. Migration tasks, shared links, reference substitution, external sources, variable contracts, path scopes, ACLs, and non-default execution settings require the typed policy-name review.
+
+Setup rechecks the configuration and detected commands after confirmation. Simple approvals record `approval: "setup_simple"` and the SHA-256 of the script text shown in the `POLICY_UPDATE` audit row. The approval digest covers the Locket policy. Later script changes alone do not invalidate that digest.
 
 ## Readiness probes
 

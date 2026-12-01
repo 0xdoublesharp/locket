@@ -248,7 +248,7 @@ fn exec_without_secret_selection_uses_typed_invalid_reference()
         return Err("exec argument validation should return a typed error".into());
     };
     assert_eq!(kind, locket_core::LocketError::InvalidReference);
-    assert_eq!(message, "exec requires --all or at least one --secret");
+    assert_eq!(message, "specify --all or at least one --secret before -- <command>");
     Ok(())
 }
 

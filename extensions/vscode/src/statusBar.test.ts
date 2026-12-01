@@ -156,6 +156,7 @@ test('heartbeat events refresh the tooltip without flipping the badge text', asy
               lock_state: 'unlocked',
               live_grant_count: 0,
               agent_version: 'test-agent',
+              unlock_ttl_seconds: 90,
             },
           }),
         );
@@ -170,6 +171,7 @@ test('heartbeat events refresh the tooltip without flipping the badge text', asy
               lock_state: 'unlocked',
               live_grant_count: 0,
               agent_version: 'test-agent',
+              unlock_ttl_seconds: 60,
             },
           }),
         );
@@ -188,8 +190,10 @@ test('heartbeat events refresh the tooltip without flipping the badge text', asy
     const status = requiredAt(host.plans, 1);
     const heartbeat = requiredAt(host.plans, 2);
     assert.equal(status.text, '$(key) Locket');
+    assert.match(status.tooltip, /locks in 90s/u);
     assert.equal(heartbeat.text, status.text, 'heartbeat must keep the existing badge text');
     assert.equal(heartbeat.background, status.background);
+    assert.match(heartbeat.tooltip, /locks in 60s/u);
     assert.match(heartbeat.tooltip, /last seen sequence 7/u);
 
     controller.dispose();

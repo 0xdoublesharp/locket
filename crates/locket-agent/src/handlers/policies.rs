@@ -336,7 +336,7 @@ pub async fn handle_register_command_policies(
 
     // Keep authorization alive through audit and snapshot publication so Lock waits.
     let cache = state.unlock_cache.lock().await;
-    let Some(entry) = cache.lookup(&typed.project_id, now_unix_nanos) else {
+    let Some(entry) = cache.lookup(&typed.project_id) else {
         return ResponseEnvelope::Error(ErrorEnvelope::new(
             request.id.clone(),
             "UnlockRequired",
@@ -438,7 +438,7 @@ pub async fn handle_policy_doctor(
 
     let unlocked = {
         let cache = state.unlock_cache.lock().await;
-        cache.lookup(&typed.project_id, now_unix_nanos).is_some()
+        cache.lookup(&typed.project_id).is_some()
     };
     if !unlocked {
         return typed_error(

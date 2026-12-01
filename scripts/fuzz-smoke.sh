@@ -115,7 +115,7 @@ for target in ${targets}; do
   artifact_dir="fuzz/artifacts/${target}"
   echo "fuzz artifacts: ${artifact_dir}/"
   marker="$(mktemp)"
-  ${cargo_fuzz} run "${sanitizer_args[@]}" -j "${jobs}" "${target}" -- "${run_args[@]}"
+  ${cargo_fuzz} run ${sanitizer_args[@]+"${sanitizer_args[@]}"} -j "${jobs}" "${target}" -- "${run_args[@]}"
   if find "${artifact_dir}" -type f \
     \( -name 'crash-*' -o -name 'timeout-*' -o -name 'oom-*' \) \
     -newer "${marker}" -print -quit | grep -q .; then

@@ -16,6 +16,7 @@ pub fn local_time_label(unix_seconds: i64) -> String {
 /// Formats `unix_seconds` as a compact local `YYYYMMDD-HHMMSS` stamp, such as
 /// `20261128-221502`, or `None` where the local zone is unavailable.
 #[must_use]
+#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn))]
 pub fn local_time_stamp(unix_seconds: i64) -> Option<String> {
     #[cfg(unix)]
     {

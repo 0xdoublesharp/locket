@@ -375,6 +375,7 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
         policies: vec![locket_agent::PolicyApproval {
             name: "check".to_owned(),
             source_digest: digest.to_owned(),
+            script_sha256: None,
         }],
     };
     let approve = |digest: &str| -> Result<serde_json::Value, crate::CliError> {
@@ -389,7 +390,23 @@ fn agent_approval_refuses_a_source_changed_after_review() -> TestResult {
     let stale_index = policy_index_names(&fixture.local);
     // The same grant and scope with the reviewed digest approves.
     let source: toml::Value = toml::from_str(&fs::read_to_string(dir.join("locket.toml"))?)?;
-    let current = approve(&locket_core::policy::policy_source_digest(&source, "check")?);
+    let digest = locket_core::policy::policy_source_digest(&source, "check")?;
+    let current = approve(&digest);
+    let mut setup = request(&digest);
+    setup.operation = locket_agent::PolicyApprovalOperation::SetupSimple;
+    let script_hash = "a".repeat(64);
+    setup.policies[0].script_sha256 = Some(script_hash);
+    let invoke_setup = |request: &locket_agent::ApproveCommandPoliciesRequest| {
+        crate::commands::exec::run::agent_invoke::<_, serde_json::Value>(
+            &fixture.agent,
+            locket_agent::AgentMethod::ApproveCommandPolicies,
+            request,
+            "approval for test",
+        )
+    };
+    let setup_error =
+        invoke_setup(&setup).err().ok_or("SetupSimple must not be accepted over agent RPC")?;
+    assert!(setup_error.to_string().contains("local setup"), "{setup_error}");
     let index = policy_index_names(&fixture.local);
     agent.stop()?;
     let stale = stale.err().ok_or("a digest other than the current source was approved")?;

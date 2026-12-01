@@ -2249,13 +2249,15 @@ fn init_resume_failure_rolls_back_new_store_rows_and_master_key()
     store.insert_project_if_absent(config.project_id.as_str(), &config.name, 1_000)?;
     drop(store);
 
+    let mut output = Vec::new();
     let result = run_with_context(
-        Cli::try_parse_from(["locket", "init", "--no-device", "--no-passkey"])?,
+        Cli::try_parse_from(["locket", "init", "--no-passkey"])?,
         &context,
-        &mut Vec::new(),
+        &mut output,
     );
 
     assert_error_contains(result, "unterminated Locket managed block");
+    assert!(String::from_utf8(output)?.contains("wrapped-local-file"));
     assert_eq!(
         std::fs::read_to_string(directory.path().join("locket.toml"))?,
         original_config_text
@@ -2281,6 +2283,11 @@ fn init_resume_failure_rolls_back_new_store_rows_and_master_key()
     assert_eq!(count_rows("keys")?, 0);
     assert_eq!(count_rows("project_roots")?, 0);
     assert_eq!(count_rows("audit_log")?, 0);
+    assert_eq!(count_rows("devices")?, 0);
+    let key_root = crate::commands::team::device::device_private_key_root(&context)?;
+    for name in ["devices", "device-signing-v2"] {
+        assert!(std::fs::read_dir(key_root.join(name))?.next().is_none());
+    }
     Ok(())
 }
 
@@ -3970,62 +3977,6 @@ fn e2e_team_invite_accept_happy_path_and_revoked_invite_failure()
 }
 
 #[test]
-fn agent_invite_request_prints_pasteable_create_command() -> Result<(), Box<dyn std::error::Error>>
-{
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "init",
-            "--no-device",
-            "--no-passkey",
-            "--name",
-            "app",
-            "--profile",
-            "dev",
-        ])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    let (recipient, _) = e2e_recipient_device(&directory)?;
-    let descriptor = crate::encode_device_descriptor(&recipient)?;
-    let mut output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "agent",
-            "invite",
-            "request",
-            "--device",
-            descriptor.as_str(),
-            "--label",
-            "Build Agent",
-            "--profile",
-            "dev",
-            "--role",
-            "developer",
-            "--expires-in",
-            "7d",
-        ])?,
-        &context,
-        &mut output,
-    )?;
-    let output = String::from_utf8(output)?;
-
-    assert!(output.contains("agent_invite_request: ready"), "{output}");
-    assert!(output.contains("paste_for_inviter:"), "{output}");
-    assert!(output.contains(&format!("descriptor: {descriptor}")), "{output}");
-    assert!(output.contains(&format!(
-        "locket agent invite create 'Build Agent' --device {descriptor} --profile dev --role developer --expires-in 7d"
-    )), "{output}");
-    assert!(output.contains("metadata_only: yes"), "{output}");
-    assert!(!output.contains("private_key"), "{output}");
-    Ok(())
-}
-
-#[test]
 fn verified_device_descriptor_exposes_checked_keys_and_metadata()
 -> Result<(), Box<dyn std::error::Error>> {
     let signing_public_key = [11; 32];
@@ -4060,95 +4011,25 @@ fn verified_device_descriptor_exposes_checked_keys_and_metadata()
 }
 
 #[test]
-fn e2e_agent_invite_create_handoff_and_accept_wrapper() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "init",
-            "--no-device",
-            "--no-passkey",
-            "--name",
-            "app",
-            "--profile",
-            "dev",
-        ])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(
-        Cli::try_parse_from(["locket", "device", "init"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-    run_with_context(
-        Cli::try_parse_from(["locket", "team", "init", "platform-team"])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    let (recipient, recipient_private_key) = e2e_recipient_device(&directory)?;
-    let descriptor = crate::encode_device_descriptor(&recipient)?;
-    let invite_path = directory.path().join("agent-create.locket-invite");
-    let mut create_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "agent",
-            "invite",
-            "create",
-            "Build Agent",
-            "--device",
-            descriptor.as_str(),
-            "--profile",
-            "dev",
-            "--role",
-            "developer",
-            "--expires-in",
-            "7d",
-            "--output",
-            invite_path.to_str().ok_or("non-utf8 invite path")?,
-        ])?,
-        &context,
-        &mut create_output,
-    )?;
-    let create_output = String::from_utf8(create_output)?;
-    let invite_text = std::fs::read_to_string(&invite_path)?;
-    let invite = locket_core::SignedInvite::decode(invite_text.trim())?;
-
-    assert!(create_output.contains("team_invite: created"), "{create_output}");
-    assert!(create_output.contains("agent_invite_handoff: paste_to_recipient"), "{create_output}");
-    assert!(
-        create_output.contains("cat <<'LOCKET_INVITE' | locket agent invite accept -"),
-        "{create_output}"
-    );
-    assert!(create_output.contains(invite_text.trim()), "{create_output}");
-    assert!(!create_output.contains("private_key"), "{create_output}");
-
-    insert_e2e_local_recipient_device(&context, &directory, &recipient, &recipient_private_key)?;
-    let accept_context = context_with_confirmation(
-        &context,
-        &format!("{}\n", invite.payload.issuer_device_fingerprint),
-    );
-    let mut accept_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "agent",
-            "invite",
-            "accept",
-            invite_path.to_str().ok_or("non-utf8 invite path")?,
-        ])?,
-        &accept_context,
-        &mut accept_output,
-    )?;
-    let accept_output = String::from_utf8(accept_output)?;
-
-    assert!(accept_output.contains("team_accept: pending"), "{accept_output}");
-    assert!(accept_output.contains("team_accept: accepted"), "{accept_output}");
-    assert!(accept_output.contains("metadata_only: yes"), "{accept_output}");
+fn removed_agent_invite_commands_direct_the_human_to_team_pairing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let context = test_context(&dir);
+    for args in [
+        vec!["locket", "agent", "invite", "request", "--profile", "dev"],
+        vec!["locket", "agent", "invite", "create", "teammate", "--device", "descriptor"],
+        vec!["locket", "agent", "invite", "accept", "-"],
+    ] {
+        let mut output = Vec::new();
+        let error = run_with_context(Cli::try_parse_from(args)?, &context, &mut output)
+            .err()
+            .ok_or("removed agent invite must exit non-zero")?;
+        let text = error.to_string();
+        assert!(text.contains("was removed in 0.4"), "{text}");
+        assert!(text.contains("locket team invite <name>"), "{text}");
+        assert!(text.contains("locket team join <code>"), "{text}");
+        assert!(!context.store_path.exists());
+    }
     Ok(())
 }
 
@@ -5566,7 +5447,7 @@ fn setup_reports_import_detected_command_missing_input_and_ready_states()
     assert!(text.contains("Existing .env found"));
     assert!(text.contains("command: not approved"));
     assert!(!text.contains("setup-synthetic-canary"));
-    assert!(setup()?.contains("next_action: locket run -- npm run dev"));
+    assert!(setup()?.contains("next_action: locket policy add dev -- npm run dev"));
 
     let path = context.cwd.join("locket.toml");
     let config = fs::read_to_string(&path)?;
@@ -5590,7 +5471,7 @@ fn setup_reports_import_detected_command_missing_input_and_ready_states()
         .open(&path)?
         .write_all(b"external_env_sources=[{file='missing-private.env'}]\n")?;
     let status = setup()?;
-    assert!(status.contains("next_action: locket env inspect dev"));
+    assert!(status.contains("next_action: locket env inspect --policy dev"), "{status}");
     assert!(status.contains("availability: unverified"));
     assert!(!context.cwd.join("never-run").exists());
     Ok(())
@@ -5643,7 +5524,7 @@ external_env_sources = [{file = 'missing.env'}]
         "run locket emit-example",
         "run locket install-hooks",
         "run locket set SERVICE_KEY",
-        "run locket env inspect broken",
+        "run locket env inspect --policy broken",
     ] {
         assert!(report.contains(text), "missing {text:?} in report");
     }

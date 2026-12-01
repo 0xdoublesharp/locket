@@ -58,7 +58,7 @@ Coverage tooling:
 - Unit tests for project resolution, source precedence, policy normalization, path-scope matching and merge precedence, AAD/key-wrap canonicalization, audit HMAC canonicalization, recovery envelope parsing, device descriptor parsing, scanner rules, and typed error mapping.
 - Integration tests for `init`, `profile create`, `profile list`, `agent start/status/stop`, `set`, `get`, `rm`, `purge`, `rotate`, `rotate --grace-ttl`, pinned `lk://...@vN` resolution during grace, pinned reference failure after grace, known-value scan inclusion during grace, known-value scan exclusion after grace expiry, rotation audit metadata for `deprecated_at`/`grace_until`, `import`, `exec --secret`, `run`, `scan`, `audit verify`, `export --sealed`, `import-bundle`, and recovery flows.
 - Cross-platform tests or platform-specific mocks for OS keychain, local user verification, peer credentials, memory-lock failure handling, sockets/named pipes, clipboard clearing, and Docker/Compose helpers.
-- Mutation or negative-path tests for deny-by-default policy, malformed ciphertext/AAD/nonces, replayed automation-client nonces, audit tampering, locked-vault scans, expired deprecated-version references, and dangerous-profile confirmations.
+- Mutation or negative-path tests for deny-by-default policy, malformed ciphertext/AAD/nonces, audit tampering, locked-vault scans, expired deprecated-version references, and dangerous-profile confirmations.
 
 ## Required Scenarios
 
@@ -77,7 +77,6 @@ Coverage tooling:
 - Docker/Compose helpers refuse remote Docker contexts unless policy explicitly enables remote delivery with confirmation.
 - Agent grants bind to process identity and process start time where available.
 - Expired, revoked, or replayed team invites fail closed.
-- Automation-client replayed nonces fail closed across agent restarts.
 - Bundle conflicts show metadata-only resolution.
 - Recovery restores both local master key access and local device private key wrap.
 - Privacy display mode aliases project, profile, policy, device, member, and secret names on status/debug/context/redaction surfaces without changing policy evaluation, audit rows, `.env.example`, or command execution.
@@ -89,7 +88,7 @@ The test suite must include a reusable canary helper that generates unique, high
 
 - stdout, stderr, panic messages, and typed error displays.
 - structured logs, tracing spans, local agent logs, and debug bundles.
-- SQLite audit metadata, generated `.env.example`, config files, shell hook output, status payloads, and serialized app or extension state.
+- SQLite audit metadata, generated `.env.example`, config files, status payloads, and serialized app or extension state.
 - test snapshots, frontend fixtures, and browser/devtools-visible payloads.
 
 The helper should scan both text and binary artifacts where feasible. A canary leak is a release blocker, even if the leaked value appears only in a test artifact.

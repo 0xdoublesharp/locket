@@ -46,7 +46,7 @@ import { validDeliveryUrl } from '../team/sync';
 import { unlinkAllConfirmation } from '../secret/sharedLinks';
 
 const workspace = '/Users/justin/Workspaces';
-const mcp = { command: 'locket', args: ['mcp'] };
+const mcp = { command: 'locket', args: ['ai', 'mcp'] };
 const noResponse = new Promise<never>(() => {});
 type PersistedSecret = SecretWireRow & { source: VersionSourceWire };
 const precedence: Record<SecretWireRow['source'], number> = {
@@ -90,10 +90,11 @@ export function createMockRuntime(params: URLSearchParams) {
     editor_default: string | null;
     agent_autostart: boolean;
     agent_unlock_ttl: string | null;
+    agent_unlock_max: string | null;
+    agent_unlock_idle: string | null;
     runtime_session_secret_name_retention: string | null;
     reveal_ttl: string | null;
     rotation_max_grace_ttl: string | null;
-    shell_integration: 'off' | 'prompt-only' | 'hook';
     updates_channel: 'off' | 'stable' | 'beta';
     updates_manifest_url: string | null;
     example_auto_refresh: boolean;
@@ -105,10 +106,11 @@ export function createMockRuntime(params: URLSearchParams) {
     editor_default: null,
     agent_autostart: false,
     agent_unlock_ttl: '1h',
+    agent_unlock_max: '1h',
+    agent_unlock_idle: null,
     runtime_session_secret_name_retention: null,
     reveal_ttl: null,
     rotation_max_grace_ttl: null,
-    shell_integration: 'off',
     updates_channel: 'off',
     updates_manifest_url: null,
     example_auto_refresh: true,
@@ -325,6 +327,7 @@ export function createMockRuntime(params: URLSearchParams) {
       live_grant_count: ttl === null ? 0 : 1,
       agent_version: desktopVersion,
       unlock_ttl_seconds: ttl,
+      unlocked_until_unix: ttl === null ? null : Math.floor(Date.now() / 1000) + ttl,
       running_session_count: selected
         ? sessions.filter((session) => session.state === 'running').length
         : 0,
@@ -1037,14 +1040,19 @@ export function createMockRuntime(params: URLSearchParams) {
         if (changes.editor_default) config.editor_default = changes.editor_default;
         if (typeof changes.agent_autostart === 'boolean')
           config.agent_autostart = changes.agent_autostart;
-        if (changes.agent_unlock_ttl) config.agent_unlock_ttl = changes.agent_unlock_ttl;
+        const unlockMaximum = changes.agent_unlock_max ?? changes.agent_unlock_ttl;
+        if (typeof unlockMaximum === 'string') {
+          config.agent_unlock_max = unlockMaximum;
+          config.agent_unlock_ttl = unlockMaximum;
+        }
+        if (typeof changes.agent_unlock_idle === 'string')
+          config.agent_unlock_idle = changes.agent_unlock_idle;
         if (changes.runtime_session_secret_name_retention)
           config.runtime_session_secret_name_retention =
             changes.runtime_session_secret_name_retention;
         if (changes.reveal_ttl) config.reveal_ttl = changes.reveal_ttl;
         if (changes.rotation_max_grace_ttl)
           config.rotation_max_grace_ttl = changes.rotation_max_grace_ttl;
-        if (changes.shell_integration) config.shell_integration = changes.shell_integration;
         if (changes.updates_channel) config.updates_channel = changes.updates_channel;
         if (changes.updates_manifest_url)
           config.updates_manifest_url = changes.updates_manifest_url;
@@ -1055,7 +1063,11 @@ export function createMockRuntime(params: URLSearchParams) {
           Object.assign(verification, changes.user_verification_required_for);
         for (const key of changes.unset_keys ?? []) {
           if (key === 'editor.default') config.editor_default = null;
-          if (key === 'agent.unlock_ttl') config.agent_unlock_ttl = null;
+          if (key === 'agent.unlock_ttl' || key === 'agent.unlock_max') {
+            config.agent_unlock_max = null;
+            config.agent_unlock_ttl = null;
+          }
+          if (key === 'agent.unlock_idle') config.agent_unlock_idle = null;
           if (key === 'runtime.session_secret_name_retention')
             config.runtime_session_secret_name_retention = null;
           if (key === 'reveal.ttl') config.reveal_ttl = null;
@@ -1075,7 +1087,7 @@ export function createMockRuntime(params: URLSearchParams) {
         return;
       case 'agent_unlock': {
         const { project_id, ttl_seconds } = request as unknown as UnlockRequest;
-        unlockedProjects.set(project_id, ttl_seconds);
+        unlockedProjects.set(project_id, ttl_seconds ?? 7200);
         return;
       }
       case 'desktop_create_profile':
@@ -1307,7 +1319,7 @@ export function createMockRuntime(params: URLSearchParams) {
       case 'desktop_run_policy':
         return { launched: true, command: `locket run ${request.policy_name}` };
       case 'desktop_scan_project':
-        return { launched: true, command: 'locket scan --require-known' };
+        return { launched: true, command: 'locket check scan --require-known' };
       case 'desktop_detect_commands':
         return request.project_id === 'acme-api'
           ? ['dev', 'test', 'lint', 'build'].map((name): DetectedCommandRow => {
@@ -1401,6 +1413,8 @@ export function createMockRuntime(params: URLSearchParams) {
       case 'desktop_team_sync_preserve_override':
         requireDangerousConfirmation(request);
         return syncStatus(String(request.project_id));
+      case 'desktop_team_join_list':
+        return { can_invite: false, delivery: 'shared_folder', profiles: [], invites: [] };
       case 'desktop_team_sync_status':
         return syncStatus(String(request.project_id));
       case 'agent_export_bundle':

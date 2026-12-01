@@ -2,10 +2,9 @@
 
 pub(super) use clap::Parser;
 pub(super) use locket_platform::{
-    LocalUserVerifier, MasterKeyStore, MemoryAutomationClientKeyStore, MemoryLocalUserVerifier,
-    MemoryMasterKeyStore, MockMasterKeyStore, MockMasterKeyStoreFailure,
-    PassphraseFallbackMasterKeyStore, PlatformError, PlatformPasskeyRegistrar,
-    UnavailablePlatformPasskeyRegistrar,
+    LocalUserVerifier, MasterKeyStore, MemoryLocalUserVerifier, MemoryMasterKeyStore,
+    MockMasterKeyStore, MockMasterKeyStoreFailure, PassphraseFallbackMasterKeyStore, PlatformError,
+    PlatformPasskeyRegistrar, UnavailablePlatformPasskeyRegistrar,
 };
 pub(super) use serde_json::json;
 pub(super) use std::collections::BTreeSet;
@@ -278,7 +277,6 @@ pub(super) fn test_context_with_key_store_confirmation_and_secret(
         template_dir: directory.path().join(".locket").join("templates"),
         agent_data_dir: None,
         key_store,
-        automation_client_key_store: Arc::new(MemoryAutomationClientKeyStore::default()),
         passphrase_store: PassphraseFallbackMasterKeyStore::new(
             directory.path().join("passphrase-fallback"),
         ),

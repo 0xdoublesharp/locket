@@ -37,32 +37,35 @@ pub fn exec_command(
     output: &mut impl Write,
     args: &ExecArgs,
 ) -> Result<(), CliError> {
-    if !args.all && args.secrets.is_empty() {
-        return Err(invalid_reference_error("exec requires --all or at least one --secret"));
+    if !args.selection.all && args.selection.secrets.is_empty() {
+        return Err(invalid_reference_error(
+            "specify --all or at least one --secret before -- <command>",
+        ));
     }
 
-    let implicit = args.project.is_none().then(|| require_project(context)).transpose()?;
+    let implicit =
+        args.selection.project.is_none().then(|| require_project(context)).transpose()?;
     let store = open_store(context)?;
     let cwd = context.cwd.canonicalize()?;
     let (project_id, configs) =
-        resolve_exec_target(&store, &cwd, implicit, args.project.as_deref())?;
+        resolve_exec_target(&store, &cwd, implicit, args.selection.project.as_deref())?;
     let default_profile =
         configs.first().map_or("default", |config| config.config.default_profile.as_str());
-    let profile_name = args.profile.as_deref().unwrap_or(default_profile);
+    let profile_name = args.selection.profile.as_deref().unwrap_or(default_profile);
     let profile = store.get_profile_by_name(&project_id, profile_name)?.ok_or_else(|| {
         profile_not_found_error("target profile not found; pass --profile to select a profile")
     })?;
-    if args.project.is_some() || args.profile.is_some() {
-        ensure_dangerous_profile_consent(&profile, args.use_dangerous)?;
+    if args.selection.project.is_some() || args.selection.profile.is_some() {
+        ensure_dangerous_profile_consent(&profile, args.selection.use_dangerous)?;
     }
-    let secret_names = if args.all {
+    let secret_names = if args.selection.all {
         active_profile_secret_names(&store, &project_id, &profile.id)?.into_iter().collect()
     } else {
-        args.secrets.clone()
+        args.selection.secrets.clone()
     };
     let documents = load_exec_configurations(&configs, &cwd, &secret_names, &args.command)?;
 
-    if args.all && !args.force {
+    if args.selection.all && !args.selection.force {
         confirm_exec_all_scope(context, output, &profile, &args.command, &secret_names)?;
     }
 
@@ -120,7 +123,7 @@ pub fn exec_command(
         arg_count,
         &injected_names,
         &injected_sources,
-        args.all,
+        args.selection.all,
         exit_code,
         if status.success() { "SUCCESS" } else { "FAILED" },
     )?;

@@ -192,7 +192,7 @@ async fn a_batch_across_projects_verifies_once_and_issues_scoped_grants() {
         fixture.verifications(),
         [LocalUserVerificationRequest::new(
             "request_grant_batch",
-            "approve 5 Locket actions for 3 projects (Alpha, Beta, Gamma): give secret values to an approved command; import .env values (4)",
+            "approve 5 Locket grants: Alpha (default): import .env values (2); Beta (default): import .env values (2); Gamma (default): give secret values to an approved command (1)",
         )],
     );
     let issued = success.payload["grants"].as_array().unwrap();
@@ -354,24 +354,38 @@ async fn an_unverified_agent_issues_a_batch_without_prompting() {
 }
 
 #[test]
-fn the_prompt_summarizes_long_project_lists() {
-    let make = |project: &str| crate::server::AuthorizedGrant {
-        payload: serde_json::from_value(item(project, "ImportDotenv")).unwrap(),
-        peer: crate::PeerIdentity::new(0, Some(1), 1),
-        secret: None,
+fn the_prompt_groups_by_project_and_profile() {
+    let make = |project: &str, profile: &str, action: &str| {
+        let mut payload = item(project, action);
+        payload["profile_id"] = json!(profile);
+        crate::server::AuthorizedGrant {
+            payload: serde_json::from_value(payload).unwrap(),
+            peer: crate::PeerIdentity::new(0, Some(1), 1),
+            secret: None,
+        }
     };
-    let grants: Vec<_> = ["a", "b", "c", "d", "e"].into_iter().map(make).collect();
-    let names = super::BatchNames {
-        projects: BTreeMap::from([("a".to_owned(), "Alpha".to_owned())]),
-        dangerous_profiles: BTreeMap::new(),
-    };
+    let grants = [
+        make("app", "dev", "RunPolicy"),
+        make("app", "dev", "RunPolicy"),
+        make("app", "prod", "ResolveReference"),
+        make("lk_proj_shared_test", "default", "ResolveReference"),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("store.db")).unwrap();
+    store.initialize_schema().unwrap();
+    store.insert_project_if_absent("app", "app", 1).unwrap();
+    store.insert_profile_if_absent("dev", "app", "dev", false, 1).unwrap();
+    store.insert_profile_if_absent("prod", "app", "prod", true, 1).unwrap();
+    let mut names = super::BatchNames::default();
+    names.record(&store, "app", "dev");
+    names.record(&store, "app", "prod");
     assert_eq!(
         super::batch_reason(&grants, &names),
-        "approve 5 Locket actions for 5 projects (Alpha, b, c, and 2 more): import .env values (5)"
+        "approve 4 Locket grants: app (dev): run an approved command (2); app (DANGEROUS profile prod): give secret values to an approved command (1); Global Vault (@shared): give secret values to an approved command (1)"
     );
     assert_eq!(
         super::batch_reason(&grants[..1], &names),
-        "approve 1 Locket action for project Alpha: import .env values"
+        "approve 1 Locket grant: app (dev): run an approved command (1)"
     );
 }
 
@@ -417,7 +431,7 @@ async fn policy_approval_grants_across_projects_share_one_verification() {
         fixture.verifications(),
         [LocalUserVerificationRequest::new(
             "request_grant_batch",
-            "approve 3 Locket actions for 3 projects (Alpha, Beta, Gamma), including dangerous profile Alpha/prod: approve command policies (3)",
+            "approve 3 Locket grants: Alpha (DANGEROUS profile prod): approve command policies (1); Beta (default): approve command policies (1); Gamma (default): approve command policies (1)",
         )],
     );
     let binding = test_process_binding();
@@ -470,7 +484,7 @@ async fn the_prompt_names_every_dangerous_profile_in_the_batch() {
         fixture.verifications(),
         [LocalUserVerificationRequest::new(
             "request_grant_batch",
-            "approve 3 Locket actions for 2 projects (Alpha, Beta), including dangerous profile Alpha/prod: import .env values (3)",
+            "approve 3 Locket grants: Alpha (DANGEROUS profile prod): import .env values (2); Beta (default): import .env values (1)",
         )],
     );
 }

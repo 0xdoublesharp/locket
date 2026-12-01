@@ -25,6 +25,17 @@ pub fn bootstrap_command(
     Ok(())
 }
 
+/// Shows the same checklist without opening the audit key before setup's next step.
+pub(super) fn setup_checklist(
+    context: &RuntimeContext,
+    output: &mut impl Write,
+    resolved: &ResolvedProject,
+) -> Result<(), CliError> {
+    let store = crate::commands::discovery::require_metadata_store(context)?;
+    let report = collect_bootstrap_report(context, resolved, &store)?;
+    write_bootstrap_report(output, &report)
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum HookState {
     Installed,
@@ -265,18 +276,20 @@ fn bootstrap_next_actions(report: &BootstrapReport) -> Vec<String> {
         }
     }
     for name in &report.unverified_commands {
-        actions.push(format!("run locket env inspect {name} to check local files and profiles"));
+        actions.push(format!(
+            "run locket env inspect --policy {name} to check local files and profiles"
+        ));
     }
     if !report.unverified_variables.is_empty()
         && let Some(name) = &report.run_policy
     {
-        actions.push(format!("run locket env inspect {name}"));
+        actions.push(format!("run locket env inspect --policy {name}"));
     }
     if actions.is_empty() {
         if let Some(name) = &report.run_policy {
             actions.push(format!("run locket run {name}"));
         } else {
-            actions.push("run locket setup".to_owned());
+            actions.push("run locket policy add dev -- <command>".to_owned());
         }
     }
     actions

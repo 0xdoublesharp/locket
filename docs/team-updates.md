@@ -4,35 +4,37 @@ One owner publishes shared values in signed packages encrypted for each approved
 
 ## Join a project
 
-Clone the repository, then prepare this machine:
+From the project directory, the owner runs:
 
 ```sh
-locket team join --request
+locket team invite Alex --profile dev
 ```
 
-Send the printed `lkdev2_` descriptor to the owner. Verify your full device fingerprint with the owner using a separate trusted channel. No shared profile keys are created during preparation.
-
-The owner adds your device and the profiles you need:
+The owner verifies locally and sends the printed `lkjoin1_` code to the teammate. The teammate clones the repository and runs this from the directory with its `locket.toml`:
 
 ```sh
-locket team add Alex --device '<lkdev2_ descriptor>' \
-  --confirm-device-fingerprint '<independently verified full fingerprint>' \
-  --profile dev
-locket team folder /path/to/shared-folder
-locket team publish
+locket team join '<code>'
 ```
 
-The owner starts with `locket device init` and `locket team init 'Our team'` if the project does not have a team yet. Publishing requires the owner's protected signing key.
+For shared-folder delivery, each person picks their local path to the same writable folder. The owner can reuse an existing configuration. Locket creates missing device keys and initializes the owner's team on first use. Pairing leaves recovery material alone.
 
-Get the owner's full fingerprint through a trusted channel independent of the package and delivery folder. Join using your encrypted `.lkpkg` file.
+Read the four-word phrase to each other on a call or another channel where you recognize each other. Check the project, team, role, and profiles shown by Locket. Both people must approve the same phrase. If anything differs, reject the exchange and have the owner issue a new code.
+
+The default grant is `developer` for the project's default profile, and the code expires after 24 hours. Repeat `--profile` to grant several profiles, set `--role` to change the role, or set `--expires` to change the lifetime. Dangerous profiles require separate consent.
+
+Ctrl-C leaves the pairing saved. The teammate resumes with `locket team join`. The owner runs `locket team pending` to see requests, or `locket team pending <invite-id>` to resume a specific invite. Use `locket team invite <invite-id> --revoke` to cancel an invite. A teammate who already approved can receive the first valid package for up to seven days after the invite expires. If a populated local profile collides with a grant, resolve the collision before starting a new pairing or use a separate store.
+
+### Pair without a writable shared folder
+
+Use `locket team invite Alex --manual` and `locket team join '<code>' --manual`. The prompts tell each person which signed request, reveal, and decision blocks to copy and paste. S3 and WebDAV invitations use this exchange automatically.
+
+After both sides approve, the owner sends the encrypted `.lkpkg` file printed by Locket. The teammate imports it with:
 
 ```sh
-locket team join /path/to/package.lkpkg \
-  --owner '<independently verified owner fingerprint>' \
-  --folder /path/to/shared-folder
+locket team join --package /path/to/first.lkpkg
 ```
 
-Use a fresh store if this machine already contains populated, unrelated profiles with the same names. Locket refuses to merge those profiles.
+The import verifies the package against the saved pairing, pins the owner, and applies the first snapshot together. For a remote backend, configure read access after this step.
 
 ## Use S3-compatible storage (AWS S3, Cloudflare R2, Backblaze B2, MinIO) or WebDAV
 
@@ -67,19 +69,12 @@ Locket defaults to vault credentials for S3 and authenticated WebDAV. It prompts
 
 With `--credentials env`, supply the variables to each process that uses the backend, including the agent if it handles automatic delivery. WebDAV Basic can also read its username from `LOCKET_WEBDAV_USERNAME`. To use a shared folder through the same command tree, run `locket team remote set folder /path/to/shared-folder`.
 
-After the owner adds your device and publishes, use the owner's bucket, prefix, region, and endpoint with your own read credentials. For WebDAV, supply the collection URL and your authentication settings. Locket saves the backend for future updates after it verifies and applies your package.
+After joining, use the authenticated bucket, prefix, region, and endpoint with your own read credentials, or the verified WebDAV collection URL with your own authentication settings.
 
 ```sh
-locket team join --owner '<independently verified owner fingerprint>' \
-  --s3-bucket example-team-updates --s3-region us-east-1 --s3-prefix app
-
-locket team join --owner '<independently verified owner fingerprint>' \
-  --webdav-url https://dav.example.com/team/app/ --webdav-auth basic --webdav-username alex
+locket team remote set s3 --bucket example-team-updates --region us-east-1 --prefix app
+locket team remote set webdav --url https://dav.example.com/team/app/ --auth basic --username alex
 ```
-
-To read packages from a backend already configured on this machine, use `locket team join --owner '<independently verified owner fingerprint>' --remote`.
-
-When you join from a backend, Locket lists package names, then downloads packages addressed to your device and any legacy packages without a recipient in their names. It selects the highest verified epoch and stops if two different verified packages claim that epoch.
 
 For AWS S3, use a dedicated bucket for team updates. Grant developers only `s3:ListBucket` on that bucket and `s3:GetObject` for packages under the project prefix. Add `s3:PutObject` to the object statement for the owner. If the owner uses pruning, also grant the owner `s3:DeleteObject` for packages under that prefix. Bucket-level list permission also lets S3 report a missing object when Locket checks before upload. Use equivalent scoped credentials with other providers. See [AWS S3 policy examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/example-policies-s3.html) and the [HeadObject reference](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
 
@@ -143,7 +138,7 @@ If a populated local profile has the same name as an incoming team profile, rena
 locket team sync rename-local-profile INCOMING_PROFILE_ID LOCAL_PROFILE_ID dev-personal
 ```
 
-After retry, policies, `default_profile`, and `lk://` references that use the old name point to the incoming team profile. Review those references before using it. Directory grants stay bound to the renamed local profile's ID.
+After retry, policies, `default_profile`, and `lk://` references that use the old name point to the incoming team profile. Review those references before using it.
 
 If a different local shared value has the same name as an incoming value, preserve the local value as a personal override.
 

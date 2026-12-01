@@ -108,12 +108,12 @@ check_model() {
 
 check_model AgentUnlockGrantLifecycle
 check_model AgentAuthzProtocol
-check_model AutomationClientAuth
 check_model SecretLifecycleAuditChain
 check_model BackupAndRecoveryLifecycle
 check_model SharedVaultIsolation
 check_model SharedSecretLinks
 check_model TeamSyncAndAuditWitness
+check_model TeamPairing
 check_model EgressProxyAndRedaction
 check_model AgentDaemonLifecycle
 check_model McpAndDesktopBoundary

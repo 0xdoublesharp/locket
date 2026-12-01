@@ -22,6 +22,7 @@ import {
   auditRowVerified,
   configuredDurationSeconds,
   unlockTtl,
+  DEFAULT_UNLOCK_MAX_SECONDS,
   projectStatusMatches,
 } from './dashboard/health';
 import { scopedProjectContext, actionAvailability } from './dashboard/context';
@@ -91,6 +92,7 @@ import { runtimeSessionRow } from './agent/runtimeSessions';
 import { secretRow, secretSourceWire } from './agent/secrets';
 import { versionHistoryRow } from './agent/versions';
 import { useAgent } from './composables/useAgent';
+import { useUnlockCountdown } from './composables/useUnlockCountdown';
 import { useTray } from './composables/useTray';
 import { unlinkAllConfirmation } from './secret/sharedLinks';
 import { secretRowsWithDeprecationWarnings } from './secret/deprecationWarnings';
@@ -264,6 +266,13 @@ useTray(status, error);
 const agentOnline = computed(
   () => connected.value && !error.value && !isAgentUnavailable(secretsLoadError.value),
 );
+const countdownStatus = computed(() => (agentOnline.value ? status.value : null));
+const {
+  remainingSeconds: unlockRemainingSeconds,
+  label: unlockCountdownLabel,
+  title: unlockCountdownTitle,
+  isoDuration: unlockCountdownIsoDuration,
+} = useUnlockCountdown(countdownStatus);
 const canImportEnv = computed(
   () => desktopAvailable && projectConnected.value && agentOnline.value,
 );
@@ -542,12 +551,12 @@ const settings = ref<SettingsState>({
   uiDensity: 'comfortable',
   editorDefault: null,
   agentAutostart: false,
-  unlockTtlSeconds: 900,
+  unlockTtlSeconds: DEFAULT_UNLOCK_MAX_SECONDS,
+  unlockIdle: null,
   unlockTtl: null,
   sessionSecretNameRetention: null,
   revealTtl: null,
   rotationMaxGraceTtl: null,
-  shellIntegration: 'off',
   updatesChannel: 'off',
   updatesManifestUrl: null,
   exampleAutoRefresh: true,
@@ -620,12 +629,14 @@ function applyAgentConfig(config: AgentConfigSettings): void {
     uiDensity: config.ui_density ?? 'comfortable',
     editorDefault: config.editor_default ?? null,
     agentAutostart: config.agent_autostart ?? false,
-    unlockTtlSeconds: configuredDurationSeconds(config.agent_unlock_ttl) || 900,
-    unlockTtl: config.agent_unlock_ttl,
+    unlockTtlSeconds: unlockTtl(
+      configuredDurationSeconds(config.agent_unlock_max ?? config.agent_unlock_ttl),
+    ),
+    unlockTtl: config.agent_unlock_max ?? config.agent_unlock_ttl,
+    unlockIdle: config.agent_unlock_idle ?? null,
     sessionSecretNameRetention: config.runtime_session_secret_name_retention ?? null,
     revealTtl: config.reveal_ttl ?? null,
     rotationMaxGraceTtl: config.rotation_max_grace_ttl ?? null,
-    shellIntegration: config.shell_integration ?? 'off',
     updatesChannel: config.updates_channel ?? 'off',
     updatesManifestUrl: config.updates_manifest_url ?? null,
     exampleAutoRefresh: config.example_auto_refresh ?? true,
@@ -711,9 +722,10 @@ async function handleSettingsPatch(changes: WriteConfigChanges): Promise<void> {
   if (!isCurrent()) return;
   if (result.ok) {
     applyAgentConfig(result.value.settings);
-    settingsNotice.value = changes.agent_unlock_ttl
-      ? 'Vault session duration saved.'
-      : 'Settings saved.';
+    settingsNotice.value =
+      changes.agent_unlock_max || changes.agent_unlock_idle || changes.agent_unlock_ttl
+        ? 'Vault session duration saved.'
+        : 'Settings saved.';
   } else {
     settingsError.value = settingsErrorLabel(result.error);
   }
@@ -817,7 +829,7 @@ const copyRequests = createRequestLifetime();
 async function paletteMcpJson(): Promise<string> {
   const snippet = await desktopMcpConfigSnippet();
   if (snippet.ok && typeof snippet.value?.json === 'string') return snippet.value.json;
-  return mcpClientSnippets('locket', ['mcp']).json;
+  return mcpClientSnippets('locket', ['ai', 'mcp']).json;
 }
 
 async function copyPaletteText(text: string | Promise<string>, label: string): Promise<void> {
@@ -2693,7 +2705,6 @@ async function handleUnlock(
   try {
     const result = await unlockVault({
       project_id: projectId,
-      ttl_seconds: unlockTtl(settings.value.unlockTtlSeconds),
       source,
       ...(profileId ? { audit: { profile_id: profileId } } : {}),
     });
@@ -3143,6 +3154,15 @@ onUnmounted(() => {
         <span class="shell__vault" :data-unlocked="lockLabel === 'Unlocked'">
           <AppIcon :name="lockLabel === 'Unlocked' ? 'unlock' : 'lock'" />
           {{ lockLabel }}
+          <time
+            v-if="unlockCountdownLabel"
+            class="shell__vault-ttl"
+            data-testid="vault-unlock-countdown"
+            :datetime="unlockCountdownIsoDuration"
+            :title="unlockCountdownTitle"
+          >
+            · {{ unlockCountdownLabel }}
+          </time>
         </span>
         <span
           class="shell__connection"
@@ -3204,8 +3224,9 @@ onUnmounted(() => {
       >
         <AppIcon name="alert" />
         <span>
-          Running agent ({{ mismatchedAgentVersion }}) differs from Locket Desktop
-          ({{ desktopVersion }}). Run <code>locket agent restart</code> to update the agent.
+          Running agent ({{ mismatchedAgentVersion }}) differs from Locket Desktop ({{
+            desktopVersion
+          }}). Run <code>locket agent restart</code> to update the agent.
         </span>
       </p>
       <p
@@ -3244,7 +3265,7 @@ onUnmounted(() => {
             @click="handleUnlock({ kind: 'os-keychain' }, 'open-modal')"
           >
             <AppIcon name="unlock" />
-            Unlock with keychain
+            Unlock with Touch ID / keychain
           </button>
           <button
             type="button"
@@ -3464,6 +3485,7 @@ onUnmounted(() => {
         :project-id="activeContext?.project_id"
         :profile-id="activeContext?.profile_id"
         :lock-label="lockLabel"
+        :unlock-remaining-seconds="unlockRemainingSeconds"
         :project-label="projectLabel"
         :profile-label="profileLabel"
         :loading="loading"
@@ -3791,6 +3813,8 @@ onUnmounted(() => {
       <TeamInviteView
         v-else-if="currentView === 'team'"
         :project-id="activeContext?.project_id"
+        :is-shared="selectedIsShared"
+        :initial-profile-id="activeContext?.profile_id"
         :privacy-mode="settings.privacyRedactNames"
         :audit-rows="rawAuditRows"
         :dangerous-profiles="settings.dangerousProfileFlag ? (status?.profile_name ?? '') : ''"
@@ -4136,6 +4160,12 @@ html,
 
 .shell__vault .app-icon {
   width: 14px;
+}
+
+.shell__vault-ttl {
+  color: var(--text-secondary);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
 .shell__connection {

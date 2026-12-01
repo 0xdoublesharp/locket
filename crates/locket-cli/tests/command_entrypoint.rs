@@ -19,12 +19,88 @@ mod unix_tests {
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_RUNTIME_DIR", home)
             .env("LOCKET_INSTANCE", "dev")
+            .env_remove("LOCKET_AGENT_SOCKET")
+            .env_remove("LOCKET_HOME")
             .stdin(Stdio::null());
         command
     }
 
     fn locket(home: &Path, cwd: &Path, args: &[&str]) -> Result<Output, std::io::Error> {
         command(home, cwd).args(args).output()
+    }
+
+    #[test]
+    fn default_help_lists_only_everyday_commands_in_order() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let home = tempfile::tempdir()?;
+        let output = locket(home.path(), home.path(), &["--help"])?;
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout)?;
+        let (_, commands) = help.split_once("Commands:\n").ok_or("missing commands")?;
+        let names: Vec<_> = commands
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            names.join(" "),
+            "setup run compose import set get list unlock lock status doctor shared team migrate backup check ai help"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn both_extended_help_spellings_match_the_grouped_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        for args in [&["help", "--all"][..], &["--help-all"][..]] {
+            let output = locket(home.path(), home.path(), args)?;
+            assert!(output.status.success(), "{args:?}");
+            assert_eq!(output.stderr, b"");
+            assert_eq!(String::from_utf8(output.stdout)?, include_str!("fixtures/help-all.txt"));
+        }
+        assert_eq!(fs::read_dir(home.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_commands_report_replacements_before_opening_the_vault()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        for name in ["shellenv", "allow", "deny", "client"] {
+            let output = locket(home.path(), home.path(), &[name, "--help"])?;
+            let replacement = if name == "client" {
+                "'locket ci' for standalone CI access"
+            } else {
+                "'locket run' to start commands with secrets"
+            };
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(LocketError::InvalidReference.exit_code()))
+            );
+            assert_eq!(output.stdout, b"");
+            assert_eq!(
+                String::from_utf8(output.stderr)?,
+                format!("locket: '{name}' was removed in 0.4; use {replacement}\n")
+            );
+        }
+        // The shell form of `hook` is gone; its Git scanner subcommands stay.
+        for args in [&["hook"][..], &["hook", "--shell", "zsh"]] {
+            let output = locket(home.path(), home.path(), args)?;
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(LocketError::InvalidReference.exit_code()))
+            );
+            assert_eq!(
+                String::from_utf8(output.stderr)?,
+                "locket: 'hook' was removed in 0.4; use 'locket run' to start commands with secrets ('locket hook install' still installs Git scanner hooks)\n"
+            );
+        }
+        let output = locket(home.path(), home.path(), &["hook", "--help"])?;
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout)?.contains("scanner hooks"));
+        assert_eq!(fs::read_dir(home.path())?.count(), 0);
+        Ok(())
     }
 
     fn locket_with_input(
@@ -84,7 +160,7 @@ mod unix_tests {
         let run = |args: &[&str]| command(home.path(), workspace.path()).args(args).output();
         let default = run(&["mcp", "config"])?;
         assert!(default.status.success(), "{:?}", String::from_utf8_lossy(&default.stderr));
-        let explicit = run(&["mcp", "config", "--client", "json"])?;
+        let explicit = run(&["ai", "mcp", "config", "--client", "json"])?;
         assert!(explicit.status.success());
         assert_eq!(default.stdout, explicit.stdout);
         let config: Value = serde_json::from_slice(&default.stdout)?;

@@ -3,12 +3,12 @@ import { dotenvMigrationPrompt, mcpClientSnippets } from './agentPrompts';
 
 describe('mcpClientSnippets', () => {
   it('generates copy-ready JSON and commands for a CLI on PATH', () => {
-    const snippets = mcpClientSnippets('locket', ['mcp']);
+    const snippets = mcpClientSnippets('locket', ['ai', 'mcp']);
     expect(JSON.parse(snippets.json)).toEqual({
-      mcpServers: { locket: { command: 'locket', args: ['mcp'] } },
+      mcpServers: { locket: { command: 'locket', args: ['ai', 'mcp'] } },
     });
-    expect(snippets.claude).toBe('claude mcp add locket -- locket mcp');
-    expect(snippets.codex).toBe('codex mcp add locket -- locket mcp');
+    expect(snippets.claude).toBe('claude mcp add locket -- locket ai mcp');
+    expect(snippets.codex).toBe('codex mcp add locket -- locket ai mcp');
   });
 
   it('quotes shell metacharacters, paths with spaces, and empty arguments', () => {
@@ -45,13 +45,13 @@ describe('dotenvMigrationPrompt', () => {
       ),
     ]);
     expect(steps[1]).toContain('locket import <file> --keep');
-    expect(steps[2]).toContain('locket init');
+    expect(steps[2]).toContain('locket setup');
     expect(steps[2]).toContain('locket_import_env');
     expect(steps[2]).toContain('locket policy detect');
     expect(steps[2]).toContain('locket policy add');
     expect(steps[2]).toContain('wait for my approval');
     expect(steps[3]).toContain('locket run <policy>');
-    expect(steps[3]).toContain('locket exec');
+    expect(steps[3]).toContain('locket run --secret <KEY> -- <COMMAND>');
     expect(steps[4]).toContain('archive_consumer_warnings');
   });
 

@@ -596,6 +596,15 @@ async fn stale_socket_is_reported_as_unavailable_with_the_attempted_path()
 }
 
 #[test]
+fn desktop_unlock_deadlines_allow_interactive_verification() {
+    use locket_agent::AgentMethod::{Unlock, UnlockBatch};
+
+    for method in [Unlock, UnlockBatch] {
+        assert_eq!(super::request_deadline(method).0, super::GRANT_APPROVAL_TIMEOUT);
+    }
+}
+
+#[test]
 fn desktop_deadlines_leave_time_for_remote_team_sync_and_report_uncertain_writes() {
     use locket_agent::AgentMethod::*;
 

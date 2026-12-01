@@ -8,6 +8,8 @@
 //! authorizes the agent write is requested only after it. Without either,
 //! the CLI loads the audit key as before, which may show a dialog.
 
+use std::collections::BTreeMap;
+
 use locket_agent::{
     ApproveCommandPoliciesRequest, ApproveCommandPoliciesResponse, GrantAction, GrantBinding,
     MutationScope, PolicyApproval, PolicyApprovalOperation, RequestGrantPayload,
@@ -104,8 +106,32 @@ impl PolicyIndexWriter {
         names: &[String],
         operation: PolicyApprovalOperation,
     ) -> Result<(), CliError> {
+        self.approve_reviewed(
+            source,
+            raw_document,
+            policy_document,
+            names,
+            operation,
+            &BTreeMap::new(),
+        )
+    }
+
+    pub fn approve_reviewed(
+        &mut self,
+        source: &ResolvedProject,
+        raw_document: &toml::Value,
+        policy_document: &PolicyDocument,
+        names: &[String],
+        operation: PolicyApprovalOperation,
+        script_hashes: &BTreeMap<String, String>,
+    ) -> Result<(), CliError> {
         match self {
             Self::Agent(approval) => {
+                if operation == PolicyApprovalOperation::SetupSimple {
+                    return Err(metadata_invalid_error(
+                        "setup_simple policy approval is only permitted during local setup",
+                    ));
+                }
                 let policies = names
                     .iter()
                     .map(|name| {
@@ -115,6 +141,7 @@ impl PolicyIndexWriter {
                                 raw_document,
                                 name,
                             )?,
+                            script_sha256: script_hashes.get(name).cloned(),
                         })
                     })
                     .collect::<Result<Vec<_>, CliError>>()?;
@@ -136,17 +163,25 @@ impl PolicyIndexWriter {
                 }
             }
             Self::Local { store, audit_key } => {
-                for name in names {
-                    upsert_local(
-                        store,
-                        audit_key,
-                        source,
-                        raw_document,
-                        policy_document,
-                        name,
-                        operation,
-                    )?;
-                }
+                store.with_atomic_write(|store| {
+                    for name in names {
+                        let mut metadata = policy_update_metadata(operation.as_str(), name);
+                        operation.add_setup_audit_fields(
+                            &mut metadata,
+                            script_hashes.get(name).map(String::as_str),
+                        );
+                        upsert_local(
+                            store,
+                            audit_key,
+                            source,
+                            raw_document,
+                            policy_document,
+                            name,
+                            &metadata,
+                        )?;
+                    }
+                    Ok::<_, CliError>(())
+                })?;
             }
         }
         Ok(())
@@ -160,7 +195,7 @@ fn upsert_local(
     raw_document: &toml::Value,
     policy_document: &PolicyDocument,
     policy_name: &str,
-    operation: PolicyApprovalOperation,
+    metadata: &serde_json::Value,
 ) -> Result<(), CliError> {
     let project_id = source.config.project_id.as_str();
     let raw_policy_json = policy_json(raw_document, policy_name)?;
@@ -172,7 +207,6 @@ fn upsert_local(
     normalized_json["source_digest"] =
         json!(locket_core::policy::policy_source_digest(raw_document, policy_name)?);
     let timestamp = now_unix_nanos()?;
-    let metadata = policy_update_metadata(operation.as_str(), policy_name);
     let audit = AuditWrite {
         project_id,
         profile_id: None,
@@ -180,7 +214,7 @@ fn upsert_local(
         status: "SUCCESS",
         secret_name: None,
         command: Some("policy"),
-        metadata_json: &metadata,
+        metadata_json: metadata,
         timestamp,
     };
     store.upsert_command_policy_index(

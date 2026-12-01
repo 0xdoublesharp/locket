@@ -41,7 +41,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 // Remote Team Sync allows 10s to connect and 30s each for writing and reading.
 const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(75);
 
-/// Allows the local user to finish the OS verification prompt before a grant is issued.
+/// Allows the local user to finish an interactive OS verification prompt.
 const GRANT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(125);
 
 /// Windows exposes unary RPCs, so poll for metadata invalidation once a second.
@@ -421,14 +421,23 @@ fn request_deadline(method: AgentMethod) -> (Duration, bool) {
             | AgentMethod::ImportBundle
             | AgentMethod::ExportBundle
             | AgentMethod::RecoveryRotate
+            | AgentMethod::CreateJoinInvite
+            | AgentMethod::ApproveJoin
+            | AgentMethod::CancelJoinInvite
             | AgentMethod::TeamSyncConfigure
             | AgentMethod::TeamSyncClear
             | AgentMethod::TeamSyncNow
             | AgentMethod::TeamSyncReconcile
     );
     let timeout = match method {
-        AgentMethod::RequestGrant | AgentMethod::RequestGrantBatch => GRANT_APPROVAL_TIMEOUT,
-        AgentMethod::TeamSyncConfigure
+        AgentMethod::Unlock
+        | AgentMethod::UnlockBatch
+        | AgentMethod::RequestGrant
+        | AgentMethod::RequestGrantBatch
+        | AgentMethod::CreateJoinInvite
+        | AgentMethod::ApproveJoin => GRANT_APPROVAL_TIMEOUT,
+        AgentMethod::ListJoinInvites
+        | AgentMethod::TeamSyncConfigure
         | AgentMethod::TeamSyncNow
         | AgentMethod::TeamSyncTestRemote => REMOTE_SYNC_TIMEOUT,
         _ if mutation => WRITE_TIMEOUT,
@@ -667,11 +676,14 @@ where
             result = fetch() => result?,
         };
         let meaningful_change = previous.as_ref().is_none_or(|previous| {
-            // Countdown-only samples do not invalidate project metadata. A
-            // renewed or newly available TTL must still notify immediately.
+            // Use the stable expiry timestamp to detect renewal even when
+            // the rounded remaining seconds do not increase. Older agents
+            // may only report the relative countdown.
             let ttl_renewed_or_unavailable =
                 match (previous.unlock_ttl_seconds, status.unlock_ttl_seconds) {
-                    (Some(previous), Some(current)) => current > previous,
+                    (Some(previous_ttl), Some(current)) => {
+                        status.unlocked_until_unix.is_none() && current > previous_ttl
+                    }
                     (None, None) => false,
                     _ => true,
                 };

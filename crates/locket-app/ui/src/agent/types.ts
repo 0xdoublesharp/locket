@@ -17,6 +17,9 @@ export interface AgentStatus {
   live_grant_count: number;
   agent_version: string;
   unlock_ttl_seconds: number | null;
+  unlocked_until_unix?: number | null;
+  unlock_idle_seconds?: number | null;
+  unlock_max_seconds?: number | null;
   running_session_count: number;
   scan_warning_count: number;
   scan_warning_count_known?: boolean;
@@ -495,7 +498,6 @@ export interface WriteConfigRequest {
 
 export type UiThemeSetting = 'system' | 'light' | 'dark';
 export type UiDensitySetting = 'comfortable' | 'compact';
-export type ShellIntegrationSetting = 'off' | 'prompt-only' | 'hook';
 export type UpdatesChannelSetting = 'off' | 'stable' | 'beta';
 export type RunRedactOutputSetting = 'auto' | 'always' | 'never';
 
@@ -505,11 +507,12 @@ export interface WriteConfigChanges {
   ui_density?: UiDensitySetting | null;
   editor_default?: string | null;
   agent_autostart?: boolean | null;
+  agent_unlock_idle?: string | null;
+  agent_unlock_max?: string | null;
   agent_unlock_ttl?: string | null;
   runtime_session_secret_name_retention?: string | null;
   reveal_ttl?: string | null;
   rotation_max_grace_ttl?: string | null;
-  shell_integration?: ShellIntegrationSetting | null;
   updates_channel?: UpdatesChannelSetting | null;
   updates_manifest_url?: string | null;
   example_auto_refresh?: boolean | null;
@@ -552,11 +555,12 @@ export interface AgentConfigSettings {
   ui_density?: UiDensitySetting;
   editor_default?: string | null;
   agent_autostart?: boolean;
+  agent_unlock_idle?: string | null;
+  agent_unlock_max?: string | null;
   agent_unlock_ttl: string | null;
   runtime_session_secret_name_retention?: string | null;
   reveal_ttl?: string | null;
   rotation_max_grace_ttl?: string | null;
-  shell_integration?: ShellIntegrationSetting;
   updates_channel?: UpdatesChannelSetting;
   updates_manifest_url?: string | null;
   example_auto_refresh?: boolean;
@@ -837,7 +841,7 @@ export interface DesktopSavePolicyRequest {
 }
 export interface UnlockRequest {
   project_id: string;
-  ttl_seconds: number;
+  ttl_seconds?: number;
   source: { kind: 'os-keychain' } | { kind: 'passphrase'; passphrase: string };
   audit?: { profile_id: string };
 }

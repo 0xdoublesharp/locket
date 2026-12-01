@@ -1,6 +1,93 @@
 #[allow(unused_imports)]
 use super::*;
 
+use locket_platform::{
+    LocalUserVerification, LocalUserVerificationRequest, LocalUserVerifier,
+    MemoryPlatformPasskeyRegistrar, PasskeyAssertionContext, PasskeyCeremonyContext,
+    PasskeyCeremonyPurpose, PasskeyRegistration, PlatformError, PlatformPasskeyRegistrar,
+};
+
+#[test]
+fn unlock_reason_requires_verification_and_conflicts_with_all()
+-> Result<(), Box<dyn std::error::Error>> {
+    use clap::error::ErrorKind;
+
+    assert!(
+        Cli::try_parse_from(["locket", "unlock", "--verify-user", "--reason", "Run lint"]).is_ok()
+    );
+    for (args, expected) in [
+        (&["--reason", "Run lint"][..], ErrorKind::MissingRequiredArgument),
+        (&["--all", "--verify-user", "--reason", "Run lint"][..], ErrorKind::ArgumentConflict),
+    ] {
+        let error =
+            Cli::try_parse_from(["locket", "unlock"].into_iter().chain(args.iter().copied()))
+                .err()
+                .ok_or("expected argument parsing to fail")?;
+        assert_eq!(error.kind(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn unlock_reason_rejects_blank_before_opening_the_store() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempdir()?;
+    let context = test_context(&directory);
+    let result = run_with_context(
+        Cli::try_parse_from(["locket", "unlock", "--verify-user", "--reason", " \t "])?,
+        &context,
+        &mut Vec::new(),
+    );
+    assert_error_contains(result, "--reason must not be blank");
+    assert!(!context.store_path.exists());
+    Ok(())
+}
+
+#[test]
+fn unlock_max_alias_round_trips_and_explicit_max_takes_precedence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let context = test_context(&directory);
+    let config = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut output = Vec::new();
+        run_with_context(
+            Cli::try_parse_from(["locket", "config"].into_iter().chain(args.iter().copied()))?,
+            &context,
+            &mut output,
+        )?;
+        Ok(String::from_utf8(output)?)
+    };
+    config(&["set", "agent.unlock_ttl", "8h"])?;
+    assert_eq!(config(&["get", "agent.unlock_max"])?.trim(), "8h");
+    fs::write(&context.config_path, "[agent]\nunlock_ttl='8h'\nunlock_max='4h'\n")?;
+    let mut list_out = Vec::new();
+    let mut list_err = Vec::new();
+    crate::commands::config::config_list_to(&context, &mut list_out, &mut list_err)?;
+    let list = String::from_utf8(list_out)?;
+    let warnings = String::from_utf8(list_err)?;
+    assert_eq!(list.matches("warning:").count(), 0, "warnings must go to stderr: {list}");
+    assert_eq!(
+        warnings.matches("warning:").count(),
+        1,
+        "expected conflict warning on stderr: {warnings}"
+    );
+    assert!(list.contains("agent.unlock_max=4h"));
+    assert_eq!(config(&["get", "agent.unlock_ttl"])?.trim(), "4h");
+    config(&["set", "agent.unlock_ttl", "6h"])?;
+    assert_eq!(config(&["get", "agent.unlock_max"])?.trim(), "6h");
+    let mut clean_out = Vec::new();
+    let mut clean_err = Vec::new();
+    crate::commands::config::config_list_to(&context, &mut clean_out, &mut clean_err)?;
+    assert!(!String::from_utf8(clean_err)?.contains("warning:"));
+    config(&["set", "agent.unlock_idle", "off"])?;
+    assert_eq!(config(&["get", "agent.unlock_idle"])?.trim(), "off");
+    assert!(config(&["set", "agent.unlock_max", "25h"]).is_err());
+    assert!(config(&["set", "agent.unlock_idle", "25h"]).is_err());
+    config(&["unset", "agent.unlock_max"])?;
+    assert!(config(&["get", "agent.unlock_ttl"]).is_err());
+    Ok(())
+}
+
 #[test]
 fn config_commands_manage_allowlisted_non_secret_preferences()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -113,7 +200,6 @@ fn config_commands_manage_documented_non_secret_preferences()
         ("editor.default", "vim"),
         ("agent.unlock_ttl", "15m"),
         ("rotation.max_grace_ttl", "30d"),
-        ("shell.integration", "prompt-only"),
         ("updates.channel", "stable"),
         ("updates.manifest_url", "https://updates.example.test/manifest.json"),
         ("user_verification_required_for.unlock", "true"),
@@ -218,7 +304,7 @@ fn config_set_rejects_unknown_keys_invalid_values_and_secret_like_values()
         &context,
         &mut output,
     );
-    assert_error_contains(invalid_shell, "off, prompt-only, or hook");
+    assert_error_contains(invalid_shell, "shell.integration was removed in 0.4");
 
     let mut output = Vec::new();
     let invalid_manifest = run_with_context(
@@ -641,10 +727,76 @@ fn passkey_enrollment_failure_never_leaves_partial_credentials()
     Ok(())
 }
 
+struct RecordingPasskey(MemoryPlatformPasskeyRegistrar, std::sync::mpsc::Sender<String>);
+
+impl RecordingPasskey {
+    fn record(&self, ceremony: PasskeyCeremonyContext<'_>) -> Result<(), PlatformError> {
+        self.1
+            .send(format!(
+                "{:?} {} {} {:?}",
+                ceremony.purpose, ceremony.vault_label, ceremony.credential_label, ceremony.step
+            ))
+            .map_err(|_| PlatformError::PasskeyAuthFailed)
+    }
+}
+
+impl PlatformPasskeyRegistrar for RecordingPasskey {
+    fn supports_registration(&self) -> bool {
+        true
+    }
+
+    fn register_passkey(
+        &self,
+        label: &str,
+        relying_party_id: &str,
+    ) -> Result<PasskeyRegistration, PlatformError> {
+        self.0.register_passkey(label, relying_party_id)
+    }
+
+    fn register_passkey_with_context(
+        &self,
+        ceremony: PasskeyCeremonyContext<'_>,
+        relying_party_id: &str,
+    ) -> Result<PasskeyRegistration, PlatformError> {
+        self.record(ceremony)?;
+        self.0.register_passkey(ceremony.credential_label, relying_party_id)
+    }
+
+    fn evaluate_prf(
+        &self,
+        credential: PasskeyAssertionContext<'_>,
+        salt: &[u8],
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>, PlatformError> {
+        self.0.evaluate_prf(credential, salt)
+    }
+
+    fn evaluate_prf_with_context(
+        &self,
+        credential: PasskeyAssertionContext<'_>,
+        ceremony: PasskeyCeremonyContext<'_>,
+        salt: &[u8],
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>, PlatformError> {
+        self.record(ceremony)?;
+        self.0.evaluate_prf(credential, salt)
+    }
+}
+
+struct RecordingVerifier(std::sync::mpsc::Sender<String>);
+
+impl LocalUserVerifier for RecordingVerifier {
+    fn verify_user(
+        &self,
+        request: &LocalUserVerificationRequest,
+    ) -> Result<LocalUserVerification, PlatformError> {
+        self.0
+            .send(request.reason.clone())
+            .map_err(|_| PlatformError::LocalUserVerificationUnavailable)?;
+        MemoryLocalUserVerifier::allowing().verify_user(request)
+    }
+}
+
 #[test]
 fn passkey_unlock_round_trips_master_key_through_prf() -> Result<(), Box<dyn std::error::Error>> {
-    use locket_platform::{MemoryPlatformPasskeyRegistrar, PasskeyRegistration};
-
     let directory = tempdir()?;
     let context = test_context(&directory);
     initialize_project_and_device(&context)?;
@@ -660,8 +812,14 @@ fn passkey_unlock_round_trips_master_key_through_prf() -> Result<(), Box<dyn std
         backup_eligible: Some(false),
         backup_state: Some(false),
     };
-    let registrar = Arc::new(MemoryPlatformPasskeyRegistrar::allowing(registration, [13_u8; 32]));
+    let (record_prompt, prompts) = std::sync::mpsc::channel();
+    let registrar = Arc::new(RecordingPasskey(
+        MemoryPlatformPasskeyRegistrar::allowing(registration, [13_u8; 32]),
+        record_prompt.clone(),
+    ));
     let registered_context = super::context_with_passkey_registrar(&context, registrar);
+    let registered_context =
+        context_with_user_verifier(&registered_context, Arc::new(RecordingVerifier(record_prompt)));
     run_with_context(
         Cli::try_parse_from(["locket", "passkey", "register", "--label", "work-laptop"])?,
         &registered_context,
@@ -694,7 +852,21 @@ fn passkey_unlock_round_trips_master_key_through_prf() -> Result<(), Box<dyn std
     )?;
     let unlock_output = String::from_utf8(unlock_output)?;
     assert!(unlock_output.contains("passkey: unlocked"));
+    assert!(unlock_output.contains("vault: app"));
+    assert!(unlock_output.contains(
+        "vault_key_status: recovered to local key store (run `locket unlock` to unlock the running agent)"
+    ));
     assert!(unlock_output.contains("master_key_source:"));
+    assert_eq!(
+        prompts.try_iter().collect::<Vec<_>>(),
+        [
+            "register security key \"work-laptop\" for Locket vault app".to_owned(),
+            format!("{:?} app work-laptop Some((1, 2))", PasskeyCeremonyPurpose::Register),
+            format!("{:?} app work-laptop Some((2, 2))", PasskeyCeremonyPurpose::WrapVaultKey),
+            "recover vault key for Locket vault app using security key \"work-laptop\"".to_owned(),
+            format!("{:?} app work-laptop None", PasskeyCeremonyPurpose::UnlockVault),
+        ]
+    );
 
     let recovered = registered_context.key_store.load_master_key(&project_id)?;
     assert_eq!(*recovered, stored_master);
@@ -1252,7 +1424,10 @@ fn check_live_vault_batches(
         "3600",
     ])?;
     result?;
-    assert_eq!(prompts.try_iter().collect::<Vec<_>>(), ["Unlock 2 Locket vaults (api, web)"]);
+    assert_eq!(
+        prompts.try_iter().collect::<Vec<_>>(),
+        ["unlock 2 Locket vaults (api (dev), web (dev))"]
+    );
     for (id, name) in [(api, "api"), (web, "web")] {
         assert!(text.contains(&format!("vault {name}: unlocked")), "{text}");
         assert_eq!(status(id)?["lock_state"], "unlocked");
@@ -1286,7 +1461,7 @@ fn check_live_vault_batches(
     ));
     assert_eq!(
         prompts.try_iter().collect::<Vec<_>>(),
-        ["Unlock 3 Locket vaults (api, web, worker)"]
+        ["unlock 3 Locket vaults (api (dev), web (dev), worker (dev))"]
     );
     assert!(text.is_empty(), "{text}");
     for id in [api, web, worker] {
@@ -1298,6 +1473,11 @@ fn check_live_vault_batches(
 
     cancel_batch.store(false, Ordering::SeqCst);
     run(&unlock)?.0?;
+    assert_eq!(
+        prompts.try_iter().collect::<Vec<_>>(),
+        ["unlock 3 Locket vaults (api (dev), web (dev), worker (dev))"],
+    );
+    check_explicit_unlock_reasons(context, prompts)?;
     store.connection().execute_batch(&format!(
         "CREATE TRIGGER reject_web_lock BEFORE INSERT ON audit_log
          WHEN NEW.action = 'LOCK' AND NEW.project_id = '{web}'
@@ -1315,6 +1495,38 @@ fn check_live_vault_batches(
     assert_eq!(status(api)?["lock_state"], "locked");
     assert_eq!(status(worker)?["lock_state"], "unlocked");
     assert_eq!(audits("LOCK", worker)?, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_explicit_unlock_reasons(
+    context: &RuntimeContext,
+    prompts: &std::sync::mpsc::Receiver<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let run = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from(std::iter::once("locket").chain(args.iter().copied()))?;
+        run_with_context(cli, context, &mut Vec::new())?;
+        Ok(())
+    };
+    run(&["unlock", "--project", "api", "--verify-user", "--reason", "Run lint"])?;
+    assert_eq!(
+        prompts.try_iter().collect::<Vec<_>>(),
+        ["unlock the Locket vault api (dev) — Run lint"],
+    );
+    run(&[
+        "unlock",
+        "--project",
+        "api",
+        "--project",
+        "web",
+        "--verify-user",
+        "--reason",
+        "Run lint",
+    ])?;
+    assert_eq!(
+        prompts.try_iter().collect::<Vec<_>>(),
+        ["unlock 2 Locket vaults (api (dev), web (dev)) — Run lint"],
+    );
     Ok(())
 }
 

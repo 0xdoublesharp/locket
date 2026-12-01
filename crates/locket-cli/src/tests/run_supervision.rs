@@ -15,16 +15,16 @@ fn run_args(args: &[&str]) -> Result<crate::RunArgs, Box<dyn std::error::Error>>
 fn verify_for_parses_before_or_after_the_policy_and_runner()
 -> Result<(), Box<dyn std::error::Error>> {
     let after = run_args(&["run", "dev", "--verify-for", "20s"])?;
-    assert_eq!(after.policy, "dev");
+    assert_eq!(after.policy.as_deref(), Some("dev"));
     assert!(after.runner_args.is_empty(), "{:?}", after.runner_args);
     assert_eq!(after.verify_for, Some(Duration::from_secs(20)));
 
     let before = run_args(&["run", "--verify-for", "2m", "dev"])?;
-    assert_eq!(before.policy, "dev");
+    assert_eq!(before.policy.as_deref(), Some("dev"));
     assert_eq!(before.verify_for, Some(Duration::from_secs(120)));
 
     let runner = run_args(&["run", "--verify-for", "15", "npm", "dev"])?;
-    assert_eq!(runner.policy, "npm");
+    assert_eq!(runner.policy.as_deref(), Some("npm"));
     assert_eq!(runner.runner_args, ["dev"]);
     assert_eq!(runner.verify_for, Some(Duration::from_secs(15)));
 

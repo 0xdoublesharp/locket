@@ -40,9 +40,12 @@ function onDismiss(): void {
   <div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="unlock-title">
     <form class="modal" @submit.prevent="onSubmit">
       <h2 id="unlock-title">Unlock vault</h2>
-      <p class="modal__caption">Project: {{ projectLabel }}</p>
       <p class="modal__caption">
-        Unlocks this project for a limited time. The system may ask for verification.
+        {{ projectLabel === '@shared' ? 'Global Vault (@shared)' : projectLabel }}
+      </p>
+      <p class="modal__caption">
+        Unlocks this vault in the agent. With an idle timeout enabled, the unlock renews on secret
+        use up to your configured maximum. The system may ask for Touch ID or password verification.
       </p>
       <label
         ><input v-model="usePassphrase" type="checkbox" :disabled="props.busy" /> Use a passphrase
@@ -79,7 +82,7 @@ function onDismiss(): void {
               ? 'Unlocking…'
               : usePassphrase
                 ? 'Unlock with passphrase'
-                : 'Use system keychain'
+                : 'Unlock with Touch ID / keychain'
           }}
         </button>
       </div>

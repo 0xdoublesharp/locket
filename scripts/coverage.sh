@@ -49,19 +49,19 @@ if ! ${llvm_cov} --version >/dev/null 2>&1; then
   fi
 
   echo "cargo-llvm-cov is not installed; running tests without coverage" >&2
-  exec "${cargo_bin}" test --workspace --all-targets --all-features "${offline_args[@]}" -j "${jobs}"
+  exec "${cargo_bin}" test --workspace --all-targets --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}"
 fi
 
 mkdir -p coverage
 
 case "${mode}" in
   line)
-    exec ${llvm_cov} --workspace --all-features "${offline_args[@]}" -j "${jobs}" --fail-under-lines "${line_floor}" --lcov --output-path coverage/lcov.info
+    exec ${llvm_cov} --workspace --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}" --fail-under-lines "${line_floor}" --lcov --output-path coverage/lcov.info
     ;;
   html)
     if [[ "${html_tool}" == "llvm-cov" ]]; then
       # Legacy path: cargo llvm-cov --html. No Node, no network.
-      exec ${llvm_cov} --workspace --all-features "${offline_args[@]}" -j "${jobs}" --fail-under-lines "${line_floor}" --html --output-dir coverage/html
+      exec ${llvm_cov} --workspace --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}" --fail-under-lines "${line_floor}" --html --output-dir coverage/html
     fi
 
     if ! command -v npx >/dev/null 2>&1; then
@@ -71,16 +71,16 @@ case "${mode}" in
       fi
 
       echo "npx not found; falling back to cargo llvm-cov --html" >&2
-      exec ${llvm_cov} --workspace --all-features "${offline_args[@]}" -j "${jobs}" --fail-under-lines "${line_floor}" --html --output-dir coverage/html
+      exec ${llvm_cov} --workspace --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}" --fail-under-lines "${line_floor}" --html --output-dir coverage/html
     fi
 
-    ${llvm_cov} --workspace --all-features "${offline_args[@]}" -j "${jobs}" --fail-under-lines "${line_floor}" --lcov --output-path coverage/lcov.info
+    ${llvm_cov} --workspace --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}" --fail-under-lines "${line_floor}" --lcov --output-path coverage/lcov.info
     exec npx -y "${doublcov_pkg}" build \
       --lcov coverage/lcov.info \
       --sources crates \
       --extensions rs \
       --out coverage/report \
-      "${doublcov_open_args[@]}"
+      ${doublcov_open_args[@]+"${doublcov_open_args[@]}"}
     ;;
   branch)
     branch_llvm_cov="${CARGO_LLVM_COV:-cargo +nightly llvm-cov}"
@@ -88,7 +88,7 @@ case "${mode}" in
       echo "cargo-llvm-cov branch coverage requires a nightly toolchain; set CARGO_LLVM_COV or install nightly" >&2
       exit 127
     fi
-    ${branch_llvm_cov} --workspace --all-features "${offline_args[@]}" -j "${jobs}" --branch --fail-under-lines "${line_floor}" --lcov --output-path coverage/branch.lcov.info
+    ${branch_llvm_cov} --workspace --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}" --branch --fail-under-lines "${line_floor}" --lcov --output-path coverage/branch.lcov.info
     branch_percent="$(
       awk -F: '
         /^BRF:/ { total += $2 }

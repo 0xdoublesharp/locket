@@ -1,16 +1,28 @@
-//! Runtime-session and automation-client records, plus `Store` operations.
+//! Runtime-session records, plus `Store` operations.
 
 use std::str::FromStr;
 
 use locket_core::Duration as LocketDuration;
 use rusqlite::types::Type;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use serde_json::json;
 use thiserror::Error;
 
 use crate::Store;
-use crate::audit::{AuditWrite, append_audit};
 use crate::error::StoreError;
+
+/// Metadata identifying a managed private key from a retired automation client.
+#[derive(Debug, Eq, PartialEq)]
+pub struct LegacyAutomationClientKeyRef {
+    /// The id used to name the key.
+    pub client_id: String,
+    /// The legacy storage backend.
+    pub storage: String,
+    /// The original Keychain service, if stored in the OS Keychain.
+    pub keychain_service: Option<String>,
+    /// The original Keychain account, if stored in the OS Keychain.
+    pub keychain_account: Option<String>,
+}
 
 /// Metadata-only runtime process/session row.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,69 +51,6 @@ pub struct RuntimeSessionRecord {
     pub spawn_audit_sequence: Option<u64>,
     /// Optional project-scoped audit sequence for the completion event.
     pub completion_audit_sequence: Option<u64>,
-}
-
-/// Public metadata for a registered automation client.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AutomationClientRecord {
-    /// Automation-client identifier.
-    pub id: String,
-    /// Parent project identifier.
-    pub project_id: String,
-    /// Human-readable client name.
-    pub name: String,
-    /// Ed25519 public key bytes.
-    pub public_key: Vec<u8>,
-    /// Stable public-key fingerprint.
-    pub fingerprint: String,
-    /// Persisted private-key storage mode metadata.
-    pub storage: String,
-    /// Allowed agent action strings.
-    pub allowed_actions: Vec<String>,
-    /// Allowed command-policy names.
-    pub allowed_policies: Vec<String>,
-    /// Creation timestamp in nanoseconds since the Unix epoch.
-    pub created_at: i64,
-    /// Last successful use timestamp in nanoseconds since the Unix epoch.
-    pub last_used_at: Option<i64>,
-    /// Revocation timestamp in nanoseconds since the Unix epoch.
-    pub revoked_at: Option<i64>,
-}
-
-/// Metadata-only reference for Locket-managed automation-client private keys.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AutomationClientPrivateKeyRefRecord {
-    /// Parent automation-client identifier.
-    pub client_id: String,
-    /// Storage backend, currently `os-keychain` or `wrapped-local-file`.
-    pub storage: String,
-    /// OS keychain service when `storage = os-keychain`.
-    pub keychain_service: Option<String>,
-    /// OS keychain account when `storage = os-keychain`.
-    pub keychain_account: Option<String>,
-    /// Hash of the local wrapped-key path when `storage = wrapped-local-file`.
-    pub local_path_hash: Option<String>,
-    /// Metadata-only JSON object.
-    pub metadata_json: String,
-    /// Creation timestamp in nanoseconds since the Unix epoch.
-    pub created_at: i64,
-    /// Last update timestamp in nanoseconds since the Unix epoch.
-    pub updated_at: i64,
-}
-
-/// Recently seen automation-client challenge nonce.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AutomationClientNonceRecord {
-    /// Parent automation-client identifier.
-    pub client_id: String,
-    /// Agent-issued challenge nonce.
-    pub nonce: [u8; 24],
-    /// Request timestamp in nanoseconds since the Unix epoch.
-    pub request_timestamp: i64,
-    /// Timestamp when the nonce was observed.
-    pub seen_at: i64,
-    /// Timestamp after which the nonce can be pruned.
-    pub expires_at: i64,
 }
 
 /// Retention behavior for `runtime_sessions.secret_names`.
@@ -178,47 +127,6 @@ fn runtime_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Runtime
         secret_names,
         spawn_audit_sequence: row.get::<_, Option<i64>>(10)?.map(i64::cast_unsigned),
         completion_audit_sequence: row.get::<_, Option<i64>>(11)?.map(i64::cast_unsigned),
-    })
-}
-
-fn automation_client_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationClientRecord> {
-    let allowed_actions_json = row.get::<_, String>(6)?;
-    let allowed_actions =
-        serde_json::from_str::<Vec<String>>(&allowed_actions_json).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(6, Type::Text, Box::new(error))
-        })?;
-    let allowed_policies_json = row.get::<_, String>(7)?;
-    let allowed_policies =
-        serde_json::from_str::<Vec<String>>(&allowed_policies_json).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(7, Type::Text, Box::new(error))
-        })?;
-    Ok(AutomationClientRecord {
-        id: row.get(0)?,
-        project_id: row.get(1)?,
-        name: row.get(2)?,
-        public_key: row.get(3)?,
-        fingerprint: row.get(4)?,
-        storage: row.get(5)?,
-        allowed_actions,
-        allowed_policies,
-        created_at: row.get(8)?,
-        last_used_at: row.get(9)?,
-        revoked_at: row.get(10)?,
-    })
-}
-
-fn automation_client_private_key_ref_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<AutomationClientPrivateKeyRefRecord> {
-    Ok(AutomationClientPrivateKeyRefRecord {
-        client_id: row.get(0)?,
-        storage: row.get(1)?,
-        keychain_service: row.get(2)?,
-        keychain_account: row.get(3)?,
-        local_path_hash: row.get(4)?,
-        metadata_json: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
     })
 }
 
@@ -359,349 +267,73 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    /// Registers or refreshes public automation-client metadata.
+    /// Count pre-0.4 records for doctor. These rows no longer confer authority.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects the row.
-    pub fn insert_automation_client(
+    /// Returns a store error if SQLite cannot read the legacy table.
+    pub fn count_legacy_automation_clients(&self) -> Result<i64, StoreError> {
+        self.connection()
+            .query_row("SELECT COUNT(*) FROM automation_clients", [], |row| row.get(0))
+            .map_err(Into::into)
+    }
+
+    /// Removes all legacy automation client rows and returns the client count and key refs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if SQLite cannot read or remove the legacy rows.
+    pub fn purge_legacy_automation_clients(
         &self,
-        client: &AutomationClientRecord,
-    ) -> Result<(), StoreError> {
-        let allowed_actions_json = json!(&client.allowed_actions).to_string();
-        let allowed_policies_json = json!(&client.allowed_policies).to_string();
-        self.connection.execute(
-            "INSERT INTO automation_clients(
-               id, project_id, name, public_key, fingerprint, storage,
-               allowed_actions_json, allowed_policies_json, created_at, last_used_at, revoked_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                client.id.as_str(),
-                client.project_id.as_str(),
-                client.name.as_str(),
-                client.public_key.as_slice(),
-                client.fingerprint.as_str(),
-                client.storage.as_str(),
-                allowed_actions_json,
-                allowed_policies_json,
-                client.created_at,
-                client.last_used_at,
-                client.revoked_at,
-            ],
-        )?;
-        Ok(())
+    ) -> Result<(usize, Vec<LegacyAutomationClientKeyRef>), StoreError> {
+        self.purge_legacy_automation_clients_with(|_| Ok(()))
     }
 
-    /// Registers public automation-client metadata and its private-key reference atomically.
+    /// Removes legacy rows, calling `delete_key` on each ref before committing.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects either row.
-    pub fn insert_automation_client_with_private_key_ref(
-        &mut self,
-        client: &AutomationClientRecord,
-        private_key_ref: Option<&AutomationClientPrivateKeyRefRecord>,
-    ) -> Result<(), StoreError> {
-        let allowed_actions_json = json!(&client.allowed_actions).to_string();
-        let allowed_policies_json = json!(&client.allowed_policies).to_string();
-        let transaction = self.connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO automation_clients(
-               id, project_id, name, public_key, fingerprint, storage,
-               allowed_actions_json, allowed_policies_json, created_at, last_used_at, revoked_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                client.id.as_str(),
-                client.project_id.as_str(),
-                client.name.as_str(),
-                client.public_key.as_slice(),
-                client.fingerprint.as_str(),
-                client.storage.as_str(),
-                allowed_actions_json,
-                allowed_policies_json,
-                client.created_at,
-                client.last_used_at,
-                client.revoked_at,
-            ],
-        )?;
-        if let Some(reference) = private_key_ref {
-            transaction.execute(
-                "INSERT INTO automation_client_private_key_refs(
-                   client_id, storage, keychain_service, keychain_account, local_path_hash,
-                   metadata_json, created_at, updated_at
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    reference.client_id.as_str(),
-                    reference.storage.as_str(),
-                    reference.keychain_service.as_deref(),
-                    reference.keychain_account.as_deref(),
-                    reference.local_path_hash.as_deref(),
-                    reference.metadata_json.as_str(),
-                    reference.created_at,
-                    reference.updated_at,
-                ],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Lists automation-client metadata for a project.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when rows cannot be queried or parsed.
-    pub fn list_automation_clients(
+    /// Returns SQLite or callback errors. On failure the rows are preserved for retry.
+    /// Key deletions cannot be rolled back, so the callback must tolerate missing keys.
+    pub fn purge_legacy_automation_clients_with<E: From<StoreError>>(
         &self,
-        project_id: &str,
-        include_revoked: bool,
-    ) -> Result<Vec<AutomationClientRecord>, StoreError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, project_id, name, public_key, fingerprint, storage,
-                    allowed_actions_json, allowed_policies_json, created_at, last_used_at, revoked_at
-             FROM automation_clients
-             WHERE project_id = ?1 AND (?2 OR revoked_at IS NULL)
-             ORDER BY name, created_at, id",
-        )?;
-        statement
-            .query_map(params![project_id, include_revoked], automation_client_from_row)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(StoreError::from)
-    }
-
-    /// Returns one automation client by id or project-scoped name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when the row cannot be queried or parsed.
-    pub fn get_automation_client(
-        &self,
-        project_id: &str,
-        client: &str,
-    ) -> Result<Option<AutomationClientRecord>, StoreError> {
-        self.connection
-            .query_row(
-                "SELECT id, project_id, name, public_key, fingerprint, storage,
-                        allowed_actions_json, allowed_policies_json, created_at, last_used_at, revoked_at
-                 FROM automation_clients
-                 WHERE project_id = ?1 AND (id = ?2 OR name = ?2)
-                 ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END, created_at
-                 LIMIT 1",
-                params![project_id, client],
-                automation_client_from_row,
-            )
-            .optional()
-            .map_err(StoreError::from)
-    }
-
-    /// Revokes an automation client by id.
-    ///
-    /// Returns `true` when an active client was revoked.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects the update.
-    pub fn revoke_automation_client(
-        &self,
-        project_id: &str,
-        client_id: &str,
-        revoked_at: i64,
-    ) -> Result<bool, StoreError> {
-        self.connection.execute(
-            "UPDATE automation_clients
-             SET revoked_at = ?3
-             WHERE project_id = ?1 AND id = ?2 AND revoked_at IS NULL",
-            params![project_id, client_id, revoked_at],
-        )?;
-        Ok(self.connection.changes() == 1)
-    }
-
-    /// Inserts or replaces the metadata-only private-key storage reference.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects the row.
-    pub fn upsert_automation_client_private_key_ref(
-        &self,
-        reference: &AutomationClientPrivateKeyRefRecord,
-    ) -> Result<(), StoreError> {
-        self.connection.execute(
-            "INSERT INTO automation_client_private_key_refs(
-               client_id, storage, keychain_service, keychain_account, local_path_hash,
-               metadata_json, created_at, updated_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(client_id) DO UPDATE SET
-               storage = excluded.storage,
-               keychain_service = excluded.keychain_service,
-               keychain_account = excluded.keychain_account,
-               local_path_hash = excluded.local_path_hash,
-               metadata_json = excluded.metadata_json,
-               updated_at = excluded.updated_at",
-            params![
-                reference.client_id.as_str(),
-                reference.storage.as_str(),
-                reference.keychain_service.as_deref(),
-                reference.keychain_account.as_deref(),
-                reference.local_path_hash.as_deref(),
-                reference.metadata_json.as_str(),
-                reference.created_at,
-                reference.updated_at,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Returns a metadata-only private-key storage reference.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when the row cannot be queried.
-    pub fn get_automation_client_private_key_ref(
-        &self,
-        client_id: &str,
-    ) -> Result<Option<AutomationClientPrivateKeyRefRecord>, StoreError> {
-        self.connection
-            .query_row(
-                "SELECT client_id, storage, keychain_service, keychain_account, local_path_hash,
-                        metadata_json, created_at, updated_at
-                 FROM automation_client_private_key_refs
-                 WHERE client_id = ?1",
-                [client_id],
-                automation_client_private_key_ref_from_row,
-            )
-            .optional()
-            .map_err(StoreError::from)
-    }
-
-    /// Deletes a metadata-only private-key storage reference.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects the delete.
-    pub fn delete_automation_client_private_key_ref(
-        &self,
-        client_id: &str,
-    ) -> Result<bool, StoreError> {
-        self.connection.execute(
-            "DELETE FROM automation_client_private_key_refs WHERE client_id = ?1",
-            [client_id],
-        )?;
-        Ok(self.connection.changes() == 1)
-    }
-
-    /// Records an automation-client challenge nonce.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects the nonce.
-    pub fn insert_automation_client_nonce(
-        &self,
-        nonce: &AutomationClientNonceRecord,
-    ) -> Result<(), StoreError> {
-        self.connection.execute(
-            "INSERT INTO automation_client_nonces(
-               client_id, nonce, request_timestamp, seen_at, expires_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                nonce.client_id.as_str(),
-                nonce.nonce.as_slice(),
-                nonce.request_timestamp,
-                nonce.seen_at,
-                nonce.expires_at,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Prunes expired automation-client nonces, then records one accepted auth nonce.
-    ///
-    /// This is the write path intended for challenge-response authentication:
-    /// it keeps replay rows bounded while preserving the `(client_id, nonce)`
-    /// uniqueness check that detects accepted nonce reuse across agent restarts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects the prune or insert.
-    pub fn record_automation_client_auth_nonce(
-        &mut self,
-        nonce: &AutomationClientNonceRecord,
-        now: i64,
-    ) -> Result<(), StoreError> {
-        let transaction = self.connection.transaction()?;
+        mut delete_key: impl FnMut(&LegacyAutomationClientKeyRef) -> Result<(), E>,
+    ) -> Result<(usize, Vec<LegacyAutomationClientKeyRef>), E> {
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)
+                .map_err(StoreError::from)?;
+        let refs = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT client_id, storage, keychain_service, keychain_account
+                 FROM automation_client_private_key_refs ORDER BY client_id",
+                )
+                .map_err(StoreError::from)?;
+            statement
+                .query_map([], |row| {
+                    Ok(LegacyAutomationClientKeyRef {
+                        client_id: row.get(0)?,
+                        storage: row.get(1)?,
+                        keychain_service: row.get(2)?,
+                        keychain_account: row.get(3)?,
+                    })
+                })
+                .map_err(StoreError::from)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)?
+        };
         transaction
-            .execute("DELETE FROM automation_client_nonces WHERE expires_at <= ?1", [now])?;
-        transaction.execute(
-            "INSERT INTO automation_client_nonces(
-               client_id, nonce, request_timestamp, seen_at, expires_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                nonce.client_id.as_str(),
-                nonce.nonce.as_slice(),
-                nonce.request_timestamp,
-                nonce.seen_at,
-                nonce.expires_at,
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Records an accepted automation-client nonce, updates client usage, and appends audit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] when the nonce, usage update, or audit row cannot be written.
-    pub fn record_automation_client_auth_with_audit(
-        &mut self,
-        nonce: &AutomationClientNonceRecord,
-        now: i64,
-        audit_key: &[u8],
-        audit: &AuditWrite<'_>,
-    ) -> Result<(), StoreError> {
-        let transaction = self.connection.transaction()?;
-        transaction
-            .execute("DELETE FROM automation_client_nonces WHERE expires_at <= ?1", [now])?;
-        transaction.execute(
-            "INSERT INTO automation_client_nonces(
-               client_id, nonce, request_timestamp, seen_at, expires_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                nonce.client_id.as_str(),
-                nonce.nonce.as_slice(),
-                nonce.request_timestamp,
-                nonce.seen_at,
-                nonce.expires_at,
-            ],
-        )?;
-        let updated = transaction.execute(
-            "UPDATE automation_clients
-             SET last_used_at = ?2
-             WHERE id = ?1 AND revoked_at IS NULL",
-            params![nonce.client_id.as_str(), now],
-        )?;
-        if updated == 0 {
-            return Err(StoreError::AutomationClientRevoked { client_id: nonce.client_id.clone() });
+            .execute_batch(
+                "DELETE FROM automation_client_nonces;
+             DELETE FROM automation_client_private_key_refs;",
+            )
+            .map_err(StoreError::from)?;
+        let count =
+            transaction.execute("DELETE FROM automation_clients", []).map_err(StoreError::from)?;
+        for reference in &refs {
+            delete_key(reference)?;
         }
-        append_audit(&transaction, audit_key, audit)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// Prunes expired automation-client nonces.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] when `SQLite` rejects the delete.
-    pub fn prune_automation_client_nonces(&self, now: i64) -> Result<usize, StoreError> {
-        self.connection
-            .execute("DELETE FROM automation_client_nonces WHERE expires_at <= ?1", [now])
-            .map_err(StoreError::from)
+        transaction.commit().map_err(StoreError::from)?;
+        Ok((count, refs))
     }
 }

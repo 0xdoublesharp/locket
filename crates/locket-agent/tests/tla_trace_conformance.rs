@@ -369,26 +369,46 @@ impl Trace {
 struct GrantTrace<'a> {
     fixture: &'a Fixture,
     trace: Trace,
-    grant: Option<(String, bool)>,
-    cutoff: i64,
+    grant: Option<(String, bool, u8)>,
     tick: u8,
 }
 
 impl GrantTrace<'_> {
+    async fn unlock(&self, project: Project, ticks: u64) -> ResponseEnvelope {
+        let f = self.fixture;
+        f.state.master_key_store.store_master_key(project.id, &project.master()).unwrap();
+        f.rpc(
+            AgentMethod::Unlock,
+            json!({
+                "project_id": project.id, "ttl_seconds": ticks * 60, "idle_seconds": 120,
+                "audit": {"store_path": f.path, "profile_id": project.profile},
+            }),
+        )
+        .await
+    }
+
+    async fn tick(&mut self, expired: usize) {
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        self.tick += 1;
+        assert_eq!(self.fixture.state.expire_unlocks(i128::from(now())).await.unwrap(), expired);
+        self.record("tick", "<<>>").await;
+    }
+
     async fn record(&mut self, action: &str, input: impl Display + Send) {
         let f = self.fixture;
-        let sample = if self.tick == 0 { now() } else { self.cutoff };
-        let deadline = |absolute| if absolute <= i128::from(self.cutoff) { 1 } else { 2 };
-        let cache = f.state.unlock_cache.lock().await;
-        let key = |p: Project| {
-            cache
-                .lookup(p.id, i128::from(sample))
-                .map_or(0, |entry| deadline(entry.expires_at_unix_nanos()))
+        let sample = i128::from(now());
+        let a = f.state.status_snapshot_for_project(A.id, sample).await;
+        let b = f.state.status_snapshot_for_project(B.id, sample).await;
+        let key = |ttl: Option<u64>| {
+            ttl.map_or(0, |seconds| (u64::from(self.tick) + seconds.div_ceil(60)).min(4))
         };
-        let keys = format!("[ProjA |-> {}, ProjB |-> {}]", key(A), key(B));
-        drop(cache);
+        let keys = format!(
+            "[ProjA |-> {}, ProjB |-> {}]",
+            key(a.unlock_ttl_seconds),
+            key(b.unlock_ttl_seconds)
+        );
         let table = f.state.grants.lock().await;
-        let grant = self.grant.as_ref().and_then(|(id, confirmed)| {
+        let grant = self.grant.as_ref().and_then(|(id, confirmed, issued_at)| {
             table.get(id).map(|record| {
                 let project = [A, B].into_iter().find(|p| p.id == record.project_id).unwrap();
                 let profile =
@@ -404,7 +424,7 @@ impl GrantTrace<'_> {
                     "[project |-> {:?}, profile |-> {profile:?}, action |-> {action:?}, \
                          deadline |-> {}, confirmed |-> {}]",
                     project.label,
-                    deadline(record.expires_at_unix_nanos),
+                    (u64::from(*issued_at) + record.ttl_seconds.div_ceil(60)).min(4),
                     tla_bool(*confirmed)
                 )
             })
@@ -440,7 +460,7 @@ impl GrantTrace<'_> {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unlock_grant_lifecycle() {
     let fixture = Fixture::new(&[(A, false), (B, true)]);
     // The fixture setup is outside the trace. Start the observed daemon locked.
@@ -449,26 +469,18 @@ async fn unlock_grant_lifecycle() {
     success(fixture.set_secret(A, &writer, "user-local", A_VALUE, None).await);
     success(fixture.rpc(AgentMethod::Lock, json!({"project_id": A.id})).await);
 
-    // Tick jumps across a 30-second key deadline but stays inside the
-    // 120-second deadlines. Project actual cached expiry onto that boundary.
-    let mut run = GrantTrace {
-        fixture: &fixture,
-        trace: Trace::default(),
-        grant: None,
-        cutoff: now() + 60 * SECOND,
-        tick: 0,
-    };
+    let mut run = GrantTrace { fixture: &fixture, trace: Trace::default(), grant: None, tick: 0 };
     run.record("init", "<<>>").await;
-    success(fixture.unlock(A, 30).await);
+    success(run.unlock(A, 1).await);
     run.record("unlock", r#"<< {"ProjA"}, 1 >>"#).await;
-    success(fixture.unlock(B, 120).await);
+    success(run.unlock(B, 2).await);
     run.record("unlock", r#"<< {"ProjB"}, 2 >>"#).await;
 
     let rejected = fixture.grant(B, GrantAction::ResolveReference, false).await;
     assert_eq!(denial(rejected), "ConfirmationFailed");
     run.record("grantDenied", r#"<< "ProjB", "dangerous", FALSE >>"#).await;
     let approved = fixture.grant(B, GrantAction::ResolveReference, true).await;
-    run.grant = Some((grant_id(approved), true));
+    run.grant = Some((grant_id(approved), true, run.tick));
     run.record("grant", r#"<< "ProjB", "dangerous", "resolve", 2, TRUE >>"#).await;
     success(fixture.rpc(AgentMethod::Lock, json!({"project_id": A.id})).await);
     run.record("lock", r#"<< "ProjA" >>"#).await;
@@ -484,30 +496,31 @@ async fn unlock_grant_lifecycle() {
     );
     run.record("revoke", "<<>>").await;
 
-    success(fixture.unlock(A, 30).await);
-    run.record("unlock", r#"<< {"ProjA"}, 1 >>"#).await;
-    run.grant = Some((fixture.grant_id(A, GrantAction::PrepareExec).await, false));
+    success(run.unlock(A, 3).await);
+    run.record("unlock", r#"<< {"ProjA"}, 3 >>"#).await;
+    run.tick(0).await;
+    run.grant = Some((fixture.grant_id(A, GrantAction::PrepareExec).await, false, run.tick));
     run.record("grant", r#"<< "ProjA", "normal", "prepare", 2, FALSE >>"#).await;
-    run.resolve(A, &fixture.binding, true).await;
     run.resolve(A, &GrantBinding::new(std::process::id(), "wrong-start"), false).await;
     run.resolve(B, &fixture.binding, false).await;
-    assert_eq!(fixture.state.expire_unlocks(i128::from(run.cutoff)).await.unwrap(), 1);
-    run.tick = 1;
-    run.record("tick", "<<>>").await;
+    run.resolve(A, &fixture.binding, true).await;
+    run.tick(1).await;
+    run.resolve(A, &fixture.binding, true).await;
+    run.tick(1).await;
     run.resolve(A, &fixture.binding, false).await;
 
     let result = fixture
         .state
-        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(run.cutoff))
+        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(now()))
         .await
         .unwrap();
-    assert_eq!(result.cached_keys_cleared, 1);
+    assert_eq!(result.cached_keys_cleared, 0);
     run.record("nativeLock", "<<>>").await;
     assert_eq!(denial(fixture.unlock(B, 120).await), "UnlockRequired");
     run.record("unlockDenied", r#"<< "ProjB" >>"#).await;
     fixture
         .state
-        .lock_for_native_session_event(SessionLockSource::ScreenLock, false, i128::from(run.cutoff))
+        .lock_for_native_session_event(SessionLockSource::ScreenLock, false, i128::from(now()))
         .await
         .unwrap();
     run.record("resume", "<<>>").await;
@@ -537,10 +550,10 @@ async fn unlock_grant_lifecycle() {
     let scoped_lock = fixture.rpc(AgentMethod::Lock, json!({"project_id": A.id})).await;
     success(scoped_lock);
     run.record("lock", r#"<< "ProjA" >>"#).await;
-    assert!(fixture.state.unlock_cache.lock().await.lookup(B.id, i128::from(now())).is_some());
+    assert!(fixture.state.unlock_cache.lock().await.lookup(B.id).is_some());
     let native_lock = fixture
         .state
-        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(run.cutoff))
+        .lock_for_native_session_event(SessionLockSource::ScreenLock, true, i128::from(now()))
         .await
         .unwrap();
     assert_eq!(native_lock.cached_keys_cleared, 1);
@@ -915,10 +928,9 @@ impl SharedTrace<'_> {
     async fn record(&mut self, action: &str, input: impl Display + Send) {
         let f = self.fixture;
         let cache = f.state.unlock_cache.lock().await;
-        let sample = i128::from(now());
         let unlocked = [A, B, SHARED]
             .into_iter()
-            .filter(|project| cache.lookup(project.id, sample).is_some())
+            .filter(|project| cache.lookup(project.id).is_some())
             .map(|project| format!("{:?}", project.label))
             .collect::<Vec<_>>()
             .join(", ");
@@ -1140,10 +1152,9 @@ impl SharedLinksTrace {
         read: Option<Project>,
     ) {
         let cache = f.state.unlock_cache.lock().await;
-        let stamp = i128::from(now());
         let unlocked = [A, B, SHARED]
             .into_iter()
-            .filter(|project| cache.lookup(project.id, stamp).is_some())
+            .filter(|project| cache.lookup(project.id).is_some())
             .map(|project| format!("{:?}", project.label))
             .collect::<Vec<_>>()
             .join(", ");
@@ -1651,8 +1662,7 @@ async fn authenticated_team_publication_after_revocation() {
 }
 
 async fn authorization_snapshot(fixture: &Fixture, outcome: &str, grant: Option<&str>) -> String {
-    let unlocked =
-        fixture.state.unlock_cache.lock().await.lookup(A.id, i128::from(now())).is_some();
+    let unlocked = fixture.state.unlock_cache.lock().await.lookup(A.id).is_some();
     let blocked = fixture.session_blocked().await;
     let table = fixture.state.grants.lock().await;
     assert_eq!(table.len(), usize::from(grant.is_some()));
@@ -1755,195 +1765,6 @@ async fn agent_authorization_protocol() {
     trace.record("lock", "<<>>", &authorization_snapshot(&fixture, "none", None).await);
     fixture.assert_audit_integrity(A);
     trace.emit("AgentAuthzProtocol");
-}
-
-fn signed_prepare(
-    fixture: &Fixture,
-    challenge: &locket_agent::ClientHelloResponse,
-    signing: &ed25519_dalek::SigningKey,
-) -> RequestEnvelope {
-    use data_encoding::BASE64URL_NOPAD;
-    use ed25519_dalek::Signer;
-
-    let mut request = RequestEnvelope::new(
-        "prepare",
-        AgentMethod::PrepareExec,
-        json!({
-            "project_id": A.id, "profile_id": A.profile, "store_path": fixture.path,
-            "policy_name": POLICY, "requested_action": "run-policy",
-        }),
-    );
-    let timestamp = now();
-    let mut canonical = serde_json::to_value(&request).unwrap();
-    canonical.sort_all_objects();
-    let digest = Sha256::digest(serde_json::to_vec(&canonical).unwrap());
-    let nonce = BASE64URL_NOPAD.decode(challenge.nonce.as_bytes()).unwrap();
-    let message = [
-        b"locket-client-auth-v1",
-        challenge.client_id.as_bytes(),
-        challenge.challenge_id.as_bytes(),
-        &nonce,
-        timestamp.to_string().as_bytes(),
-        request.id.as_bytes(),
-        digest.as_slice(),
-    ]
-    .concat();
-    request.payload["auth"] = json!({
-        "client_id": challenge.client_id, "challenge_id": challenge.challenge_id,
-        "nonce": challenge.nonce, "request_timestamp": timestamp,
-        "signature": BASE64URL_NOPAD.encode(&signing.sign(&message).to_bytes()),
-    });
-    request
-}
-
-async fn automation_snapshot(
-    fixture: &Fixture,
-    nonce: Option<&str>,
-    status: &str,
-    granted: bool,
-) -> String {
-    use data_encoding::BASE64URL_NOPAD;
-
-    let challenges = fixture.state.automation_challenges.lock().await.len();
-    let store = fixture.store();
-    let client = store.get_automation_client(A.id, "trace-client").unwrap();
-    let registry = match &client {
-        None => "absent",
-        Some(row) if row.revoked_at.is_some() => "revoked",
-        Some(_) => "active",
-    };
-    let last_used = tla_bool(client.and_then(|row| row.last_used_at).is_some());
-    let mut query =
-        store.connection().prepare("SELECT nonce FROM automation_client_nonces").unwrap();
-    let stored = query
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    if !stored.is_empty() {
-        assert_eq!(stored, [BASE64URL_NOPAD.decode(nonce.unwrap().as_bytes()).unwrap()]);
-    }
-    let used = if stored.is_empty() { "{}" } else { "{\"nonceA\"}" };
-    let audit_count: u32 = store
-        .connection()
-        .query_row(
-            "SELECT count(*) FROM audit_log WHERE action = 'CLIENT_AUTH' AND status = 'SUCCESS'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    format!(
-        "[registry |-> {registry:?}, challenges |-> {challenges}, used |-> {used}, \
-         auditCount |-> {audit_count}, lastUsed |-> {last_used}, status |-> {status:?}, granted |-> {}]",
-        tla_bool(granted),
-    )
-}
-
-#[tokio::test]
-async fn automation_client_authentication() {
-    use data_encoding::BASE64URL_NOPAD;
-    use ed25519_dalek::SigningKey;
-    use locket_agent::CommandPolicySnapshot;
-    use locket_platform::MemoryLocalUserVerifier;
-
-    let mut fixture = Fixture::new(&[(A, false)]);
-    fixture.state = fixture
-        .state
-        .with_daemon_user_verification(true)
-        .with_user_verifier(Arc::new(MemoryLocalUserVerifier::allowing()));
-    success(fixture.unlock(A, 120).await);
-    let policy = locket_core::PolicyDocument::from_toml_str(
-        "schema_version = 1\n[commands.inspect]\nargv = ['echo']\nrequired_secrets = ['TOKEN']",
-    )
-    .unwrap();
-    fixture.state.command_policies.lock().await.push(CommandPolicySnapshot::from_policy(
-        A.id,
-        &policy.commands[POLICY],
-        1,
-    ));
-    let mut trace = Trace::default();
-    trace.record("init", "<<>>", &automation_snapshot(&fixture, None, "none", false).await);
-    let signing = SigningKey::from_bytes(&[23; 32]);
-    let registration = success(fixture.rpc(AgentMethod::RegisterClient, json!({
-        "project_id": A.id, "store_path": fixture.path, "name": "trace-client",
-        "public_key": signing.verifying_key().to_bytes(), "storage": "external",
-        "allowed_actions": ["run-policy", "resolve-reference"], "allowed_policies": [POLICY],
-    })).await);
-    let client = &registration["client_id"];
-    trace.record("register", "<<>>", &automation_snapshot(&fixture, None, "none", false).await);
-
-    let mut accepted_nonce: Option<String> = None;
-    for (id, nonce_alias, expected) in [
-        ("helloA", "nonceA", "Authenticated"),
-        ("helloB", "nonceB", "Denied"),
-        ("helloB", "nonceA", "Replay"),
-    ] {
-        let hello = fixture.rpc(AgentMethod::ClientHello, json!({"client_id": client})).await;
-        let mut challenge: locket_agent::ClientHelloResponse =
-            serde_json::from_value(success(hello)).unwrap();
-        assert_eq!(client, &challenge.client_id);
-        {
-            let mut pool = fixture.state.automation_challenges.lock().await;
-            let entry = pool.get_mut(&challenge.challenge_id).unwrap();
-            assert_eq!(BASE64URL_NOPAD.encode(&entry.nonce), challenge.nonce);
-            if expected == "Replay" {
-                // Reissue a saved nonce under a new challenge id to exercise
-                // the durable nonce table independently of challenge burning.
-                challenge.nonce.clone_from(accepted_nonce.as_ref().unwrap());
-                entry.nonce =
-                    BASE64URL_NOPAD.decode(challenge.nonce.as_bytes()).unwrap().try_into().unwrap();
-            }
-            drop(pool);
-        }
-        trace.record(
-            "hello",
-            format!("<<{id:?}, {nonce_alias:?}>>"),
-            &automation_snapshot(&fixture, accepted_nonce.as_deref(), "none", false).await,
-        );
-        let other = SigningKey::from_bytes(&[24; 32]);
-        let signer = if expected == "Denied" { &other } else { &signing };
-        let request = signed_prepare(&fixture, &challenge, signer);
-        let response =
-            locket_agent::dispatch_with_peer(&request, &fixture.state, Some(fixture.peer())).await;
-        let granted = expected == "Authenticated";
-        if granted {
-            let id = grant_id(response);
-            assert!(fixture.state.grants.lock().await.get(&id).is_some());
-            accepted_nonce = Some(challenge.nonce);
-            success(fixture.rpc(AgentMethod::RevokeGrant, json!({"grant_id": id})).await);
-        } else {
-            let error = if expected == "Replay" {
-                "AutomationClientReplayDetected"
-            } else {
-                "AutomationClientNotTrusted"
-            };
-            assert_eq!(denial(response), error);
-            assert!(fixture.state.grants.lock().await.is_empty());
-        }
-        let action = if expected == "Denied" { "badSignature" } else { "signed" };
-        trace.record(
-            action,
-            format!("<<{id:?}, {nonce_alias:?}>>"),
-            &automation_snapshot(&fixture, accepted_nonce.as_deref(), expected, granted).await,
-        );
-    }
-    success(
-        fixture
-            .rpc(
-                AgentMethod::RevokeClient,
-                json!({
-                    "project_id": A.id, "store_path": fixture.path, "client": client,
-                }),
-            )
-            .await,
-    );
-    trace.record(
-        "revoke",
-        "<<>>",
-        &automation_snapshot(&fixture, accepted_nonce.as_deref(), "none", false).await,
-    );
-    fixture.assert_audit_integrity(A);
-    trace.emit("AutomationClientAuth");
 }
 
 fn tla_labels<'a>(projects: impl IntoIterator<Item = &'a Project>) -> String {
@@ -2531,3 +2352,6 @@ env_mode = "strict"
             .emit_with_rejection("McpAndDesktopBoundary", Some(observed(".link", true)));
     }
 }
+
+#[path = "tla_trace_conformance/pairing.rs"]
+mod pairing;

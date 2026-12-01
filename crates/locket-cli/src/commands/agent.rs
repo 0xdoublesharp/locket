@@ -5,23 +5,18 @@ use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::time::{Duration as StdDuration, Instant};
 
-use clap::ValueEnum;
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::commands::team::{device, members};
 use crate::runtime::error::typed_cli_error;
 #[cfg(target_os = "windows")]
 use crate::set_user_only_file_permissions;
-use crate::support::handoff::{heredoc_command, shell_words_command};
 use crate::{
-    AGENT_LOG_FOLLOW_SLEEP_MS, AgentCommand, AgentInviteCommand, AgentInviteCreateArgs,
-    AgentInviteRequestArgs, AgentLogsArgs, CliError, InternalAgentServeArgs, NANOS_PER_SECOND,
-    RuntimeContext, TeamAcceptArgs, TeamCommand, TeamInviteArgs, agent_log_path,
-    agent_log_paths_oldest_first, agent_pid_path, agent_socket_path, append_agent_log,
-    metadata_invalid_error, now_unix_nanos, prepare_agent_log_dir, require_project,
-    resolve_project, sanitize_agent_log_line, unix_nanos_to_rfc3339, write_agent_paths,
+    AGENT_LOG_FOLLOW_SLEEP_MS, AgentCommand, AgentLogsArgs, CliError, InternalAgentServeArgs,
+    NANOS_PER_SECOND, RuntimeContext, agent_log_path, agent_log_paths_oldest_first, agent_pid_path,
+    agent_socket_path, append_agent_log, metadata_invalid_error, prepare_agent_log_dir,
+    resolve_project, sanitize_agent_log_line, write_agent_paths,
 };
 
 pub fn agent_command(
@@ -38,7 +33,9 @@ pub fn agent_command(
         AgentCommand::Status => agent_status_command(context, output),
         AgentCommand::Stop => agent_stop_command(context, output),
         AgentCommand::Logs(args) => agent_logs_command(context, output, &args),
-        AgentCommand::Invite { command } => agent_invite_command(context, output, command),
+        AgentCommand::Invite { args: _ } => Err(crate::invalid_reference_error(
+            "'agent invite' was removed in 0.4; ask the project owner to run `locket team invite <name>` and join with `locket team join <code>`",
+        )),
     }
 }
 
@@ -50,170 +47,6 @@ const AGENT_START_POLL_INTERVAL: StdDuration = StdDuration::from_millis(25);
 const AGENT_STOP_WAIT: StdDuration = StdDuration::from_secs(5);
 /// Polling interval while `agent stop` waits for the daemon to exit.
 const AGENT_STOP_POLL_INTERVAL: StdDuration = StdDuration::from_millis(50);
-const AGENT_INVITE_HEREDOC: &str = "LOCKET_INVITE";
-
-fn agent_invite_command(
-    context: &RuntimeContext,
-    output: &mut impl Write,
-    command: AgentInviteCommand,
-) -> Result<(), CliError> {
-    match command {
-        AgentInviteCommand::Request(args) => agent_invite_request_command(context, output, &args),
-        AgentInviteCommand::Create(args) => agent_invite_create_command(context, output, &args),
-        AgentInviteCommand::Accept(args) => agent_invite_accept_command(context, output, &args),
-    }
-}
-
-fn agent_invite_request_command(
-    context: &RuntimeContext,
-    output: &mut impl Write,
-    args: &AgentInviteRequestArgs,
-) -> Result<(), CliError> {
-    let resolved = require_project(context)?;
-    let request_device = resolve_agent_invite_request_device(context, args.device.as_deref())?;
-    let label = args.label.as_deref().unwrap_or(request_device.label.as_str()).trim();
-    let label = if label.is_empty() { "agent" } else { label };
-    let profiles = if args.profiles.is_empty() {
-        vec![resolved.config.default_profile.to_string()]
-    } else {
-        args.profiles.clone()
-    };
-    let command =
-        build_agent_invite_create_command(label, &request_device.descriptor, &profiles, args);
-
-    writeln!(output, "agent_invite_request: ready")?;
-    writeln!(output, "recipient_label: {label}")?;
-    writeln!(output, "device_id: {}", request_device.device_id)?;
-    writeln!(output, "fingerprint: {}", request_device.fingerprint)?;
-    writeln!(output, "safety_words: {}", request_device.safety_words.join(" "))?;
-    writeln!(output, "descriptor: {}", request_device.descriptor)?;
-    writeln!(output, "paste_for_inviter:")?;
-    writeln!(output, "{command}")?;
-    writeln!(output, "metadata_only: yes")?;
-    Ok(())
-}
-
-struct AgentInviteRequestDevice {
-    device_id: String,
-    label: String,
-    fingerprint: String,
-    safety_words: Vec<String>,
-    descriptor: String,
-}
-
-fn resolve_agent_invite_request_device(
-    context: &RuntimeContext,
-    descriptor: Option<&str>,
-) -> Result<AgentInviteRequestDevice, CliError> {
-    if let Some(descriptor) = descriptor {
-        let verified = device::decode_verified_device_descriptor(descriptor, "device descriptor")?;
-        return Ok(AgentInviteRequestDevice {
-            device_id: verified.descriptor.device_id,
-            label: verified.descriptor.label,
-            fingerprint: verified.fingerprint,
-            safety_words: verified.descriptor.safety_words,
-            descriptor: descriptor.trim().to_owned(),
-        });
-    }
-
-    let (device, descriptor, _) = device::active_local_device_descriptor(context)?;
-    Ok(AgentInviteRequestDevice {
-        device_id: device.id,
-        label: device.name,
-        fingerprint: device.fingerprint,
-        safety_words: device.safety_words,
-        descriptor,
-    })
-}
-
-fn agent_invite_create_command(
-    context: &RuntimeContext,
-    output: &mut impl Write,
-    args: &AgentInviteCreateArgs,
-) -> Result<(), CliError> {
-    let output_path = match args.output.clone() {
-        Some(path) => path,
-        None => default_agent_invite_output_path(context)?,
-    };
-    let team_args = TeamInviteArgs {
-        name: args.name.clone(),
-        device: args.device.clone(),
-        profiles: args.profiles.clone(),
-        role: args.role,
-        expires_in: args.expires_in.clone(),
-        output: Some(output_path.clone()),
-    };
-
-    members::team_command(context, output, TeamCommand::Invite(team_args))?;
-    let invite_text = fs::read_to_string(&output_path)?;
-    write_agent_invite_accept_handoff(output, invite_text.trim())?;
-    Ok(())
-}
-
-fn agent_invite_accept_command(
-    context: &RuntimeContext,
-    output: &mut impl Write,
-    args: &TeamAcceptArgs,
-) -> Result<(), CliError> {
-    members::team_command(context, output, TeamCommand::Accept(args.clone()))
-}
-
-fn default_agent_invite_output_path(
-    context: &RuntimeContext,
-) -> Result<std::path::PathBuf, CliError> {
-    let timestamp = now_unix_nanos()?;
-    let rendered = unix_nanos_to_rfc3339(timestamp)
-        .map_or_else(|| timestamp.to_string(), |value| value.replace(':', "-"));
-    Ok(context.cwd.join(format!("locket-agent-invite-{rendered}.locket-invite")))
-}
-
-fn write_agent_invite_accept_handoff(
-    output: &mut impl Write,
-    invite_text: &str,
-) -> Result<(), CliError> {
-    writeln!(output, "agent_invite_handoff: paste_to_recipient")?;
-    writeln!(output, "paste_for_recipient:")?;
-    writeln!(
-        output,
-        "{}",
-        heredoc_command("locket agent invite accept -", invite_text, AGENT_INVITE_HEREDOC,)
-    )?;
-    writeln!(output, "metadata_only: yes")?;
-    Ok(())
-}
-
-fn build_agent_invite_create_command(
-    label: &str,
-    descriptor: &str,
-    profiles: &[String],
-    args: &AgentInviteRequestArgs,
-) -> String {
-    let mut parts = vec![
-        "locket".to_owned(),
-        "agent".to_owned(),
-        "invite".to_owned(),
-        "create".to_owned(),
-        label.to_owned(),
-        "--device".to_owned(),
-        descriptor.to_owned(),
-    ];
-    for profile in profiles {
-        parts.push("--profile".to_owned());
-        parts.push(profile.clone());
-    }
-    parts.push("--role".to_owned());
-    parts.push(
-        args.role
-            .to_possible_value()
-            .map_or_else(|| "developer".to_owned(), |value| value.get_name().to_owned()),
-    );
-    if let Some(expires_in) = args.expires_in.as_deref() {
-        parts.push("--expires-in".to_owned());
-        parts.push(expires_in.to_owned());
-    }
-    shell_words_command(parts)
-}
-
 fn agent_start_command(
     context: &RuntimeContext,
     output: &mut impl Write,
@@ -683,6 +516,15 @@ pub fn local_time_label(unix_seconds: i64) -> String {
 fn describe_last_lock(last_lock: &Value) -> Option<String> {
     let source = last_lock.get("source")?.as_str()?;
     let locked_at = last_lock.get("locked_at_unix")?.as_i64()?;
+    if source == "idle_expired" {
+        let suffix = last_lock.get("unlocked_at_unix").and_then(Value::as_i64).map_or_else(
+            String::new,
+            |unlocked_at| {
+                format!(" (after inactivity; unlocked at {})", local_time_label(unlocked_at))
+            },
+        );
+        return Some(format!("{source} at {}{suffix}", local_time_label(locked_at)));
+    }
     Some(format!("{source} at {}{}", local_time_label(locked_at), ended_unlock(last_lock)))
 }
 
@@ -703,8 +545,10 @@ pub fn ended_unlock(last_lock: &Value) -> String {
 fn write_agent_status_snapshot(output: &mut impl Write, snapshot: &Value) -> Result<(), io::Error> {
     let lock_state = snapshot.get("lock_state").and_then(Value::as_str).unwrap_or("unknown");
     writeln!(output, "lock_state: {lock_state}")?;
-    if let Some(ttl) = snapshot.get("unlock_ttl_seconds").and_then(Value::as_u64) {
-        writeln!(output, "unlock_ttl_seconds: {ttl}")?;
+    for key in ["unlock_ttl_seconds", "unlock_idle_seconds", "unlock_max_seconds"] {
+        if let Some(seconds) = snapshot.get(key).and_then(Value::as_u64) {
+            writeln!(output, "{key}: {seconds}")?;
+        }
     }
     if let Some(until) = snapshot.get("unlocked_until_unix").and_then(Value::as_i64) {
         writeln!(output, "unlocked_until: {}", local_time_label(until))?;
@@ -1076,12 +920,31 @@ pub fn exchange_agent_request(
     use tokio::io::AsyncWriteExt;
     use zeroize::Zeroizing;
 
+    #[cfg(unix)]
+    if let Err(error) = fs::symlink_metadata(endpoint)
+        && error.kind() == io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let mut chunk = Zeroizing::new([0_u8; 16 * 1024]);
     let chunk = &mut chunk[..];
     let exchange = async move {
         #[cfg(unix)]
-        let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
+        let mut stream = tokio::net::UnixStream::connect(endpoint).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "agent socket path '{}' exceeds the OS Unix socket length limit; set LOCKET_HOME or XDG_RUNTIME_DIR to a shorter path",
+                        endpoint.display()
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
         #[cfg(unix)]
         locket_agent::validate_peer_stream(&stream, locket_agent::current_process_uid(), 0)
             .map_err(io::Error::other)?;
@@ -1259,6 +1122,7 @@ fn remove_stale_unix_endpoint(socket: &Path, pid_file: &Path) -> Result<bool, Cl
 pub fn run_internal_agent_serve(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(), CliError> {
     let args = InternalAgentServeArgs {
@@ -1267,9 +1131,10 @@ pub fn run_internal_agent_serve(
         require_session_monitoring: args.require_session_monitoring,
     };
     let store_path = store_path.to_path_buf();
+    let config_path = config_path.to_path_buf();
     let log_path = log_path.to_path_buf();
     locket_platform::run_with_native_session_loop(move || {
-        run_internal_agent_worker(&args, &store_path, &log_path)
+        run_internal_agent_worker(&args, &store_path, &config_path, &log_path)
     })?
 }
 
@@ -1302,10 +1167,41 @@ fn lock_log_fields(event: &locket_agent::LockEvent) -> Value {
     })
 }
 
+#[cfg(any(unix, target_os = "windows"))]
+fn spawn_legacy_automation_client_purge_at_startup(store_path: &Path, log_path: &Path) {
+    let store_path = store_path.to_path_buf();
+    let log_path = log_path.to_path_buf();
+    let _handle = tokio::task::spawn_blocking(move || {
+        use super::legacy_automation_clients::{delete_key, purge, store_allows_keychain_delete};
+
+        let allow_keychain = store_allows_keychain_delete(&store_path);
+        let result = locket_platform::without_keyring_user_interaction(|| {
+            purge(&store_path, |path, reference| delete_key(path, reference, allow_keychain))
+        });
+        let row = match result {
+            Ok(counts) if counts.records == 0 && counts.keys == 0 => return,
+            Ok(counts) => serde_json::json!({
+                "action": "LEGACY_AUTOMATION_CLIENTS_PURGED",
+                "status": "success",
+                "records_removed": counts.records,
+                "stored_keys_removed": counts.keys,
+            }),
+            Err(_) => serde_json::json!({
+                "action": "LEGACY_AUTOMATION_CLIENTS_PURGE_FAILED",
+                "severity": "warn",
+                "status": "failed",
+                "message": "retry with locket doctor --fix",
+            }),
+        };
+        let _ignored = crate::append_agent_log_entry(&log_path, row);
+    });
+}
+
 #[cfg(unix)]
 fn run_internal_agent_worker(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(), CliError> {
     // Daemon-startup ordering invariant:
@@ -1337,7 +1233,8 @@ fn run_internal_agent_worker(
             return Err(in_use());
         }
         remove_stale_unix_endpoint(&args.socket, &args.pid_file)?;
-        let (listener, state) = bind_and_record(args, store_path, log_path)?;
+        let (listener, state) = bind_and_record(args, store_path, config_path, log_path)?;
+        spawn_legacy_automation_client_purge_at_startup(store_path, log_path);
         let sync_task = locket_agent::team_sync::spawn_team_sync_poll(state.clone());
         let expiry_task = state.spawn_unlock_expiry();
         let mut owns_pid_file = false;
@@ -1364,6 +1261,7 @@ fn run_internal_agent_worker(
 fn bind_and_record(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(tokio::net::UnixListener, locket_agent::AgentSocketState), CliError> {
     use locket_agent::{AgentSocketConfig, AgentSocketState, bind_socket_listener};
@@ -1379,6 +1277,7 @@ fn bind_and_record(
     let state = AgentSocketState::for_canonical_store(env!("CARGO_PKG_VERSION"), store_path)
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true)
+        .with_unlock_config_path(config_path.to_path_buf())
         .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
     Ok((listener, state))
 }
@@ -1569,6 +1468,7 @@ async fn next_native_session_event(
 pub fn run_internal_agent_serve(
     args: &InternalAgentServeArgs,
     store_path: &Path,
+    config_path: &Path,
     log_path: &Path,
 ) -> Result<(), CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -1576,12 +1476,14 @@ pub fn run_internal_agent_serve(
         let config = locket_agent::AgentPipeConfig::current_user(args.socket.clone())
             .map_err(|error| io::Error::other(error.to_string()))?;
         let mut listener = locket_agent::bind_named_pipe_listener(&config)?;
+        spawn_legacy_automation_client_purge_at_startup(store_path, log_path);
         let state = locket_agent::AgentSocketState::for_canonical_store(
             env!("CARGO_PKG_VERSION"),
             store_path,
         )
         .with_user_verifier(locket_platform::default_local_user_verifier())
         .with_daemon_user_verification(true)
+        .with_unlock_config_path(config_path.to_path_buf())
         .with_lock_observer(agent_log_lock_observer(log_path.to_path_buf()));
         let mut observer = start_session_observer(&state, args.require_session_monitoring).await?;
         write_pid_file(&args.pid_file).map_err(|error| io::Error::other(error.to_string()))?;
@@ -1626,6 +1528,7 @@ pub fn run_internal_agent_serve(
 pub fn run_internal_agent_serve(
     _args: &InternalAgentServeArgs,
     _store_path: &Path,
+    _config_path: &Path,
     _log_path: &Path,
 ) -> Result<(), CliError> {
     Err(typed_cli_error(
@@ -1869,8 +1772,8 @@ mod tests {
     use std::sync::Arc;
 
     use locket_platform::{
-        KeyringAutomationClientKeyStore, KeyringMasterKeyStore, PassphraseFallbackMasterKeyStore,
-        UnavailableLocalUserVerifier, UnavailablePlatformPasskeyRegistrar,
+        KeyringMasterKeyStore, PassphraseFallbackMasterKeyStore, UnavailableLocalUserVerifier,
+        UnavailablePlatformPasskeyRegistrar,
     };
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
@@ -2013,7 +1916,6 @@ mod tests {
             key_store: Arc::new(KeyringMasterKeyStore::beside_store(
                 &directory.path().join("store.db"),
             )),
-            automation_client_key_store: Arc::new(KeyringAutomationClientKeyStore),
             passphrase_store: PassphraseFallbackMasterKeyStore::new(
                 directory.path().join("passphrase-fallback"),
             ),
@@ -2146,8 +2048,12 @@ mod tests {
         fs::write(&pid_file, &existing_pid)?;
         let args = InternalAgentServeArgs { socket, pid_file, require_session_monitoring: false };
 
-        let result =
-            run_internal_agent_worker(&args, &context.store_path, &crate::agent_log_path(&context));
+        let result = run_internal_agent_worker(
+            &args,
+            &context.store_path,
+            &context.config_path,
+            &crate::agent_log_path(&context),
+        );
 
         assert!(matches!(
             result,

@@ -1,5 +1,59 @@
 use super::*;
 
+#[test]
+fn ceremony_prompts_explain_each_security_key_touch() {
+    let mut ceremony = PasskeyCeremonyContext {
+        purpose: PasskeyCeremonyPurpose::Register,
+        vault_label: "Work",
+        credential_label: "USB key",
+        step: Some((1, 2)),
+    };
+    assert_eq!(
+        format_ceremony_prompt(ceremony, "locket.example"),
+        "Locket (Step 1 of 2): register security key \"USB key\" for Work (RP locket.example). Enter your security key PIN when prompted, then touch the key.\n"
+    );
+    ceremony.purpose = PasskeyCeremonyPurpose::WrapVaultKey;
+    ceremony.step = Some((2, 2));
+    assert_eq!(
+        format_ceremony_prompt(ceremony, "locket.example"),
+        "Locket (Step 2 of 2): wrap the vault key for Work with security key \"USB key\" (RP locket.example) so it can recover this vault. Enter your PIN if prompted, then touch the key.\n"
+    );
+    ceremony.purpose = PasskeyCeremonyPurpose::UnlockVault;
+    ceremony.step = None;
+    assert_eq!(
+        format_ceremony_prompt(ceremony, "locket.example"),
+        "Locket: recover the vault key for Work using security key \"USB key\" (RP locket.example). Enter your security key PIN when prompted, then touch the key.\n"
+    );
+}
+
+#[test]
+fn ceremony_prompts_sanitize_and_bound_each_label() {
+    let vault = format!(
+        "Work\n\t\r\u{061c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202e}\u{2067}\u{1b}{}",
+        "é".repeat(100)
+    );
+    let credential = format!("key\u{2069}{}", "k".repeat(100));
+    let rp = format!("rp\u{0}\u{202d}{}", "r".repeat(300));
+    let prompt = format_ceremony_prompt(
+        PasskeyCeremonyContext {
+            purpose: PasskeyCeremonyPurpose::Register,
+            vault_label: &vault,
+            credential_label: &credential,
+            step: None,
+        },
+        &rp,
+    );
+    assert_eq!(
+        prompt,
+        format!(
+            "Locket: register security key \"key{}...\" for Work   {}... (RP rp{}...). Enter your security key PIN when prompted, then touch the key.\n",
+            "k".repeat(77),
+            "é".repeat(73),
+            "r".repeat(251),
+        )
+    );
+}
+
 fn assert_auth_failed<T>(result: &Result<T, PlatformError>) {
     assert!(matches!(result, Err(PlatformError::PasskeyAuthFailed)));
 }
@@ -88,13 +142,21 @@ fn timeout_restores_hidden_input_in_a_private_terminal() -> Result<(), Box<dyn s
         let transcript = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{transcript}");
         assert!(transcript.contains("1 passed"), "{transcript}");
-        assert!(transcript.contains("enter your security key PIN"), "{transcript}");
+        assert!(transcript.contains("Enter your security key PIN"), "{transcript}");
         return Ok(());
     }
 
     let mut terminal = terminal()?;
     let original = tcgetattr(&terminal.file)?;
-    terminal.prompt()?;
+    terminal.prompt(&format_ceremony_prompt(
+        PasskeyCeremonyContext {
+            purpose: PasskeyCeremonyPurpose::UnlockVault,
+            vault_label: "Work",
+            credential_label: "USB key",
+            step: None,
+        },
+        "locket.example",
+    ))?;
     let mut hidden = original.clone();
     hidden.local_modes.remove(LocalModes::ECHO);
     tcsetattr(&terminal.file, OptionalActions::Now, &hidden)?;

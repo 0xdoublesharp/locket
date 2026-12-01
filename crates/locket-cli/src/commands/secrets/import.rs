@@ -398,7 +398,7 @@ fn require_import_project(
                 if error.exit_code() == LocketError::ProjectNotFound.exit_code() {
                     typed_cli_error(
                         LocketError::ProjectNotFound,
-                        "project not found in this directory; run `locket init` first (or pass `--project <name>` to import into an existing project)",
+                        "project not found in this directory; run `locket setup` first (or pass `--project <name>` to import into an existing project)",
                     )
                 } else {
                     error
@@ -2472,14 +2472,59 @@ fn import_verification_unlock_required() -> CliError {
 /// # Errors
 ///
 /// Fails when the file cannot be read or has a syntax error.
-pub fn read_env_file_values(
-    path: &std::path::Path,
+pub fn read_env_file_values(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
+    read_env_file_values_with_literal(path, false)
+}
+
+/// Parses dotenv entries for setup, optionally preserving literal expressions.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read or has a syntax error.
+pub fn read_env_file_values_with_literal(
+    path: &Path,
+    literal: bool,
 ) -> Result<Vec<(String, Zeroizing<String>)>, CliError> {
-    let parsed = env_files::read_env_file(env_files::open_env_file(path)?, false)?;
-    if !parsed.errors.is_empty() {
-        return Err(metadata_invalid_error("the env file has syntax errors"));
+    let file = locket_platform::open_regular_file(path)?;
+    let parsed = env_files::read_env_file(file, literal)?;
+    if let Some(first) = parsed.errors.first() {
+        return Err(metadata_invalid_error(format!(
+            "the env file has syntax errors (line {}: {}; if values contain unquoted `$`, use `locket setup --literal` or `locket import --literal`)",
+            first.line, first.message
+        )));
     }
     Ok(parsed.entries)
+}
+
+/// Setup uses the same filename exclusions as workspace dotenv discovery.
+pub fn is_setup_env_filename(name: &str) -> bool {
+    env_files::is_env_filename(name)
+}
+
+/// Imports a reviewed dotenv snapshot using the standard keep and no-overwrite plan.
+pub fn import_setup_values(
+    context: &RuntimeContext,
+    store: &mut Store,
+    target: &WriteTarget,
+    values: Vec<(String, Zeroizing<String>)>,
+) -> Result<(), CliError> {
+    let options = build_import_options(
+        &ImportArgs {
+            file: String::new(),
+            profile: None,
+            source: None,
+            overwrite: false,
+            literal: false,
+        },
+        &ImportSelectionArgs { keep: true, ..Default::default() },
+        Vec::new(),
+    );
+    let source = source_arg_to_str(options.source);
+    store.with_atomic_write(|store| {
+        let planner = ImportPlanner::load(context, store, target, source, &options)?;
+        let plan = planner.plan(store, &values)?;
+        apply_import(context, store, &planner, values, plan.actions)
+    })
 }
 
 /// Compares two values in constant time for equal lengths.

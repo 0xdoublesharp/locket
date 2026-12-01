@@ -17,7 +17,7 @@ Apply(row) ==
       [] row.action = "resume" -> Resume
       [] row.action = "resolve" ->
          /\ arg[4] = (\E g \in grants : GrantAllows(g, arg[1], arg[2], "resolve", arg[3]))
-         /\ UseGrant(arg[1], arg[2], "resolve", arg[3])
+         /\ UseGrant(arg[1], arg[2], "resolve", arg[3], IF arg[4] THEN 1 ELSE 0)
       \* Refused requests leave the modeled state unchanged.
       [] row.action = "grantDenied" ->
          /\ ~(KeyLive(arg[1]) /\ ~sessionBlocked /\ (arg[2] # "dangerous" \/ arg[3]))

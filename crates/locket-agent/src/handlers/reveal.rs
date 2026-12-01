@@ -130,10 +130,21 @@ impl std::fmt::Debug for CopyResponse {
 }
 
 /// Handler for `Reveal`.
+#[cfg(test)]
 pub async fn handle_reveal(
     request: &RequestEnvelope,
     state: &crate::server::AgentSocketState,
     now_unix_nanos: i128,
+) -> ResponseEnvelope {
+    prepare_reveal(request, state, now_unix_nanos, &mut None).await
+}
+
+/// Prepares a value response and the authorization used for its delivery.
+pub async fn prepare_reveal(
+    request: &RequestEnvelope,
+    state: &crate::server::AgentSocketState,
+    now_unix_nanos: i128,
+    delivery: &mut Option<crate::server::SecretDelivery>,
 ) -> ResponseEnvelope {
     let Ok(typed) = serde_json::from_value::<RevealRequest>(request.payload.clone()) else {
         return protocol_error(request, "invalid Reveal payload");
@@ -149,15 +160,27 @@ pub async fn handle_reveal(
         typed.binding,
         state,
         now_unix_nanos,
+        delivery,
     )
     .await
 }
 
 /// Handler for `Copy`.
+#[cfg(test)]
 pub async fn handle_copy(
     request: &RequestEnvelope,
     state: &crate::server::AgentSocketState,
     now_unix_nanos: i128,
+) -> ResponseEnvelope {
+    prepare_copy(request, state, now_unix_nanos, &mut None).await
+}
+
+/// Prepares a value response and the authorization used for its delivery.
+pub async fn prepare_copy(
+    request: &RequestEnvelope,
+    state: &crate::server::AgentSocketState,
+    now_unix_nanos: i128,
+    delivery: &mut Option<crate::server::SecretDelivery>,
 ) -> ResponseEnvelope {
     let Ok(typed) = serde_json::from_value::<CopyRequest>(request.payload.clone()) else {
         return protocol_error(request, "invalid Copy payload");
@@ -173,6 +196,7 @@ pub async fn handle_copy(
         typed.binding,
         state,
         now_unix_nanos,
+        delivery,
     )
     .await
 }
@@ -189,6 +213,7 @@ async fn handle_value_access(
     binding: Option<GrantBinding>,
     state: &crate::server::AgentSocketState,
     now_unix_nanos: i128,
+    delivery: &mut Option<crate::server::SecretDelivery>,
 ) -> ResponseEnvelope {
     if SecretName::new(secret_name.clone()).is_err() {
         return typed_error(
@@ -203,9 +228,7 @@ async fn handle_value_access(
         {
             let key = {
                 let cache = state.unlock_cache.lock().await;
-                cache
-                    .lookup(project_id, now_unix_nanos)
-                    .map(|entry| Zeroizing::new(entry.key_bytes().to_vec()))
+                cache.lookup(project_id).map(|entry| Zeroizing::new(entry.key_bytes().to_vec()))
             };
             crate::audit_deny::try_append_grant_denial(
                 state,
@@ -230,7 +253,7 @@ async fn handle_value_access(
     };
 
     let cache = state.unlock_cache.lock().await;
-    let entry = cache.lookup(project_id, now_unix_nanos);
+    let entry = cache.lookup(project_id);
     let (grant_validation, ttl_seconds) = {
         let grants = state.grants.lock().await;
         let ttl_seconds = grants
@@ -298,7 +321,7 @@ async fn handle_value_access(
         .ok()
         .flatten()
         .and_then(|resolved| {
-            let entry = cache.lookup(&resolved.target_secret.project_id, now_unix_nanos)?;
+            let entry = cache.lookup(&resolved.target_secret.project_id)?;
             if entry.store_identity.as_ref().is_some_and(|pin| pin != &store_identity) {
                 return None;
             }
@@ -316,7 +339,6 @@ async fn handle_value_access(
         ttl_seconds,
         now_unix_nanos,
     );
-    drop(cache);
     match result {
         Ok(value) => {
             let payload = match access {
@@ -326,8 +348,25 @@ async fn handle_value_access(
                 AccessKind::Copy => {
                     serde_json::to_value(CopyResponse { value: value.value, ttl_seconds })
                 }
+            };
+            let Ok(payload) = payload else {
+                return protocol_error(request, "failed to serialize value response");
+            };
+            *delivery = crate::server::SecretDelivery::authorize(
+                request,
+                &cache,
+                project_id,
+                value.shared_project_id.as_deref(),
+            );
+            if delivery.is_none() {
+                return typed_error(
+                    request,
+                    ERROR_UNLOCK_REQUIRED,
+                    UNLOCK_REQUIRED_MESSAGE,
+                    LocketError::UnlockRequired,
+                );
             }
-            .unwrap_or(serde_json::Value::Null);
+            drop(cache);
             ResponseEnvelope::Success(SuccessEnvelope::new(request.id.clone(), payload))
         }
         Err(error) => typed_error(request, error.error, error.message, error.kind),
@@ -395,6 +434,7 @@ impl ValueAccessFailure {
 
 struct ResolvedValue {
     value: String,
+    shared_project_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,7 +471,10 @@ fn read_secret_value(
                 ttl_seconds,
                 ValueAccessAuditOutcome::Success(&details.audit),
             )?;
-            Ok(ResolvedValue { value: details.value.to_string() })
+            Ok(ResolvedValue {
+                value: details.value.to_string(),
+                shared_project_id: details.audit.target_project_id,
+            })
         }
         Err(error) => {
             append_value_access_audit(
@@ -1243,6 +1286,176 @@ mod tests {
         assert_eq!(audits[0]["source"], "user-local");
         assert_eq!(audits[0]["version"], 1);
         assert!(audits[0].get("value").is_none());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reveal_and_copy_renew_only_after_a_successful_transport_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{PeerIdentity, RequestGrantPayload};
+        use tokio::io::AsyncReadExt;
+
+        let fixture = build_fixture()?;
+        let binding = locket_platform::current_process_binding()?;
+        let binding = GrantBinding::new(binding.pid, binding.process_start_time);
+        for (method, action) in
+            [(AgentMethod::Reveal, GrantAction::Reveal), (AgentMethod::Copy, GrantAction::Copy)]
+        {
+            let state = AgentSocketState::locked("test");
+            let peer = PeerIdentity::new(state.daemon_uid, Some(binding.pid), 0);
+            state.unlock_cache.lock().await.insert(
+                PROJECT_ID.into(),
+                UnlockEntry::new_zeroizing(
+                    zeroize::Zeroizing::new(fixture.master_key.to_vec()),
+                    0,
+                    Duration::from_secs(60),
+                    Some(Duration::from_secs(10)),
+                    UnlockMethod::Passphrase,
+                ),
+            );
+            let now = crate::server::current_unix_nanos();
+            let issue = RequestEnvelope::new(
+                "grant",
+                AgentMethod::RequestGrant,
+                serde_json::to_value(RequestGrantPayload {
+                    project_id: PROJECT_ID.into(),
+                    profile_id: PROFILE_ID.into(),
+                    policy_name: None,
+                    action,
+                    confirm_dangerous: false,
+                    ttl_seconds: 45,
+                    binding: binding.clone(),
+                })?,
+            );
+            let status = || state.status_snapshot_for_project(PROJECT_ID, now);
+            let mut updates = state.status_hub.subscribe().await;
+            assert!(updates.next_event().await.is_some());
+            let grant = crate::dispatch_with_peer(&issue, &state, Some(peer)).await;
+            let ResponseEnvelope::Success(grant) = grant else {
+                return Err("grant not issued".into());
+            };
+            let payload = json!({
+                "secret_name": SECRET_NAME,
+                "profile_id": PROFILE_ID,
+                "project_id": PROJECT_ID,
+                "store_path": fixture.store_path,
+                "grant_id": grant.payload["grant_id"],
+                "binding": binding,
+            });
+            let request = RequestEnvelope::new("delivery", method, payload);
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert_eq!(status().await.unlock_ttl_seconds, Some(4));
+            let (mut disconnected, receiver) = tokio::io::duplex(4096);
+            drop(receiver);
+            assert!(
+                crate::server::dispatch_and_write(&request, &state, peer, &mut disconnected)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(status().await.unlock_ttl_seconds, Some(4));
+            let mut missing = request.clone();
+            missing.payload["secret_name"] = json!("MISSING");
+            assert!(matches!(
+                crate::dispatch_with_peer(&missing, &state, Some(peer)).await,
+                ResponseEnvelope::Error(_)
+            ));
+            assert_eq!(status().await.unlock_ttl_seconds, Some(4));
+
+            let (mut stream, mut reader) = tokio::io::duplex(4096);
+            crate::server::dispatch_and_write(&request, &state, peer, &mut stream).await?;
+            drop(stream);
+            let mut frame = Vec::new();
+            reader.read_to_end(&mut frame).await?;
+            let (response, _) =
+                crate::decode_response_frame(&frame, crate::DEFAULT_MAX_MESSAGE_SIZE)?;
+            assert!(
+                matches!(response, ResponseEnvelope::Success(value) if value.payload["value"] == fixture.expected_value)
+            );
+            let renewed = status().await;
+            assert_eq!(renewed.unlock_ttl_seconds, Some(10));
+            assert_eq!(renewed.unlock_max_seconds, Some(60));
+            assert_eq!(renewed.unlock_idle_seconds, Some(10));
+            let event = updates.next_event().await.ok_or("renewal status event")?;
+            assert!(event.is_state_change());
+            assert_eq!(event.status.unlocked_until_unix, renewed.unlocked_until_unix);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_unrelated_vault_does_not_fail_secret_delivery_for_live_vault()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{PeerIdentity, RequestGrantPayload};
+        use tokio::io::AsyncReadExt as _;
+
+        let fixture = build_fixture()?;
+        let binding = locket_platform::current_process_binding()?;
+        let binding = GrantBinding::new(binding.pid, binding.process_start_time);
+        let state = AgentSocketState::locked("test");
+        let peer = PeerIdentity::new(state.daemon_uid, Some(binding.pid), 0);
+        {
+            let mut cache = state.unlock_cache.lock().await;
+            cache.insert(
+                PROJECT_ID.into(),
+                UnlockEntry::new_zeroizing(
+                    zeroize::Zeroizing::new(fixture.master_key.to_vec()),
+                    0,
+                    Duration::from_secs(60),
+                    Some(Duration::from_secs(10)),
+                    UnlockMethod::Passphrase,
+                ),
+            );
+            cache.insert(
+                "unrelated_short_vault".to_owned(),
+                UnlockEntry::new(
+                    vec![9_u8; 32],
+                    0,
+                    Duration::from_secs(1),
+                    UnlockMethod::Passphrase,
+                ),
+            );
+        }
+        let issue = RequestEnvelope::new(
+            "grant",
+            AgentMethod::RequestGrant,
+            serde_json::to_value(RequestGrantPayload {
+                project_id: PROJECT_ID.into(),
+                profile_id: PROFILE_ID.into(),
+                policy_name: None,
+                action: GrantAction::Reveal,
+                confirm_dangerous: false,
+                ttl_seconds: 45,
+                binding: binding.clone(),
+            })?,
+        );
+        let ResponseEnvelope::Success(grant) =
+            crate::dispatch_with_peer(&issue, &state, Some(peer)).await
+        else {
+            return Err("grant not issued".into());
+        };
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let request = RequestEnvelope::new(
+            "req-live-while-other-expired",
+            AgentMethod::Reveal,
+            json!({
+                "secret_name": SECRET_NAME,
+                "profile_id": PROFILE_ID,
+                "project_id": PROJECT_ID,
+                "store_path": fixture.store_path,
+                "grant_id": grant.payload["grant_id"],
+                "binding": binding,
+            }),
+        );
+        let (mut stream, mut reader) = tokio::io::duplex(4096);
+        crate::server::dispatch_and_write(&request, &state, peer, &mut stream).await?;
+        drop(stream);
+        let mut frame = Vec::new();
+        reader.read_to_end(&mut frame).await?;
+        let (response, _) = crate::decode_response_frame(&frame, crate::DEFAULT_MAX_MESSAGE_SIZE)?;
+        assert!(
+            matches!(response, ResponseEnvelope::Success(ref value) if value.payload["value"] == fixture.expected_value),
+            "live vault delivery must succeed despite unrelated expired vault: {response:?}"
+        );
         Ok(())
     }
 

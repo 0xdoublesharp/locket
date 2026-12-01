@@ -299,6 +299,7 @@ fn desktop_command_permission_matches_registered_handlers() {
     let registered = handler_command_names(&source);
     let mut attributed = attributed_command_names(&source);
     attributed.extend(attributed_command_names(&read_text("src/desktop_actions.rs")));
+    attributed.extend(attributed_command_names(&read_text("src/desktop_pairing.rs")));
     assert_eq!(
         attributed, registered,
         "every desktop #[tauri::command] must be listed exactly once in generate_handler!",

@@ -755,7 +755,7 @@ pub async fn handle_reserve_run_audit(
             })?;
         let confirm_dangerous = live_run_grant(state, &typed, now).await?;
         let cache = state.unlock_cache.lock().await;
-        let entry = cache.lookup(&typed.project_id, now).ok_or_else(|| {
+        let entry = cache.lookup(&typed.project_id).ok_or_else(|| {
             failure("UnlockRequired", "unlock the selected project before retrying")
         })?;
         let master = master_key_array(entry.key_bytes()).map_err(|_| storage())?;

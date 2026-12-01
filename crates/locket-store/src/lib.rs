@@ -16,9 +16,10 @@ mod error;
 mod records;
 mod secret;
 
-pub(crate) use access::{grants, runtime_session};
+pub(crate) use access::runtime_session;
 pub(crate) use auditing::audit;
 pub(crate) use database::{row, schema};
+pub use records::team_join::{JoinAttemptRecord, JoinInviteRecord};
 pub(crate) use records::{command_policy, device, keys, passkey, profile, project, roots, team};
 
 pub use audit::{
@@ -34,7 +35,6 @@ pub use auditing::witness::AuditWitnessReceiptRecord;
 pub use command_policy::CommandPolicyIndexRecord;
 pub use device::DeviceRecord;
 pub use error::StoreError;
-pub use grants::DirectoryGrantRecord;
 pub use keys::KeyRecord;
 pub use passkey::{
     DEFAULT_WEBAUTHN_RELYING_PARTY_ID, PasskeyCredentialRecord, PasskeyPrfWrapRecord,
@@ -45,8 +45,7 @@ pub use profile::{
 pub use project::{ProjectRecord, ProjectSelectorResolution, ProjectSummaryRecord};
 pub use roots::ProjectRootRecord;
 pub use runtime_session::{
-    AutomationClientNonceRecord, AutomationClientPrivateKeyRefRecord, AutomationClientRecord,
-    InvalidRuntimeSessionSecretNameRetention, RuntimeSessionRecord,
+    InvalidRuntimeSessionSecretNameRetention, LegacyAutomationClientKeyRef, RuntimeSessionRecord,
     RuntimeSessionSecretNameRetention,
 };
 pub use schema::SCHEMA_VERSION;

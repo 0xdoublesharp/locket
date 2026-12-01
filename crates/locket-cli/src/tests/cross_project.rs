@@ -1525,3 +1525,26 @@ fn mcp_command_detection_preserves_command_metadata_for_local_manifests()
     assert!(!response.to_string().contains(CANARY));
     Ok(())
 }
+
+#[test]
+fn mcp_has_no_pairing_approval_path() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = super::test_context(&directory);
+    let output = mcp_exchange(
+        &context,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            rpc(2, "ApproveJoin", &json!({"approved": true})),
+            rpc(3, "locket_approve_join", &json!({"approved": true})),
+        ],
+    )?;
+    let replies =
+        output.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;
+    assert!(!replies[0]["result"]["tools"].to_string().contains("approve_join"));
+    for reply in &replies[1..] {
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"].to_string().contains("unknown MCP tool"));
+    }
+    assert!(!context.store_path.exists());
+    Ok(())
+}

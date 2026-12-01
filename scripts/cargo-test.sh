@@ -14,7 +14,7 @@ fi
 
 if [[ "${mode}" == "nextest" ]]; then
   if "${cargo_bin}" nextest --version >/dev/null 2>&1; then
-    exec "${cargo_bin}" nextest run --workspace --all-features "${offline_args[@]}" -j "${jobs}"
+    exec "${cargo_bin}" nextest run --workspace --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}"
   fi
 
   if [[ "${STRICT:-0}" == "1" ]]; then
@@ -25,4 +25,4 @@ if [[ "${mode}" == "nextest" ]]; then
   echo "cargo-nextest is not installed; falling back to cargo test" >&2
 fi
 
-exec "${cargo_bin}" test --workspace --all-targets --all-features "${offline_args[@]}" -j "${jobs}"
+exec "${cargo_bin}" test --workspace --all-targets --all-features ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}"

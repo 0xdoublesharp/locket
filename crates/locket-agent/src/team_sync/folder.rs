@@ -1,6 +1,9 @@
-use super::transport::{self, PutOutcome, TeamTransport, TransportConfig, TransportSummary};
-use super::{Result, identity, reject};
-use locket_core::team_package::{SignedStatement, digest};
+use super::transport::{
+    self, ConfiguredTransport, PutOutcome, TeamTransport, TransportConfig, TransportSummary,
+};
+use super::{CommitAuthorization, Result, identity, reject};
+use locket_core::team_join::InviteId;
+use locket_core::team_package::{DeviceIdentity, JoinProvenance, SignedStatement, digest};
 use locket_crypto::KeyBytes;
 use locket_platform::{
     LocalDevicePrivateKeyStorage, MasterKeyStore, MemoryMasterKeyStore,
@@ -161,6 +164,36 @@ pub fn flush_outbox(store: &Store, project: &str) -> Result<usize> {
     flush_outbox_with_master(store, project, None)
 }
 
+/// Deliver pending first packages for approved folder invites, optionally for a single invite.
+/// # Errors
+/// Returns an error if the configured folder or storage fails.
+pub fn flush_configured_pairing_outbox(
+    store: &Store,
+    project: &str,
+    invite: Option<&InviteId>,
+) -> Result<usize> {
+    let Some(configured) = transport::configured(store, project)?
+        .filter(|configured| matches!(configured.config, TransportConfig::Folder { .. }))
+    else {
+        return Ok(0);
+    };
+    let transport = transport::new_transport(&configured.config, None)?;
+    flush_to(store, project, transport.as_ref(), OutboxSelection::PairingFirst(invite), None)
+}
+
+/// Upload queued first packages for a single approved pairing invite.
+/// # Errors
+/// Returns an error if the transport, credentials, or storage fail.
+pub fn flush_pairing_outbox_with_master(
+    store: &Store,
+    project: &str,
+    invite: &InviteId,
+    master: Option<&KeyBytes>,
+) -> Result<usize> {
+    let (transport, _) = transport::open_configured(store, project, master)?;
+    flush_to(store, project, transport.as_ref(), OutboxSelection::PairingFirst(Some(invite)), None)
+}
+
 /// Upload queued packages, using the master key if the backend needs vault credentials.
 /// # Errors
 /// Returns an error if the transport, credentials, or storage fail.
@@ -170,24 +203,60 @@ pub fn flush_outbox_with_master(
     master: Option<&KeyBytes>,
 ) -> Result<usize> {
     let (transport, _) = transport::open_configured(store, project, master)?;
-    flush_to(store, project, transport.as_ref())
+    flush_to(store, project, transport.as_ref(), OutboxSelection::All, None)
 }
 
-fn flush_to(store: &Store, project: &str, transport: &dyn TeamTransport) -> Result<usize> {
+#[derive(Clone, Copy)]
+enum OutboxSelection<'a> {
+    All,
+    PairingFirst(Option<&'a InviteId>),
+}
+
+fn flush_to(
+    store: &Store,
+    project: &str,
+    transport: &dyn TeamTransport,
+    selection: OutboxSelection<'_>,
+    authorization: Option<&CommitAuthorization>,
+) -> Result<usize> {
+    // Publication encodes the recipient and epoch in the filename. A name conflict
+    // may replace the final suffix, leaving the recipient and epoch intact.
     let mut stmt = store.connection().prepare(
-        "SELECT filename,ciphertext,recipient FROM team_sync_outbox WHERE project_id=?1 ORDER BY rowid",
+        "SELECT o.filename,o.ciphertext,o.recipient,p.provenance_json FROM team_sync_outbox o
+         LEFT JOIN team_join_provenance p ON p.project_id=o.project_id AND p.recipient=o.recipient
+         WHERE o.project_id=?1 AND (?2 OR (o.delivered=0 AND p.recipient IS NOT NULL
+           AND o.filename GLOB 'r-' || lower(substr(o.recipient,1,16)) || '-00000001-*.lkpkg'))
+         ORDER BY o.rowid",
     )?;
     let rows = stmt
-        .query_map([project], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?))
+        .query_map((project, matches!(selection, OutboxSelection::All)), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut count = 0;
-    for (mut name, bytes, recipient) in rows {
+    for (mut name, bytes, recipient, provenance) in rows {
+        if let OutboxSelection::PairingFirst(invite) = selection {
+            let provenance =
+                provenance.ok_or_else(|| reject("first package provenance missing"))?;
+            let provenance: JoinProvenance = serde_json::from_str(&provenance)?;
+            if invite.is_some_and(|id| id != &provenance.invite_id)
+                || !store
+                    .join_invite(project, &provenance.invite_id)?
+                    .is_some_and(|row| row.status == "used" && !row.manual)
+            {
+                continue;
+            }
+        }
         transport::validate_filename(&name)?;
         // Bound upload attempts when the backend keeps reporting name conflicts.
         let mut delivered = false;
         for _ in 0..8 {
+            let _guard = authorization.map(|authorize| authorize()).transpose()?;
             // Hold the write transaction through the upload so pruning cannot
             // delete a row between the eligibility check and upload.
             let tx =
@@ -262,11 +331,34 @@ pub fn sync_folder_guarded(
     project: &str,
     master: &KeyBytes,
     now: i64,
-    authorization: Option<&super::CommitAuthorization>,
+    authorization: Option<&CommitAuthorization>,
+) -> Result<SyncStatus> {
+    sync_folder_inner(store, project, master, now, authorization, false)
+}
+
+/// Poll configured delivery, deferring publication that requires additional consent.
+/// # Errors
+/// Returns scope, trust, delivery, or authorization errors.
+pub fn poll_folder_guarded(
+    store: &mut Store,
+    project: &str,
+    master: &KeyBytes,
+    now: i64,
+    authorization: &CommitAuthorization,
+) -> Result<SyncStatus> {
+    sync_folder_inner(store, project, master, now, Some(authorization), true)
+}
+
+fn sync_folder_inner(
+    store: &mut Store,
+    project: &str,
+    master: &KeyBytes,
+    now: i64,
+    authorization: Option<&CommitAuthorization>,
+    background: bool,
 ) -> Result<SyncStatus> {
     let (transport, configured) = transport::open_configured(store, project, Some(master))?;
     let transport = transport.as_ref();
-    let allow_dangerous = configured.allow_dangerous;
     let local_record = store
         .get_active_local_device(project)?
         .ok_or_else(|| reject("active local device missing"))?;
@@ -276,48 +368,50 @@ pub fn sync_folder_guarded(
     let memory = Arc::new(MemoryMasterKeyStore::default());
     memory.store_master_key(project, master)?;
     let storage =
-        WrappedLocalFileDevicePrivateKeyStorage::new(configured.key_root, project, memory);
+        WrappedLocalFileDevicePrivateKeyStorage::new(&configured.key_root, project, memory);
     if owner == local {
-        let shared_profiles = super::shared_profile_ids(store, project)?;
-        if !allow_dangerous
-            && store
-                .list_profiles(project)?
-                .iter()
-                .any(|p| p.dangerous && shared_profiles.contains(&p.id))
-        {
-            let message = if matches!(configured.config, TransportConfig::Folder { .. }) {
-                "automatic dangerous-profile publication needs explicit folder consent"
-            } else {
-                "automatic dangerous-profile publication needs explicit transport consent"
-            };
-            return Err(reject(message));
-        }
-        let signing = storage.for_signing().load(&local.fingerprint)?;
-        // Retry already queued ciphertext even when a newer publication cannot be prepared.
-        let initial_delivery = flush_to(store, project, transport)?;
-        let publication = super::publish_with_warnings(
+        return sync_owner(
             store,
             project,
             master,
-            &ed25519_dalek::SigningKey::from_bytes(&signing),
+            &local.fingerprint,
+            storage,
+            transport,
+            &configured,
             now,
             authorization,
-        )?;
-        let published = initial_delivery + flush_to(store, project, transport)?;
-        store.connection().execute(
-            "UPDATE team_sync_folders SET last_error=NULL WHERE project_id=?1",
-            [project],
-        )?;
-        let mut result = status(store, project)?;
-        result.published = published;
-        result.warnings = publication.warnings;
-        return Ok(result);
+            background,
+        );
     }
     let sealing = storage.load(&local.id)?;
-    let starting_head = receiver_head(store, project)?;
+    sync_receiver(
+        store,
+        project,
+        master,
+        &sealing,
+        &local,
+        &owner,
+        transport,
+        &configured,
+        now,
+        authorization,
+    )
+}
+
+type PackageCandidate = (u64, String, Vec<u8>);
+
+fn scan_receiver_packages(
+    store: &Store,
+    project: &str,
+    transport: &dyn TeamTransport,
+    sealing: &KeyBytes,
+    owner: &DeviceIdentity,
+    local: &DeviceIdentity,
+    now: i64,
+    is_remote: bool,
+) -> Result<(Vec<PackageCandidate>, Option<String>)> {
     let mut candidates = Vec::new();
     let mut files = transport.list_packages()?;
-    let is_remote = !matches!(configured.config, TransportConfig::Folder { .. });
     if is_remote {
         let prefix = transport::recipient_prefix(&local.fingerprint)?;
         files.retain(|name| transport::is_recipient_candidate(name, &prefix));
@@ -358,7 +452,7 @@ pub fn sync_folder_guarded(
         if seen {
             continue;
         }
-        let signed = match SignedStatement::open(&bytes, &sealing) {
+        let signed = match SignedStatement::open(&bytes, sealing) {
             Ok(s) => s,
             Err(error) => {
                 if error.0 == "not decryptable" {
@@ -371,7 +465,7 @@ pub fn sync_folder_guarded(
             }
         };
         // Time-window failures are retryable after clocks correct.
-        let Ok(verified) = signed.verify_update(&owner.fingerprint, project, &local, now) else {
+        let Ok(verified) = signed.verify_update(&owner.fingerprint, project, local, now) else {
             continue;
         };
         candidates.push((verified.statement.epoch, file_digest, bytes));
@@ -381,14 +475,34 @@ pub fn sync_folder_guarded(
         (project, &next_cursor),
     )?;
     candidates.sort_by_key(|c| c.0);
+    Ok((candidates, delivery_error))
+}
+
+fn sync_receiver(
+    store: &mut Store,
+    project: &str,
+    master: &KeyBytes,
+    sealing: &KeyBytes,
+    local: &DeviceIdentity,
+    owner: &DeviceIdentity,
+    transport: &dyn TeamTransport,
+    configured: &ConfiguredTransport,
+    now: i64,
+    authorization: Option<&CommitAuthorization>,
+) -> Result<SyncStatus> {
+    let is_remote = !matches!(configured.config, TransportConfig::Folder { .. });
+    let allow_dangerous = configured.allow_dangerous;
+    let starting_head = receiver_head(store, project)?;
+    let (candidates, mut delivery_error) =
+        scan_receiver_packages(store, project, transport, sealing, owner, local, now, is_remote)?;
     let mut applied = 0;
     for (_, file_digest, bytes) in candidates {
         let attempt = super::apply_package_with_consent_guarded(
             store,
             &bytes,
             master,
-            &sealing,
-            &local,
+            sealing,
+            local,
             project,
             None,
             now,
@@ -415,8 +529,8 @@ pub fn sync_folder_guarded(
             store,
             project,
             master,
-            &sealing,
-            &local,
+            sealing,
+            local,
             allow_dangerous,
             now,
             authorization,
@@ -436,7 +550,7 @@ pub fn sync_folder_guarded(
         (project, &last_error),
     )?;
     let mut result = status(store, project)?;
-    match super::pending_profile_details(store, project, &sealing, &local, now) {
+    match super::pending_profile_details(store, project, sealing, local, now) {
         Ok(details) => result.pending_details = details,
         Err(error) => {
             let message = error.to_string();
@@ -448,6 +562,81 @@ pub fn sync_folder_guarded(
         }
     }
     result.applied = applied;
+    Ok(result)
+}
+
+fn sync_owner(
+    store: &mut Store,
+    project: &str,
+    master: &KeyBytes,
+    fingerprint: &str,
+    storage: WrappedLocalFileDevicePrivateKeyStorage,
+    transport: &dyn TeamTransport,
+    configured: &ConfiguredTransport,
+    now: i64,
+    authorization: Option<&CommitAuthorization>,
+    background: bool,
+) -> Result<SyncStatus> {
+    if !configured.allow_dangerous {
+        let shared_profiles = super::shared_profile_ids(store, project)?;
+        if store
+            .list_profiles(project)?
+            .iter()
+            .any(|p| p.dangerous && shared_profiles.contains(&p.id))
+        {
+            let is_folder = matches!(configured.config, TransportConfig::Folder { .. });
+            let published = if is_folder {
+                flush_to(
+                    store,
+                    project,
+                    transport,
+                    OutboxSelection::PairingFirst(None),
+                    authorization,
+                )?
+            } else {
+                0
+            };
+            let message = if is_folder {
+                "automatic dangerous-profile publication needs explicit folder consent"
+            } else {
+                "automatic dangerous-profile publication needs explicit transport consent"
+            };
+            if !background {
+                return Err(reject(message));
+            }
+            return owner_delivery_status(store, project, published, authorization);
+        }
+    }
+    let initial_delivery =
+        flush_to(store, project, transport, OutboxSelection::All, authorization)?;
+    let signing = storage.for_signing().load(fingerprint)?;
+    let publication = super::publish_with_warnings(
+        store,
+        project,
+        master,
+        &ed25519_dalek::SigningKey::from_bytes(&signing),
+        now,
+        authorization,
+    )?;
+    let published = initial_delivery
+        + flush_to(store, project, transport, OutboxSelection::All, authorization)?;
+    let mut result = owner_delivery_status(store, project, published, authorization)?;
+    result.warnings = publication.warnings;
+    Ok(result)
+}
+
+fn owner_delivery_status(
+    store: &Store,
+    project: &str,
+    published: usize,
+    authorization: Option<&CommitAuthorization>,
+) -> Result<SyncStatus> {
+    let _guard = authorization.map(|authorize| authorize()).transpose()?;
+    store
+        .connection()
+        .execute("UPDATE team_sync_folders SET last_error=NULL WHERE project_id=?1", [project])?;
+    let mut result = status(store, project)?;
+    result.published = published;
     Ok(result)
 }
 

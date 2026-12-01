@@ -27,8 +27,8 @@ fi
 "${cargo_bin}" run \
   -p locket-crypto \
   --example perf_recovery_envelope_unlock \
-  "${cargo_profile_args[@]}" \
-  "${offline_args[@]}" \
+  ${cargo_profile_args[@]+"${cargo_profile_args[@]}"} \
+  ${offline_args[@]+"${offline_args[@]}"} \
   -j "${jobs}" \
   -- \
   --samples "${samples}" \

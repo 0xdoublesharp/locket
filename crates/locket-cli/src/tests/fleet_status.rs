@@ -756,7 +756,7 @@ fn fleet_nested_env_file_redefining_a_key_of_the_same_profile_is_a_conflict() ->
     assert_eq!(env_file(row, "packages/web/.env")?["conflict"], false, "{row}");
     assert_eq!(row["state"], "staged", "{row}");
     let nested_hint = format!(
-        "cd {} && locket init --here",
+        "cd {} && locket setup --here",
         crate::support::handoff::shell_quote(&nested.display().to_string())
     );
     assert_eq!(fleet_json["next_commands"]["nested_projects"], json!([nested_hint]));

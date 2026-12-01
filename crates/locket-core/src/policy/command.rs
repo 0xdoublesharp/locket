@@ -11,7 +11,8 @@ use super::env_source::{ExternalEnvSource, RawExternalEnvSource, parse_external_
 use super::error::PolicyParseError;
 use super::ready_when::{RawReadyWhen, ReadyWhen, parse_ready_when};
 
-const DEFAULT_COMMAND_POLICY_TTL_SECONDS: u64 = 15 * 60;
+/// Default command-policy grant duration in seconds.
+pub const DEFAULT_COMMAND_POLICY_TTL_SECONDS: u64 = 15 * 60;
 
 /// Maximum command-policy grant TTL accepted by the built-in policy parser.
 pub const MAX_COMMAND_POLICY_TTL_SECONDS: u64 = 8 * 60 * 60;

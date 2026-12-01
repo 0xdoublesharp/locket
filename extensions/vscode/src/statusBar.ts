@@ -112,12 +112,18 @@ export class LocketStatusBarController implements vscode.Disposable {
 
   private onEvent(event: StatusEvent): void {
     this.reconnectAttempts = 0;
-    if (event.kind === 'heartbeat' && this.currentPlan.text !== '$(sync~spin) Locket') {
-      // Refresh the "last seen" tooltip without recomputing the badge.
+    const next = statusEventBarPlan(event);
+    if (
+      event.kind === 'heartbeat' &&
+      this.currentPlan.text === next.text &&
+      this.currentPlan.background === next.background
+    ) {
+      // Refresh the live countdown and "last seen" tooltip without
+      // recomputing an unchanged badge.
       this.applyPlan(heartbeatTooltipPlan(this.currentPlan, event));
       return;
     }
-    this.applyPlan(statusEventBarPlan(event));
+    this.applyPlan(next);
   }
 
   private onStreamError(error: AgentClientError): void {

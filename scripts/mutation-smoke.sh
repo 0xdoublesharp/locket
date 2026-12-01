@@ -27,9 +27,9 @@ set -euo pipefail
 #                        crates/locket-agent/src/handlers/prepare_exec.rs
 #   typed_error_map    - crates/locket-core/src/error.rs
 #                        crates/locket-cli/src/runtime/error.rs (error -> exit code)
-#   authz_boundaries   - crates/locket-agent/src/handlers/auth.rs
-#                        crates/locket-agent/src/state/grant.rs
-#                        crates/locket-store/src/access/grants.rs
+#   authz_boundaries   - crates/locket-agent/src/state/grant.rs
+#                        crates/locket-agent/src/team_sync/pairing/owner.rs (join approval)
+#                        crates/locket-core/src/formats/team_join.rs (pairing signatures)
 #   key_wrapping       - crates/locket-platform/src/storage/master_key.rs
 #                        crates/locket-platform/src/storage/keychain_access.rs
 #   fleet_readiness    - crates/locket-cli/src/commands/project/status.rs
@@ -74,7 +74,7 @@ mutation_areas=(
   "policy_evaluation:crates/locket-core/src/policy/**/*.rs,crates/locket-agent/src/handlers/policies.rs"
   "env_merge:crates/locket-cli/src/commands/exec/run.rs,crates/locket-agent/src/handlers/prepare_exec.rs"
   "typed_error_map:crates/locket-core/src/error.rs,crates/locket-cli/src/runtime/error.rs"
-  "authz_boundaries:crates/locket-agent/src/handlers/auth.rs,crates/locket-agent/src/state/grant.rs,crates/locket-store/src/access/grants.rs"
+  "authz_boundaries:crates/locket-agent/src/state/grant.rs,crates/locket-agent/src/team_sync/pairing/owner.rs,crates/locket-core/src/formats/team_join.rs"
   "key_wrapping:crates/locket-platform/src/storage/master_key.rs,crates/locket-platform/src/storage/keychain_access.rs"
   "fleet_readiness:crates/locket-cli/src/commands/project/status.rs"
   "run_supervision:crates/locket-cli/src/commands/exec/child_signals.rs"
@@ -114,7 +114,7 @@ path_without_cargo_proxies() {
     fi
     kept+=("${entry}")
   done
-  printf '%s\n' "${kept[*]}"
+  printf '%s\n' "${kept[*]-}"
 }
 
 select_areas() {
@@ -127,7 +127,7 @@ select_areas() {
     printf '%s\n' "${mutation_areas[@]}"
     return
   fi
-  for name in "${requested[@]}"; do
+  for name in ${requested[@]+"${requested[@]}"}; do
     found=""
     for entry in "${mutation_areas[@]}"; do
       if [[ "${entry%%:*}" == "${name}" ]]; then
@@ -140,7 +140,7 @@ select_areas() {
     fi
     selected+=("${found}")
   done
-  printf '%s\n' "${selected[@]}"
+  printf '%s\n' ${selected[@]+"${selected[@]}"}
 }
 
 # Prints one area's outcome counts and the names of mutants that need a
@@ -203,7 +203,7 @@ else
   mutants_cmd=("${real_cargo}" mutants)
 fi
 
-if ! "${mutants_cmd[@]}" --version >/dev/null 2>&1; then
+if [[ "${#mutants_cmd[@]}" -eq 0 ]] || ! "${mutants_cmd[@]}" --version >/dev/null 2>&1; then
   if [[ "${strict}" == "1" ]]; then
     echo "cargo-mutants is required for strict mutation gates" >&2
     exit 127
@@ -215,7 +215,7 @@ if ! "${mutants_cmd[@]}" --version >/dev/null 2>&1; then
   jobs="$(cargo_jobs)"
   echo "cargo-mutants is not installed; running focused package tests as a local smoke fallback" >&2
   for package in ${fallback_packages}; do
-    "${CARGO:-cargo}" test -p "${package}" "${offline_args[@]}" -j "${jobs}"
+    "${CARGO:-cargo}" test -p "${package}" ${offline_args[@]+"${offline_args[@]}"} -j "${jobs}"
   done
   exit 0
 fi

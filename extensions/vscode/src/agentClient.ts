@@ -11,8 +11,6 @@ export type AgentMethod =
   | 'Status'
   | 'Unlock'
   | 'Lock'
-  | 'RegisterClient'
-  | 'RevokeClient'
   | 'RequestGrant'
   | 'RevokeGrant'
   | 'ExpireGrant'
@@ -26,7 +24,6 @@ export type AgentMethod =
   | 'Copy'
   | 'SubscribeStatus'
   | 'CancelSubscription'
-  | 'ClientHello'
   | 'RegisterIdeEnvSession'
   | 'IdeEnvSession';
 
@@ -40,6 +37,9 @@ export interface StatusPayload {
   readonly live_grant_count: number;
   readonly agent_version: string;
   readonly unlock_ttl_seconds?: number | null;
+  readonly unlock_idle_seconds?: number | null;
+  readonly unlock_max_seconds?: number | null;
+  readonly unlocked_until_unix?: number | null;
   readonly running_session_count?: number;
   readonly scan_warning_count?: number;
   readonly recent_audit_status?: 'unknown' | 'ok' | 'warning';
@@ -214,7 +214,7 @@ const ERROR_DISPLAY_COPY: Record<string, ErrorDisplayCopy> = {
   },
   GrantRequired: {
     reason: 'No live grant covers this action.',
-    nextAction: 'Run locket allow or refresh the shell or editor grant.',
+    nextAction: 'Run the approved Locket policy or refresh the editor grant.',
   },
   UserVerificationFailed: {
     reason: 'Local user verification failed.',
@@ -243,14 +243,6 @@ const ERROR_DISPLAY_COPY: Record<string, ErrorDisplayCopy> = {
   AgentSocketInUse: {
     reason: 'The agent socket is already in use.',
     nextAction: 'Stop the stale agent or retry in direct CLI mode.',
-  },
-  AutomationClientNotTrusted: {
-    reason: 'The automation client is not trusted.',
-    nextAction: 'Register the client or fix its policy scope.',
-  },
-  AutomationClientReplayDetected: {
-    reason: 'An automation client replay was detected.',
-    nextAction: 'Retry with a fresh nonce and rotate the client key if replay is suspected.',
   },
   ExternalSourceUnavailable: {
     reason: 'An external environment source is unavailable.',

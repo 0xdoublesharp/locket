@@ -10,11 +10,9 @@ use crate::{
 };
 
 mod audit;
-mod automation;
 mod command_policies;
 mod devices;
 mod discovery;
-mod grants;
 mod keys;
 mod passkeys;
 mod profiles;

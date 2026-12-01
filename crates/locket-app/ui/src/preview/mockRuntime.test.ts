@@ -369,7 +369,7 @@ it('tracks preview session, config and desktop preference changes independently 
   });
   await expect(invoke('desktop_scan_project', {})).resolves.toEqual({
     launched: true,
-    command: 'locket scan --require-known',
+    command: 'locket check scan --require-known',
   });
   await invoke('agent_lock', {});
   await expect(invoke('agent_status', {})).resolves.toMatchObject({

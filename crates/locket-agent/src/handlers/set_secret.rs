@@ -216,7 +216,7 @@ pub async fn handle_set_secret(
         return grant_required(request);
     }
 
-    let Some(entry) = cache.lookup(&typed.project_id, now_unix_nanos) else {
+    let Some(entry) = cache.lookup(&typed.project_id) else {
         return typed_error(
             request,
             ERROR_UNLOCK_REQUIRED,

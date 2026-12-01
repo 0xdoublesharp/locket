@@ -184,7 +184,7 @@ async function nativeInvoke(command: string, args?: InvokeArgs): Promise<unknown
     case 'agent_reveal':
       return revealed();
     case 'desktop_scan_project':
-      return { launched: true, command: 'locket scan --require-known' };
+      return { launched: true, command: 'locket check scan --require-known' };
     case 'agent_scan':
       return { findings: [], locked: true };
     case 'desktop_detect_commands':
@@ -221,6 +221,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const mount of mounts) mount.unmount();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -242,6 +243,82 @@ async function connectedApp() {
 function plaintext(app: ReturnType<typeof mountApp>): string | undefined {
   return findNode(app.root, (node) => node.props['data-testid'] === 'reveal-value')?.text;
 }
+
+it('ticks in both vault views and re-anchors on a heartbeat with the same scoped status', async () => {
+  vi.useFakeTimers();
+  const app = await connectedApp();
+  app.state.selectView('dashboard');
+  const snapshot = {
+    ...app.state.status!,
+    unlock_ttl_seconds: 4,
+    unlock_idle_seconds: null,
+    unlock_max_seconds: 43200,
+  };
+  overrides.set('agent_status', () => snapshot);
+  await app.state.refresh();
+  const receiveStatus = vi
+    .mocked(listen)
+    .mock.calls.find(([event]) => event === 'agent-status')![1];
+  const receiveDisconnect = vi
+    .mocked(listen)
+    .mock.calls.find(([event]) => event === 'agent-status-disconnected')![1];
+
+  function expectCountdown(seconds: number) {
+    for (const id of ['vault-unlock-countdown', 'dashboard-unlock-countdown']) {
+      const time = byProp(app.root, 'data-testid', id);
+      expect(time.tag).toBe('time');
+      expect(nodeText(time)).toBe(`· ${seconds}s`);
+      expect(time.props).toMatchObject({
+        datetime: `PT${seconds}S`,
+        title: `Locks in ${seconds} sec (max unlock limit)`,
+      });
+      expect(time.props).not.toHaveProperty('aria-live');
+    }
+  }
+
+  function expectStopped() {
+    expect(
+      findNode(app.root, (node) => String(node.props['data-testid']).endsWith('-unlock-countdown')),
+    ).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  }
+
+  await settle();
+  expectCountdown(4);
+  await vi.advanceTimersByTimeAsync(1000);
+  expectCountdown(3);
+
+  receiveStatus({ event: 'agent-status', id: 1, payload: { ...snapshot, kind: 'heartbeat' } });
+  await settle();
+  expectCountdown(4);
+  expect(vi.getTimerCount()).toBe(1);
+
+  await vi.advanceTimersByTimeAsync(4000);
+  expectCountdown(0);
+  expect(vi.getTimerCount()).toBe(0);
+
+  await app.state.refresh();
+  await settle();
+  expectCountdown(4);
+  overrides.set('agent_status', () => ({ ...snapshot, lock_state: 'locked' }));
+  await app.state.refresh();
+  await settle();
+  expectStopped();
+
+  overrides.set('agent_status', () => snapshot);
+  await app.state.refresh();
+  await settle();
+  expectCountdown(4);
+  receiveDisconnect({ event: 'agent-status-disconnected', id: 2, payload: null });
+  await settle();
+  expectStopped();
+
+  await app.state.refresh();
+  await settle();
+  expectCountdown(4);
+  app.unmount();
+  expectStopped();
+});
 
 describe('desktop environment, secret, and command actions', () => {
   type MountedApp = Awaited<ReturnType<typeof connectedApp>>;
@@ -814,7 +891,6 @@ describe('vault unlock in the mounted app', () => {
     expect(invoke).toHaveBeenCalledWith('agent_unlock', {
       request: {
         project_id: target.project_id,
-        ttl_seconds: 900,
         source: { kind: 'os-keychain' },
         audit: { profile_id: target.profile_id },
       },
@@ -868,6 +944,13 @@ describe('vault unlock in the mounted app', () => {
           expect(app.state.status?.lock_state).toBe('locked');
           expect(unlockBar(app)).toBeDefined();
           expect(calls).not.toContain('agent_verify_audit');
+          if (target === shared) {
+            await app.state.handleTrayMenuAction('unlock-vault');
+            await settle();
+            const dialog = unlockDialog(app)!;
+            expect(nodeText(dialog)).toContain('Global Vault (@shared)');
+            expect(nodeText(dialog)).toContain('renews on secret use');
+          }
         }
       },
     );
@@ -904,7 +987,7 @@ describe('vault unlock in the mounted app', () => {
     expect(calls.filter((call) => call === 'agent_status')).toHaveLength(statusCalls);
     expect(calls).not.toContain('agent_verify_audit');
     expect(unlockDialog(app)).toBeUndefined();
-    expect(button(app, 'Unlock with keychain')?.props.disabled).toBe(false);
+    expect(button(app, 'Unlock with Touch ID / keychain')?.props.disabled).toBe(false);
   });
 
   it('unlocks with one keychain click without opening the modal', async () => {
@@ -912,11 +995,11 @@ describe('vault unlock in the mounted app', () => {
     const pending = deferred<void>();
     overrides.set('agent_unlock', () => pending.promise);
     const app = await connectedApp();
-    click(app, 'Unlock with keychain');
+    click(app, 'Unlock with Touch ID / keychain');
     await settle();
     expectKeychainRequest(a);
     expect(unlockDialog(app)).toBeUndefined();
-    expect(button(app, 'Unlock with keychain')?.props.disabled).toBe(true);
+    expect(button(app, 'Unlock with Touch ID / keychain')?.props.disabled).toBe(true);
     expect(button(app, 'Use passphrase')?.props.disabled).toBe(true);
     allowKeychainUnlock();
     pending.resolve();
@@ -930,7 +1013,7 @@ describe('vault unlock in the mounted app', () => {
     lockState = 'locked';
     overrides.set('agent_unlock', keychainDenied);
     const app = await connectedApp();
-    click(app, 'Unlock with keychain');
+    click(app, 'Unlock with Touch ID / keychain');
     await settle();
     expectKeychainRequest(a);
     const dialog = unlockDialog(app);
@@ -1435,7 +1518,7 @@ describe('startup native project selection', () => {
 });
 
 describe('desktop scan terminal handoff in the mounted app', () => {
-  const launch = { launched: true, command: 'locket scan --require-known' };
+  const launch = { launched: true, command: 'locket check scan --require-known' };
 
   async function scanButton(app: ReturnType<typeof mountApp>) {
     app.state.selectView('scan');
@@ -1465,7 +1548,7 @@ describe('desktop scan terminal handoff in the mounted app', () => {
     });
     expect(calls).not.toContain('agent_scan');
     expect(button.text).toBe('Scan in terminal');
-    expect(hasText(app, 'locket scan --require-known')).toBe(true);
+    expect(hasText(app, 'locket check scan --require-known')).toBe(true);
     expect(app.state.scanNotice).toContain('Opened in your terminal');
     expect(hasText(app, 'No scan findings')).toBe(false);
     expect(hasText(app, 'Last scan')).toBe(false);
@@ -1682,7 +1765,7 @@ describe('desktop scan terminal handoff in the mounted app', () => {
   });
 
   it('copies migration instructions and the native MCP JSON from Quick actions', async () => {
-    const locket = { command: '/Applications/Locket Dev.app/locket', args: ['mcp'] };
+    const locket = { command: '/Applications/Locket Dev.app/locket', args: ['ai', 'mcp'] };
     const json = JSON.stringify({ mcpServers: { locket } }, null, 2);
     overrides.set('desktop_copy_text_plain', () => undefined);
     overrides.set('desktop_mcp_config_snippet', () => ({ ...locket, json }));
@@ -2364,7 +2447,7 @@ describe('connected desktop journeys through the preview fixture agent', () => {
       request: {
         project_id: 'acme-api',
         profile_name: 'dev',
-        changes: { agent_unlock_ttl: '4h' },
+        changes: { agent_unlock_max: '4h' },
       },
     });
     const privacy = byProp(root, 'aria-labelledby', 'settings-privacy');
@@ -2863,7 +2946,8 @@ describe('desktop activity while opening and using a project', () => {
     expect(nodeText(app.root)).toContain('No commands yet.');
     await app.state.handleTrayMenuAction('unlock-vault');
     await settle();
-    expect(nodeText(app.root)).toContain('Use system keychain');
+    const dialog = byProp(app.root, 'aria-labelledby', 'unlock-title');
+    expect(nodeText(dialog)).toContain('Unlock with Touch ID / keychain');
   });
 
   it('keeps the previous settings after a rejected write and re-enables editing', async () => {

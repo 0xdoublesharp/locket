@@ -20,7 +20,9 @@ use rustix::termios::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::passkey::{PasskeyAssertionContext, PasskeyRegistration};
+use super::passkey::{
+    PasskeyAssertionContext, PasskeyCeremonyContext, PasskeyCeremonyPurpose, PasskeyRegistration,
+};
 use crate::PlatformError;
 
 const MAX_OUTPUT: usize = 64 * 1024;
@@ -33,13 +35,30 @@ pub(super) fn available() -> bool {
 }
 
 pub(super) fn register(
-    _label: &str,
+    label: &str,
+    relying_party_id: &str,
+) -> Result<PasskeyRegistration, PlatformError> {
+    register_with_context(
+        PasskeyCeremonyContext {
+            purpose: PasskeyCeremonyPurpose::Register,
+            vault_label: "the Locket vault",
+            credential_label: label,
+            step: None,
+        },
+        relying_party_id,
+    )
+}
+
+pub(super) fn register_with_context(
+    ceremony: PasskeyCeremonyContext<'_>,
     relying_party_id: &str,
 ) -> Result<PasskeyRegistration, PlatformError> {
     validate_rp(relying_party_id)?;
     let mut terminal = terminal()?;
     let tools = Tools::discover()?;
-    register_with_tools(&tools, relying_party_id, || terminal.prompt())
+    register_with_tools(&tools, relying_party_id, || {
+        terminal.prompt(&format_ceremony_prompt(ceremony, relying_party_id))
+    })
 }
 
 fn register_with_tools(
@@ -71,6 +90,23 @@ pub(super) fn evaluate(
     credential: PasskeyAssertionContext<'_>,
     salt: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
+    evaluate_with_context(
+        credential,
+        PasskeyCeremonyContext {
+            purpose: PasskeyCeremonyPurpose::UnlockVault,
+            vault_label: "the Locket vault",
+            credential_label: "registered key",
+            step: None,
+        },
+        salt,
+    )
+}
+
+pub(super) fn evaluate_with_context(
+    credential: PasskeyAssertionContext<'_>,
+    ceremony: PasskeyCeremonyContext<'_>,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
     validate_rp(credential.relying_party_id)?;
     if credential.credential_id.is_empty()
         || credential.credential_id.len() > 1024
@@ -81,7 +117,47 @@ pub(super) fn evaluate(
     }
     let mut terminal = terminal()?;
     let tools = Tools::discover()?;
-    evaluate_with_tools(&tools, credential, salt, || terminal.prompt())
+    evaluate_with_tools(&tools, credential, salt, || {
+        terminal.prompt(&format_ceremony_prompt(ceremony, credential.relying_party_id))
+    })
+}
+
+fn format_ceremony_prompt(ceremony: PasskeyCeremonyContext<'_>, relying_party_id: &str) -> String {
+    fn sanitize(value: &str, limit: usize) -> String {
+        let mut chars = value.chars().filter_map(|character| match character {
+            '\n' | '\r' | '\t' => Some(' '),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => None,
+            character if character.is_control() => None,
+            character => Some(character),
+        });
+        let mut text: String = chars.by_ref().take(limit).collect();
+        if chars.next().is_some() {
+            text.push_str("...");
+        }
+        text
+    }
+
+    let vault = sanitize(ceremony.vault_label, 80);
+    let credential = sanitize(ceremony.credential_label, 80);
+    let rp = sanitize(relying_party_id, 253);
+    let step = ceremony
+        .step
+        .map_or_else(String::new, |(current, total)| format!(" (Step {current} of {total})"));
+    match ceremony.purpose {
+        PasskeyCeremonyPurpose::Register => format!(
+            "Locket{step}: register security key \"{credential}\" for {vault} (RP {rp}). Enter your security key PIN when prompted, then touch the key.\n"
+        ),
+        PasskeyCeremonyPurpose::WrapVaultKey => format!(
+            "Locket{step}: wrap the vault key for {vault} with security key \"{credential}\" (RP {rp}) so it can recover this vault. Enter your PIN if prompted, then touch the key.\n"
+        ),
+        PasskeyCeremonyPurpose::UnlockVault => format!(
+            "Locket{step}: recover the vault key for {vault} using security key \"{credential}\" (RP {rp}). Enter your security key PIN when prompted, then touch the key.\n"
+        ),
+    }
 }
 
 fn evaluate_with_tools(
@@ -145,10 +221,8 @@ struct Terminal {
 }
 
 impl Terminal {
-    fn prompt(&mut self) -> Result<(), PlatformError> {
-        self.file
-            .write_all(b"Locket: enter your security key PIN when prompted, then touch the key.\n")
-            .map_err(|_| PlatformError::PasskeyAuthFailed)
+    fn prompt(&mut self, message: &str) -> Result<(), PlatformError> {
+        self.file.write_all(message.as_bytes()).map_err(|_| PlatformError::PasskeyAuthFailed)
     }
 }
 

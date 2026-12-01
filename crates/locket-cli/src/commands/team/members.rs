@@ -97,14 +97,27 @@ pub fn team_command(
     command: TeamCommand,
 ) -> Result<(), CliError> {
     match command {
-        TeamCommand::Join(args) => super::sync::join(context, output, &args),
+        TeamCommand::Join(mut args) if args.request || args.owner.is_some() => {
+            if let Some(target) = args.target.take() {
+                if args.package.is_some() {
+                    return Err(metadata_invalid_error("supply only one team package path"));
+                }
+                args.package = Some(target);
+            }
+            super::sync::join(context, output, &args)
+        }
+        TeamCommand::Join(args) => super::pairing::join(context, output, &args),
         TeamCommand::Add(args) => super::sync::add(context, output, &args),
         TeamCommand::Publish => super::sync::publish(context, output),
         TeamCommand::Sync { command } => super::sync::sync(context, output, command),
         TeamCommand::Folder(args) => super::sync::folder(context, output, &args),
         TeamCommand::Remote { command } => super::remote::run(context, output, command),
         TeamCommand::Init(args) => team_init_command(context, output, &args),
-        TeamCommand::Invite(args) => team_invite_command(context, output, &args),
+        TeamCommand::Invite(args) if args.device.is_some() => {
+            team_invite_command(context, output, &args)
+        }
+        TeamCommand::Invite(args) => super::pairing::invite(context, output, &args),
+        TeamCommand::Pending(args) => super::pairing::pending(context, output, &args),
         TeamCommand::RevokeInvite(args) => team_revoke_invite_command(context, output, &args),
         TeamCommand::Accept(args) => team_accept_command(context, output, &args),
         TeamCommand::Members => team_members_command(context, output),
@@ -113,7 +126,7 @@ pub fn team_command(
     }
 }
 
-fn team_init_command(
+pub(super) fn team_init_command(
     context: &RuntimeContext,
     output: &mut impl Write,
     args: &TeamInitArgs,
@@ -210,7 +223,11 @@ fn team_invite_command(
         return Err(team_role_denied_error("team role cannot issue this invite"));
     }
 
-    let recipient = decode_recipient_device(&args.device)?;
+    let recipient = decode_recipient_device(
+        args.device
+            .as_deref()
+            .ok_or_else(|| metadata_invalid_error("legacy invite requires a device"))?,
+    )?;
     if store.bundle_recipient_is_denied(project_id, &recipient.sealing_public_key)? {
         return Err(team_role_denied_error(
             "recipient device is revoked or its member was removed",
@@ -367,7 +384,7 @@ fn team_accept_command(
     args: &TeamAcceptArgs,
 ) -> Result<(), CliError> {
     let invite = read_signed_invite(&args.invite)?;
-    let TeamAcceptPreflight { mut store, project_id, local_device } =
+    let TeamAcceptPreflight { mut store, project_id, project_name, local_device } =
         preflight_team_accept(context, &invite)?;
 
     write_accept_summary(output, &invite)?;
@@ -376,7 +393,7 @@ fn team_accept_command(
         context,
         "user_verification_required_for.team_accept",
         "team accept",
-        "accept team invite",
+        format!("accept team invite for Locket project {project_name}"),
     ) {
         Ok(audit) => audit,
         Err(error) => {
@@ -446,6 +463,7 @@ pub fn read_signed_invite_for_tests(
 struct TeamAcceptPreflight {
     store: locket_store::Store,
     project_id: String,
+    project_name: String,
     local_device: DeviceRecord,
 }
 
@@ -468,7 +486,8 @@ fn preflight_team_accept(
     let local_device = validate_invite_recipient(context, &mut store, project_id_str, invite)?;
     ensure_invite_pending_with_denial(context, &mut store, project_id_str, invite)?;
 
-    Ok(TeamAcceptPreflight { store, project_id, local_device })
+    let project_name = crate::runtime::prompts::display_text(&resolved.config.name, 120);
+    Ok(TeamAcceptPreflight { store, project_id, project_name, local_device })
 }
 
 fn validate_invite_signature_and_expiry(
@@ -1556,7 +1575,7 @@ fn decode_recipient_device(value: &str) -> Result<RecipientDevice, CliError> {
     })
 }
 
-fn validate_invite_profiles(
+pub(super) fn validate_invite_profiles(
     store: &locket_store::Store,
     project_id: &str,
     profile_names: &[String],
@@ -1632,7 +1651,7 @@ fn write_accept_summary(output: &mut impl Write, invite: &SignedInvite) -> Resul
     Ok(())
 }
 
-fn confirm_dangerous_profiles(
+pub(super) fn confirm_dangerous_profiles(
     context: &RuntimeContext,
     output: &mut impl Write,
     store: &locket_store::Store,
@@ -1663,14 +1682,14 @@ fn confirm_dangerous_profiles(
     Ok(())
 }
 
-fn validate_invitee_name(name: &str) -> Result<(), CliError> {
+pub(super) fn validate_invitee_name(name: &str) -> Result<(), CliError> {
     if name.trim().is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
         return Err(metadata_invalid_error("invalid invitee name"));
     }
     Ok(())
 }
 
-fn invite_ttl_seconds(value: Option<&str>) -> Result<u64, CliError> {
+pub(super) fn invite_ttl_seconds(value: Option<&str>) -> Result<u64, CliError> {
     let duration = match value {
         Some(value) => LocketDuration::from_str(value)
             .map_err(|_| metadata_invalid_error("invalid invite expiry duration"))?,
@@ -1695,7 +1714,7 @@ const fn role_from_arg(role: TeamRoleArg) -> TeamRole {
     }
 }
 
-const fn role_label(role: TeamRoleArg) -> &'static str {
+pub(super) const fn role_label(role: TeamRoleArg) -> &'static str {
     match role {
         TeamRoleArg::Owner => "owner",
         TeamRoleArg::Maintainer => "maintainer",

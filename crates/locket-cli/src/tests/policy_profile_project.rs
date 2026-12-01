@@ -590,9 +590,7 @@ fn policy_commands_update_locket_toml_without_duplicates_and_audit_metadata()
     )?;
     let delete_output = String::from_utf8(delete_output)?;
     assert!(delete_output.contains("policy_delete: dev"));
-    assert!(delete_output.contains("affected_shell_hooks:"));
     assert!(delete_output.contains("affected_tray_actions:"));
-    assert!(delete_output.contains("affected_automation_clients:"));
     assert!(delete_output.contains("affected_vscode_tasks:"));
     assert!(!delete_output.contains("pnpm"));
     let policy_text = std::fs::read_to_string(directory.path().join("locket.toml"))?;
@@ -1596,79 +1594,6 @@ fn project_root_commands_manage_trusted_roots() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-fn shell_snippets_are_metadata_only() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = tempdir()?;
-    let context = test_context(&directory);
-    let mut output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "init", "--name", "app", "--profile", "dev"])?,
-        &context,
-        &mut output,
-    )?;
-    let args = test_secret_write_args("DATABASE_URL");
-    crate::set_secret_value(&context, &args, "postgres://localhost/app", "manual", 1_000)?;
-
-    let mut shellenv_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "shellenv", "--shell", "bash"])?,
-        &context,
-        &mut shellenv_output,
-    )?;
-    let shellenv_output = String::from_utf8(shellenv_output)?;
-    assert!(shellenv_output.contains(crate::SHELL_HOOK_BEGIN));
-    assert!(shellenv_output.contains("__LOCKET_SHELLENV_SOURCED"));
-    assert!(shellenv_output.contains("locket_prompt_segment()"));
-    assert!(shellenv_output.contains("^project: "));
-    assert!(shellenv_output.contains("^default_profile: "));
-    assert!(shellenv_output.contains("^lock_state: "));
-    assert!(shellenv_output.contains(" · "));
-    assert!(shellenv_output.contains("🔒"));
-    assert!(shellenv_output.contains("🔓"));
-    assert!(!shellenv_output.contains("project_id:"));
-    assert!(!shellenv_output.contains("postgres://localhost/app"));
-    assert!(!shellenv_output.contains("grant_id"));
-    assert!(!shellenv_output.contains("token"));
-
-    let mut fish_shellenv_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "shellenv", "--shell", "fish"])?,
-        &context,
-        &mut fish_shellenv_output,
-    )?;
-    let fish_shellenv_output = String::from_utf8(fish_shellenv_output)?;
-    assert!(fish_shellenv_output.contains("function locket_prompt_segment"));
-    assert!(fish_shellenv_output.contains("^lock_state: "));
-    assert!(fish_shellenv_output.contains(" · "));
-    assert!(!fish_shellenv_output.contains("postgres://localhost/app"));
-
-    let mut hook_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "hook", "--shell", "zsh"])?,
-        &context,
-        &mut hook_output,
-    )?;
-    let hook_output = String::from_utf8(hook_output)?;
-    assert!(hook_output.contains(crate::SHELL_HOOK_BEGIN));
-    assert!(hook_output.contains("locket.toml"));
-    assert!(!hook_output.contains("postgres://localhost/app"));
-    assert!(!hook_output.contains("grant_id"));
-    assert!(!hook_output.contains("token"));
-
-    run_with_context(Cli::try_parse_from(["locket", "allow"])?, &context, &mut Vec::new())?;
-    let mut install_output = Vec::new();
-    run_with_context(
-        Cli::try_parse_from(["locket", "hook", "--install"])?,
-        &context,
-        &mut install_output,
-    )?;
-    let install_output = String::from_utf8(install_output)?;
-    assert!(install_output.contains("hook install: durable directory grant present"));
-    assert!(install_output.contains("metadata_only: yes"));
-    assert!(!install_output.contains("postgres://localhost/app"));
-    Ok(())
-}
-
-#[test]
 fn team_init_writes_team_init_audit_row_and_team_record() -> Result<(), Box<dyn std::error::Error>>
 {
     let directory = tempdir()?;
@@ -2083,7 +2008,7 @@ fn policy_doctor_warns_when_root_policy_overlaps_nested_locket_project_keys()
 }
 
 #[test]
-fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_without_archive()
+fn import_dry_run_hints_setup_when_uninitialized_and_shows_consumer_warnings_without_archive()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let root = directory.path();
@@ -2099,7 +2024,7 @@ fn import_dry_run_hints_init_when_uninitialized_and_shows_consumer_warnings_with
         return Err("uninitialized import should fail".into());
     };
     assert_eq!(err.exit_code(), locket_core::LocketError::ProjectNotFound.exit_code());
-    assert!(err.to_string().contains("locket init"), "{err}");
+    assert!(err.to_string().contains("locket setup"), "{err}");
 
     run_with_context(
         Cli::try_parse_from(["locket", "init", "--name", "preview-app", "--profile", "dev"])?,
@@ -2230,7 +2155,7 @@ fn policy_doctor_marks_differing_vs_matching_nested_project_overlap_values()
 }
 
 #[test]
-fn policy_allow_extra_args_supports_named_and_argv_prefix_and_enforces_secret_acls()
+fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let root = directory.path();
@@ -2291,22 +2216,6 @@ fn policy_allow_extra_args_supports_named_and_argv_prefix_and_enforces_secret_ac
             "hh",
             "--",
             "scripts/deploy.ts",
-            "--network",
-            "sepolia",
-        ])?,
-        &context,
-        &mut Vec::new(),
-    )?;
-
-    // Explicit argv matching the prefix policy without re-approval.
-    run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "run",
-            "--",
-            "/bin/echo",
-            "run",
-            "scripts/verify.ts",
             "--network",
             "sepolia",
         ])?,
@@ -2382,7 +2291,7 @@ fn init_here_creates_nested_project_and_policy_remove_trims_keys()
     )?;
     let reuse_text = String::from_utf8(reuse_out)?;
     assert!(
-        reuse_text.contains("parent directory") && reuse_text.contains("locket init --here"),
+        reuse_text.contains("parent directory") && reuse_text.contains("locket setup --here"),
         "{reuse_text}"
     );
     assert!(!nested.join(crate::LOCKET_TOML).exists());
@@ -2547,8 +2456,7 @@ fn preferred_unlock_selector_uses_unique_name_and_falls_back_on_ambiguity()
 }
 
 #[test]
-fn policy_allow_extra_args_blocks_lk_reference_and_picks_longest_prefix()
--> Result<(), Box<dyn std::error::Error>> {
+fn policy_allow_extra_args_blocks_lk_reference() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
     let root = directory.path();
     let context = test_context(&directory);
@@ -2613,9 +2521,9 @@ fn policy_allow_extra_args_blocks_lk_reference_and_picks_longest_prefix()
     };
     assert!(lk_err.to_string().contains("--allow-insecure-argv"), "{lk_err}");
 
-    // Explicit argv matching both prefixes resolves to the longer prefix policy (`longer`).
+    // The named policy still accepts additional arguments after `--`.
     run_with_context(
-        Cli::try_parse_from(["locket", "run", "--", "/bin/echo", "subcmd", "arg1"])?,
+        Cli::try_parse_from(["locket", "run", "longer", "--", "arg1"])?,
         &context,
         &mut Vec::new(),
     )?;

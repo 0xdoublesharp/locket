@@ -8,6 +8,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+mod pairing;
+pub use pairing::{
+    CancelJoinAction, CancelJoinInvite, CanceledJoinInvite, CreateJoinInvite, CreatedJoinInvite,
+    JoinInviteDelivery, JoinInviteList, JoinInviteProject,
+};
+pub use pairing::{handle_cancel_join_invite, handle_create_join_invite, handle_list_join_invites};
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TeamSyncRequest {
     pub project_id: String,
@@ -81,7 +88,7 @@ pub async fn handle_team_sync_status(
     };
     let (path, pin, unlocked) = {
         let cache = state.unlock_cache.lock().await;
-        let entry = cache.lookup(&typed.project_id, crate::server::current_unix_nanos());
+        let entry = cache.lookup(&typed.project_id);
         let context = entry.and_then(crate::UnlockEntry::audit_context);
         if let Some(context) = context
             && check_selected_store(typed.store_path.as_deref(), &context.store_path).is_err()
@@ -152,12 +159,12 @@ async fn configure_cached(
     request: TeamSyncConfigureRequest,
 ) -> team_sync::Result<SyncStatus> {
     let project = request.scope.project_id.clone();
-    let (key, context, expiry, pin) = cached_sync_context(state, &project).await?;
+    let (key, context, generation, pin) = cached_sync_context(state, &project).await?;
     let authorization = granted_commit_authorization(
         state,
         &request.scope,
         request.allow_dangerous,
-        commit_authorization(state, &project, &context.store_path, expiry, &key),
+        commit_authorization(state, &project, &context.store_path, generation, &key),
     );
     run_sync_worker(state, project, context.store_path.clone(), pin, move |store| {
         configure_store(store, request, &context.store_path, Some(&key), &authorization)
@@ -241,12 +248,12 @@ async fn clear_cached_transport(
     request: TeamSyncRequest,
 ) -> team_sync::Result<SyncStatus> {
     let project = request.project_id.clone();
-    let (key, context, expiry, pin) = cached_sync_context(state, &project).await?;
+    let (key, context, generation, pin) = cached_sync_context(state, &project).await?;
     let authorization = granted_commit_authorization(
         state,
         &request,
         false,
-        commit_authorization(state, &project, &context.store_path, expiry, &key),
+        commit_authorization(state, &project, &context.store_path, generation, &key),
     );
     run_sync_worker(state, project.clone(), context.store_path.clone(), pin, move |store| {
         check_selected_store(request.store_path.as_deref(), &context.store_path)?;
@@ -295,12 +302,12 @@ async fn test_cached_remote(
     request: TeamSyncTestRemoteRequest,
 ) -> team_sync::Result<team_sync::RemoteTestResult> {
     let project = request.scope.project_id.clone();
-    let (key, context, expiry, pin) = cached_sync_context(state, &project).await?;
+    let (key, context, generation, pin) = cached_sync_context(state, &project).await?;
     let authorization = granted_commit_authorization(
         state,
         &request.scope,
         false,
-        commit_authorization(state, &project, &context.store_path, expiry, &key),
+        commit_authorization(state, &project, &context.store_path, generation, &key),
     );
     tokio::task::spawn_blocking({
         let state = state.clone();
@@ -329,13 +336,100 @@ async fn test_cached_remote(
     .map_err(|_| team_sync::SyncError::Rejected("team sync worker failed".into()))?
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveJoin {
+    project_id: String,
+    invite_id: locket_core::team_join::InviteId,
+    transcript_hash: locket_core::team_join::Hash,
+}
+
+pub async fn handle_approve_join(
+    envelope: &RequestEnvelope,
+    state: &AgentSocketState,
+) -> ResponseEnvelope {
+    let Ok(request) = serde_json::from_value::<ApproveJoin>(envelope.payload.clone()) else {
+        return error(envelope, "ProtocolError", "invalid pairing approval request");
+    };
+    let project = request.project_id;
+    let (key, context, generation, pin) = match cached_sync_context(state, &project).await {
+        Ok(context) => context,
+        Err(err) => return error(envelope, "UnlockRequired", &err.to_string()),
+    };
+    let store_path = context.store_path;
+    let authorization = commit_authorization(state, &project, &store_path, generation, &key);
+    let (invite, transcript) = (request.invite_id, request.transcript_hash);
+    let reason = {
+        let state = state.clone();
+        let project = project.clone();
+        let store_path = store_path.clone();
+        let pin = pin.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || -> team_sync::Result<String> {
+            let (mut store, _) = state
+                .open_store(&store_path, pin.as_ref(), false)
+                .map_err(locket_store::StoreError::from)?;
+            store.initialize_schema()?;
+            let info =
+                team_sync::pairing::inspect_invite(&store, &project, &invite, &key, sync_now()?)?;
+            if info.transcript_hash != Some(transcript) || info.approved {
+                return Err(team_sync::SyncError::Rejected(
+                    "no pending approval for this transcript".into(),
+                ));
+            }
+            info.reason.ok_or_else(|| team_sync::SyncError::Rejected("no bound request".into()))
+        })
+        .await
+    };
+    let reason = match reason {
+        Ok(Ok(reason)) => reason,
+        Ok(Err(err)) => return error(envelope, "AccessDenied", &err.to_string()),
+        Err(_) => return error(envelope, "AccessDenied", "pairing approval worker stopped"),
+    };
+    if let Err(response) = state.verify_local_user(envelope, "approve_join", reason).await {
+        return response;
+    }
+    match run_sync_worker(state, project.clone(), store_path, pin, move |store| {
+        team_sync::pairing::approve(
+            store,
+            &project,
+            &invite,
+            &key,
+            &transcript,
+            sync_now,
+            Some(&authorization),
+        )?;
+        // If the unlock ended after approval committed, leave delivery to a later sync.
+        authorization().map_or_else(
+            |_| Ok(None),
+            |_guard| pairing::flush_join_invite_delivery(store, &project, &invite),
+        )
+    })
+    .await
+    {
+        Ok(Some(false)) => response(
+            envelope,
+            serde_json::json!({
+                "approved": true,
+                "delivered": false,
+                "delivery_error": pairing::JOIN_DELIVERY_ERROR,
+            }),
+        ),
+        Ok(Some(true)) => {
+            response(envelope, serde_json::json!({"approved": true, "delivered": true}))
+        }
+        Ok(None) => response(envelope, serde_json::json!({"approved": true})),
+        Err(err) => error(envelope, "AccessDenied", &err.to_string()),
+    }
+}
+
 async fn run_cached_sync(
     state: &AgentSocketState,
     project: String,
     request: Option<TeamSyncRequest>,
 ) -> team_sync::Result<SyncStatus> {
-    let (key, context, expiry, pin) = cached_sync_context(state, &project).await?;
-    let unlock = commit_authorization(state, &project, &context.store_path, expiry, &key);
+    let (key, context, generation, pin) = cached_sync_context(state, &project).await?;
+    let unlock = commit_authorization(state, &project, &context.store_path, generation, &key);
     let authorization = match &request {
         Some(request) => granted_commit_authorization(state, request, false, unlock),
         None => unlock,
@@ -343,6 +437,17 @@ async fn run_cached_sync(
     run_sync_worker(state, project.clone(), context.store_path.clone(), pin, move |store| {
         let selected_store = request.as_ref().and_then(|request| request.store_path.as_deref());
         check_selected_store(selected_store, &context.store_path)?;
+        if request.is_none() {
+            // Pairing records failures on individual invites. The transport still
+            // needs to deliver queued packages if the pairing poll itself fails.
+            let _ = team_sync::pairing::poll_owner(
+                store,
+                &project,
+                &key,
+                sync_now,
+                Some(&authorization),
+            );
+        }
         let configured = store.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM team_sync_folders WHERE project_id=?1 AND enabled=1)",
             [&project],
@@ -353,8 +458,11 @@ async fn run_cached_sync(
         }
         let now = i64::try_from(crate::server::current_unix_nanos() / 1_000_000_000)
             .map_err(|_| team_sync::SyncError::Rejected("clock unavailable".into()))?;
-        let result =
-            team_sync::sync_folder_guarded(store, &project, &key, now, Some(&authorization));
+        let result = if request.is_some() {
+            team_sync::sync_folder_guarded(store, &project, &key, now, Some(&authorization))
+        } else {
+            team_sync::poll_folder_guarded(store, &project, &key, now, &authorization)
+        };
         let message = result.as_ref().err().map(ToString::to_string);
         if let Some(message) = message {
             store.connection().execute(
@@ -369,13 +477,13 @@ async fn run_cached_sync(
 
 /// Serialize team sync changes per project. After the operation, check for
 /// persisted removal or forks even on error. Clear authorization if that check fails.
-async fn run_sync_worker(
+async fn run_sync_worker<T: Send + 'static>(
     state: &AgentSocketState,
     project: String,
     store_path: PathBuf,
     pin: Option<crate::keys::StoreFileIdentity>,
-    operation: impl FnOnce(&mut locket_store::Store) -> team_sync::Result<SyncStatus> + Send + 'static,
-) -> team_sync::Result<SyncStatus> {
+    operation: impl FnOnce(&mut locket_store::Store) -> team_sync::Result<T> + Send + 'static,
+) -> team_sync::Result<T> {
     let project_lock = {
         let mut locks = state.team_sync_locks.lock().await;
         std::sync::Arc::clone(
@@ -428,20 +536,20 @@ async fn cached_sync_context(
 ) -> team_sync::Result<(
     zeroize::Zeroizing<locket_crypto::KeyBytes>,
     crate::unlock_cache::UnlockAuditContext,
-    i128,
+    u64,
     Option<crate::keys::StoreFileIdentity>,
 )> {
     {
         let cache = state.unlock_cache.lock().await;
         let entry = cache
-            .lookup(project, crate::server::current_unix_nanos())
+            .lookup(project)
             .ok_or_else(|| team_sync::SyncError::Rejected("unlock the selected project".into()))?;
         let context = entry.audit_context().cloned().ok_or_else(|| {
             team_sync::SyncError::Rejected("unlock context lacks store path".into())
         })?;
         let key = crate::keys::master_key_array(entry.key_bytes())
             .map_err(|_| team_sync::SyncError::Rejected("invalid cached key".into()))?;
-        let result = (key, context, entry.expires_at_unix_nanos(), entry.store_identity.clone());
+        let result = (key, context, entry.unlock_generation(), entry.store_identity.clone());
         drop(cache);
         Ok(result)
     }
@@ -490,12 +598,12 @@ async fn reconcile_cached(
 ) -> team_sync::Result<SyncStatus> {
     use locket_platform::{LocalDevicePrivateKeyStorage, MasterKeyStore};
     let project = request.scope.project_id.clone();
-    let (key, context, expiry, pin) = cached_sync_context(state, &project).await?;
+    let (key, context, generation, pin) = cached_sync_context(state, &project).await?;
     let authorization = granted_commit_authorization(
         state,
         &request.scope,
         false,
-        commit_authorization(state, &project, &context.store_path, expiry, &key),
+        commit_authorization(state, &project, &context.store_path, generation, &key),
     );
     run_sync_worker(state, project.clone(), context.store_path.clone(), pin, move |store| {
         check_selected_store(request.scope.store_path.as_deref(), &context.store_path)?;
@@ -630,7 +738,7 @@ fn commit_authorization(
     state: &AgentSocketState,
     project: &str,
     store_path: &std::path::Path,
-    expiry: i128,
+    generation: u64,
     key: &locket_crypto::KeyBytes,
 ) -> team_sync::CommitAuthorization {
     let cache = std::sync::Arc::clone(&state.unlock_cache);
@@ -641,13 +749,12 @@ fn commit_authorization(
         // Runs only on the blocking worker. Lock stays responsive during folder
         // I/O; the short commit guard prevents a successful Lock racing a write.
         let guard = std::sync::Arc::clone(&cache).blocking_lock_owned();
-        let allowed =
-            guard.lookup(&project, crate::server::current_unix_nanos()).is_some_and(|entry| {
-                entry.expires_at_unix_nanos() == expiry
-                    && entry.key_bytes() == key.as_slice()
-                    && entry.audit_context().is_some_and(|context| context.store_path == store_path)
-                    && entry.store_identity.as_ref().is_none_or(|pin| pin.matches(&store_path))
-            });
+        let allowed = guard.lookup(&project).is_some_and(|entry| {
+            entry.unlock_generation() == generation
+                && entry.key_bytes() == key.as_slice()
+                && entry.audit_context().is_some_and(|context| context.store_path == store_path)
+                && entry.store_identity.as_ref().is_none_or(|pin| pin.matches(&store_path))
+        });
         if !allowed {
             drop(guard);
             return Err(team_sync::SyncError::Rejected(
@@ -715,10 +822,9 @@ mod tests {
     }
 
     async fn assert_project_invalidated(state: &AgentSocketState) {
-        let now = crate::server::current_unix_nanos();
         let cache = state.unlock_cache.lock().await;
-        assert!(cache.lookup("project", now).is_none(), "unsafe project key stayed cached");
-        assert!(cache.lookup("other", now).is_some(), "unrelated project was locked");
+        assert!(cache.lookup("project").is_none(), "unsafe project key stayed cached");
+        assert!(cache.lookup("other").is_some(), "unrelated project was locked");
         drop(cache);
         let grants = state.grants.lock().await;
         assert!(grants.get("project").is_none(), "unsafe project grant stayed live");
@@ -1105,6 +1211,7 @@ mod tests {
         })?;
         let now = sync_now()?;
         let mut statement = TeamStatement {
+            join_provenance: None,
             v: 1,
             team_id: "team".into(),
             project_id: "project".into(),
@@ -1217,9 +1324,11 @@ mod tests {
             store_path: path.clone(),
             profile_id: None,
         });
-        let expiry = entry.expires_at_unix_nanos();
-        state.unlock_cache.lock().await.insert("project".into(), entry);
-        let authorize = commit_authorization(&state, "project", &path, expiry, &[42; 32]);
+        let mut cache = state.unlock_cache.lock().await;
+        cache.insert("project".into(), entry);
+        let generation = cache.lookup("project").ok_or("project unlock")?.unlock_generation();
+        drop(cache);
+        let authorize = commit_authorization(&state, "project", &path, generation, &[42; 32]);
         let request = TeamSyncConfigureRequest {
             scope: TeamSyncRequest {
                 project_id: "project".into(),
@@ -1346,9 +1455,11 @@ mod tests {
             store_path: path.clone(),
             profile_id: None,
         });
-        let expiry = entry.expires_at_unix_nanos();
-        state.unlock_cache.lock().await.insert("project".into(), entry);
-        let authorize = commit_authorization(&state, "project", &path, expiry, &[42; 32]);
+        let mut cache = state.unlock_cache.lock().await;
+        cache.insert("project".into(), entry);
+        let generation = cache.lookup("project").ok_or("project unlock")?.unlock_generation();
+        drop(cache);
+        let authorize = commit_authorization(&state, "project", &path, generation, &[42; 32]);
         let (started, ready) = tokio::sync::oneshot::channel();
         let (resume, blocked) = tokio::sync::oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {

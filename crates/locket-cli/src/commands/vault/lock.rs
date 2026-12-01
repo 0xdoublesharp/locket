@@ -1,11 +1,13 @@
 //! Lock and unlock command implementations.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::str::FromStr;
 
 use locket_core::LocketError;
 use locket_crypto::KeyPurpose;
-use locket_platform::{KeychainAccessReport, with_keychain_access_report};
+use locket_platform::{
+    KeychainAccessReport, PlatformError, with_keychain_access_report, without_keyring_prompts,
+};
 use locket_store::{AuditWrite, ProfileRecord, Store};
 use serde_json::json;
 
@@ -18,7 +20,7 @@ use crate::commands::exec::run::agent_invoke;
 use crate::runtime::error::{
     metadata_invalid_error, profile_not_found_error, project_not_found_error, typed_cli_error,
 };
-use crate::runtime::prompts::prompts_disabled;
+use crate::runtime::prompts::{display_text, prompts_disabled, vault_display_label};
 use crate::runtime::user_verification::require_user_verification;
 use crate::support::handoff::shell_quote;
 use crate::{
@@ -38,6 +40,12 @@ struct VaultTarget {
     explicit: bool,
     /// The project's name, or its id when the store has no name for it.
     name: String,
+}
+
+impl VaultTarget {
+    fn display_label(&self) -> String {
+        vault_display_label(&self.profile.project_id, &self.name)
+    }
 }
 
 /// The name `lock` and `unlock` print for `project_id`: the stored project
@@ -165,7 +173,9 @@ pub fn unlock_command(
 ) -> Result<(), CliError> {
     // Count this process's Keychain calls separately from the agent's, so the
     // report says which process touched the Keychain.
-    let (agent, cli) = with_keychain_access_report(|| unlock_vaults(context, output, args));
+    let passphrase_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let (agent, cli) =
+        with_keychain_access_report(|| unlock_vaults(context, output, args, passphrase_tty));
     write_keychain_report(output, &cli, agent?.as_ref())
 }
 
@@ -212,7 +222,12 @@ fn unlock_vaults(
     context: &RuntimeContext,
     output: &mut impl Write,
     args: &UnlockArgs,
+    passphrase_tty: bool,
 ) -> Result<Option<KeychainAccessReport>, CliError> {
+    let reason = args.reason.as_deref();
+    if reason.is_some_and(|reason| reason.trim().is_empty()) {
+        return Err(metadata_invalid_error("--reason must not be blank"));
+    }
     let mut store = open_store(context)?;
     if args.all {
         return unlock_all(context, output, &store, args);
@@ -222,6 +237,13 @@ fn unlock_vaults(
     if targets.is_empty() {
         return Err(project_not_found_error());
     }
+    if reason.is_some() && !passphrase_tty {
+        for target in &targets {
+            require_os_key_for_noninteractive_unlock(context, &target.profile.project_id, || {
+                target.display_label()
+            })?;
+        }
+    }
     if prompts_disabled() {
         return Err(noninteractive_unlock_error(&store, &targets, args));
     }
@@ -230,7 +252,7 @@ fn unlock_vaults(
         let mut agent = Some(KeychainAccessReport::default());
         #[cfg(any(unix, windows))]
         let batch = if targets.len() > 1 {
-            unlock_agent_batch(context, &targets, ttl, args.verify_user, false)?
+            unlock_agent_batch(context, &targets, ttl, args.verify_user, false, reason)?
         } else {
             None
         };
@@ -245,7 +267,14 @@ fn unlock_vaults(
         run_vault_batch(output, &targets, UNLOCK_COMMAND, "unlocked", |output, target| {
             let profile = &target.profile;
             if !unlocked_as_batch {
-                let unlocked = unlock_agent(context, profile, ttl, args.verify_user)?;
+                let unlocked = unlock_agent(
+                    context,
+                    profile,
+                    ttl,
+                    args.verify_user,
+                    reason,
+                    &target.display_label(),
+                )?;
                 agent = merge_agent_report(agent.take(), unlocked.keychain);
                 until.note(unlocked.unlocked_until_unix);
             }
@@ -273,7 +302,7 @@ fn unlock_vaults(
         UNLOCK_COMMAND,
         "unlocked (metadata only)",
         |output, target| {
-            unlock_direct(context, output, &mut store, &target.profile, args.verify_user)?;
+            unlock_direct(context, output, &mut store, target, args.verify_user, reason)?;
             writeln!(output, "project: {}", target.name)?;
             Ok(())
         },
@@ -333,7 +362,7 @@ fn unlock_all(
     let ttl = unlock_ttl(context, args.ttl)?;
     warn_about_unwrapped_vaults(context, &targets);
     #[cfg(any(unix, windows))]
-    let batch = unlock_agent_batch(context, &targets, ttl, args.verify_user, true)?
+    let batch = unlock_agent_batch(context, &targets, ttl, args.verify_user, true, None)?
         .ok_or_else(|| typed_cli_error(LocketError::AgentUnavailable, "the running agent does not support unlock --all; restart it with `locket agent restart`"))?;
     #[cfg(not(any(unix, windows)))]
     let batch: AgentBatchUnlock = {
@@ -405,6 +434,17 @@ impl UnlockedUntil {
             (None, false) => None,
         };
         if let Some(until) = until {
+            if let Ok(now) = now_unix_nanos() {
+                let remaining = until.saturating_sub(now.div_euclid(1_000_000_000));
+                if remaining > 0 && u64::try_from(remaining).is_ok_and(|secs| secs + 60 < self.ttl)
+                {
+                    writeln!(
+                        output,
+                        "idle_renewal: yes (locks after inactivity; max {}s)",
+                        self.ttl
+                    )?;
+                }
+            }
             writeln!(
                 output,
                 "unlocked_until: {}",
@@ -603,13 +643,17 @@ fn unlock_ttl(context: &RuntimeContext, explicit: Option<u64>) -> Result<u64, Cl
         return Ok(seconds);
     }
     let config = read_user_config(context)?;
-    let Some(value) = config_get_value(&config, "agent.unlock_ttl") else { return Ok(900) };
+    let Some(value) = config_get_value(&config, "agent.unlock_max")
+        .or_else(|| config_get_value(&config, "agent.unlock_ttl"))
+    else {
+        return Ok(12 * 60 * 60);
+    };
     value
         .as_str()
         .and_then(|value| locket_core::Duration::from_str(value).ok())
         .map(|duration| duration.as_secs())
         .filter(|seconds| (1..=86_400).contains(seconds))
-        .ok_or_else(|| metadata_invalid_error("agent.unlock_ttl must be between 1s and 24h"))
+        .ok_or_else(|| metadata_invalid_error("agent.unlock_max must be between 1s and 24h"))
 }
 
 #[derive(serde::Serialize)]
@@ -623,6 +667,8 @@ struct UnlockRequest<'a> {
     project_id: &'a str,
     passphrase: Option<&'a str>,
     verify_user: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlock_reason: Option<&'a str>,
     ttl_seconds: u64,
     audit: UnlockAudit<'a>,
 }
@@ -639,10 +685,121 @@ impl<'a> UnlockRequest<'a> {
             project_id: &profile.project_id,
             passphrase,
             verify_user,
+            unlock_reason: None,
             ttl_seconds,
             audit: UnlockAudit { store_path: &context.store_path, profile_id: &profile.id },
         }
     }
+}
+
+/// An OS key that requires Keychain interaction can still unlock after fresh
+/// verification. Refuse only when a fallback envelope exists and no OS key
+/// can serve the vault. Check wrapped-entry metadata before any silent read.
+fn require_os_key_for_noninteractive_unlock(
+    context: &RuntimeContext,
+    project_id: &str,
+    vault_label: impl FnOnce() -> String,
+) -> Result<(), CliError> {
+    if !context.passphrase_store.contains_project(project_id)? {
+        return Ok(());
+    }
+    if let Some(migration) = context.key_store.legacy_migration()
+        && migration.wrapped_project_ids()?.contains(project_id)
+    {
+        return Ok(());
+    }
+    let result = without_keyring_prompts(|| context.key_store.load_master_key(project_id));
+    if let Err(error) = result
+        && (matches!(error, PlatformError::MasterKeyNotFound) || error.is_keychain_unavailable())
+    {
+        return Err(typed_cli_error(
+            LocketError::UnlockRequired,
+            format!(
+                "Vault {} uses a passphrase fallback and cannot unlock non-interactively; run `locket unlock` in a terminal to enter its passphrase",
+                vault_label()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn verified_unlocks_reject_passphrase_only_vault_before_agent_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let context = crate::tests::init_project_in(&crate::tests::test_context(&directory), "app")?;
+    let resolved = crate::require_project(&context)?;
+    let project_id = resolved.config.project_id.as_str();
+    let store = Store::open_read_only(&context.store_path)?;
+    let profile = default_profile(&store, &resolved.config)?;
+    let key = context.key_store.load_master_key(project_id)?;
+    context.passphrase_store.store_master_key(
+        project_id,
+        &key,
+        b"test fallback passphrase",
+        now_unix_nanos()?,
+    )?;
+    require_os_key_for_noninteractive_unlock(&context, project_id, || "app".to_owned())?;
+    context.key_store.delete_master_key(project_id)?;
+
+    let args = UnlockArgs {
+        reason: Some("run test".to_owned()),
+        verify_user: true,
+        ..UnlockArgs::default()
+    };
+    let mut output = Vec::new();
+    for result in [
+        unlock_for_execution(&context, &store, &[profile], "run test"),
+        unlock_vaults(&context, &mut output, &args, false).map(|_| ()),
+    ] {
+        let error = result.err().ok_or("a passphrase-only vault unexpectedly unlocked")?;
+        assert_eq!(error.locket_kind(), Some(LocketError::UnlockRequired));
+        assert!(
+            error.to_string().contains(
+                "Vault app uses a passphrase fallback and cannot unlock non-interactively",
+            ),
+            "{error}",
+        );
+    }
+    assert_eq!(output, [] as [u8; 0]);
+    Ok(())
+}
+
+/// Request the same unlock lifetime as the manual command, with mandatory
+/// local verification and no interactive passphrase fallback.
+pub(in crate::commands) fn unlock_for_execution(
+    context: &RuntimeContext,
+    store: &Store,
+    profiles: &[ProfileRecord],
+    reason_detail: &str,
+) -> Result<(), CliError> {
+    use locket_agent::AgentMethod;
+
+    for profile in profiles {
+        let project_id = &profile.project_id;
+        require_os_key_for_noninteractive_unlock(context, project_id, || {
+            vault_display_label(project_id, &vault_name(store, project_id))
+        })?;
+    }
+    let ttl = unlock_ttl(context, None)?;
+    let (method, payload) = if let [profile] = profiles {
+        let request = UnlockRequest::new(context, profile, ttl, true, None);
+        let mut payload = serde_json::to_value(request)?;
+        payload["reason_detail"] = json!(reason_detail);
+        (AgentMethod::Unlock, payload)
+    } else {
+        let projects = profiles
+            .iter()
+            .map(|profile| UnlockRequest::new(context, profile, ttl, false, None))
+            .collect::<Vec<_>>();
+        (
+            AgentMethod::UnlockBatch,
+            json!({ "projects": projects, "verify_user": true, "reason_detail": reason_detail }),
+        )
+    };
+    let _: serde_json::Value = agent_invoke(context, method, &payload, "unlock for execution")?;
+    Ok(())
 }
 
 /// Result of one `Unlock` request.
@@ -652,14 +809,44 @@ struct AgentUnlock {
     unlocked_until_unix: Option<i64>,
 }
 
+/// Make the local agent ready for an interactive owner pairing ceremony.
+pub fn ensure_pairing_unlocked(
+    context: &RuntimeContext,
+    store: &Store,
+    project: &str,
+) -> Result<(), CliError> {
+    crate::commands::agent::ensure_agent_running_for_execution(context)?;
+    if crate::commands::agent::request_project_status_snapshot(
+        &crate::agent_socket_path(context),
+        project,
+    )
+    .is_ok_and(|status| status["project_id"] == project && status["lock_state"] == "unlocked")
+    {
+        return Ok(());
+    }
+    let profile = project_profile(store, project)?;
+    let vault_label = vault_display_label(project, &vault_name(store, project));
+    unlock_agent(context, &profile, unlock_ttl(context, None)?, false, None, &vault_label)?;
+    Ok(())
+}
+
 fn unlock_agent(
     context: &RuntimeContext,
     profile: &ProfileRecord,
     ttl: u64,
     verify_user: bool,
+    reason: Option<&str>,
+    vault_label: &str,
 ) -> Result<AgentUnlock, CliError> {
     let invoke = |passphrase: Option<&str>| {
-        let payload = UnlockRequest::new(context, profile, ttl, verify_user, passphrase);
+        let mut payload = UnlockRequest::new(context, profile, ttl, verify_user, passphrase);
+        payload.unlock_reason = reason;
+        if (verify_user || reason.is_some()) && !prompts_disabled() {
+            let _ = writeln!(
+                io::stderr(),
+                "locket: waiting for vault unlock for {vault_label} (Touch ID or password)..."
+            );
+        }
         let response: serde_json::Value =
             agent_invoke(context, locket_agent::AgentMethod::Unlock, &payload, "unlock vault")?;
         Ok::<_, CliError>(AgentUnlock {
@@ -674,7 +861,7 @@ fn unlock_agent(
             if message.contains("supply a passphrase to unlock from the fallback envelope")
                 && context.passphrase_store.contains_project(&profile.project_id)? =>
         {
-            let passphrase = context.passphrase_reader.existing_passphrase()?;
+            let passphrase = context.passphrase_reader.existing_passphrase_for(vault_label)?;
             invoke(Some(passphrase.as_str()))
         }
         result => result,
@@ -705,23 +892,24 @@ fn unlock_agent_batch(
     ttl: u64,
     verify_user: bool,
     all: bool,
+    reason: Option<&str>,
 ) -> Result<Option<AgentBatchUnlock>, CliError> {
     use locket_agent::{AgentMethod, RequestEnvelope, ResponseEnvelope};
 
-    let count = targets.len();
     let projects: Vec<_> = targets
         .iter()
         .map(|target| UnlockRequest::new(context, &target.profile, ttl, false, None))
         .collect();
-    let request = RequestEnvelope::new(
-        "run-unlock vault batch",
-        AgentMethod::UnlockBatch,
-        json!({ "projects": projects, "verify_user": verify_user, "all": all }),
-    );
+    let mut payload = json!({ "projects": projects, "verify_user": verify_user, "all": all });
+    if let Some(reason) = reason {
+        payload["unlock_reason"] = json!(reason);
+    }
+    let request = RequestEnvelope::new("run-unlock vault batch", AgentMethod::UnlockBatch, payload);
     if !prompts_disabled() {
+        let names = targets.iter().map(VaultTarget::display_label).collect::<Vec<_>>().join(", ");
         let _ = writeln!(
             io::stderr(),
-            "locket: waiting for vault unlock for {count} vaults (Touch ID or password)..."
+            "locket: waiting for vault unlock ({names}) (Touch ID or password)..."
         );
     }
     // Allow the agent to report a typed error after LocalAuthentication's deadline.
@@ -802,17 +990,26 @@ fn unlock_direct(
     context: &RuntimeContext,
     output: &mut impl Write,
     store: &mut Store,
-    profile: &ProfileRecord,
+    target: &VaultTarget,
     verify_user: bool,
+    unlock_reason: Option<&str>,
 ) -> Result<(), CliError> {
+    let profile = &target.profile;
+    let vault_label = target.display_label();
+    let profile_name = display_text(&profile.name, 32);
+    let mut reason = format!("unlock the Locket vault {vault_label} ({profile_name})");
+    if let Some(unlock_reason) = unlock_reason {
+        reason.push_str(" — ");
+        reason.push_str(&display_text(unlock_reason.trim(), 224));
+    }
     let user_verification = if verify_user {
-        require_user_verification(context, "vault unlock", "unlock vault")?
+        require_user_verification(context, "vault unlock", reason)?
     } else {
         crate::runtime::user_verification::configured_user_verification(
             context,
             "user_verification_required_for.unlock",
             "vault unlock",
-            "unlock vault",
+            reason,
         )?
     };
     let project_id = profile.project_id.as_str();
@@ -884,7 +1081,9 @@ fn locked_vaults_reason(last_locks: &[&serde_json::Value]) -> String {
         return "the vaults are locked in the agent".to_owned();
     };
     let source = record.get("source").and_then(serde_json::Value::as_str).unwrap_or("unknown");
-    if source == "ttl_expired" {
+    if source == "idle_expired" {
+        format!("the agent unlock expired after inactivity at {}", label(locked_at))
+    } else if source == "ttl_expired" {
         format!(
             "the agent unlock expired at {}{}",
             label(locked_at),
@@ -1005,7 +1204,7 @@ fn unlock_for_verification(
     }
     let ttl = unlock_ttl(context, None)?;
     #[cfg(any(unix, windows))]
-    let batch = unlock_agent_batch(context, &targets, ttl, false, true)?.ok_or_else(|| {
+    let batch = unlock_agent_batch(context, &targets, ttl, false, true, None)?.ok_or_else(|| {
         typed_cli_error(
             LocketError::AgentUnavailable,
             "the running agent does not support batch unlock; restart it with `locket agent restart`",

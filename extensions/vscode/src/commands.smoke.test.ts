@@ -18,7 +18,6 @@ import assert from 'node:assert/strict';
 import { AgentMethod, RequestEnvelope, encodeFrame } from './agentClient';
 import {
   AUDIT_VIEW_LIMIT,
-  IDE_SESSION_DEFAULT_TTL_SECONDS,
   LOCKET_COMMAND_ROUTES,
   LOCKET_EDITOR_COMMAND_IDS,
   buildListAuditRequest,
@@ -49,7 +48,6 @@ const EXPECTED_COMMAND_PAYLOADS: ReadonlyArray<{
     payload: {
       project_id: PROJECT_ID,
       passphrase: null,
-      ttl_seconds: IDE_SESSION_DEFAULT_TTL_SECONDS,
       audit: { store_path: STORE_PATH, profile_id: PROFILE_ID },
     },
   },
@@ -153,8 +151,6 @@ test('AgentMethod union covers every method id the registrar dispatches', () => 
     'Status',
     'Unlock',
     'Lock',
-    'RegisterClient',
-    'RevokeClient',
     'RequestGrant',
     'RevokeGrant',
     'ExpireGrant',
@@ -165,7 +161,6 @@ test('AgentMethod union covers every method id the registrar dispatches', () => 
     'Copy',
     'SubscribeStatus',
     'CancelSubscription',
-    'ClientHello',
   ]);
   // Server-side methods the registrar dispatches through `invoke` that
   // are not yet in the typed `AgentMethod` union. Any addition here

@@ -50,7 +50,7 @@ export function useAgent(): AgentState {
         if (disposed) return;
         if (generation !== refreshGeneration) continue;
         if (result.ok) {
-          status.value = result.status;
+          status.value = { ...result.status };
           error.value = null;
           connected.value = true;
           lastSeenAt.value = new Date().toISOString();

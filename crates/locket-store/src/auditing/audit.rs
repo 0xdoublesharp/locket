@@ -610,6 +610,30 @@ fn validate_audit_metadata(audit: &AuditWrite<'_>) -> Result<(), StoreError> {
     if schema_version == 1 {
         validate_known_fields(audit.action, metadata)?;
     }
+    validate_setup_approval_metadata(audit.action, metadata)
+}
+
+fn validate_setup_approval_metadata(
+    action: &str,
+    metadata: &Map<String, Value>,
+) -> Result<(), StoreError> {
+    let approval = metadata.get("approval");
+    let script_sha256 = metadata.get("script_sha256");
+    if action == "POLICY_UPDATE"
+        && metadata.get("change_kind").and_then(Value::as_str) == Some("setup_simple")
+    {
+        validate_metadata_string(action, metadata, "approval", "setup_simple")?;
+        if !script_sha256.and_then(Value::as_str).is_some_and(|hash| {
+            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return audit_metadata_invalid(action, "script_sha256 must be a SHA-256 hex digest");
+        }
+    } else if approval.is_some() || script_sha256.is_some() {
+        return audit_metadata_invalid(
+            action,
+            "setup approval metadata requires a setup_simple policy update",
+        );
+    }
     Ok(())
 }
 
@@ -741,6 +765,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "allowed_policies",
     "allowed_secret_names",
     "applied",
+    "approval",
     "applied_blob_count",
     "applied_command_policy_count",
     "applied_profile_count",
@@ -950,6 +975,7 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "schema_version",
     "schema_versions",
     "scope",
+    "script_sha256",
     "secret_name",
     "secret_name_count",
     "secret_names",
