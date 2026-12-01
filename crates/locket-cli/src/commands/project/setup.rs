@@ -887,16 +887,19 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
             if let Some(policy) = policy {
                 let effective =
                     crate::load_effective_command_policy(&resolved, &policy.name, &context.cwd)?;
-                let availability = crate::effective_policy_profile(&store, &resolved, &effective)
-                    .and_then(|policy_profile| {
-                        crate::commands::exec::run::required_variable_availability(
-                            &store,
-                            &resolved,
-                            &policy_profile,
-                            &effective.policy,
-                        )
-                    });
-                let Ok(availability) = availability else {
+                let scoped_availability = crate::effective_policy_profile(
+                    &store, &resolved, &effective,
+                )
+                .and_then(|policy_profile| {
+                    crate::commands::exec::run::required_variable_availability(
+                        &store,
+                        &resolved,
+                        &policy_profile,
+                        &effective.policy,
+                    )
+                    .map(|availability| (policy_profile, availability))
+                });
+                let Ok((policy_profile, availability)) = scoped_availability else {
                     writeln!(output, "next_action: locket env inspect --policy {}", policy.name)?;
                     writeln!(
                         output,
@@ -907,7 +910,11 @@ fn setup_status(context: &RuntimeContext, output: &mut impl Write) -> Result<(),
                 if let Some(name) = availability.missing_shared.first() {
                     format!("locket set {name} --project @shared")
                 } else if let Some(name) = availability.missing.first() {
-                    format!("locket set {name}")
+                    if policy_profile.id == profile.id {
+                        format!("locket set {name}")
+                    } else {
+                        format!("locket set {name} --profile {}", policy_profile.name)
+                    }
                 } else if !availability.unknown.is_empty() {
                     format!("locket env inspect --policy {}", policy.name)
                 } else {

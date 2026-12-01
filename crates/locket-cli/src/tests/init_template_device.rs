@@ -5478,6 +5478,54 @@ fn setup_reports_import_detected_command_missing_input_and_ready_states()
 }
 
 #[test]
+fn setup_status_suggests_adding_a_missing_secret_to_the_path_scoped_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let context = test_context_with_secret_value(&directory, "setup-scoped-fixture");
+    let mut output = Vec::new();
+    run_with_context(
+        Cli::try_parse_from(["locket", "init", "--no-device", "--no-passkey", "--name", "app"])?,
+        &context,
+        &mut output,
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "profile", "create", "staging"])?,
+        &context,
+        &mut output,
+    )?;
+    let api = context.cwd.join("api");
+    fs::create_dir(&api)?;
+    fs::OpenOptions::new().append(true).open(context.cwd.join("locket.toml"))?.write_all(
+        br#"
+[commands.dev]
+argv = ['npm', 'run', 'dev']
+
+[paths.api]
+profile = 'staging'
+required_secrets = ['SERVICE_KEY']
+"#,
+    )?;
+
+    let scoped = RuntimeContext { cwd: api, ..context.clone() };
+    output.clear();
+    run_with_context(Cli::try_parse_from(["locket", "setup", "status"])?, &scoped, &mut output)?;
+    let status = String::from_utf8(output)?;
+    let hint = status.lines().find_map(|line| line.strip_prefix("next_action: "));
+    assert_eq!(hint, Some("locket set SERVICE_KEY --profile staging"), "{status}");
+    run_with_context(
+        Cli::try_parse_from(hint.ok_or("missing next action")?.split_whitespace())?,
+        &scoped,
+        &mut Vec::new(),
+    )?;
+
+    let mut ready = Vec::new();
+    run_with_context(Cli::try_parse_from(["locket", "setup", "status"])?, &scoped, &mut ready)?;
+    let ready = String::from_utf8(ready)?;
+    assert!(ready.lines().any(|line| line == "next_action: locket run dev"), "{ready}");
+    Ok(())
+}
+
+#[test]
 fn bootstrap_reports_shell_tool_uncertainty_missing_inputs_and_unmanaged_hook()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
