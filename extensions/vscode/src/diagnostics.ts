@@ -61,6 +61,8 @@ class LocketDiagnostics implements vscode.Disposable {
     private readonly collection: vscode.DiagnosticCollection,
     private readonly agentClient: AgentClient,
   ) {
+    const configWatcher = vscode.workspace.createFileSystemWatcher('**/locket.toml');
+    const onConfigChange = () => this.refreshWorkspace();
     this.disposables = [
       collection,
       vscode.workspace.onDidOpenTextDocument((document) => this.refreshDocument(document)),
@@ -71,6 +73,10 @@ class LocketDiagnostics implements vscode.Disposable {
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.refreshWorkspace()),
       vscode.workspace.onDidGrantWorkspaceTrust(() => this.refreshWorkspace()),
+      configWatcher.onDidCreate(onConfigChange),
+      configWatcher.onDidChange(onConfigChange),
+      configWatcher.onDidDelete(onConfigChange),
+      configWatcher,
       vscode.window.onDidChangeActiveTextEditor((editor) => {
         if (editor !== undefined) this.refreshDocument(editor.document);
       }),

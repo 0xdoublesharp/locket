@@ -85,6 +85,10 @@ test('activated extension drives VS Code features and tears down its registratio
   const changeDocument = event<{ document: vscode.TextDocument }>();
   const closeDocument = event<vscode.TextDocument>();
   const changeFolders = event<void>();
+  const createProjectConfig = event<vscode.Uri>();
+  const changeProjectConfig = event<vscode.Uri>();
+  const deleteProjectConfig = event<vscode.Uri>();
+  const disposeProjectConfigWatcher = t.mock.fn();
   const grantTrust = event<void>();
   const changeEditor = event<{ document: vscode.TextDocument } | undefined>();
   const openTerminal = event<{ creationOptions: { cwd?: string } }>();
@@ -142,6 +146,15 @@ test('activated extension drives VS Code features and tears down its registratio
       onDidCloseTextDocument: closeDocument.subscribe,
       onDidChangeWorkspaceFolders: changeFolders.subscribe,
       onDidGrantWorkspaceTrust: grantTrust.subscribe,
+      createFileSystemWatcher(pattern: string) {
+        assert.equal(pattern, '**/locket.toml');
+        return {
+          onDidCreate: createProjectConfig.subscribe,
+          onDidChange: changeProjectConfig.subscribe,
+          onDidDelete: deleteProjectConfig.subscribe,
+          dispose: disposeProjectConfigWatcher,
+        };
+      },
     },
     window: {
       get activeTextEditor() { return editor; },
@@ -167,7 +180,8 @@ test('activated extension drives VS Code features and tears down its registratio
     _load(request: string, parent: NodeJS.Module | null, isMain: boolean): unknown;
   };
   const load = moduleLoader._load;
-  const resolveProject = t.mock.fn(async () => project);
+  let activeProfileId = project.defaultProfileId;
+  const resolveProject = t.mock.fn(async () => ({ ...project, defaultProfileId: activeProfileId }));
   t.mock.method(moduleLoader, '_load', (request: string, parent: NodeJS.Module | null, isMain: boolean) => {
     if (request === 'vscode') { return vscodeApi; }
     if (request === './projectContext') { return { ...projectContext, resolveProjectContext: resolveProject }; }
@@ -191,12 +205,13 @@ test('activated extension drives VS Code features and tears down its registratio
   });
   const invoke = t.mock.method(AgentClient.prototype, 'invoke', async (method: AgentMethod, payload: unknown) => {
     if (method === 'ListSecrets') {
+      const profileId = activeProfileId;
       assert.deepEqual(payload, {
-        store_path: project.storePath, project_id: project.projectId, profile_id: project.defaultProfileId,
+        store_path: project.storePath, project_id: project.projectId, profile_id: profileId,
       });
       await listingBarrier;
       if (listedSecrets === undefined) throw AgentClientError.unavailable('agent offline');
-      return { rows: listedSecrets.map((name) => ({ name, profile_id: project.defaultProfileId })) };
+      return { rows: listedSecrets.map((name) => ({ name, profile_id: profileId })) };
     }
     if (method === 'ListPolicies') {
       assert.deepEqual(payload, { project_id: project.projectId, privacy_redact_names: false });
@@ -267,7 +282,8 @@ test('activated extension drives VS Code features and tears down its registratio
     assert.equal(offline[0]?.label, 'lk://profile/KEY');
   });
 
-  await t.test('diagnostics show missing names from the document project and refresh when the workspace changes', async () => {
+  await t.test('diagnostics follow the document project and refresh on config and workspace changes', async (subtest) => {
+    subtest.after(() => { activeProfileId = project.defaultProfileId; });
     await setImmediate();
     const [missing] = diagnostics.get(editorDocument.uri) ?? [];
     assert.equal(missing?.source, 'Locket');
@@ -277,30 +293,37 @@ test('activated extension drives VS Code features and tears down its registratio
 
     const metadataRequests = () => invoke.mock.calls.filter(({ arguments: args }) => args[0] === 'ListSecrets').length;
     assert.equal(metadataRequests(), 1);
+    activeProfileId = 'new-fixture-profile';
+    listedSecrets = ['API_KEY'];
+    changeProjectConfig.fire({ scheme: 'file', fsPath: `${project.root}/locket.toml` } as vscode.Uri);
+    await setImmediate();
+    assert.deepEqual(diagnostics.get(editorDocument.uri), []);
+    assert.equal(metadataRequests(), 2);
+
     const changed = { ...editorDocument, getText: () => 'process.env.OTHER_KEY' };
     changeDocument.fire({ document: changed });
     await setImmediate();
     assert.match(diagnostics.get(editorDocument.uri)?.[0]?.message ?? '', /OTHER_KEY/u);
-    assert.equal(metadataRequests(), 1);
+    assert.equal(metadataRequests(), 2);
 
-    listedSecrets = ['API_KEY'];
+    activeProfileId = project.defaultProfileId;
     changeFolders.fire();
     await setImmediate();
     assert.deepEqual(diagnostics.get(editorDocument.uri), []);
-    assert.equal(metadataRequests(), 2);
+    assert.equal(metadataRequests(), 3);
 
     listedSecrets = undefined;
     changeFolders.fire();
     await setImmediate();
     assert.equal(diagnostics.has(editorDocument.uri), false);
-    assert.equal(metadataRequests(), 3);
+    assert.equal(metadataRequests(), 4);
 
     let finishListing: () => void = () => assert.fail('expected a pending metadata request');
     listingBarrier = new Promise((resolve) => { finishListing = resolve; });
     listedSecrets = [];
     changeFolders.fire();
     await setImmediate();
-    assert.equal(metadataRequests(), 4);
+    assert.equal(metadataRequests(), 5);
     closeDocument.fire(editorDocument);
     openDocuments.length = 0;
     finishListing();
@@ -311,7 +334,7 @@ test('activated extension drives VS Code features and tears down its registratio
     await setImmediate();
     trusted = true;
     assert.equal(diagnostics.size, 0);
-    assert.equal(metadataRequests(), 4);
+    assert.equal(metadataRequests(), 5);
   });
 
   await t.test('terminal sessions are scoped to explicitly created terminals and workspace events clear stale state', async () => {
@@ -385,6 +408,8 @@ test('activated extension drives VS Code features and tears down its registratio
   assert.equal(commands.size, 0);
   assert.equal(completion, undefined);
   assert.deepEqual([openDocument, changeDocument, closeDocument, changeFolders, openTerminal].map((item) => item.count), [0, 0, 0, 0, 0]);
+  assert.deepEqual([createProjectConfig.count, changeProjectConfig.count, deleteProjectConfig.count], [0, 0, 0]);
+  assert.equal(disposeProjectConfigWatcher.mock.callCount(), 1);
   assert.equal(collection.size, 0);
   assert.equal(statusItem.dispose.mock.callCount(), 1);
   assert.equal(disposeClient.mock.callCount(), 1);
