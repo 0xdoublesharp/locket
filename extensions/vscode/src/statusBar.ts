@@ -8,8 +8,11 @@ import {
   heartbeatTooltipPlan,
   reconnectDelayMs,
   statusEventBarPlan,
+  statusPayloadBarPlan,
   unavailableStatusBarPlan,
 } from './statusBarModel';
+
+const WINDOWS_STATUS_POLL_INTERVAL_MS = 1000;
 
 export function registerLocketStatusBar(agentClient: AgentClient): vscode.Disposable {
   const vscodeApi = loadVscodeApi();
@@ -44,28 +47,26 @@ export interface StatusBarHost {
   readonly disposeItem: () => void;
 }
 
-/// Status-bar controller. Subscribes to the agent status stream on
-/// activation, refreshes the badge per `StatusEvent`, and reconnects
-/// with exponential backoff if the stream drops. Sends an explicit
-/// `CancelSubscription` RPC on dispose so the agent can release its
-/// subscriber slot promptly even if the closing socket is queued
-/// behind other writes.
+/// The Windows agent pipe handles only unary requests, so the status bar
+/// polls there and subscribes to the status stream on Unix. Both paths
+/// retry a failed connection with exponential backoff.
 export class LocketStatusBarController implements vscode.Disposable {
   private stream: { dispose: () => void } | undefined;
   private disposed = false;
   private reconnectAttempts = 0;
-  private reconnectHandle: unknown;
+  private refreshHandle: unknown;
   private currentPlan: StatusBarPlan = connectingStatusBarPlan();
 
   public constructor(
     private readonly agentClient: AgentClient,
     private readonly host: StatusBarHost,
+    private readonly platform: NodeJS.Platform = process.platform,
   ) {}
 
   public start(): void {
     this.applyPlan(connectingStatusBarPlan());
     this.host.showItem();
-    this.subscribe();
+    this.refresh();
   }
 
   public dispose(): void {
@@ -73,29 +74,47 @@ export class LocketStatusBarController implements vscode.Disposable {
       return;
     }
     this.disposed = true;
-    if (this.reconnectHandle !== undefined) {
-      this.host.clearTimeout(this.reconnectHandle);
-      this.reconnectHandle = undefined;
+    if (this.refreshHandle !== undefined) {
+      this.host.clearTimeout(this.refreshHandle);
+      this.refreshHandle = undefined;
     }
     this.stream?.dispose();
     this.stream = undefined;
-    // Fire-and-forget: the agent should treat a vanished subscriber
-    // socket as cancelled, but we send the typed RPC explicitly so the
-    // subscriber slot is released without waiting on a TCP-level close
-    // notification. Errors are swallowed because the extension is
-    // shutting down.
-    void this.agentClient.invoke('CancelSubscription', {}).catch(() => undefined);
+    if (this.platform !== 'win32') {
+      void this.agentClient.invoke('CancelSubscription', {}).catch(() => undefined);
+    }
     this.host.disposeItem();
   }
 
-  private subscribe(): void {
+  private refresh(): void {
     if (this.disposed) {
       return;
     }
+    if (this.platform === 'win32') {
+      this.pollStatus();
+      return;
+    }
+    this.subscribe();
+  }
+
+  private pollStatus(): void {
+    this.agentClient.status()
+      .then((status) => {
+        if (this.disposed) {
+          return;
+        }
+        this.reconnectAttempts = 0;
+        this.applyPlan(statusPayloadBarPlan(status));
+        this.scheduleRefresh(WINDOWS_STATUS_POLL_INTERVAL_MS);
+      })
+      .catch((error: unknown) => this.onStatusError(toAgentClientError(error)));
+  }
+
+  private subscribe(): void {
     this.agentClient
       .subscribeStatus(
         (event) => this.onEvent(event),
-        (error) => this.onStreamError(error),
+        (error) => this.onStatusError(error),
       )
       .then((stream) => {
         if (this.disposed) {
@@ -104,9 +123,7 @@ export class LocketStatusBarController implements vscode.Disposable {
         }
         this.stream = stream;
       })
-      .catch((error: unknown) => {
-        this.onStreamError(toAgentClientError(error));
-      });
+      .catch((error: unknown) => this.onStatusError(toAgentClientError(error)));
   }
 
   private onEvent(event: StatusEvent): void {
@@ -126,24 +143,23 @@ export class LocketStatusBarController implements vscode.Disposable {
     this.applyPlan(next);
   }
 
-  private onStreamError(error: AgentClientError): void {
+  private onStatusError(error: AgentClientError): void {
     if (this.disposed) {
       return;
     }
     this.stream = undefined;
     this.applyPlan(unavailableStatusBarPlan(error));
-    this.scheduleReconnect();
+    this.reconnectAttempts += 1;
+    this.scheduleRefresh(reconnectDelayMs(this.reconnectAttempts));
   }
 
-  private scheduleReconnect(): void {
+  private scheduleRefresh(delay: number): void {
     if (this.disposed) {
       return;
     }
-    this.reconnectAttempts += 1;
-    const delay = reconnectDelayMs(this.reconnectAttempts);
-    this.reconnectHandle = this.host.setTimeout(() => {
-      this.reconnectHandle = undefined;
-      this.subscribe();
+    this.refreshHandle = this.host.setTimeout(() => {
+      this.refreshHandle = undefined;
+      this.refresh();
     }, delay);
   }
 

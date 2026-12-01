@@ -16,7 +16,7 @@ import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { AgentClient, AgentClientError, RequestEnvelope, StatusEvent } from './agentClient';
+import { AgentClient, AgentClientError, RequestEnvelope, StatusEvent, StatusPayload } from './agentClient';
 import type { StatusBarHost } from './statusBar';
 import { StatusBarPlan } from './statusBarModel';
 
@@ -77,6 +77,88 @@ test('status bar controller module loads under plain Node', async () => {
   const statusBar = await loadStatusBarModule();
 
   assert.equal(typeof statusBar.LocketStatusBarController, 'function');
+});
+
+test('Windows polls the agent status and stops when the badge is disposed', async (t) => {
+  const { LocketStatusBarController } = await loadStatusBarModule();
+  const client = new AgentClient({ socketPath: 'fixture' });
+  let lockState: StatusPayload['lock_state'] = 'unlocked';
+  const status = t.mock.method(client, 'status', async (): Promise<StatusPayload> => ({
+    lock_state: lockState, live_grant_count: 0, agent_version: 'fixture',
+  }));
+  const subscribe = t.mock.method(client, 'subscribeStatus', async () => {
+    throw AgentClientError.protocol('status streams require a Unix socket');
+  });
+  const invoke = t.mock.method(client, 'invoke', async () => null);
+  const host = recordingHost();
+  const controller = new LocketStatusBarController(client, host, 'win32');
+  t.after(() => controller.dispose());
+
+  controller.start();
+  await setImmediate();
+  assert.equal(host.plans.at(-1)?.text, '$(key) Locket');
+  assert.equal(host.timers[0]?.delay, 1000);
+
+  lockState = 'locked';
+  host.fireNextTimer();
+  await setImmediate();
+  assert.equal(host.plans.at(-1)?.text, '$(lock) Locket');
+  assert.equal(host.timers[0]?.delay, 1000);
+
+  controller.dispose();
+  assert.equal(host.itemDisposed, true);
+  assert.deepEqual(host.cleared, [host.timers[0]?.handle]);
+  host.fireNextTimer(); // A callback already queued when the timer was cleared.
+  assert.equal(status.mock.callCount(), 2);
+  assert.equal(subscribe.mock.callCount(), 0);
+  assert.equal(invoke.mock.callCount(), 0);
+});
+
+test('Windows backs off when polling fails and discards a pending result on disposal', async (t) => {
+  const { LocketStatusBarController } = await loadStatusBarModule();
+  const client = new AgentClient({ socketPath: 'fixture' });
+  let statusPromise = Promise.resolve<StatusPayload>({
+    lock_state: 'unlocked', live_grant_count: 0, agent_version: 'fixture',
+  });
+  let available = false;
+  const status = t.mock.method(client, 'status', async () => {
+    if (!available) {
+      throw AgentClientError.unavailable('agent disconnected');
+    }
+    return statusPromise;
+  });
+  t.mock.method(client, 'subscribeStatus', async () => {
+    throw AgentClientError.protocol('status streams require a Unix socket');
+  });
+  t.mock.method(client, 'invoke', async () => null);
+  const host = recordingHost();
+  const controller = new LocketStatusBarController(client, host, 'win32');
+  t.after(() => controller.dispose());
+
+  controller.start();
+  for (const delay of [500, 1000, 2000]) {
+    await setImmediate();
+    assert.equal(host.plans.at(-1)?.background, 'warning');
+    assert.equal(host.timers[0]?.delay, delay);
+    available = delay === 2000;
+    host.fireNextTimer();
+  }
+  await setImmediate();
+  assert.equal(host.plans.at(-1)?.text, '$(key) Locket');
+  assert.equal(host.timers[0]?.delay, 1000);
+
+  let finishPoll: ((status: StatusPayload) => void) | undefined;
+  statusPromise = new Promise((resolve) => { finishPoll = resolve; });
+  host.fireNextTimer();
+  await setImmediate();
+  assert.equal(status.mock.callCount(), 5);
+  assert.deepEqual(host.timers, []);
+  controller.dispose();
+  assert.ok(finishPoll);
+  finishPoll({ lock_state: 'locked', live_grant_count: 0, agent_version: 'fixture' });
+  await setImmediate();
+  assert.equal(host.plans.at(-1)?.text, '$(key) Locket');
+  assert.deepEqual(host.timers, []);
 });
 
 test('controller subscribes to SubscribeStatus and renders status events', async () => {
