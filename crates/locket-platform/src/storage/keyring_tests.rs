@@ -15,8 +15,8 @@ fn production_keyring_adapters_use_the_process_local_mock() -> Result<(), Box<dy
     // this mock or can install a host backend while these adapters are running.
     const CHILD: &str = "LOCKET_PLATFORM_MOCK_KEYRING_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        // Creating the root takes the instance-wide lock under `HOME`, so the
-        // child's `HOME` is a sandbox, never the real one.
+        // Creating the root takes the instance-wide lock, so give the child
+        // a sandbox home for that lock.
         let user_home = tempfile::tempdir()?;
         let output = sandboxed_home(&mut Command::new(std::env::current_exe()?), user_home.path())
             .args(["production_keyring_adapters_use_the_process_local_mock", "--nocapture"])
@@ -179,8 +179,10 @@ fn wrapped_keys_follow_locket_home_and_the_store_directory()
     Ok(())
 }
 
-/// Points `command`'s `HOME` and XDG base directories into `user_home`.
+/// Redirects the child's home, XDG directories and Windows test lock home.
 fn sandboxed_home<'a>(command: &'a mut Command, user_home: &std::path::Path) -> &'a mut Command {
+    #[cfg(windows)]
+    command.env(crate::instance::TEST_INSTANCE_LOCK_HOME_ENV, user_home);
     command
         .env("HOME", user_home)
         .env("XDG_DATA_HOME", user_home.join(".local/share"))
@@ -217,6 +219,10 @@ fn the_instance_lock_dir_ignores_locket_home_and_the_runtime_dir()
             .env(CHILD, &path)
             .env_remove("LOCKET_HOME")
             .env_remove("XDG_RUNTIME_DIR");
+        // This child only reports a path. On Windows, exercise the OS profile
+        // lookup without redirecting the lock or creating it.
+        #[cfg(windows)]
+        command.env_remove(crate::instance::TEST_INSTANCE_LOCK_HOME_ENV);
         if let Some(home) = locket_home {
             command.env("LOCKET_HOME", sandbox.path().join(home));
         }
@@ -230,7 +236,13 @@ fn the_instance_lock_dir_ignores_locket_home_and_the_runtime_dir()
         )?))
     };
     let plain = probe("plain", None, None)?;
-    assert!(plain.starts_with(&user_home), "{}", plain.display());
+    #[cfg(windows)]
+    let base = directories::BaseDirs::new().ok_or("no Windows profile directory")?;
+    #[cfg(windows)]
+    let expected_home = base.home_dir();
+    #[cfg(not(windows))]
+    let expected_home = user_home.as_path();
+    assert!(plain.starts_with(expected_home), "{}", plain.display());
     assert_eq!(probe("side", Some("side-home"), None)?, plain);
     assert_eq!(probe("runtime", None, Some("run-a"))?, plain);
     assert_eq!(probe("both", Some("other-home"), Some("run-b"))?, plain);

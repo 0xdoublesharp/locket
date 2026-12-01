@@ -70,7 +70,7 @@ fn env_file<'a>(row: &'a serde_json::Value, path: &str) -> TestResult<&'a serde_
         .as_array()
         .ok_or("env_files_on_disk")?
         .iter()
-        .find(|file| file["path"] == path)
+        .find(|file| file["path"].as_str().is_some_and(|file| Path::new(file) == Path::new(path)))
         .ok_or_else(|| format!("{path} missing from {row}").into())
 }
 
@@ -757,19 +757,24 @@ fn fleet_nested_env_file_redefining_a_key_of_the_same_profile_is_a_conflict() ->
     assert_eq!(row["state"], "staged", "{row}");
     let nested_hint = format!(
         "cd {} && locket setup --here",
-        crate::support::handoff::shell_quote(&nested.display().to_string())
+        crate::support::handoff::shell_quote(&nested.canonicalize()?.to_string_lossy())
     );
     assert_eq!(fleet_json["next_commands"]["nested_projects"], json!([nested_hint]));
 
     let text = fleet.text(&[])?;
+    let relative = PathBuf::from("packages").join("database").join(".env");
+    let relative = relative.to_string_lossy();
     assert!(
-        text.contains(
-            "packages/database/.env [conflict: DATABASE_URL defined with a different value by another 'dev' file"
-        ),
+        text.contains(&format!(
+            "{relative} [conflict: DATABASE_URL defined with a different value by another 'dev' file"
+        )),
         "{text}"
     );
     assert!(
-        text.contains("locket parity --against packages/database/.env --profile dev"),
+        text.contains(&format!(
+            "locket parity --against {} --profile dev",
+            crate::support::handoff::shell_quote(&relative)
+        )),
         "{text}"
     );
     assert!(text.contains(&format!("next_nested_project: {nested_hint}")), "{text}");
@@ -815,10 +820,12 @@ fn fleet_nested_env_file_with_equal_values_is_a_duplicate_ready_on_its_own_evide
     assert_eq!(env_file(row, ".env")?["duplicate"], false, "{row}");
 
     let text = fleet.text(&[])?;
+    let relative = PathBuf::from("packages").join("database").join(".env");
     assert!(
-        text.contains(
-            "packages/database/.env [ready_by verified_run, duplicate: DATABASE_URL same value as another 'dev' file (informational)"
-        ),
+        text.contains(&format!(
+            "{} [ready_by verified_run, duplicate: DATABASE_URL same value as another 'dev' file (informational)",
+            relative.display()
+        )),
         "{text}"
     );
     for value in ["same-value", "root-only", "other-value"] {

@@ -2018,7 +2018,7 @@ mod tests {
         FleetEnvFile, NON_RUNNABLE_PROFILE_NAMES, ReadyBy, count_missing_env_keys, file_ready_by,
         glob_segment_matches, parse_fleet_ignore_path, profile_runnable_locally,
     };
-    use std::path::Path;
+    use std::path::PathBuf;
 
     #[test]
     fn missing_key_count_reads_names_like_the_dotenv_parser()
@@ -2052,26 +2052,26 @@ mod tests {
     #[test]
     fn ignore_path_expands_home_and_matches_one_segment_per_star()
     -> Result<(), Box<dyn std::error::Error>> {
-        let home = Path::new("/nonexistent-home/user");
-        let pattern = parse_fleet_ignore_path("~/Workspaces/worktrees/coolify/*", Some(home))?;
-        assert!(
-            pattern.matches(Path::new("/nonexistent-home/user/Workspaces/worktrees/coolify/a"))
-        );
-        assert!(!pattern.matches(Path::new("/nonexistent-home/user/Workspaces/worktrees/coolify")));
-        assert!(
-            !pattern.matches(Path::new("/nonexistent-home/user/Workspaces/worktrees/coolify/a/b"))
-        );
-        assert!(!pattern.matches(Path::new("/other/Workspaces/worktrees/coolify/a")));
+        let directory = tempfile::tempdir()?;
+        let home = directory.path().canonicalize()?.join("home");
+        let relative: PathBuf = ["Workspaces", "worktrees", "coolify"].into_iter().collect();
+        let folder = home.join(&relative);
+        let pattern = parse_fleet_ignore_path("~/Workspaces/worktrees/coolify/*", Some(&home))?;
+        assert!(pattern.matches(&folder.join("a")));
+        assert!(!pattern.matches(&folder));
+        assert!(!pattern.matches(&folder.join("a").join("b")));
+        assert!(!pattern.matches(&home.with_file_name("other").join(&relative).join("a")));
 
-        let deep = parse_fleet_ignore_path("~/**/node-copy?", Some(home))?;
-        assert!(deep.matches(Path::new("/nonexistent-home/user/node-copy1")));
-        assert!(deep.matches(Path::new("/nonexistent-home/user/a/b/node-copy2")));
-        assert!(!deep.matches(Path::new("/nonexistent-home/user/a/node-copy")));
+        let deep = parse_fleet_ignore_path("~/**/node-copy?", Some(&home))?;
+        assert!(deep.matches(&home.join("node-copy1")));
+        assert!(deep.matches(&home.join("a").join("b").join("node-copy2")));
+        assert!(!deep.matches(&home.join("a").join("node-copy")));
 
         assert!(parse_fleet_ignore_path("~/x", None).is_err());
-        assert!(parse_fleet_ignore_path("~other/x", Some(home)).is_err());
-        assert!(parse_fleet_ignore_path("/a/b**", Some(home)).is_err());
-        assert!(parse_fleet_ignore_path("/", Some(home)).is_err());
+        assert!(parse_fleet_ignore_path("~other/x", Some(&home)).is_err());
+        assert!(parse_fleet_ignore_path("~/b**", Some(&home)).is_err());
+        let root = home.ancestors().last().ok_or("fixture root")?;
+        assert!(parse_fleet_ignore_path(&root.to_string_lossy(), Some(&home)).is_err());
         Ok(())
     }
 

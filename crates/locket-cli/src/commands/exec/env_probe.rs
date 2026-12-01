@@ -198,7 +198,9 @@ mod tests {
         let mut output = Vec::new();
         write_report(&mut output)?;
         let names = parse_report(&output).unwrap_or_default();
-        assert!(names.contains("PATH"), "{names:?}");
+        let has_path = names.contains("PATH")
+            || (cfg!(windows) && names.iter().any(|name| name.eq_ignore_ascii_case("PATH")));
+        assert!(has_path, "{names:?}");
         if let Some(path) = std::env::var_os("PATH").filter(|path| path.len() > 8) {
             let path = path.to_string_lossy().into_owned();
             assert!(!String::from_utf8_lossy(&output).contains(&path));

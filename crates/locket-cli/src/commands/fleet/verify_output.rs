@@ -449,9 +449,11 @@ mod tests {
 
     #[test]
     fn log_dir_must_be_absolute_or_home_relative() -> Result<(), CliError> {
-        let home = Path::new("/home/user");
+        let directory = tempfile::tempdir()?;
+        let home = directory.path();
+        let absolute = home.join("absolute-logs");
         assert_eq!(parse_log_dir("~/logs", Some(home))?, home.join("logs"));
-        assert_eq!(parse_log_dir("/var/log/locket", Some(home))?, PathBuf::from("/var/log/locket"));
+        assert_eq!(parse_log_dir(&absolute.to_string_lossy(), Some(home))?, absolute);
         assert!(parse_log_dir("relative/logs", Some(home)).is_err());
         assert!(parse_log_dir("~other/logs", Some(home)).is_err());
         assert!(parse_log_dir("", Some(home)).is_err());

@@ -20,6 +20,9 @@ use directories::ProjectDirs;
 /// Environment variable that selects the development instance when set.
 pub const INSTANCE_ENV: &str = "LOCKET_INSTANCE";
 
+#[cfg(all(test, windows))]
+pub const TEST_INSTANCE_LOCK_HOME_ENV: &str = "LOCKET_TEST_INSTANCE_LOCK_HOME";
+
 /// Which Locket namespace this process reads and writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocketInstance {
@@ -164,7 +167,14 @@ pub fn default_data_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn instance_lock_dir() -> Option<PathBuf> {
     let base = directories::BaseDirs::new()?;
-    Some(LocketInstance::current().agent_data_dir(std::env::consts::OS, base.home_dir(), None))
+    let home = base.home_dir();
+    // Windows resolves its profile as a known folder and ignores `HOME`.
+    // Only mock-keyring test children can redirect the lock into their sandbox.
+    #[cfg(all(test, windows))]
+    let sandbox_home = std::env::var_os(TEST_INSTANCE_LOCK_HOME_ENV);
+    #[cfg(all(test, windows))]
+    let home = sandbox_home.as_deref().map_or(home, Path::new);
+    Some(LocketInstance::current().agent_data_dir(std::env::consts::OS, home, None))
 }
 
 /// Whether `left` and `right` name the same directory. Paths that both

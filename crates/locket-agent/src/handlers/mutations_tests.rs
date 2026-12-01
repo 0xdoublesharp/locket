@@ -2679,7 +2679,13 @@ async fn a_concurrent_archive_request_on_the_same_grant_cannot_slip_in_before_th
 async fn a_repeated_terminal_archive_row_returns_the_recorded_outcome_without_a_second_row()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
-    let archive_path = "/archive/app/app-1-fixture-.env";
+    let archive_path = fixture
+        .scope
+        .project_root
+        .with_file_name("archive")
+        .join("app-1-fixture-.env")
+        .to_string_lossy()
+        .into_owned();
     let mut request = RecordEnvArchiveRequest {
         scope: fixture.scope.clone(),
         source_file: ".env".into(),
@@ -2697,7 +2703,7 @@ async fn a_repeated_terminal_archive_row_returns_the_recorded_outcome_without_a_
     };
     let state = fixture.state(GrantAction::ImportDotenv).await;
     assert_eq!(code(call(&state, &request).await), "MetadataInvalid");
-    request.archive_path = Some(archive_path.into());
+    request.archive_path = Some(archive_path.clone());
     let pending = call(&state, &request).await;
     let ResponseEnvelope::Success(_) = pending else {
         panic!("pending record failed: {pending:?}")
@@ -2708,7 +2714,8 @@ async fn a_repeated_terminal_archive_row_returns_the_recorded_outcome_without_a_
     assert_eq!(code(call(&other, &request).await), "GrantRequired");
 
     request.outcome = EnvArchiveOutcome::Archived;
-    request.archive_path = Some("/elsewhere/spoofed".into());
+    request.archive_path =
+        Some(fixture.scope.project_root.with_file_name("spoofed").to_string_lossy().into_owned());
     let ResponseEnvelope::Success(first) = call(&state, &request).await else {
         panic!("archive record failed")
     };

@@ -2154,12 +2154,32 @@ fn policy_doctor_marks_differing_vs_matching_nested_project_overlap_values()
     Ok(())
 }
 
+fn echo_prefix() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned()),
+            "/D".to_owned(),
+            "/C".to_owned(),
+            "echo".to_owned(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/bin/echo".to_owned()]
+    }
+}
+
 #[test]
 fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
 -> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+
     let directory = tempdir()?;
     let root = directory.path();
     let context = test_context(&directory);
+    let echo = echo_prefix();
+    let argv = || echo.iter().map(String::as_str);
     run_with_context(
         Cli::try_parse_from(["locket", "init", "--name", "hh-app", "--profile", "dev"])?,
         &context,
@@ -2174,16 +2194,12 @@ fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
 
     // Policy with allow_extra_args enabled.
     run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "policy",
-            "add",
-            "hh",
-            "--allow-extra-args",
-            "--",
-            "/bin/echo",
-            "run",
-        ])?,
+        Cli::try_parse_from(
+            ["locket", "policy", "add", "hh", "--allow-extra-args", "--"]
+                .into_iter()
+                .chain(argv())
+                .chain(["run"]),
+        )?,
         &context,
         &mut Vec::new(),
     )?;
@@ -2195,7 +2211,9 @@ fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
 
     // Policy without allow_extra_args.
     run_with_context(
-        Cli::try_parse_from(["locket", "policy", "add", "strict", "--", "/bin/echo", "fixed"])?,
+        Cli::try_parse_from(
+            ["locket", "policy", "add", "strict", "--"].into_iter().chain(argv()).chain(["fixed"]),
+        )?,
         &context,
         &mut Vec::new(),
     )?;
@@ -2209,7 +2227,7 @@ fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
     assert!(strict_err.to_string().contains("does not allow extra arguments"), "{strict_err}");
 
     // Named policy + trailing extra arguments.
-    run_with_context(
+    let code = run_with_context(
         Cli::try_parse_from([
             "locket",
             "run",
@@ -2222,10 +2240,16 @@ fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
         &context,
         &mut Vec::new(),
     )?;
+    assert_eq!(code, 0);
 
     // Secret ACL allow_argv is enforced against the FULL argv including extra args.
     let mut toml_text = fs::read_to_string(root.join(crate::LOCKET_TOML))?;
-    toml_text.push_str("\n[secrets.RPC_URL]\nallow_argv = [[\"/bin/echo\", \"run\", \"scripts/*\", \"--network\", \"sepolia\"]]\n");
+    let allowed = argv().chain(["run", "scripts/*", "--network", "sepolia"]).collect::<Vec<_>>();
+    writeln!(
+        toml_text,
+        "\n[secrets.RPC_URL]\nallow_argv = [{}]",
+        serde_json::to_string(&allowed)?
+    )?;
     fs::write(root.join(crate::LOCKET_TOML), toml_text)?;
     let refresh_ctx = context_with_confirmation(&context, "hh\n");
     run_with_context(
@@ -2233,7 +2257,7 @@ fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
         &refresh_ctx,
         &mut Vec::new(),
     )?;
-    run_with_context(
+    let code = run_with_context(
         Cli::try_parse_from([
             "locket",
             "run",
@@ -2246,6 +2270,7 @@ fn policy_allow_extra_args_supports_named_policies_and_enforces_secret_acls()
         &context,
         &mut Vec::new(),
     )?;
+    assert_eq!(code, 0);
     let Err(acl_err) = run_with_context(
         Cli::try_parse_from([
             "locket",
@@ -2460,6 +2485,8 @@ fn policy_allow_extra_args_blocks_lk_reference() -> Result<(), Box<dyn std::erro
     let directory = tempdir()?;
     let root = directory.path();
     let context = test_context(&directory);
+    let echo = echo_prefix();
+    let argv = || echo.iter().map(String::as_str);
     run_with_context(
         Cli::try_parse_from(["locket", "init", "--name", "prefix-app", "--profile", "dev"])?,
         &context,
@@ -2474,15 +2501,11 @@ fn policy_allow_extra_args_blocks_lk_reference() -> Result<(), Box<dyn std::erro
 
     // Short prefix gets TOKEN_A; longer more-specific prefix gets TOKEN_B.
     run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "policy",
-            "add",
-            "short",
-            "--allow-extra-args",
-            "--",
-            "/bin/echo",
-        ])?,
+        Cli::try_parse_from(
+            ["locket", "policy", "add", "short", "--allow-extra-args", "--"]
+                .into_iter()
+                .chain(argv()),
+        )?,
         &context,
         &mut Vec::new(),
     )?;
@@ -2492,16 +2515,12 @@ fn policy_allow_extra_args_blocks_lk_reference() -> Result<(), Box<dyn std::erro
         &mut Vec::new(),
     )?;
     run_with_context(
-        Cli::try_parse_from([
-            "locket",
-            "policy",
-            "add",
-            "longer",
-            "--allow-extra-args",
-            "--",
-            "/bin/echo",
-            "subcmd",
-        ])?,
+        Cli::try_parse_from(
+            ["locket", "policy", "add", "longer", "--allow-extra-args", "--"]
+                .into_iter()
+                .chain(argv())
+                .chain(["subcmd"]),
+        )?,
         &context,
         &mut Vec::new(),
     )?;
@@ -2522,11 +2541,12 @@ fn policy_allow_extra_args_blocks_lk_reference() -> Result<(), Box<dyn std::erro
     assert!(lk_err.to_string().contains("--allow-insecure-argv"), "{lk_err}");
 
     // The named policy still accepts additional arguments after `--`.
-    run_with_context(
+    let code = run_with_context(
         Cli::try_parse_from(["locket", "run", "longer", "--", "arg1"])?,
         &context,
         &mut Vec::new(),
     )?;
+    assert_eq!(code, 0);
     Ok(())
 }
 
