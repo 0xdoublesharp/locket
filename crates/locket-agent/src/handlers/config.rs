@@ -1850,7 +1850,7 @@ mod tests {
         assert!(matches!(response, ResponseEnvelope::Success(success)
             if success.payload["changed_keys"] == json!([])));
         assert_eq!(fs::read_to_string(&config_path)?, original);
-        assert!(store.list_recent_audit_actions("lk_proj_test", 10)?.is_empty());
+        assert_eq!(store.list_recent_audit_actions("lk_proj_test", 10)?, Vec::<String>::new());
         Ok(())
     }
 
@@ -1903,7 +1903,7 @@ mod tests {
             assert!(
                 !store.get_profile_by_name("lk_proj_test", "default")?.ok_or("profile")?.dangerous
             );
-            assert!(store.list_recent_audit_actions("lk_proj_test", 10)?.is_empty());
+            assert_eq!(store.list_recent_audit_actions("lk_proj_test", 10)?, Vec::<String>::new());
         }
         Ok(())
     }
