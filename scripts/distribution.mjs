@@ -13,6 +13,21 @@ export function validateVersions(versions, tag = '') {
   if (tag && tag !== `v${version}`) throw new Error(`release tag ${tag} does not match v${version}`);
   return version;
 }
+export function validateReleaseSource(root, tag) {
+  if (!tag) return;
+  const git = (...args) => execFileSync('git', args, {
+    cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  let tagged;
+  try {
+    tagged = git('rev-parse', '--verify', `refs/tags/${tag}^{commit}`);
+  } catch {
+    throw new Error(`release tag ${tag} is missing or does not identify a commit`);
+  }
+  if (tagged !== git('rev-parse', 'HEAD')) {
+    throw new Error(`release tag ${tag} does not identify the checked-out commit`);
+  }
+}
 export function readVersions(root) {
   const cargo = fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8');
   const rust = cargo.match(/\[workspace\.package\]([\s\S]*?)(?=\n\[|$)/)?.[1].match(/^version\s*=\s*"([^"]+)"/m)?.[1];
@@ -29,8 +44,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   try {
     const [command = 'versions', ...args] = process.argv.slice(2);
     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const version = validateVersions(readVersions(root), process.env.LOCKET_RELEASE_TAG || '');
+    const tag = process.env.LOCKET_RELEASE_TAG || '';
+    const version = validateVersions(readVersions(root), tag);
     if (command === 'versions') console.log(version);
+    else if (command === 'release-source') validateReleaseSource(root, tag);
     else if (command === 'overlay') {
       const [cli, frontend, output] = args.map(p => path.resolve(p));
       const actual = execFileSync(cli, ['--version'], { encoding: 'utf8', timeout: 5000, maxBuffer: 8192 }).trim();

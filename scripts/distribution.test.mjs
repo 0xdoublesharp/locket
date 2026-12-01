@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { validateVersions, bundleOverlay } from './distribution.mjs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { validateVersions, validateReleaseSource, bundleOverlay } from './distribution.mjs';
 
 test('all shipped surfaces must match the workspace and release tag', () => {
   const versions = { rust: '0.1.0', desktop: '0.1.0', ui: '0.1.0', editor: '0.1.0' };
@@ -9,6 +12,27 @@ test('all shipped surfaces must match the workspace and release tag', () => {
   assert.throws(() => validateVersions({ ...versions, editor: '0.0.0-dev' }), /editor/);
   assert.throws(() => validateVersions(versions, 'v0.2.0'), /tag/);
   assert.throws(() => validateVersions({ ...versions, rust: 'not-semver' }), /version/);
+});
+
+test('publishing requires an existing tag on the built commit', (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'locket-release-source-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', [
+    '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', `core.hooksPath=${path.join(root, 'hooks')}`, ...args,
+  ], { cwd: root, stdio: 'ignore' });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '--no-gpg-sign', '-m', 'release');
+  git('tag', '--annotate', '--no-sign', '-m', 'release', 'v0.1.0');
+  git('tag', '--no-sign', 'v0.1.1');
+
+  validateReleaseSource(root, 'v0.1.0');
+  validateReleaseSource(root, 'v0.1.1');
+  assert.throws(() => validateReleaseSource(root, 'v0.1.2'), /tag .* is missing/);
+
+  git('commit', '-q', '--allow-empty', '--no-gpg-sign', '-m', 'different source');
+  assert.throws(() => validateReleaseSource(root, 'v0.1.0'), /checked-out commit/);
+  validateReleaseSource(root, '');
 });
 
 test('native bundle includes exactly the matching CLI and isolated frontend', () => {

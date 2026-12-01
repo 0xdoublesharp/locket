@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: "Optional existing release tag (e.g. v0.2.0) to attach built executables to"
+        description: "Optional existing release tag at the selected commit (e.g. v0.2.0)"
         required: false
         default: ""
         type: string
@@ -21,6 +21,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_JOBS: "2"
   RUST_BACKTRACE: "1"
+  LOCKET_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.publish_tag || '' }}
 
 jobs:
   build:
@@ -64,10 +65,8 @@ jobs:
         with:
           version: '11.21.0'
 
-      - name: Verify release versions
-        env:
-          LOCKET_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-        run: node scripts/distribution.mjs versions
+      - name: Verify release source and versions
+        run: node scripts/distribution.mjs release-source
 
       - name: Install Rust toolchain
         run: rustup show
@@ -324,7 +323,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Recheck the release source
+        run: node scripts/distribution.mjs release-source
 
       - uses: actions/download-artifact@v4
         with:
@@ -347,15 +354,9 @@ jobs:
           path: staging/windows-x86_64
 
       - name: Assemble release assets and SHA256SUMS
-        id: assemble
         shell: bash
         run: |
           set -euo pipefail
-          release_tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.publish_tag }}"
-          if [[ "$release_tag" != v* ]]; then
-            echo "::error::Release tag must start with v, got: $release_tag"
-            exit 1
-          fi
           mkdir -p release-assets
           cp staging/macos-arm64/installers/macos/*-arm64-unsigned.pkg release-assets/
           cp staging/macos-arm64/cli/locket-*-aarch64-apple-darwin.tar.gz release-assets/
@@ -372,7 +373,6 @@ jobs:
           )
           ls -la release-assets
           cat release-assets/SHA256SUMS.txt
-          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
 
       - name: Attest downloadable release assets
         uses: actions/attest-build-provenance@v2
@@ -382,12 +382,11 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.assemble.outputs.release_tag }}
         shell: bash
         run: |
           set -euo pipefail
           sed 's/^          //' > release-notes.md <<EOF
-          ## Locket ${RELEASE_TAG}
+          ## Locket ${LOCKET_RELEASE_TAG}
 
           ### Downloads
           - **macOS (Apple Silicon / arm64)**: \`Locket-*-arm64-unsigned.pkg\` (Desktop app + bundled CLI) or \`locket-*-aarch64-apple-darwin.tar.gz\` (standalone CLI)
@@ -407,11 +406,11 @@ jobs:
 
           > **Note on unsigned macOS builds**: These free community builds are ad-hoc signed rather than Apple Developer ID notarized. On macOS, right-click the \`.pkg\` and choose **Open** (or clear quarantine with \`xattr -d com.apple.quarantine <file>\`) after verifying the SHA-256 checksum and GitHub provenance attestation.
           EOF
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-assets/* --clobber
-            gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          if gh release view "$LOCKET_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$LOCKET_RELEASE_TAG" release-assets/* --clobber
+            gh release edit "$LOCKET_RELEASE_TAG" --notes-file release-notes.md
           else
-            gh release create "$RELEASE_TAG" release-assets/* \
-              --title "Locket ${RELEASE_TAG}" \
+            gh release create "$LOCKET_RELEASE_TAG" release-assets/* --verify-tag \
+              --title "Locket ${LOCKET_RELEASE_TAG}" \
               --notes-file release-notes.md
           fi
