@@ -14,8 +14,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
-  attestations: write
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -25,6 +23,10 @@ env:
 
 jobs:
   build:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       LOCKET_RELEASE_RUNNER_ATTESTED: ${{ vars.LOCKET_RELEASE_RUNNER_ID }}
