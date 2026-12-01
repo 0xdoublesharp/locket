@@ -352,8 +352,10 @@ fn resolve_reference_inner(
         policy_name,
         parsed.key().as_str(),
         binding,
-        Some(parsed.profile().as_str()),
+        parsed.profile().as_str(),
     )?;
+    // The URI now names the policy's effective profile. The grant must
+    // authorize that same stored profile before a secret is selected.
     let profile = store
         .get_profile_by_name(project_id, parsed.profile().as_str())
         .map_err(|_| corrupt_db())?
@@ -530,39 +532,27 @@ fn append_resolve_reference_audit(
     Ok(())
 }
 
-#[cfg(test)]
-fn authorize_policy_reference(
-    store: &Store,
-    project_id: &str,
-    policy_name: &str,
-    secret_name: &str,
-) -> Result<(), ResolveFailure> {
-    authorize_policy_reference_context(store, project_id, policy_name, secret_name, None, None)
-        .map(|_| ())
-}
-
 fn authorize_policy_reference_context(
     store: &Store,
     project_id: &str,
     policy_name: &str,
     secret_name: &str,
     binding: Option<&GrantBinding>,
-    profile_name: Option<&str>,
+    profile_name: &str,
 ) -> Result<bool, ResolveFailure> {
     let execution = binding.and_then(|binding| binding.execution.as_ref());
     if execution.is_some_and(|scope| scope.policy_name != policy_name) {
         return Err(reference_access_denied());
     }
-    let (parsed, root, _) = approved_policy_document(store, project_id, policy_name)?;
+    let (parsed, root, default_profile) = approved_policy_document(store, project_id, policy_name)?;
     let cwd = match execution {
         Some(scope) => scope.cwd.canonicalize().map_err(|_| reference_access_denied())?,
         None => root.clone(),
     };
     let relative = cwd.strip_prefix(&root).map_err(|_| reference_access_denied())?;
     let relative = if relative.as_os_str().is_empty() { Path::new(".") } else { relative };
-    if let Some(expected) =
-        parsed.path_scope_for(&root, &cwd).and_then(|scope| scope.profile.as_ref())
-        && profile_name.is_some_and(|name| name != expected.as_str())
+    if effective_policy_profile_name(&parsed, &root, &cwd, default_profile.as_deref())
+        != Some(profile_name)
     {
         return Err(reference_access_denied());
     }
@@ -647,6 +637,19 @@ pub fn approved_policy_document(
     Ok((parsed, root, default_profile))
 }
 
+fn effective_policy_profile_name<'a>(
+    document: &'a locket_core::PolicyDocument,
+    root: &Path,
+    cwd: &Path,
+    default_profile: Option<&'a str>,
+) -> Option<&'a str> {
+    document
+        .path_scope_for(root, cwd)
+        .and_then(|scope| scope.profile.as_ref())
+        .map(locket_core::ProfileName::as_str)
+        .or(default_profile)
+}
+
 /// A policy launch the approved `locket.toml` authorizes for one profile.
 pub struct ApprovedRunScope {
     /// Live grant TTL from the effective command policy.
@@ -682,12 +685,9 @@ pub fn approved_run_scope(
         .into_iter()
         .find(|profile| profile.id == profile_id)
         .ok_or(())?;
-    let scoped_profile =
-        document.path_scope_for(&root, &scope.cwd).and_then(|scope| scope.profile.as_ref());
-    let expected_profile = scoped_profile
-        .map(locket_core::ProfileName::as_str)
-        .or(default_profile.as_deref())
-        .ok_or(())?;
+    let expected_profile =
+        effective_policy_profile_name(&document, &root, &scope.cwd, default_profile.as_deref())
+            .ok_or(())?;
     if profile.name != expected_profile || (profile.dangerous && !confirm_dangerous) {
         return Err(());
     }
@@ -951,6 +951,23 @@ mod tests {
         })
     }
 
+    fn authorize_policy_reference(
+        store: &Store,
+        project_id: &str,
+        policy_name: &str,
+        secret_name: &str,
+    ) -> Result<(), super::ResolveFailure> {
+        super::authorize_policy_reference_context(
+            store,
+            project_id,
+            policy_name,
+            secret_name,
+            None,
+            PROFILE_NAME,
+        )
+        .map(|_| ())
+    }
+
     fn build_fixture() -> Result<ResolveFixture, Box<dyn std::error::Error>> {
         let directory = tempdir()?;
         let store_path = directory.path().join("store.db");
@@ -1075,6 +1092,31 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reference_authorization_requires_an_approved_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_fixture()?;
+        let store = Store::open(&fixture.store_path)?;
+        assert!(authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_ok());
+        let result = super::authorize_policy_reference_context(
+            &store,
+            PROJECT_ID,
+            POLICY_NAME,
+            SECRET_NAME,
+            None,
+            "staging",
+        );
+        assert!(matches!(result, Err(error) if error.kind == LocketError::AccessDenied));
+
+        let incomplete = format!(
+            "schema_version=1\nproject_id='{PROJECT_ID}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n"
+        );
+        install_source_policy(&fixture, &incomplete, &[SECRET_NAME])?;
+        let result = authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME);
+        assert!(matches!(result, Err(error) if error.kind == LocketError::AccessDenied));
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_policy_shared_name_never_resolves_to_the_project_row()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1082,7 +1124,7 @@ mod tests {
         // name from the Global Vault, which this store does not have.
         let fixture = build_fixture()?;
         let source = format!(
-            "schema_version=1\nproject_id='{PROJECT_ID}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nshared_secrets=['{SECRET_NAME}']\n"
+            "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='{PROFILE_NAME}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nshared_secrets=['{SECRET_NAME}']\n"
         );
         install_source_policy(&fixture, &source, &[])?;
         let unqualified =
@@ -1107,7 +1149,7 @@ mod tests {
             "allow_paths=['apps/api/**']",
         ] {
             let source = format!(
-                "schema_version=1\nproject_id='{PROJECT_ID}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n[secrets.{SECRET_NAME}]\n{acl}\n"
+                "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='{PROFILE_NAME}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n[secrets.{SECRET_NAME}]\n{acl}\n"
             );
             install_source_policy(&fixture, &source, &[SECRET_NAME])?;
             let state = unlocked_state(&fixture).await;
@@ -1133,7 +1175,7 @@ mod tests {
         std::fs::create_dir_all(&api)?;
         let api = api.canonicalize()?;
         let source = format!(
-            "schema_version=1\nproject_id='{PROJECT_ID}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\n[paths.'apps/api']\nrequired_secrets=['{SECRET_NAME}']\n[secrets.{SECRET_NAME}]\nallow_argv=[['pnpm','deploy']]\nallow_paths=['apps/api/**']\n"
+            "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='staging'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\n[paths.'apps/api']\nprofile='{PROFILE_NAME}'\nrequired_secrets=['{SECRET_NAME}']\n[secrets.{SECRET_NAME}]\nallow_argv=[['pnpm','deploy']]\nallow_paths=['apps/api/**']\n"
         );
         install_source_policy(&fixture, &source, &[])?;
         let state = unlocked_state(&fixture).await;
@@ -1231,8 +1273,7 @@ mod tests {
                 2,
                 None,
             )?;
-            let result =
-                super::authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME);
+            let result = authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME);
             let Err(failure) = result else {
                 return Err("unbound permissions must not authorize references".into());
             };
@@ -1251,7 +1292,7 @@ mod tests {
         use std::fmt::Write as _;
         let fixture = build_fixture()?;
         let mut source = format!(
-            "schema_version=1\nproject_id='{PROJECT_ID}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n"
+            "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='{PROFILE_NAME}'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n"
         );
         for index in 0..32 {
             write!(
@@ -1263,8 +1304,7 @@ mod tests {
         let store = Store::open(&fixture.store_path)?;
         for _ in 0..10 {
             assert!(
-                super::authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME)
-                    .is_ok()
+                authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_ok()
             );
         }
         let mut micros = Vec::new();
@@ -1272,7 +1312,7 @@ mod tests {
             let start = std::time::Instant::now();
             for _ in 0..100 {
                 assert!(
-                    super::authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME)
+                    authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME)
                         .is_ok()
                 );
             }
@@ -1307,22 +1347,14 @@ mod tests {
             2,
             None,
         )?;
-        assert!(
-            super::authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_ok()
-        );
+        assert!(authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_ok());
         std::fs::write(
             &path,
             format!("{original_source}\n[paths.api]\nrequired_secrets=[\"API_TOKEN\"]\n"),
         )?;
-        assert!(
-            super::authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME)
-                .is_err()
-        );
+        assert!(authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_err());
         std::fs::write(&path, &prefix)?;
-        assert!(
-            super::authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME)
-                .is_err()
-        );
+        assert!(authorize_policy_reference(&store, PROJECT_ID, POLICY_NAME, SECRET_NAME).is_err());
         assert!(store.get_command_policy_index(PROJECT_ID, POLICY_NAME)?.is_some());
         Ok(())
     }
@@ -1338,7 +1370,7 @@ mod tests {
             toml::from_str::<toml::Value>(&std::fs::read_to_string(&source_path)?)?
         } else {
             toml::Value::try_from(
-                json!({"schema_version":1,"project_id":PROJECT_ID,"commands":{}}),
+                json!({"schema_version":1,"project_id":PROJECT_ID,"default_profile":PROFILE_NAME,"commands":{}}),
             )?
         };
         let raw_policy = json!({"argv":["pnpm","deploy"],"required_secrets":allowed_secrets});
@@ -2249,6 +2281,10 @@ mod tests {
         let fixture = build_fixture()?;
         let store = Store::open(&fixture.store_path)?;
         store.insert_profile_if_absent("lk_prof_prod", PROJECT_ID, "prod", false, 1)?;
+        let source = format!(
+            "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='prod'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n"
+        );
+        install_source_policy(&fixture, &source, &[SECRET_NAME])?;
         let state = unlocked_state(&fixture).await;
         let mut request = resolve_request(&fixture);
         request.reference = "lk://prod/DATABASE_URL".to_owned();
@@ -2345,6 +2381,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn handle_resolve_rejects_missing_profile() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fixture()?;
+        let source = format!(
+            "schema_version=1\nproject_id='{PROJECT_ID}'\ndefault_profile='missing'\n[commands.{POLICY_NAME}]\nargv=['pnpm','deploy']\nrequired_secrets=['{SECRET_NAME}']\n"
+        );
+        install_source_policy(&fixture, &source, &[SECRET_NAME])?;
         let response = resolve_with_fixture(&fixture, "lk://missing/DATABASE_URL", 1).await?;
 
         assert_eq!(error_code(response)?, "ProfileNotFound");

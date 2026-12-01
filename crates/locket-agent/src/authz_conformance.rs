@@ -388,6 +388,8 @@ impl Model {
             Step::Resolve(_, scope, binding) => {
                 let expected = self.unlocked
                     && binding == Binding::Owner
+                    // This fixture approves only the dev profile at the project root.
+                    && !scope.dangerous
                     && grant.is_some_and(|grant| {
                         grant.state == GrantState::Live
                             && grant.scope == scope
