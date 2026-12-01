@@ -1381,11 +1381,15 @@ fn find_unmanaged_env_dirs(
 /// zero or more components. A matching folder is skipped with its subtree.
 #[derive(Debug)]
 struct FleetIgnorePath {
+    root: std::path::PathBuf,
     components: Vec<String>,
 }
 
 impl FleetIgnorePath {
     fn matches(&self, path: &Path) -> bool {
+        if !path.is_absolute() || !same_fleet_path_volume(&self.root, path) {
+            return false;
+        }
         let mut components = Vec::new();
         for component in path.components() {
             match component {
@@ -1399,6 +1403,36 @@ impl FleetIgnorePath {
         }
         glob_components_match(&self.components, &components)
     }
+}
+
+#[cfg(windows)]
+fn same_fleet_path_volume(left: &Path, right: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    let (Some(Component::Prefix(left)), Some(Component::Prefix(right))) =
+        (left.components().next(), right.components().next())
+    else {
+        return false;
+    };
+    match (left.kind(), right.kind()) {
+        (
+            Prefix::Disk(left) | Prefix::VerbatimDisk(left),
+            Prefix::Disk(right) | Prefix::VerbatimDisk(right),
+        ) => left == right,
+        (
+            Prefix::UNC(left_host, left_share) | Prefix::VerbatimUNC(left_host, left_share),
+            Prefix::UNC(right_host, right_share) | Prefix::VerbatimUNC(right_host, right_share),
+        ) => {
+            left_host.eq_ignore_ascii_case(right_host)
+                && left_share.eq_ignore_ascii_case(right_share)
+        }
+        (left, right) => left == right,
+    }
+}
+
+#[cfg(not(windows))]
+fn same_fleet_path_volume(_left: &Path, _right: &Path) -> bool {
+    true
 }
 
 fn load_fleet_ignore_paths(context: &RuntimeContext) -> Result<Vec<FleetIgnorePath>, CliError> {
@@ -1434,6 +1468,14 @@ fn parse_fleet_ignore_paths(
 }
 
 fn parse_fleet_ignore_path(raw: &str, home: Option<&Path>) -> Result<FleetIgnorePath, CliError> {
+    parse_fleet_ignore_path_with(raw, home, Path::canonicalize)
+}
+
+fn parse_fleet_ignore_path_with(
+    raw: &str,
+    home: Option<&Path>,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<std::path::PathBuf>,
+) -> Result<FleetIgnorePath, CliError> {
     let invalid =
         |reason: &str| metadata_invalid_error(format!("fleet.ignore_paths entry {raw:?} {reason}"));
     if raw.trim().is_empty() || raw.chars().any(char::is_control) {
@@ -1475,30 +1517,36 @@ fn parse_fleet_ignore_path(raw: &str, home: Option<&Path>) -> Result<FleetIgnore
     if components.is_empty() {
         return Err(invalid("must name a folder below /"));
     }
-    Ok(FleetIgnorePath { components: canonicalize_literal_prefix(components) })
+    let root = expanded.ancestors().last().ok_or_else(|| invalid("has no root"))?;
+    let pattern = FleetIgnorePath { root: root.to_path_buf(), components };
+    Ok(canonicalize_literal_prefix(&expanded, pattern, canonicalize))
 }
 
 /// Resolves symlinks in the literal leading segments so patterns compare
 /// against the canonical paths the scan walks.
-fn canonicalize_literal_prefix(components: Vec<String>) -> Vec<String> {
-    let literal = components.iter().take_while(|part| !part.contains(['*', '?'])).count();
-    let prefix: std::path::PathBuf = std::iter::once(std::path::MAIN_SEPARATOR_STR)
-        .chain(components[..literal].iter().map(String::as_str))
-        .collect();
-    let Ok(canonical) = prefix.canonicalize() else { return components };
-    let mut resolved: Vec<String> = Vec::new();
+fn canonicalize_literal_prefix(
+    expanded: &Path,
+    pattern: FleetIgnorePath,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<std::path::PathBuf>,
+) -> FleetIgnorePath {
+    let literal = pattern.components.iter().take_while(|part| !part.contains(['*', '?'])).count();
+    let wildcard_tail = &pattern.components[literal..];
+    let Some(prefix) = expanded.ancestors().nth(wildcard_tail.len()) else { return pattern };
+    let Ok(canonical) = canonicalize(prefix) else { return pattern };
+    let Some(root) = canonical.ancestors().last() else { return pattern };
+    let mut resolved = Vec::new();
     for component in canonical.components() {
         match component {
             std::path::Component::Normal(part) => match part.to_str() {
                 Some(part) => resolved.push(part.to_owned()),
-                None => return components,
+                None => return pattern,
             },
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
-            _ => return components,
+            _ => return pattern,
         }
     }
-    resolved.extend(components.into_iter().skip(literal));
-    resolved
+    resolved.extend_from_slice(wildcard_tail);
+    FleetIgnorePath { root: root.to_path_buf(), components: resolved }
 }
 
 fn glob_components_match(pattern: &[String], path: &[&str]) -> bool {
@@ -2072,6 +2120,48 @@ mod tests {
         assert!(parse_fleet_ignore_path("~/b**", Some(&home)).is_err());
         let root = home.ancestors().last().ok_or("fixture root")?;
         assert!(parse_fleet_ignore_path(&root.to_string_lossy(), Some(&home)).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ignore_path_preserves_windows_volume() -> Result<(), Box<dyn std::error::Error>> {
+        use std::path::Path;
+
+        let parse = |raw| {
+            super::parse_fleet_ignore_path_with(raw, None, |_| {
+                Err(std::io::ErrorKind::NotFound.into())
+            })
+        };
+        let redirected =
+            super::parse_fleet_ignore_path_with(r"Z:\alias\**\copy?", None, |prefix| {
+                assert_eq!(prefix, Path::new(r"Z:\alias"));
+                Ok(PathBuf::from(r"\\?\Y:\resolved"))
+            })?;
+        assert!(redirected.matches(Path::new(r"Y:\resolved\nested\copy1")));
+        assert!(!redirected.matches(Path::new(r"Z:\resolved\nested\copy1")));
+
+        let drive = parse(r"Z:\locket-test\**\copy?")?;
+        assert!(!drive.matches(Path::new(r"Y:\locket-test\nested\copy1")));
+        assert!(drive.matches(Path::new(r"\\?\Z:\locket-test\nested\copy1")));
+        let verbatim = parse(r"\\?\Z:\locket-test\*\copy?")?;
+        assert!(verbatim.matches(Path::new(r"Z:\locket-test\nested\copy1")));
+
+        let unc = super::parse_fleet_ignore_path_with(
+            r"\\locket-test.invalid\share\*\copy?",
+            None,
+            |prefix| {
+                assert_eq!(prefix, Path::new(r"\\locket-test.invalid\share"));
+                Ok(PathBuf::from(r"\\?\UNC\locket-test.invalid\share"))
+            },
+        )?;
+        assert!(unc.matches(Path::new(r"\\?\UNC\locket-test.invalid\share\nested\copy1")));
+
+        let share = parse(r"\\?\UNC\locket-test.invalid\share\*\copy?")?;
+        assert!(!share.matches(Path::new(r"\\locket-test.invalid\other\nested\copy1")));
+        assert!(!share.matches(Path::new(r"\\other.invalid\share\nested\copy1")));
+        assert!(!share.matches(Path::new(r"Z:\nested\copy1")));
+        assert!(share.matches(Path::new(r"\\locket-test.invalid\share\nested\copy1")));
         Ok(())
     }
 
