@@ -86,6 +86,11 @@ pub struct ResolveResponse {
     pub profile_id: String,
 }
 
+struct ReferenceGrant {
+    revision: PolicyRevision,
+    confirm_dangerous: bool,
+}
+
 /// Handler for `ResolveReference`.
 #[cfg(test)]
 pub async fn handle_resolve(
@@ -130,7 +135,7 @@ pub async fn prepare_resolve(
 
     let cache = state.unlock_cache.lock().await;
     let entry = cache.lookup(project_id);
-    let revision = if let Some(grant_id) = typed.grant_id.as_deref() {
+    let grant = if let Some(grant_id) = typed.grant_id.as_deref() {
         let grants = state.grants.lock().await;
         // Accept a live `PrepareExec` grant in addition to the narrower
         // `ResolveReference` grant: `PrepareExec` is the umbrella the
@@ -146,14 +151,19 @@ pub async fn prepare_resolve(
             typed.binding.as_ref(),
         );
         if validation == GrantValidation::Valid {
-            grants.policy_revision(grant_id).cloned()
+            grants.policy_revision(grant_id).zip(grants.get(grant_id)).map(|(revision, record)| {
+                ReferenceGrant {
+                    revision: revision.clone(),
+                    confirm_dangerous: record.confirm_dangerous,
+                }
+            })
         } else {
             None
         }
     } else {
         None
     };
-    let Some(revision) = revision else {
+    let Some(grant) = grant else {
         let key = entry.map(|entry| Zeroizing::new(entry.key_bytes().to_vec()));
         drop(cache);
         crate::audit_deny::try_append_grant_denial(
@@ -229,7 +239,7 @@ pub async fn prepare_resolve(
         &shared_unlocks,
         now_unix_nanos,
         typed.binding.as_ref(),
-        &revision,
+        &grant,
     );
     match result {
         Ok(resolved) => {
@@ -305,7 +315,7 @@ fn resolve_reference(
     shared_unlocks: &[(&str, &[u8])],
     now_unix_nanos: i128,
     binding: Option<&GrantBinding>,
-    revision: &PolicyRevision,
+    grant: &ReferenceGrant,
 ) -> Result<ResolvedReference, ResolveFailure> {
     let master_key = master_key_array(master_key).map_err(|_| corrupt_db())?;
     match resolve_reference_inner(
@@ -318,7 +328,7 @@ fn resolve_reference(
         shared_unlocks,
         now_unix_nanos,
         binding,
-        revision,
+        grant,
     ) {
         Ok(resolved) => {
             append_resolve_reference_audit(
@@ -360,29 +370,25 @@ fn resolve_reference_inner(
     shared_unlocks: &[(&str, &[u8])],
     now_unix_nanos: i128,
     binding: Option<&GrantBinding>,
-    revision: &PolicyRevision,
+    grant: &ReferenceGrant,
 ) -> Result<ResolvedReference, ResolveFailure> {
-    let policy_shared =
-        authorize_reference_revision(store, project_id, policy_name, parsed, binding, revision)?;
+    let policy_shared = authorize_reference_revision(
+        store,
+        project_id,
+        policy_name,
+        parsed,
+        binding,
+        &grant.revision,
+    )?;
     // The URI now names the policy's effective profile. The grant must
     // authorize that same stored profile before a secret is selected.
-    let profile = store
-        .get_profile_by_name(project_id, parsed.profile().as_str())
-        .map_err(|_| corrupt_db())?
-        .ok_or_else(|| {
-            ResolveFailure::new(
-                ERROR_PROFILE_NOT_FOUND,
-                "profile not found",
-                LocketError::ProfileNotFound,
-            )
-        })?;
-    if profile.id != authorized_profile_id {
-        return Err(ResolveFailure::new(
-            ERROR_ACCESS_DENIED,
-            "live grant does not authorize the referenced profile",
-            LocketError::AccessDenied,
-        ));
-    }
+    let profile = authorized_reference_profile(
+        store,
+        project_id,
+        parsed.profile().as_str(),
+        authorized_profile_id,
+        grant.confirm_dangerous,
+    )?;
     let (secret, linked_target) = if policy_shared {
         (select_policy_shared_secret(store, parsed)?, true)
     } else {
@@ -540,6 +546,40 @@ fn append_resolve_reference_audit(
     };
     store.append_audit(audit_key.as_ref(), &audit).map_err(|_| corrupt_db())?;
     Ok(())
+}
+
+fn authorized_reference_profile(
+    store: &Store,
+    project_id: &str,
+    profile_name: &str,
+    authorized_profile_id: &str,
+    confirm_dangerous: bool,
+) -> Result<locket_store::ProfileRecord, ResolveFailure> {
+    let profile = store
+        .get_profile_by_name(project_id, profile_name)
+        .map_err(|_| corrupt_db())?
+        .ok_or_else(|| {
+            ResolveFailure::new(
+                ERROR_PROFILE_NOT_FOUND,
+                "profile not found",
+                LocketError::ProfileNotFound,
+            )
+        })?;
+    if profile.id != authorized_profile_id {
+        return Err(ResolveFailure::new(
+            ERROR_ACCESS_DENIED,
+            "live grant does not authorize the referenced profile",
+            LocketError::AccessDenied,
+        ));
+    }
+    if profile.dangerous && !confirm_dangerous {
+        return Err(ResolveFailure::new(
+            "ConfirmationFailed",
+            "dangerous profile requires explicit confirmation; request a new grant",
+            LocketError::ConfirmationFailed,
+        ));
+    }
+    Ok(profile)
 }
 
 fn authorize_reference_revision(
@@ -2277,6 +2317,25 @@ mod tests {
         };
         assert!(grant.get("policy_revision").is_none());
         Ok(grant["grant_id"].as_str().ok_or("fixture grant_id missing")?.to_owned())
+    }
+
+    #[tokio::test]
+    async fn reference_grants_require_confirmation_after_profile_becomes_dangerous()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_fixture()?;
+        let state = unlocked_state(&fixture).await?;
+        let request = RequestEnvelope::new(
+            "resolve-dangerous-profile",
+            AgentMethod::ResolveReference,
+            serde_json::to_value(resolve_request(&fixture))?,
+        );
+        let store = Store::open(&fixture.store_path)?;
+        assert!(store.set_profile_dangerous(PROJECT_ID, PROFILE_NAME, true)?);
+        assert_eq!(error_code(handle_resolve(&request, &state, 1).await)?, "ConfirmationFailed");
+        let audits = resolve_audit_metadata(&fixture)?;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0]["status"], "FAILURE");
+        Ok(())
     }
 
     #[tokio::test]
