@@ -126,3 +126,20 @@ WP5, design only in this branch: a spec in `docs/superpowers/specs/` for `team i
 
 - `make ci-local`: fmt, Tauri security, clippy, all tests, leak canary and bench policy pass. `supply-chain-local` fails on RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3 and 5.0.0, AVX-512 backend), published 2026-11-29. The lockfile entries are unchanged from `main`, so `main` fails the same check; no Locket build enables AVX-512. Follow-up: bump to `curve25519-dalek >= 5.1.0` and find the 4.1.3 dependent, in its own change.
 - Environment follow-up: `compute run` resolves `bash` to `/bin/bash` 3.2, which breaks `set -u` scripts with empty arrays (`bench-smoke.sh`); run gates with Bash 5 first on `PATH`.
+
+### Final gates & follow-up closeout (2026-12-01)
+
+- **Follow-ups closed on `feat/simplify-ux`** (`b27d7aa5`..`39c559b3`):
+  - Fixed `formal_noninterference_conformance` `sun_path` socket length failure under default `TMPDIR` (`8feec3ad`); all 5 pass under default `TMPDIR` and `TMPDIR=/Volumes/Scratch/locket/t`.
+  - Fixed macOS `/bin/bash` 3.2 empty-array handling (`${arr[@]+"${arr[@]}"}`) across 11 scripts (`b591f33a`); `make bench-ci` passes with `/usr/bin:/bin` first on `PATH`.
+  - Bumped `curve25519-dalek` `5.0.0 → 5.1.0` (`b591f33a`). `RUSTSEC-2026-0620` now flags only `curve25519-dalek 4.1.3` (transitively pulled by `age 0.11.5 → x25519-dalek 2.0.1`; crates.io has no patched 4.x release yet, and Locket never enables AVX-512).
+  - Hardened agent pairing/outbox/UTF-8 scanning, status heartbeat expiry ordering, `CreateJoinInvite`, Desktop live unlock countdown, `TeamJoinPanel` focus/delivery-pending states, `Settings` legacy `agent.unlock_ttl` reset, CLI `setup --literal` / clean decline / static-check scoping / `--manual` folder conflict guard, and `InitRollback` device cleanup.
+  - Added detailed passkey ceremony prompts (`Step 1 of 2` / `Step 2 of 2` with vault, label, and RP), `locket unlock --verify-user --reason <REASON>` (enabling foreground AI agents to trigger a verified, store-labeled OS prompt naming vault, profile, dangerous status, and purpose without silent keychain unlock), passphrase-only pre-check before Touch ID, grouped batch grant summaries, teammate + device fingerprint in join approval prompts, and updated [`skills/using-locket/SKILL.md`](../../../skills/using-locket/SKILL.md) + [`README.md`](../../../README.md).
+  - Fixed Windows-target Clippy lints (`local_time.rs`, `mutations_tests.rs`) and raised the `formal` CI job in `.github/workflows/formal-and-memory.yml` to `COMPUTE_JOBS: "4"` and `timeout-minutes: 90`.
+- **Verified green before merge to `main`**:
+  - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `x86_64-pc-windows-gnu` Clippy on `locket-platform`.
+  - Full Rust workspace suite: **2,957 passed, 0 failed** across 63 test targets (`locket-core`, `locket-crypto`, `locket-store`, `locket-platform`, `locket-scan`, `locket-exec`, `locket-docker`, `locket-agent` + `tla_trace_conformance`, `locket-desktop`, `locket-cli` + `mutation_killers` + `formal_noninterference_conformance`).
+  - `scripts/formal-check.sh`: all **19** TLC configurations, **20** expected violations, and **16** Lean modules pass.
+  - `scripts/formal-trace-check.sh` and `OFFLINE=1 STRICT=1 scripts/miri-check.sh` pass.
+  - `make supply-chain-exceptions`, `make third-party-notices`, `make distribution-check`, `make docs-check`, `make leak-canary`, `make bench-ci` (`/bin/bash`), `make dependency-hygiene`, `scripts/mutation_smoke_test.py`, `scripts/installed_native_test.py`, `scripts/validate-local-user-auth-real-host.sh --dry-run`, `scripts/validate-packaged-os-canaries.sh --dry-run` all pass.
+  - Desktop UI (`make app-ui-check` + `build`): **485/485** Vitest tests pass; VS Code extension: **164/164** tests pass; clean-home CLI walkthrough verified.
