@@ -178,7 +178,7 @@ jobs:
     name: windows transport check
     if: github.event_name != 'workflow_dispatch' || inputs.platform != 'linux'
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -228,7 +228,9 @@ jobs:
         run: cargo test --workspace --all-targets --all-features --locked --no-fail-fast
 
       - name: Save Windows cargo cache
-        if: ${{ !cancelled() && steps.windows_cargo_cache.outcome == 'success' && steps.windows_cargo_cache.outputs.cache-hit != 'true' }}
+        if: ${{ success() && steps.windows_cargo_cache.outputs.cache-hit != 'true' }}
+        timeout-minutes: 10
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |

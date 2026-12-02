@@ -74,8 +74,8 @@ async fn pre_shared_schema_one_metadata_get_and_list_leave_the_store_unchanged()
     assert_eq!(listing.rows[0].source, "user-local");
     assert_eq!(listing.rows[0].link_count, 0);
     assert_eq!(listing.rows[0].linked_target_secret_id, None);
-    assert!(reader.list_shared_secret_usages(&listing.rows[0].id)?.is_empty());
-    assert!(reader.list_duplicate_value_groups()?.is_empty());
+    assert_eq!(reader.list_shared_secret_usages(&listing.rows[0].id)?, []);
+    assert_eq!(reader.list_duplicate_value_groups()?, []);
     assert_eq!(data_version()?, before);
     Ok(())
 }
