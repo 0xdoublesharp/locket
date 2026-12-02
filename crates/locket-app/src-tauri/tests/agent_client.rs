@@ -189,7 +189,9 @@ mod unix {
         let config_path = dir.path().join("config.toml");
         let store_path = dir.path().join("store.db");
 
-        let server = TestServer::start_at(&socket_path).await;
+        let state =
+            AgentSocketState::locked(AGENT_VERSION).with_user_config_path(config_path.clone());
+        let server = TestServer::start_with_state(&socket_path, state).await;
         let read_request = locket_agent::ReadConfigRequest {
             config_path: config_path.clone(),
             store_path: None,
@@ -203,23 +205,32 @@ mod unix {
         assert!(!response.privacy_redact_names);
         assert_eq!(response.agent_unlock_ttl, None);
 
-        let write_request = locket_agent::WriteConfigRequest {
-            config_path,
-            store_path,
-            project_id: "project-main".to_owned(),
-            profile_name: None,
-            changes: locket_agent::WriteConfigChanges {
-                privacy_redact_names: Some(true),
-                ..locket_agent::WriteConfigChanges::default()
-            },
-        };
-        let result: Result<locket_agent::WriteConfigResponse, AgentClientError> =
-            invoke_method(&server.socket_path, AgentMethod::WriteConfig, &write_request).await;
-        let err = result.expect_err("locked config writes require unlock");
-        match err {
-            AgentClientError::Rejected { code, .. } => assert_eq!(code, "UnlockRequired"),
-            other => panic!("expected UnlockRequired rejection, got {other:?}"),
+        for (config_path, expected_code) in [
+            (dir.path().join("other-config.toml"), "AccessDenied"),
+            (config_path, "UnlockRequired"),
+        ] {
+            let write_request = locket_agent::WriteConfigRequest {
+                config_path,
+                store_path: store_path.clone(),
+                project_id: "project-main".to_owned(),
+                profile_name: None,
+                changes: locket_agent::WriteConfigChanges {
+                    privacy_redact_names: Some(true),
+                    ..locket_agent::WriteConfigChanges::default()
+                },
+            };
+            let result: Result<locket_agent::WriteConfigResponse, AgentClientError> =
+                invoke_method(&server.socket_path, AgentMethod::WriteConfig, &write_request).await;
+            let err = result.expect_err("config write must be rejected");
+            match err {
+                AgentClientError::Rejected { code, message, .. } => {
+                    assert_eq!(code, expected_code, "{message}");
+                }
+                other => panic!("expected {expected_code} rejection, got {other:?}"),
+            }
+            assert!(!write_request.config_path.exists());
         }
+        assert!(!store_path.exists());
         server.stop().await;
     }
 
@@ -472,9 +483,12 @@ mod unix {
 
     impl TestServer {
         async fn start_at(path: &Path) -> Self {
+            Self::start_with_state(path, AgentSocketState::locked(AGENT_VERSION)).await
+        }
+
+        async fn start_with_state(path: &Path, state: AgentSocketState) -> Self {
             let config = AgentSocketConfig::new(path.to_path_buf(), AGENT_VERSION.to_owned());
             let listener = bind_socket_listener(&config).expect("bind listener");
-            let state = AgentSocketState::locked(AGENT_VERSION);
             let shutdown = Arc::new(Notify::new());
 
             let socket_path = path.to_path_buf();
