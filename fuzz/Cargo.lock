@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "locket-agent"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "locket-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "age",
  "bech32",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "locket-crypto"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "locket-platform"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "apple-native-keyring-store",
  "block2",
@@ -1556,14 +1556,14 @@ dependencies = [
 
 [[package]]
 name = "locket-scan"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "locket-store"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "hmac",
  "locket-core",

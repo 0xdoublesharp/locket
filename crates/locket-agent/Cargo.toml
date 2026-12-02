@@ -36,11 +36,11 @@ unwrap_used = "deny"
 test-seams = []
 
 [dependencies]
-locket-crypto = { version = "0.4.0", path = "../locket-crypto" }
-locket-core = { version = "0.4.0", path = "../locket-core" }
-locket-platform = { version = "0.4.0", path = "../locket-platform" }
-locket-scan = { version = "0.4.0", path = "../locket-scan" }
-locket-store = { version = "0.4.0", path = "../locket-store" }
+locket-crypto = { version = "0.4.1", path = "../locket-crypto" }
+locket-core = { version = "0.4.1", path = "../locket-core" }
+locket-platform = { version = "0.4.1", path = "../locket-platform" }
+locket-scan = { version = "0.4.1", path = "../locket-scan" }
+locket-store = { version = "0.4.1", path = "../locket-store" }
 data-encoding = { workspace = true }
 ed25519-dalek = { workspace = true }
 hmac = { workspace = true }
