@@ -79,10 +79,10 @@ def inspect_app(folder, version, expected_arch=None):
     cli = root / 'Contents/Resources/locket'
     if not desktop.is_file() or not cli.is_file() or cli.is_symlink():
         raise ValueError('app executable or bundled CLI missing')
-    if expected_arch and expected_arch != platform.machine():
+    if expected_arch:
         verify_macho_arch(desktop, expected_arch)
         verify_macho_arch(cli, expected_arch)
-    else:
+    if not expected_arch or expected_arch == platform.machine():
         output = subprocess.run([str(cli), '--version'], check=True, capture_output=True, timeout=5).stdout
         if output.strip() != f'locket {version}'.encode():
             raise ValueError('bundled CLI version mismatch')

@@ -137,5 +137,27 @@ class NativePackageContentsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'architecture mismatch'):
                     contents.inspect_app(app, '0.1.0', expected_arch='x86_64')
 
+    def test_native_arch_checks_both_executables_and_cli_version(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as root:
+            app = self.native_app(root)
+            desktop = app / 'Contents/MacOS/locket-desktop'
+            cli = app / 'Contents/Resources/locket'
+            with mock.patch.object(contents.platform, 'machine', return_value='arm64'), \
+                 mock.patch.object(contents.subprocess, 'run') as run:
+                run.side_effect = [mock.Mock(stdout=b'arm64\n'), mock.Mock(stdout=b'x86_64\n')]
+                with self.assertRaisesRegex(ValueError, 'binary locket architecture mismatch'):
+                    contents.inspect_app(app, '0.1.0', expected_arch='arm64')
+
+                run.reset_mock()
+                run.side_effect = [mock.Mock(stdout=b'arm64\n'), mock.Mock(stdout=b'arm64\n'),
+                                   mock.Mock(stdout=b'locket 0.1.0\n')]
+                self.assertEqual(contents.inspect_app(app, '0.1.0', expected_arch='arm64'), 'app.locket.desktop')
+                self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    ['/usr/bin/lipo', '-archs', str(desktop)],
+                    ['/usr/bin/lipo', '-archs', str(cli)],
+                    [str(cli), '--version'],
+                ])
+
 if __name__ == '__main__':
     unittest.main()

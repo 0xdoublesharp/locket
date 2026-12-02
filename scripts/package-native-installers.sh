@@ -184,14 +184,10 @@ macos_pkg() {
     return 0
   fi
   local v arch component distribution pkg app_bundle
-  local arch_check_args=()
   v="$(version)"
   arch="$(macos_target_arch)"
-  if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
-    arch_check_args=(--expected-arch "${arch}")
-  fi
   app_bundle="${profile_root}/bundle/macos/Locket.app"
-  python3 "${repo_root}/scripts/check-package-contents.py" --app "${app_bundle}" --version "${v}" ${arch_check_args[@]+"${arch_check_args[@]}"}
+  python3 "${repo_root}/scripts/check-package-contents.py" --app "${app_bundle}" --version "${v}" --expected-arch "${arch}"
   component="${out_root}/macos/locket-component.pkg"
   distribution="${out_root}/macos/distribution.xml"
   pkg="${out_root}/macos/Locket-${v}-${arch}.pkg"
@@ -201,7 +197,7 @@ macos_pkg() {
     pkg="${out_root}/macos/Locket-${v}-${arch}-unsigned.pkg"
     pkgbuild --component "${app_bundle}" --identifier app.locket.desktop.pkg --version "${v}" --install-location /Applications "${component}"
     productbuild --distribution "${distribution}" --package-path "${out_root}/macos" "${pkg}"
-    python3 "${repo_root}/scripts/check-package-contents.py" --pkg "${pkg}" --scratch-root "${stage}" --version "${v}" ${arch_check_args[@]+"${arch_check_args[@]}"}
+    python3 "${repo_root}/scripts/check-package-contents.py" --pkg "${pkg}" --scratch-root "${stage}" --version "${v}" --expected-arch "${arch}"
     echo "Unsigned macOS validation pkg: ${pkg}"
     return 0
   fi
@@ -215,7 +211,7 @@ macos_pkg() {
   xcrun stapler staple "${pkg}"
   pkgutil --check-signature "${pkg}"
   xcrun stapler validate "${pkg}"
-  python3 "${repo_root}/scripts/check-package-contents.py" --pkg "${pkg}" --scratch-root "${stage}" --version "${v}"
+  python3 "${repo_root}/scripts/check-package-contents.py" --pkg "${pkg}" --scratch-root "${stage}" --version "${v}" --expected-arch "${arch}"
   echo "macOS pkg: ${pkg}"
 }
 

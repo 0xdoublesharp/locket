@@ -225,116 +225,15 @@ jobs:
     permissions:
       contents: read
 
-  build-macos-intel:
-    name: unsigned macOS Intel (x86_64) package
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
-    runs-on: macos-26
-    env:
-      CARGO_BUILD_TARGET: x86_64-apple-darwin
-      CARGO_INCREMENTAL: "0"
-      CARGO_BUILD_JOBS: "2"
-      PYTHONDONTWRITEBYTECODE: "1"
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Prepare disposable paths
-        run: |
-          mkdir -p "$RUNNER_TEMP/locket/tmp" "$RUNNER_TEMP/locket/cargo" "$RUNNER_TEMP/locket/build"
-          {
-            echo "TMPDIR=$RUNNER_TEMP/locket/tmp"
-            echo "CARGO_TARGET_DIR=$RUNNER_TEMP/locket/cargo"
-            echo "LOCKET_BUILD_ROOT=$RUNNER_TEMP/locket/build"
-          } >> "$GITHUB_ENV"
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24'
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.12'
-
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
-        with:
-          version: '11.29.0'
-
-      - name: Restore macOS Intel build cache
-        id: intel-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ${{ runner.temp }}/locket/cargo
-            ${{ runner.temp }}/locket/build/tools
-          key: unsigned-macos-x86_64-tauri-2.10.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-
-      - name: Install Rust x86_64 target and build tools
-        run: |
-          rustup show
-          rustup target add x86_64-apple-darwin
-          if [[ ! -x "$LOCKET_BUILD_ROOT/tools/bin/cargo-tauri" ]] || [[ "$("$LOCKET_BUILD_ROOT/tools/bin/cargo-tauri" --version)" != 'tauri-cli 2.10.1' ]]; then
-            cargo install tauri-cli --version 2.10.1 --locked --force --root "$LOCKET_BUILD_ROOT/tools"
-          fi
-          echo "$LOCKET_BUILD_ROOT/tools/bin" >> "$GITHUB_PATH"
-          pnpm --dir crates/locket-app/ui install --frozen-lockfile
-
-      - name: Build macOS Intel installer and standalone CLI archive
-        run: |
-          scripts/package-native-installers.sh --target macos-pkg --unsigned
-          version="$(node scripts/distribution.mjs versions)"
-          cli_out="$LOCKET_BUILD_ROOT/package/cli"
-          mkdir -p "$cli_out"
-          tar -C "$LOCKET_BUILD_ROOT/package/installers/stage" -czf "$cli_out/locket-${version}-x86_64-apple-darwin.tar.gz" locket
-
-      - name: Save macOS Intel build cache
-        if: success() && steps.intel-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ${{ runner.temp }}/locket/cargo
-            ${{ runner.temp }}/locket/build/tools
-          key: unsigned-macos-x86_64-tauri-2.10.1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: locket-unsigned-macos-x86_64-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/locket/build/package/installers/macos/*unsigned.pkg
-            ${{ runner.temp }}/locket/build/package/cli/*
-          if-no-files-found: error
-
-  publish-release:
-    name: publish GitHub Release assets
-    needs: [build, validate-packages, build-macos-intel]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
+  assemble-release:
+    name: assemble and verify downloadable release assets
+    needs: [build, validate-packages]
     runs-on: ubuntu-24.04
-    environment: release
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '24'
-
-      - name: Recheck the release source
-        run: node scripts/distribution.mjs release-source
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: locket-unsigned-macos-26-${{ github.sha }}
@@ -342,7 +241,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: locket-unsigned-macos-x86_64-${{ github.sha }}
+          name: locket-unsigned-macos-26-intel-${{ github.sha }}
           path: staging/macos-x86_64
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -377,9 +276,62 @@ jobs:
           cat release-assets/SHA256SUMS.txt
 
       - name: Attest downloadable release assets
+        id: provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: release-assets/*
+
+      - name: Verify downloadable release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$PROVENANCE_BUNDLE"
+          cd release-assets
+          sha256sum --check --strict SHA256SUMS.txt
+          for asset in *; do
+            gh attestation verify "$asset" --bundle "$PROVENANCE_BUNDLE" \
+              --repo "$GITHUB_REPOSITORY" --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: locket-distribution-${{ github.sha }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: publish GitHub Release assets
+    needs: assemble-release
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_tag != ''
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Recheck the release source
+        run: node scripts/distribution.mjs release-source
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: locket-distribution-${{ github.sha }}
+          path: release-assets
+
+      - name: Verify release checksums
+        working-directory: release-assets
+        run: sha256sum --check --strict SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:
