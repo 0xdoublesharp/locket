@@ -36,6 +36,7 @@ const B_VALUE: &str = "bravo-fixture-value";
 const ROTATED_VALUE: &str = "rotated-fixture-value";
 const TOKEN: &str = "TOKEN";
 const POLICY: &str = "inspect";
+const GRANT_TTL_SECONDS: u64 = 120;
 const SECOND: i64 = 1_000_000_000;
 const SOURCES: [&str; 3] = ["team-managed", "user-local", "machine-local"];
 
@@ -138,7 +139,7 @@ impl Fixture {
             AgentMethod::RequestGrant,
             json!({
                 "project_id": project.id, "profile_id": project.profile,
-                "store_path": self.path, "action": action, "ttl_seconds": 120,
+                "store_path": self.path, "action": action, "ttl_seconds": GRANT_TTL_SECONDS,
                 "confirm_dangerous": confirmed, "binding": self.binding,
                 "policy_name": matches!(action, GrantAction::PrepareExec | GrantAction::ResolveReference)
                     .then_some(POLICY),
@@ -234,9 +235,10 @@ fn seed_project(store: &mut Store, dir: &Path, project: Project, dangerous: bool
     fs::create_dir(&root).unwrap();
     let root = root.canonicalize().unwrap();
     let path = root.join("locket.toml");
+    // PrepareExec uses the approved policy TTL. Match the two-minute grant input in the trace.
     let config = format!(
         "schema_version = 1\nproject_id = '{}'\nname = '{}'\ndefault_profile = 'default'\n\
-         [commands.{POLICY}]\nargv = ['echo']\nrequired_secrets = ['{TOKEN}']\n",
+         [commands.{POLICY}]\nargv = ['echo']\nrequired_secrets = ['{TOKEN}']\nttl = '{GRANT_TTL_SECONDS}s'\n",
         project.id, project.label,
     );
     fs::write(&path, &config).unwrap();
