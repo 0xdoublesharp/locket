@@ -1,6 +1,85 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[tokio::test(flavor = "current_thread")]
+async fn pre_shared_schema_one_metadata_get_and_list_leave_the_store_unchanged()
+-> Result<(), Box<dyn std::error::Error>> {
+    use locket_agent::{
+        AgentMethod, AgentSocketState, ListSecretsRequest, ListSecretsResponse, RequestEnvelope,
+        ResponseEnvelope, dispatch,
+    };
+    use locket_store::Store;
+
+    let directory = tempdir()?;
+    let mut context = init_project_in(
+        &test_context_with_secret_value(&directory, "synthetic-upgrade-value"),
+        "upgrade",
+    )?;
+    run_with_context(
+        Cli::try_parse_from(["locket", "set", "TOKEN", "--source", "user-local"])?,
+        &context,
+        &mut Vec::new(),
+    )?;
+    let resolved = crate::require_project(&context)?;
+    let store = Store::open(&context.store_path)?;
+    let profile = crate::default_profile(&store, &resolved.config)?;
+    // Model the schema-1 catalog before the shared links and later team pairing additions.
+    store.connection().execute_batch(
+        "DROP TABLE secret_links;
+         DROP TABLE local_value_fingerprints;
+         DROP TABLE team_join_invites;
+         DROP TABLE team_join_attempts;
+         DROP TABLE team_join_provenance;",
+    )?;
+    drop(store);
+
+    let reader = Store::open_read_only(&context.store_path)?;
+    assert_eq!(reader.current_schema_version()?, Some(1));
+    let data_version =
+        || reader.connection().query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+    let before = data_version()?;
+    context.cwd = directory.path().to_path_buf();
+    context.key_store = Arc::new(UnavailableMasterKeyStore);
+    let mut output = Vec::new();
+    let project_id = resolved.config.project_id.as_str();
+    assert_eq!(
+        run_with_context(
+            Cli::try_parse_from(["locket", "get", "--project", project_id, "TOKEN"])?,
+            &context,
+            &mut output,
+        )?,
+        0
+    );
+    assert_eq!(String::from_utf8(output)?, "TOKEN source=user-local version=1\n");
+
+    let state =
+        AgentSocketState::locked("test").with_canonical_store_path(context.store_path.clone());
+    let request = RequestEnvelope::new(
+        "schema-one-list",
+        AgentMethod::ListSecrets,
+        serde_json::to_value(ListSecretsRequest {
+            store_path: context.store_path.clone(),
+            project_id: project_id.to_owned(),
+            profile_id: profile.id,
+            redact_names: false,
+        })?,
+    );
+    let response = dispatch(&request, &state).await;
+    let ResponseEnvelope::Success(response) = response else {
+        return Err(format!("expected locked metadata listing, got {response:?}").into());
+    };
+    let listing: ListSecretsResponse = serde_json::from_value(response.payload)?;
+    assert_eq!(listing.rows.len(), 1);
+    assert_eq!(listing.rows[0].name, "TOKEN");
+    assert_eq!(listing.rows[0].source, "user-local");
+    assert_eq!(listing.rows[0].link_count, 0);
+    assert_eq!(listing.rows[0].linked_target_secret_id, None);
+    assert!(reader.list_shared_secret_usages(&listing.rows[0].id)?.is_empty());
+    assert!(reader.list_duplicate_value_groups()?.is_empty());
+    assert_eq!(data_version()?, before);
+    Ok(())
+}
+
 #[test]
 fn expiry_metadata_round_trips_and_get_and_run_refuse_expired_values()
 -> Result<(), Box<dyn std::error::Error>> {

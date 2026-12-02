@@ -3,13 +3,64 @@
 use std::collections::BTreeMap;
 
 use locket_core::source_precedence;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{CachedStatement, Connection, MAIN_DB, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::audit::{AuditContext, AuditWrite, append_optional_audit};
 use crate::error::StoreError;
 use crate::secret::{SecretRecord, secret_record_from_row};
-use crate::{ProfileRecord, Store};
+use crate::{ProfileRecord, SCHEMA_VERSION, Store, schema};
+
+// Read-only views of stores created before shared secrets have no links or
+// dedup tags. Give these queries empty inputs without changing the database.
+pub(super) fn prepare_shared_metadata_query<'connection>(
+    connection: &'connection Connection,
+    sql: &str,
+) -> Result<CachedStatement<'connection>, StoreError> {
+    let error = match connection.prepare_cached(sql) {
+        Ok(statement) => return Ok(statement),
+        Err(error) => error,
+    };
+    let message = match &error {
+        rusqlite::Error::SqlInputError { msg, .. }
+        | rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.as_str(),
+        _ => return Err(error.into()),
+    };
+    if !matches!(message, "no such table: secret_links" | "no such table: local_value_fingerprints")
+        || !connection.is_readonly(MAIN_DB)?
+        || (SCHEMA_VERSION, schema::current_schema_version(connection)?) != (1, Some(1))
+    {
+        return Err(error.into());
+    }
+    // The feature tables were added together. Team pairing tables were added
+    // later, so any of these indicates an incomplete current catalog.
+    let (links, fingerprints, team_pairing): (bool, bool, bool) = connection.query_row(
+        "SELECT
+             EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'secret_links'),
+             EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'local_value_fingerprints'),
+             EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN (
+                 'team_join_invites', 'team_join_attempts', 'team_join_provenance'
+             ))",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    match (links, fingerprints, team_pairing) {
+        // A writer may have finished initialization after the first prepare.
+        (true, true, _) => return Ok(connection.prepare_cached(sql)?),
+        (false, false, false) => {}
+        _ => return Err(error.into()),
+    }
+    let legacy_sql = format!(
+        "WITH secret_links(
+             id, project_id, profile_id, local_name, target_project_id,
+             target_profile_id, target_secret_id, created_at, updated_at
+         ) AS (SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 0),
+         local_value_fingerprints(secret_id, version, dedup_tag)
+         AS (SELECT NULL, NULL, NULL WHERE 0)
+         {sql}"
+    );
+    Ok(connection.prepare_cached(&legacy_sql)?)
+}
 
 /// Local pointer binding a project variable name to a Global Vault (`@shared`) secret.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -377,17 +428,17 @@ impl Store {
         profile_id: &str,
         local_name: &str,
     ) -> Result<Option<SecretLinkRecord>, StoreError> {
-        self.connection
-            .prepare_cached(
-                "SELECT id, project_id, profile_id, local_name,
+        prepare_shared_metadata_query(
+            &self.connection,
+            "SELECT id, project_id, profile_id, local_name,
                         target_project_id, target_profile_id, target_secret_id,
                         created_at, updated_at
                  FROM secret_links
                  WHERE project_id = ?1 AND profile_id = ?2 AND local_name = ?3",
-            )?
-            .query_row(params![project_id, profile_id, local_name], secret_link_from_row)
-            .optional()
-            .map_err(StoreError::from)
+        )?
+        .query_row(params![project_id, profile_id, local_name], secret_link_from_row)
+        .optional()
+        .map_err(StoreError::from)
     }
 
     /// Resolves an active link to its active `@shared` target secret row.
@@ -403,9 +454,9 @@ impl Store {
         profile_id: &str,
         local_name: &str,
     ) -> Result<Option<ResolvedSecretLink>, StoreError> {
-        self.connection
-            .prepare_cached(
-                "SELECT l.id, l.project_id, l.profile_id, l.local_name,
+        let mut statement = prepare_shared_metadata_query(
+            &self.connection,
+            "SELECT l.id, l.project_id, l.profile_id, l.local_name,
                         l.target_project_id, l.target_profile_id, l.target_secret_id,
                         l.created_at, l.updated_at,
                         s.id, s.project_id, s.profile_id, s.name, s.source, s.origin,
@@ -417,7 +468,8 @@ impl Store {
                    AND l.profile_id = ?2
                    AND l.local_name = ?3
                    AND s.state = 'active'",
-            )?
+        )?;
+        statement
             .query_row(params![project_id, profile_id, local_name], |row| {
                 let link = secret_link_from_row(row)?;
                 let target_secret = SecretRecord {
@@ -558,7 +610,8 @@ impl Store {
         project_id: &str,
         profile_id: &str,
     ) -> Result<Vec<ResolvedSecretLink>, StoreError> {
-        let mut statement = self.connection.prepare_cached(
+        let mut statement = prepare_shared_metadata_query(
+            &self.connection,
             "SELECT l.id, l.project_id, l.profile_id, l.local_name,
                     l.target_project_id, l.target_profile_id, l.target_secret_id,
                     l.created_at, l.updated_at,
@@ -705,7 +758,8 @@ impl Store {
         &self,
         dedup_tag: &[u8; 32],
     ) -> Result<Vec<DuplicateSecretMemberRecord>, StoreError> {
-        let mut statement = self.connection.prepare_cached(
+        let mut statement = prepare_shared_metadata_query(
+            &self.connection,
             "SELECT s.id, s.project_id, p.name, s.profile_id, pr.name, pr.dangerous,
                     s.name, s.source, s.current_version, s.updated_at
              FROM local_value_fingerprints lvf
@@ -733,7 +787,8 @@ impl Store {
     pub fn list_duplicate_value_groups(
         &self,
     ) -> Result<Vec<DuplicateValueGroupRecord>, StoreError> {
-        let mut statement = self.connection.prepare_cached(
+        let mut statement = prepare_shared_metadata_query(
+            &self.connection,
             "SELECT lvf.dedup_tag,
                     s.id, s.project_id, p.name, s.profile_id, pr.name, pr.dangerous,
                     s.name, s.source, s.current_version, s.updated_at
@@ -798,7 +853,8 @@ fn shared_secret_usages(
     connection: &Connection,
     target_secret_id: &str,
 ) -> Result<Vec<SharedSecretUsageRecord>, StoreError> {
-    let mut statement = connection.prepare_cached(
+    let mut statement = prepare_shared_metadata_query(
+        connection,
         "SELECT l.id, l.project_id, p.name, l.profile_id, pr.name, pr.dangerous,
                 l.local_name, l.target_secret_id, s.name, l.created_at, l.updated_at
          FROM secret_links l

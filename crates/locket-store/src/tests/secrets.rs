@@ -978,6 +978,28 @@ fn secret_queries_propagate_missing_schema_instead_of_reporting_absent_records()
 }
 
 #[test]
+fn read_only_secret_queries_reject_a_partial_shared_schema() -> Result<(), Box<dyn Error>> {
+    let fixture = open_initialized_store()?;
+    insert_project_profile_secret(&fixture.store)?;
+    fixture.store.connection().execute_batch("DROP TABLE secret_links;")?;
+    let reader = Store::open_read_only(fixture.directory.path().join("store.db"))?;
+    let secret = test_secret();
+    for result in [
+        reader
+            .resolve_effective_secret(&secret.project_id, &secret.profile_id, &secret.name)
+            .map(|_| ()),
+        reader
+            .list_active_secret_metadata_by_profile(&secret.project_id, &secret.profile_id)
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(StoreError::Sqlite(error)) if error.to_string().contains("no such table: secret_links"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn secret_links_resolve_list_count_and_unlink_on_shared_delete() -> Result<(), Box<dyn Error>> {
     let mut fixture = open_initialized_store()?;
     let store = &mut fixture.store;

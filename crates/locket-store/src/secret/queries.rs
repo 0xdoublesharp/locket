@@ -3,6 +3,7 @@
 use locket_core::source_precedence;
 use rusqlite::{OptionalExtension, params};
 
+use super::links::prepare_shared_metadata_query;
 use crate::Store;
 use crate::error::StoreError;
 use crate::secret::{
@@ -144,7 +145,8 @@ impl Store {
         project_id: &str,
         profile_id: &str,
     ) -> Result<Vec<SecretMetadataRecord>, StoreError> {
-        let mut statement = self.connection.prepare_cached(
+        let mut statement = prepare_shared_metadata_query(
+            &self.connection,
             "SELECT id, project_id, profile_id, name, source, source_precedence,
                     origin, current_version, state, required, created_at, updated_at,
                     last_rotated_at, linked_target_secret_id, linked_target_name, link_count

@@ -2126,7 +2126,7 @@ fn variable_readiness_for_context(
     let relative_cwd = if relative.as_os_str().is_empty() { Path::new(".") } else { relative };
     let text = fs::read_to_string(root.join("locket.toml")).map_err(metadata_error)?;
     let document = locket_core::PolicyDocument::from_toml_str(&text).map_err(metadata_error)?;
-    let store = Store::open(store_path).map_err(metadata_error)?;
+    let store = Store::open_read_only(store_path).map_err(metadata_error)?;
     let scope = document.path_scope_for(&root, &cwd);
     let profile_id = if let Some(name) = scope.and_then(|scope| scope.profile.as_ref()) {
         store

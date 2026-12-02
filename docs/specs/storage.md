@@ -193,12 +193,9 @@ Rules:
 - SQLite must enable foreign keys, use WAL mode where available, configure a 5000 ms busy timeout by default, and run integrity checks through `locket doctor`.
 - Required indexes include project/profile/name lookups for secrets, secret/version lookups for blobs and fingerprints, audit sequence ordering, trusted root hash lookup, and bundle/import conflict lookup by profile/name/version.
 
-Schema versions:
+New stores use schema version `1`. Writable initialization of a schema-1 store adds missing tables, indexes, and supported columns in a single transaction. Read-only metadata queries on a schema-1 store created before shared secret links were introduced return local metadata with empty link and duplicate results.
 
-- A new store is created at the current schema version. A store at the current version opens, and a version 6 store is upgraded in place by adding the version 7 `secrets.expires_at` and `secrets.rotate_after_days` columns and the `audit_witness_receipts` table. Locket keeps no other migrations.
-- A store without a schema ledger, or older than version 6, fails with `OutdatedSchema` and is left unchanged. Move it aside and run `locket init`.
-- A store with a newer version fails closed with `UnsupportedSchema`.
-- Opening an existing store at the current version may create missing tables and indexes with `CREATE ... IF NOT EXISTS`; it never alters existing columns.
+During schema initialization, an existing store with tables and no schema ledger, or with an older version, raises `OutdatedSchema`. A newer version raises `UnsupportedSchema`. Both errors preserve the existing tables and data.
 
 Component checks:
 
