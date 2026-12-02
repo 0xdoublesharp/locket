@@ -43,11 +43,16 @@ with expected violations are described below.
 | MasterKeyWrapping | The real `WrappedMasterKeyStore` over mock Keychain items creates the first root with a new vault, lazily migrates a legacy vault, prunes legacy items only after their wrapped copies unwrap, and deletes a vault. |
 | RunSupervision | A SIGINT to the whole process group and one to Locket alone each end a supervised `locket run` with exactly one `RUN_POLICY FAILED ended_by=interrupt` row. |
 
-`./scripts/kani-check.sh` runs bounded checks of crypto framing, single-bit
-tag corruption on a fixed fixture, name and URI parsing, and ACL matching.
-`./scripts/miri-check.sh` interprets the crypto, core, and scanner tests on
-nightly. Both runners skip when their verifier is absent. Set `STRICT=1` to
-make a missing verifier fail.
+CI runs `./scripts/kani-check.sh --ci` for bounded checks of crypto framing,
+secret names, wildcard ACLs, and argv prefix matching. The required Miri job
+interprets the crypto, core, and scanner tests on nightly. It checks all 31 URI
+suffixes in the bounded fixture, all 16 combinations of ACL inputs, and the
+fixed AEAD round trip and one-bit tag rejection.
+
+`./scripts/kani-check.sh` runs every Kani harness, including the three finite
+fixtures. For a longer run, set `KANI_HARNESS_TIMEOUT=900` to give each harness
+15 minutes of verification time after compilation. Both runners skip when
+their verifier is absent. Set `STRICT=1` to make a missing verifier fail.
 
 TLC state, Java temporary files, and the Lake build go into a disposable
 directory under `/Volumes/Scratch/locket/tmp`. The runner builds a Scratch copy

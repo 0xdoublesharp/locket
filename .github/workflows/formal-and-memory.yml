@@ -47,7 +47,7 @@ jobs:
           cargo +nightly miri setup
           printf 'MIRI_SYSROOT=%s\n' "$MIRI_SYSROOT" >> "$GITHUB_ENV"
 
-      - name: Run Miri
+      - name: Run Miri including the finite URI, ACL, and AEAD regressions
         run: OFFLINE=1 STRICT=1 scripts/miri-check.sh
 
   kani:
@@ -98,7 +98,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: Run Kani
-        run: OFFLINE=1 STRICT=1 scripts/kani-check.sh
+        run: OFFLINE=1 STRICT=1 scripts/kani-check.sh --ci
 
   formal:
     runs-on: ubuntu-24.04

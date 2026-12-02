@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (( $# > 1 )) || [[ ${1:-} != '' && $1 != --ci ]]; then
+    printf 'usage: %s [--ci]\n' "$0" >&2
+    exit 2
+fi
+mode=${1:-}
+
 if ! command -v cargo-kani >/dev/null; then
     printf '%s\n' 'Kani is unavailable. Install it with cargo install --locked kani-verifier and run cargo kani setup.' >&2
     [[ ${STRICT:-0} != 1 ]]
@@ -38,34 +44,34 @@ fi
 # Kani cannot verify the inline assembly used for CPU feature detection or
 # all of the accelerated crypto intrinsics. Check the portable Rust backends.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg=chacha20_backend=\"soft\" --cfg=poly1305_backend=\"soft\""
-# Run each harness individually with a bounded per-harness timeout (killing the
-# full process group including CBMC) so CI logs always record per-harness timing.
+# Give each proof its own CBMC budget after compilation. Build each crate once.
 harness_timeout="${KANI_HARNESS_TIMEOUT:-180}"
 failures=0
-run_harness() {
+run_package() {
     local pkg="$1"
-    local harness="$2"
-    printf '==> Kani %s::%s (timeout %ss)\n' "$pkg" "$harness" "$harness_timeout"
-    if command -v timeout >/dev/null 2>&1; then
-        timeout --kill-after=10s "${harness_timeout}s" \
-            cargo kani -Z stubbing -p "$pkg" --lib --target-dir "$work" \
-                --harness "$harness" --exact --output-format terse -j 1 || failures=$((failures + 1))
-    else
-        cargo kani -Z stubbing -p "$pkg" --lib --target-dir "$work" \
-            --harness "$harness" --exact --output-format terse -j 1 || failures=$((failures + 1))
-    fi
+    shift
+    printf '==> Kani %s (timeout %ss per harness)\n' "$pkg" "$harness_timeout"
+    cargo kani -Z stubbing -Z unstable-options -p "$pkg" --lib --target-dir "$work" \
+        --harness-timeout "${harness_timeout}s" --output-format terse -j "${COMPUTE_JOBS:-1}" "$@" \
+        || failures=$((failures + 1))
 }
 
-run_harness locket-crypto kani_proofs::embedded_nonce_and_ciphertext_require_exact_lengths
-run_harness locket-crypto kani_proofs::canonical_field_preserves_utf8_boundaries
-run_harness locket-crypto kani_proofs::fixed_wrap_round_trips_and_rejects_a_flipped_tag_bit
-
-run_harness locket-core kani_proofs::a_single_acl_mismatch_denies_an_explicitly_selected_secret
-run_harness locket-core kani_proofs::bounded_secret_names_match_the_ascii_grammar
-run_harness locket-core kani_proofs::bounded_reference_suffixes_parse_without_panics
-run_harness locket-core kani_proofs::bounded_acl_matching_is_panic_free
+if [[ $mode == --ci ]]; then
+    # The mandatory Miri job runs the exhaustive URI and ACL fixtures and the
+    # fixed AEAD fixture. Keep the corresponding Kani harnesses in the full run.
+    run_package locket-crypto --exact \
+        --harness kani_proofs::embedded_nonce_and_ciphertext_require_exact_lengths \
+        --harness kani_proofs::canonical_field_preserves_utf8_boundaries
+    run_package locket-core --exact \
+        --harness kani_proofs::bounded_secret_names_match_the_ascii_grammar \
+        --harness kani_proofs::bounded_acl_matching_is_panic_free \
+        --harness kani_proofs::bounded_prefix_policy_matches_iff_prefix_and_rejects_shell_extra_args
+else
+    run_package locket-crypto
+    run_package locket-core
+fi
 
 if (( failures > 0 )); then
-    printf 'kani-check: %d harness(es) failed\n' "$failures" >&2
+    printf 'kani-check: verification failed in %d package(s)\n' "$failures" >&2
     exit 1
 fi

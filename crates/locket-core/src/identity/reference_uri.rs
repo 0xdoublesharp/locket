@@ -279,6 +279,37 @@ fn parse_query(query: &str) -> Result<Option<SecretSource>, InvalidReferenceUri>
 #[cfg(test)]
 mod tests {
     use super::{InvalidReferenceUri, LkReferenceUri, SecretSource};
+    use crate::SecretName;
+
+    #[test]
+    fn bounded_reference_suffixes_preserve_parser_invariants() -> Result<(), std::str::Utf8Error> {
+        const ALPHABET: [u8; 5] = *b"A_0@?";
+        let check = |suffix: &[u8]| -> Result<(), std::str::Utf8Error> {
+            let mut bytes = *b"lk://d/K\0\0";
+            bytes[8..8 + suffix.len()].copy_from_slice(suffix);
+            let input = std::str::from_utf8(&bytes[..8 + suffix.len()])?;
+            let parsed = LkReferenceUri::parse(input);
+            // There is room for key characters only. A version pin or a
+            // source query needs more than two suffix bytes.
+            let is_key = suffix.iter().all(|&byte| matches!(byte, b'A' | b'_' | b'0'));
+            assert_eq!(parsed.is_ok(), is_key, "{input}");
+            if let Ok(uri) = parsed {
+                assert_eq!(uri.profile().as_str(), "d");
+                assert!(SecretName::new(uri.key().as_str()).is_ok());
+                assert!(uri.version().is_none_or(|version| version.get() > 0));
+            }
+            Ok(())
+        };
+
+        check(&[])?;
+        for first in ALPHABET {
+            check(&[first])?;
+            for second in ALPHABET {
+                check(&[first, second])?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn version_pin_requires_a_secret_key() {

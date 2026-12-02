@@ -521,6 +521,35 @@ fn wrap_and_unwrap_dek_round_trip() -> Result<(), CryptoError> {
 }
 
 #[test]
+fn fixed_wrap_round_trips_and_rejects_a_flipped_tag_bit() -> Result<(), CryptoError> {
+    let nonce = [11; NONCE_LEN];
+    let material = [19; KEY_LEN];
+    let aad = b"locket proof fixture";
+    let mut envelope =
+        crate::key_wrap::wrap_dek_with_nonce_v1(&PROFILE_SECRET_KEY, &material, aad, &nonce)?;
+    assert_eq!(envelope.len(), NONCE_LEN + KEY_LEN + TAG_LEN);
+    assert_eq!(&envelope[..NONCE_LEN], &nonce);
+
+    // Generated independently with libsodium's XChaCha20-Poly1305 IETF API.
+    let ciphertext = [
+        0x53, 0xd5, 0xfc, 0x3b, 0x18, 0x3f, 0xb4, 0xc1, 0x84, 0x5d, 0xcc, 0x25, 0x53, 0x1b, 0x51,
+        0x6f, 0xc8, 0x38, 0x6e, 0xd5, 0xec, 0x51, 0x4e, 0xc0, 0x43, 0x00, 0x15, 0xfd, 0x97, 0xb3,
+        0x23, 0x51, 0xa0, 0xe4, 0xe9, 0xd7, 0x72, 0xd4, 0xe0, 0x54, 0x8f, 0x42, 0x2a, 0xb4, 0x45,
+        0xe1, 0x6c, 0x1e,
+    ];
+    assert_eq!(&envelope[NONCE_LEN..], &ciphertext);
+
+    let opened = unwrap_dek_v1(&PROFILE_SECRET_KEY, &envelope, aad)?;
+    assert_eq!(*opened, material);
+    envelope[NONCE_LEN + KEY_LEN] ^= 1;
+    assert_eq!(
+        unwrap_dek_v1(&PROFILE_SECRET_KEY, &envelope, aad),
+        Err(CryptoError::DecryptionFailed)
+    );
+    Ok(())
+}
+
+#[test]
 fn unwrap_dek_rejects_noncanonical_embedded_nonce_layout() {
     let encrypted_dek = vec![0_u8; NONCE_LEN + KEY_LEN + TAG_LEN - 1];
 

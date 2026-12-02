@@ -267,7 +267,37 @@ const fn glob_matches_impl(pattern: &str, value: &str) -> bool {
 mod tests {
     use std::path::Path;
 
-    use super::{argv_pattern_matches, glob_matches, path_pattern_matches};
+    use super::{SecretAccessPolicy, argv_pattern_matches, glob_matches, path_pattern_matches};
+    use crate::{InvalidSecretName, SecretName};
+
+    #[test]
+    fn bounded_acl_combinations_require_every_selector() -> Result<(), InvalidSecretName> {
+        let acl = SecretAccessPolicy {
+            name: SecretName::new("K")?,
+            allow_commands: vec!["b:*".to_owned()],
+            allow_argv: vec![vec!["t".to_owned(), "r".to_owned()]],
+            allow_paths: vec!["s/*".to_owned()],
+        };
+        let argv_ok = ["t".to_owned(), "r".to_owned()];
+        let argv_bad = ["t".to_owned(), "x".to_owned()];
+        for (command, command_matches) in [("b:x", true), ("d", false)] {
+            for (argv, argv_matches) in [(&argv_ok[..], true), (&argv_bad[..], false)] {
+                for argv_present in [true, false] {
+                    let arguments = argv_present.then_some(argv);
+                    for (cwd, path_matches) in [("s/c", true), ("s-x", false)] {
+                        let expected =
+                            command_matches && argv_present && argv_matches && path_matches;
+                        assert_eq!(
+                            acl.allows(command, arguments, Path::new(cwd)),
+                            expected,
+                            "command {command:?}, argv {arguments:?}, cwd {cwd:?}",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn wildcard_path_and_zero_width_suffix_respect_scope_boundaries() {
