@@ -5,7 +5,7 @@ use locket_core::{
     AUDIT_HMAC_LEN, AuditCheckpoint, AuditHmacInput, ProjectId, Timestamp,
     audit_checkpoint_v1_bytes, audit_hmac_v1_bytes, canonical_json_string,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 
@@ -1039,6 +1039,25 @@ const KNOWN_AUDIT_METADATA_FIELDS: &[&str] = &[
     "webauthn_relying_party_id",
 ];
 
+fn with_audit_write_transaction<T>(
+    connection: &mut Connection,
+    write: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    // Reserve the writer before reading the audit tail. SQLite can skip the
+    // busy timeout when a deferred transaction upgrades its read lock.
+    if connection.is_autocommit() {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = write(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    } else {
+        let savepoint = connection.savepoint()?;
+        let value = write(&savepoint)?;
+        savepoint.commit()?;
+        Ok(value)
+    }
+}
+
 impl Store {
     /// Appends one metadata-only audit row to the project audit chain.
     ///
@@ -1051,10 +1070,9 @@ impl Store {
         audit_key: &[u8],
         audit: &AuditWrite<'_>,
     ) -> Result<(), StoreError> {
-        let transaction = self.connection.savepoint()?;
-        append_audit(&transaction, audit_key, audit)?;
-        transaction.commit()?;
-        Ok(())
+        with_audit_write_transaction(&mut self.connection, |connection| {
+            append_audit(connection, audit_key, audit)
+        })
     }
 
     /// Whether a row of `action` carrying metadata `run_id` is already recorded.
@@ -1086,23 +1104,22 @@ impl Store {
         audit: &AuditWrite<'_>,
         operation_id: &str,
     ) -> Result<(), StoreError> {
-        let transaction = self.connection.savepoint()?;
-        let statuses =
-            operation_statuses(&transaction, audit.project_id, audit.action, operation_id)?;
-        let in_phase = if audit.status == AUDIT_STATUS_PENDING {
-            statuses.is_empty()
-        } else {
-            statuses.len() == 1 && statuses[0] == AUDIT_STATUS_PENDING
-        };
-        if !in_phase {
-            return audit_metadata_invalid(
-                audit.action,
-                format!("operation is not ready for a {} row", audit.status),
-            );
-        }
-        append_audit(&transaction, audit_key, audit)?;
-        transaction.commit()?;
-        Ok(())
+        with_audit_write_transaction(&mut self.connection, |connection| {
+            let statuses =
+                operation_statuses(connection, audit.project_id, audit.action, operation_id)?;
+            let in_phase = if audit.status == AUDIT_STATUS_PENDING {
+                statuses.is_empty()
+            } else {
+                statuses.len() == 1 && statuses[0] == AUDIT_STATUS_PENDING
+            };
+            if !in_phase {
+                return audit_metadata_invalid(
+                    audit.action,
+                    format!("operation is not ready for a {} row", audit.status),
+                );
+            }
+            append_audit(connection, audit_key, audit)
+        })
     }
 
     /// How a two-phase operation keyed by metadata `operation_id` ended.
@@ -1142,13 +1159,13 @@ impl Store {
         audit: &AuditWrite<'_>,
         run_id: &str,
     ) -> Result<bool, StoreError> {
-        let transaction = self.connection.savepoint()?;
-        if run_row_exists(&transaction, audit.project_id, audit.action, run_id)? {
-            return Ok(false);
-        }
-        append_audit(&transaction, audit_key, audit)?;
-        transaction.commit()?;
-        Ok(true)
+        with_audit_write_transaction(&mut self.connection, |connection| {
+            if run_row_exists(connection, audit.project_id, audit.action, run_id)? {
+                return Ok(false);
+            }
+            append_audit(connection, audit_key, audit)?;
+            Ok(true)
+        })
     }
 
     /// Lists recent metadata-only audit action names for a project.

@@ -1,15 +1,16 @@
-use std::error::Error;
+use std::{error::Error, sync::mpsc, thread, time::Duration};
 
 use hmac::{Hmac, KeyInit, Mac};
 use locket_core::{
     AUDIT_HMAC_LEN, AuditHmacInput, Timestamp, audit_hmac_v1_bytes, canonical_json_string,
 };
+use rusqlite::TransactionBehavior;
 use serde_json::json;
 use sha2::Sha256;
 
 use crate::audit::append_audit;
 use crate::{
-    AuditContext, AuditListFilter, AuditWrite, ImportedAuditChainRow, StoreError,
+    AuditContext, AuditListFilter, AuditWrite, ImportedAuditChainRow, Store, StoreError,
     verify_imported_audit_chain_structure,
 };
 
@@ -151,6 +152,62 @@ fn audit_display_fixture(
         )?;
     }
     Ok(test_store)
+}
+
+#[test]
+fn lock_audit_waits_for_another_store_writer() -> Result<(), Box<dyn Error>> {
+    let mut fixture = audit_display_fixture(None, None)?;
+    let mut auditor = Store::open(fixture.directory.path().join("store.db"))?;
+    let timeout = Duration::from_secs(10);
+    let (waiting, audit_waiting) = mpsc::channel();
+    let (committed, writer_committed) = mpsc::channel();
+    auditor.connection_mut().busy_handler(Some(move |attempt| {
+        attempt == 0 && waiting.send(()).is_ok() && writer_committed.recv_timeout(timeout).is_ok()
+    }))?;
+
+    // Hold a write transaction until SQLite asks the audit connection to wait.
+    let writer =
+        fixture.store.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+    writer.execute("UPDATE projects SET name = 'updated' WHERE id = 'lk_proj_test'", [])?;
+    let audit = thread::spawn(move || {
+        let metadata = json!({
+            "schema_version": 1,
+            "action": "LOCK",
+            "status": "OK",
+            "source": "ttl_expired",
+            "cached_keys_cleared": 1,
+            "live_grants_revoked": 0,
+            "metadata_only": true,
+            "client_kind": "agent",
+            "grant_actions": [],
+            "ttl_seconds": 0,
+        });
+        auditor.append_audit(
+            &[42; 32],
+            &AuditWrite {
+                project_id: "lk_proj_test",
+                profile_id: None,
+                action: "LOCK",
+                status: "OK",
+                secret_name: None,
+                command: None,
+                metadata_json: &metadata,
+                timestamp: 300,
+            },
+        )
+    });
+    let waited = audit_waiting.recv_timeout(timeout);
+    let commit = writer.commit();
+    let _ = committed.send(());
+
+    audit.join().map_err(|_| "audit writer thread panicked")??;
+    waited?;
+    commit?;
+    let verification = fixture.store.verify_audit_chain_read_only("lk_proj_test", &[42; 32])?;
+    assert!(verification.hmac_ok);
+    assert_eq!(verification.rows_verified, 3);
+    assert_eq!(fixture.store.list_recent_audit_actions("lk_proj_test", 1)?, ["LOCK"]);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -737,12 +794,11 @@ fn rolled_back_transaction_leaves_no_audit_row_or_sequence_gap() -> Result<(), B
         timestamp: 100,
     };
 
-    {
-        let connection = test_store.store.connection_mut();
-        let transaction = connection.transaction()?;
-        append_audit(&transaction, &[42; 32], &write)?;
-        // Drop the transaction without commit; rusqlite rolls it back.
-    }
+    let result = test_store.store.with_atomic_write::<(), Box<dyn Error>>(|store| {
+        store.append_audit(&[42; 32], &write)?;
+        Err("rollback requested".into())
+    });
+    assert_eq!(result.err().map(|error| error.to_string()).as_deref(), Some("rollback requested"));
 
     let after_rollback: i64 = test_store.store.connection().query_row(
         "SELECT COUNT(*) FROM audit_log WHERE project_id = 'lk_proj_test'",
